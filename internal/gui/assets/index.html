@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- magpie draws a light and a dark theme of its own: a browser that
+     repaints light pages dark (Chrome's Auto Dark Theme, Safari's Adaptive
+     Dark Mode) leaves it alone (xjp on X); app.css says the same -->
+<meta name="color-scheme" content="light dark">
+<title>MegaPie</title>
+<link rel="icon" href="icons/favicon.svg" type="image/svg+xml">
+<!-- added to a phone's home screen, magpie web opens as an app of its own,
+     with no browser bars (ninja_s6114 on Discord); webGuard serves these
+     few files without the key, as a home screen may ask for them without
+     the page's cookie.
+     The theme colours are the window's in standalone alone, so a browser's
+     tab and the app's own windows look as they did -->
+<link rel="manifest" href="manifest.json" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="MegaPie">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" media="(display-mode: standalone) and (prefers-color-scheme: light)" content="#f4f4f6">
+<meta name="theme-color" media="(display-mode: standalone) and (prefers-color-scheme: dark)" content="#1a1a1e">
+<script src="boot.js"></script>
+<script src="theme.js"></script>
+<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="routing/routing.css">
+<link rel="stylesheet" data-href="plugins/library/library.css">
+<link rel="stylesheet" href="plugins.css">
+<link rel="stylesheet" href="context.css">
+</head>
+<body>
+<script src="compat.js"></script>
+<script src="webzoom.js"></script>
+<script src="layout.js"></script>
+<script src="fonts.js"></script>
+<!-- the window's sidebar (app.js layoutNav): the brand, the pages (#nav)
+     with the open one's own tabs under it, and Settings at the foot.
+     Phone browsers use the bottom tab bar -->
+<aside class="sidebar" id="side" hidden>
+  <div class="side-top"></div>
+  <div class="side-scroll"></div>
+  <div class="side-foot"></div>
+  <!-- its edge, dragged to make it wider or narrower (app.js sideDrag).
+       Out of Tab's reach, as a Mac split view's divider is: a Mac window
+       shown has WebKit focus the first stop Tab reaches, and its ring
+       showed on every open (ysm119) -->
+  <div class="side-edge" id="sideEdge" role="separator" aria-orientation="vertical" tabindex="-1"></div>
+</aside>
+<header class="top">
+  <div class="brand">
+    <span class="logo" aria-hidden="true"><svg viewBox="0 0 44 44" width="18" height="18"><defs><path id="bird" fill="currentColor" fill-rule="evenodd" d="M12.467 16.867C13.017 16.408 13.544 16.019 14.048 15.652C14.552 15.285 15.033 14.942 15.492 14.575C15.95 14.208 16.385 13.819 16.798 13.36C17.21 12.902 17.6 12.375 17.967 11.733C18.993 10.111 20.306 8.779 21.79 7.789C23.273 6.798 24.926 6.149 26.634 5.89C28.341 5.631 30.102 5.762 31.801 6.335C33.5 6.907 35.136 7.92 36.593 9.423C37.097 9.469 37.657 9.561 38.24 9.694C38.823 9.827 39.43 10.001 40.031 10.212C40.631 10.423 41.225 10.67 41.781 10.95C42.336 11.229 42.854 11.541 43.303 11.88C43.441 11.981 43.535 12.072 43.589 12.156C43.644 12.239 43.659 12.313 43.638 12.38C43.617 12.446 43.561 12.504 43.473 12.555C43.386 12.606 43.267 12.65 43.12 12.687C42.515 12.742 41.885 12.817 41.275 12.918C40.666 13.019 40.077 13.145 39.554 13.301C39.032 13.457 38.576 13.642 38.232 13.862C37.888 14.082 37.657 14.337 37.583 14.63C37.482 15.052 37.696 15.494 38.072 16.035C38.448 16.576 38.988 17.215 39.54 18.031C40.093 18.847 40.658 19.839 41.084 21.086C41.511 22.332 41.8 23.833 41.8 25.667C41.8 27.958 41.342 29.975 40.505 31.711C39.669 33.447 38.454 34.902 36.942 36.071C35.429 37.24 33.619 38.122 31.591 38.712C29.562 39.302 27.317 39.6 24.933 39.6C23.1 39.6 21.439 39.456 19.931 39.151C18.424 38.846 17.071 38.381 15.854 37.739C14.637 37.097 13.556 36.279 12.594 35.269C11.632 34.258 10.789 33.055 10.047 31.643C9.652 31.469 9.313 31.329 9.005 31.218C8.696 31.106 8.417 31.022 8.145 30.96C7.872 30.899 7.605 30.858 7.319 30.834C7.033 30.809 6.728 30.8 6.38 30.8C6.27 30.8 6.174 30.789 6.096 30.766C6.019 30.743 5.961 30.708 5.926 30.663C5.892 30.617 5.882 30.559 5.9 30.491C5.919 30.422 5.967 30.342 6.05 30.25C6.27 30.012 6.501 29.787 6.747 29.576C6.993 29.364 7.253 29.166 7.53 28.98C7.808 28.795 8.102 28.622 8.417 28.461C8.731 28.3 9.066 28.151 9.423 28.013C9.02 28.078 8.637 28.144 8.264 28.22C7.89 28.295 7.526 28.38 7.159 28.481C6.792 28.582 6.424 28.699 6.041 28.838C5.658 28.978 5.262 29.141 4.84 29.333C4.73 29.388 4.633 29.418 4.553 29.424C4.473 29.43 4.41 29.411 4.37 29.37C4.33 29.329 4.312 29.265 4.322 29.179C4.331 29.093 4.368 28.985 4.437 28.857C4.702 28.389 4.994 27.91 5.306 27.428C5.619 26.947 5.954 26.462 6.307 25.983C6.66 25.504 7.031 25.031 7.417 24.572C7.803 24.113 8.204 23.668 8.617 23.247C7.929 22.568 7.233 22.076 6.552 21.666C5.872 21.256 5.209 20.93 4.588 20.584C3.967 20.238 3.388 19.872 2.878 19.385C2.367 18.897 1.925 18.288 1.577 17.453C1.485 17.252 1.402 17.032 1.343 16.823C1.283 16.613 1.247 16.415 1.247 16.257C1.247 16.099 1.283 15.981 1.37 15.932C1.458 15.884 1.595 15.904 1.797 16.023L6.6 18.59C5.784 18.003 5.033 17.433 4.358 16.87C3.683 16.306 3.085 15.751 2.576 15.194C2.067 14.637 1.648 14.079 1.33 13.511C1.013 12.943 0.797 12.366 0.697 11.77C0.66 11.541 0.632 11.298 0.625 11.073C0.618 10.849 0.63 10.643 0.674 10.487C0.717 10.331 0.792 10.225 0.908 10.203C1.024 10.18 1.182 10.239 1.393 10.413L7.077 15.437C6.252 14.557 5.482 13.725 4.782 12.923C4.083 12.122 3.454 11.351 2.91 10.592C2.367 9.834 1.91 9.088 1.554 8.337C1.199 7.585 0.944 6.829 0.807 6.05C0.761 5.766 0.724 5.445 0.708 5.129C0.691 4.812 0.694 4.501 0.729 4.235C0.763 3.969 0.828 3.749 0.936 3.616C1.043 3.483 1.192 3.438 1.393 3.52C2.759 4.052 3.907 4.939 4.918 6.023C5.929 7.108 6.802 8.39 7.617 9.712C8.433 11.034 9.192 12.397 9.973 13.642C10.755 14.887 11.559 16.014 12.467 16.867ZM10.303 25.52C11.073 24.227 11.983 23.004 12.99 21.895C13.996 20.787 15.1 19.793 16.257 18.961C17.414 18.129 18.626 17.459 19.848 16.997C21.07 16.534 22.302 16.28 23.503 16.28C24.053 16.28 24.539 16.346 24.95 16.473C25.361 16.599 25.696 16.784 25.946 17.022C26.196 17.261 26.36 17.552 26.427 17.889C26.494 18.226 26.464 18.608 26.327 19.03C26.024 19.919 25.334 20.63 24.358 21.233C23.382 21.837 22.119 22.335 20.671 22.797C19.223 23.26 17.589 23.689 15.87 24.155C14.151 24.622 12.347 25.126 10.56 25.74C10.496 25.758 10.439 25.77 10.391 25.773C10.343 25.776 10.306 25.77 10.28 25.754C10.255 25.738 10.243 25.711 10.245 25.673C10.248 25.635 10.267 25.584 10.303 25.52ZM11.807 31.68C13.072 31.24 14.479 30.754 15.933 30.144C17.387 29.534 18.888 28.799 20.341 27.862C21.794 26.925 23.199 25.785 24.46 24.363C25.722 22.942 26.84 21.239 27.72 19.177C28.178 20.112 28.845 20.87 29.678 21.48C30.511 22.091 31.509 22.552 32.631 22.894C33.753 23.235 34.998 23.456 36.323 23.585C37.649 23.714 39.055 23.751 40.498 23.723C40.879 25.951 40.669 27.996 39.997 29.811C39.326 31.626 38.192 33.211 36.724 34.517C35.256 35.823 33.454 36.851 31.447 37.552C29.439 38.254 27.225 38.628 24.933 38.628C23.192 38.628 21.64 38.464 20.258 38.151C18.875 37.838 17.662 37.375 16.596 36.777C15.531 36.179 14.613 35.445 13.822 34.591C13.03 33.737 12.366 32.762 11.807 31.68Z"/><path id="bird-dust" d="M0 0C6 0 11 -2 14 -7C14 -1 8 2 0 0Z"/><clipPath id="bird-upper"><rect width="44" height="28.6"/></clipPath><clipPath id="bird-belly"><rect y="27.4" width="44" height="17"/></clipPath><clipPath id="bird-body"><path clip-rule="evenodd" d="M12.833 0L44 0L44 44L0 44L0 23.467L8.617 23.467L12.467 17.233L12.833 16.867ZM27.72 19.177C28.05 13.933 21.267 13.2 12.467 18.7L2.933 27.5L3.3 32.267L11.807 31.68C16.867 29.92 24.2 27.427 27.72 19.177Z"/></clipPath><clipPath id="bird-notail"><path d="M12.833 0L44 0L44 44L0 44L0 23.467L8.617 23.467L12.467 17.233L12.833 16.867Z"/></clipPath><clipPath id="bird-tail"><path d="M0 0L12.833 0L12.833 16.867L12.467 17.233L8.617 23.467L0 23.467Z"/></clipPath><clipPath id="bird-wing"><path d="M27.72 19.177C28.05 13.933 21.267 13.2 12.467 18.7L2.933 27.5L3.3 32.267L11.807 31.68C16.867 29.92 24.2 27.427 27.72 19.177Z"/></clipPath></defs><g class="bird"><use class="whole" href="#bird"/><g class="parts"><use href="#bird" clip-path="url(#bird-body)"/><g class="tail"><use href="#bird" clip-path="url(#bird-tail)"/></g><g class="wing"><use href="#bird" clip-path="url(#bird-wing)"/></g></g></g></svg></span>
+    <span>MegaPie</span>
+  </div>
+  <h1 class="sr-only" id="pageTitle" data-t>Agents</h1>
+  <!-- back to the page a link into a setting came from (app.js jumpFrom) -->
+  <button type="button" class="icon nav-back" id="navBack" hidden data-tt data-back><svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M10 3.25 5.25 8 10 12.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  <div class="crumb" id="crumb" aria-hidden="true" hidden></div>
+  <nav class="seg" id="nav" aria-label="Main navigation" data-ta>
+    <button data-view="agents" class="on" aria-current="page"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g class="a-head"><rect x="4" y="7.6" width="12" height="9.5" rx="3"/><path class="a-eye" d="M8 11.2v1.6"/><path class="a-eye" d="M12 11.2v1.6"/></g><path d="M10 7.6V5.2"/><circle class="a-ball" cx="10" cy="4" r="1.1"/><path class="a-sig a-sl" opacity="0" d="M7.4 2.4a3.2 3.2 0 0 0 0 3.2"/><path class="a-sig a-sr" opacity="0" d="M12.6 2.4a3.2 3.2 0 0 1 0 3.2"/></g></svg><span data-t>Agents</span></button>
+    <button data-view="library" data-feature="library"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15.5 13.2H6.3a1.8 1.8 0 0 0 0 3.6h9.2V3.2H6.3A1.8 1.8 0 0 0 4.5 5v10"/><path class="l-pg" opacity="0" d="M4.5 5a1.8 1.8 0 0 1 1.8-1.8h9.2v10H6.3A1.8 1.8 0 0 0 4.5 15"/><path class="l-pg l-pg2" opacity="0" d="M4.5 5a1.8 1.8 0 0 1 1.8-1.8h9.2v10H6.3A1.8 1.8 0 0 0 4.5 15"/></g></svg><span data-t>Library</span></button>
+    <span class="nav-gl" data-gl="models" data-t>Models</span>
+    <button data-gl="models" data-view="providers"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g class="k-key"><circle class="k-bow" cx="7" cy="10" r="3"/><path d="M10 10h7"/><path class="k-bit" d="M14 10v3M16.5 10v2"/></g></g></svg><span data-t>Providers</span></button>
+    <button data-gl="models" data-view="routing"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10h5l4-5h5"/><path d="M8 10l4 5h5"/><path class="r-hd" d="M14.5 3l2.5 2-2.5 2"/><path class="r-hd r-h2" d="M14.5 13l2.5 2-2.5 2"/></g><g fill="currentColor"><circle class="r-dot" opacity="0" cx="3" cy="10" r="1.7"/><circle class="r-dot r-d2" opacity="0" cx="3" cy="10" r="1.7"/></g></svg><span data-t>Routing</span></button>
+    <button data-gl="models" data-view="groups" data-feature="groups"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="5" height="5" rx="1.2"/><rect x="11.5" y="3.5" width="5" height="5" rx="1.2"/><rect x="3.5" y="11.5" width="5" height="5" rx="1.2"/><path class="g-plus" d="M14 11.5v5M11.5 14h5"/><rect class="g-new" opacity="0" x="11.5" y="11.5" width="5" height="5" rx="1.2"/></g></svg><span data-t>Routing groups</span></button>
+    <button data-gl="models" data-view="gateway" data-feature="gateway"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="14" height="5" rx="1.5"/><path class="gw-led" d="M6 6.5h.01"/><path class="gw-pk gw-p1" opacity="0" d="M9.5 6.5h2"/><rect x="3" y="11" width="14" height="5" rx="1.5"/><path class="gw-led gw-l2" d="M6 13.5h.01"/><path class="gw-pk gw-p2" opacity="0" d="M11.5 13.5h2"/></g></svg><span data-t>Gateway</span></button>
+    <!-- no name of its own: beside the sidebar its pages stand with Agents and
+         the Library (app.js navGroups), on a phone here, in the bar's order -->
+    <span class="nav-gl" data-gl="insights" hidden></span>
+    <button data-gl="insights" data-view="usage" data-feature="usage"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path class="u-bar" d="M4 15.5v-7"/><path class="u-bar u2" d="M8 15.5v-11"/><path class="u-bar u3" d="M12 15.5v-5"/><path class="u-bar u4" d="M16 15.5V6.5"/></g></svg><span data-t>Usage</span></button>
+    <span class="nav-gl" data-gl="extend" data-t>Extend</span>
+    <button data-gl="extend" data-view="plugins"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path class="p-slot" opacity="0" stroke-dasharray="1.4 1.8" d="M8 3.5h4v2.5a1.5 1.5 0 0 0 3 0V3.5h1.5v13H4v-4h2.5a1.5 1.5 0 0 0 0-3H4v-6z"/><path class="p-pc" d="M8 3.5h4v2.5a1.5 1.5 0 0 0 3 0V3.5h1.5v13H4v-4h2.5a1.5 1.5 0 0 0 0-3H4v-6z"/></g></svg><span data-t>Plugins</span></button>
+    <button data-gl="extend" data-view="discover"><svg class="nav-ic" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><circle cx="10" cy="10" r="7.25"/><path class="ds-n" d="m13.5 6.5-2.2 4.8-4.8 2.2 2.2-4.8z"/></svg><span data-t>Discover</span></button>
+  </nav>
+  <div class="actions">
+    <button class="page-busy" id="pageBusy" type="button" hidden><i class="page-busy-spin"></i><span></span></button>
+    <button class="icon" id="sync" hidden title="Look for agents on this computer again: one just installed or removed, or its settings changed" data-tt>
+      <svg viewBox="0 0 16 16" width="14" height="14"><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>
+    <button class="text to-discover" id="toDiscover" type="button" hidden title="Discover" data-tt><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M8 2.5a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z M10.2 5.8 9 9 5.8 10.2 7 7z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-t>Discover</span></button>
+    <button class="icon" id="prefs" title="Settings" data-tt data-keys="⌘,|Ctrl+,">
+      <svg viewBox="0 0 24 24" width="14" height="14"><g class="st-g" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></g></svg>
+    <span class="side-l" data-t>Settings</span></button>
+  </div>
+</header>
+
+<main class="view" id="view-agents">
+  <div class="row-head ag-head" id="agHead" hidden><input class="sess-filter ag-q" id="agQ" type="search" spellcheck="false" autocomplete="off" placeholder="Search agents…" aria-label="Search agents…" data-tp hidden></div>
+  <p class="set-none ag-none" id="agNone" role="status" hidden></p>
+  <div class="list" id="agents"></div>
+  <div class="plugin-slot" data-slot="agents" hidden></div>
+</main>
+
+<main class="view" id="view-providers" hidden>
+  <div id="fileError" hidden></div>
+  <div id="movable" hidden></div>
+  <aside class="provider-discovery" id="providerDiscovery" hidden>
+    <div class="who" role="status" aria-live="polite"><b id="providerDiscoveryCount"></b><span id="providerDiscoverySources"></span></div>
+    <div class="actions"><button class="text primary" id="reviewProviderDiscovery">Review and import…</button><button class="text" id="dismissProviderDiscovery" data-t data-tt="Hide these configurations until they change">Ignore</button></div>
+  </aside>
+  <div class="pv-head page-tools" id="pvHead" hidden><input class="sess-filter pv-q" id="pvQ" type="search" spellcheck="false" autocomplete="off" placeholder="Find a provider" aria-label="Find a provider" data-tp><button class="text pv-select" id="pvSelect" type="button" hidden data-tt="Pick providers to put in a group, or remove together" data-t>Select</button><button class="text primary pv-add" id="addProvider" type="button"><span data-t>Add provider</span></button></div>
+  <div class="pv-sel" id="pvSel" hidden></div>
+  <p class="set-none pv-none" id="pvNone" role="status" hidden></p>
+  <div class="list" id="providers"></div>
+  <div class="row-head off-head" id="offHead" hidden><button class="fold" id="foldOff" aria-expanded="false" aria-controls="offProviders"><span class="label" data-t>Turned off</span><span class="note" id="offCount"></span></button></div>
+  <div class="list" id="offProviders" hidden></div>
+  <div id="excluded"></div>
+  <div class="after-list" hidden></div>
+  <section class="sheet" id="addSheet" hidden></section>
+  <section class="sheet" id="pvBelow" hidden></section>
+</main>
+
+<!-- the pages plugins add (kernel.js) go here, in the order they register -->
+<template data-slot="page"></template>
+
+
+
+
+<main class="view" id="view-plugins" hidden></main>
+<main class="view" id="view-discover" hidden></main>
+
+<main class="view set-wait" id="view-settings" hidden>
+  <div class="row-head set-head"><div class="warm-tabs set-tabs" id="setTabs" role="tablist" aria-label="Settings">
+    <button type="button" role="tab" id="setTab-general" data-set="general" aria-controls="setPage-general" data-t>General</button>
+    <button type="button" role="tab" id="setTab-usage" data-set="usage" aria-controls="setPage-usage" data-t>Usage</button>
+    <button type="button" role="tab" id="setTab-network" data-set="network" aria-controls="setPage-network" data-t>Network and sharing</button>
+    <button type="button" role="tab" id="setTab-models" data-set="models" aria-controls="setPage-models" data-t>Models</button>
+    <button type="button" role="tab" id="setTab-privacy" data-set="privacy" aria-controls="setPage-privacy" data-t>Privacy &amp; Security</button>
+    <button type="button" role="tab" id="setTab-sync" data-set="sync" aria-controls="setPage-sync" data-t>Backups</button>
+    <button type="button" role="tab" id="setTab-plugins" data-set="plugins" aria-controls="setPage-plugins" data-t hidden>Plugins</button>
+    <button type="button" role="tab" id="setTab-about" data-set="about" aria-controls="setPage-about" data-t>About</button>
+  </div><input class="sess-filter set-q" id="setQ" type="search" spellcheck="false" autocomplete="off" placeholder="Find a setting" aria-label="Find a setting" data-tp></div>
+  <p class="set-none" id="setNone" role="status" hidden></p>
+  <section class="set-page" id="setPage-general" role="tabpanel" aria-labelledby="setTab-general">
+    <div class="list prefs">
+      <div class="row pref">
+        <div class="who"><div class="name" data-t>Appearance</div></div>
+        <div id="themeSegs"></div>
+      </div>
+      <div class="row pref" id="contrastRow">
+        <div class="who"><div class="name" data-t>Increase contrast</div></div>
+        <div id="contrastSegs"></div>
+      </div>
+      <div class="row pref" id="colorblindRow">
+        <div class="who"><div class="name" data-t>Colorblind mode</div></div>
+        <div id="colorblindSegs"></div>
+      </div>
+      <div class="row pref" id="reduceMotionRow">
+        <div class="who"><div class="name" data-t>Reduce motion</div></div>
+        <div id="reduceMotionSegs"></div>
+      </div>
+      <div class="row pref" id="birdRow">
+        <div class="who"><div class="name" data-t>Loading bird</div></div>
+        <div id="birdSegs"></div>
+      </div>
+      <div class="row pref" id="textSizeRow">
+        <div class="who"><div class="name" data-t>Text size</div></div>
+        <div id="textSizeSegs"></div>
+      </div>
+      <div class="row pref font-row" id="uiFontRow" hidden>
+        <div class="who"><div class="name" data-t>Interface font</div><div class="sub font-note" hidden></div></div>
+        <div class="font-controls">
+          <button type="button" class="proto pick font-family" aria-haspopup="menu" aria-expanded="false"></button>
+          <button type="button" class="proto pick font-style" aria-haspopup="menu" aria-expanded="false"></button>
+          <div class="font-preview">Aa 0123 · 中文</div>
+        </div>
+      </div>
+      <div class="row pref font-row" id="codeFontRow" hidden>
+        <div class="who"><div class="name" data-t>Code font</div><div class="sub font-note" hidden></div></div>
+        <div class="font-controls">
+          <button type="button" class="proto pick font-family" aria-haspopup="menu" aria-expanded="false"></button>
+          <button type="button" class="proto pick font-style" aria-haspopup="menu" aria-expanded="false"></button>
+          <div class="font-preview">Aa 0123 · 中文</div>
+        </div>
+      </div>
+    </div>
+    <!-- the look in one group, the rest in another (Guanran928 on X) -->
+    <div class="list prefs">
+      <div class="row pref">
+        <div class="who"><div class="name" data-t>Language</div></div>
+        <button type="button" id="langPick" class="sess-pick pref-pick" aria-label="Language" aria-haspopup="menu" aria-expanded="false"></button>
+      </div>
+      <div class="row pref" id="gatewayModeRow" hidden>
+        <div class="who"><div class="name" data-t>Gateway mode</div><div class="sub" id="gatewayModeSub"></div></div>
+        <div id="gatewayModeSegs"></div>
+      </div>
+      <div class="row pref" id="guideBackRow" hidden>
+        <div class="who"><div class="name" data-t>Get started</div></div>
+      </div>
+      <div class="row pref app-only" id="trayClickRow">
+        <div class="who"><div class="name" data-t>Click the tray icon to</div></div>
+        <div id="traySegs"></div>
+      </div>
+      <div class="row pref app-only" id="trayActivityRow" hidden>
+        <div class="who"><div class="name" data-t>Tray icon shows requests in progress</div></div>
+        <div id="trayActivitySegs"></div>
+      </div>
+      <div class="row pref">
+        <div class="who"><div class="name" data-t>Model name format</div></div>
+        <div id="plainNamesSegs" class="val"></div>
+      </div>
+      <!-- Codex's and Claude Code's own settings are on the Agents page (AGENT_PREFS); while searching, a row here says where -->
+      <div id="agentPrefLinks"></div>
+      <div class="row pref app-only" id="loginRow">
+        <div class="who"><div class="name" data-t>Open at login</div></div>
+        <div id="loginSegs"></div>
+      </div>
+      <div class="row pref app-only" id="gatewayPauseRow" hidden>
+        <div class="who"><div class="name" data-t>Gateway</div><div class="sub" data-t>Paused, agents are disconnected and use their own settings</div></div>
+        <div id="gatewayPauseSegs"></div>
+      </div>
+      <div class="row pref app-only" id="quitAskRow">
+        <div class="who"><div class="name" data-t>Ask before quitting</div><div class="sub" data-t>While agents go through MegaPie, Quit names them and asks first</div></div>
+        <div id="quitAskSegs"></div>
+      </div>
+      <div class="row pref" id="keepAwakeRow">
+        <div class="who"><div class="name" data-t>Prevent sleep</div><div class="sub" data-t data-on="Keeps this computer awake while MegaPie runs tasks; closing the lid still puts it to sleep" data-display="Keeps this computer and its screen awake while MegaPie runs tasks; closing the lid still puts it to sleep">Keeps this computer awake while MegaPie runs tasks; closing the lid still puts it to sleep</div></div>
+        <div id="keepAwakeSegs"></div>
+      </div>
+    </div>
+    <section class="adv-fold prefs-more" id="generalMore" hidden>
+      <div class="adv-title" data-t>Advanced</div>
+      <div class="list prefs">
+        <div class="row pref app-only" id="openWindowRow">
+          <div class="who"><div class="name" data-t>Open browser on startup</div></div>
+          <div id="openWindowSegs"></div>
+        </div>
+        <div class="row pref" id="nameLinksRow">
+          <div class="who"><div class="name" data-t>Names open their settings</div></div>
+          <div id="nameLinksSegs"></div>
+        </div>
+      </div>
+    </section>
+  </section>
+  <section class="set-page" id="setPage-usage" role="tabpanel" aria-labelledby="setTab-usage">
+    <div class="list prefs">
+      <div class="row pref" id="quotaReadsRow">
+        <div class="who"><div class="name" data-t>Allowance reads</div><div class="sub" data-t>In manual mode, use Refresh to update allowances. Accounts refused for insufficient quota may still be checked.</div></div>
+        <div id="quotaReadsSegs"></div>
+      </div>
+      <div class="row pref">
+        <div class="who"><div class="name" data-t>Currency</div><div class="sub" id="currencySub"></div></div>
+        <div id="currencySegs"></div>
+      </div>
+      <div class="row pref" id="unitsRow" hidden>
+        <div class="who"><div class="name" data-t>Number units</div><div class="sub" data-t>How a large count of tokens or requests is shortened on the Usage page and the panel</div></div>
+        <div id="unitsSegs"></div>
+      </div>
+      <div class="row pref" id="cardDetailsRow">
+        <div class="who"><div class="name" data-t>Allowance card details</div></div>
+        <div id="cardDetailsPick"></div>
+      </div>
+      <div class="row pref" id="cardColumnsRow">
+        <div class="who"><div class="name" data-t>Allowance card columns</div></div>
+        <div id="cardColumnsPick"></div>
+      </div>
+      <div id="provPrefLinks"></div>
+    </div>
+    <section class="adv-fold prefs-more app-only" id="menuBarPrefs">
+      <div class="adv-title" data-t>Menu bar</div>
+      <div class="list prefs">
+        <div class="row pref app-only" id="trayUsageRow">
+          <div class="who"><div class="name" data-t>Display content</div><div class="sub" id="trayUsageSub"></div></div>
+          <div id="trayUsagePick"></div>
+        </div>
+        <div class="row pref app-only" id="trayCostRow">
+          <div class="who"><div class="name" data-t>Show cost</div><div class="sub" data-t>What MegaPie's requests cost, beside their tokens in the menu bar and its tooltip; off, the tokens alone</div></div>
+          <div id="trayCostSegs"></div>
+        </div>
+        <div class="row pref" id="trayLogosRow" hidden>
+          <div class="who"><div class="name" data-t>Subscription icons</div><div class="sub" data-t>Each subscription's logo before its numbers; off, the numbers alone with a thin line between subscriptions</div></div>
+          <div id="trayLogosSegs"></div>
+        </div>
+        <div class="row pref" id="trayBirdRow" hidden>
+          <div class="who"><div class="name" data-t>MegaPie icon</div></div>
+          <div id="trayBirdSegs"></div>
+        </div>
+        <div class="row pref" id="trayNumberRow" hidden>
+          <div class="who"><div class="name" data-t>Tray icon number</div><div class="sub" data-t>Show the first allowance’s used percentage on the tray icon. Hover to see all allowances.</div></div>
+          <div id="trayNumberSegs"></div>
+        </div>
+      </div>
+    </section>
+  </section>
+  <section class="set-page" id="setPage-network" role="tabpanel" aria-labelledby="setTab-network">
+    <div class="list prefs">
+      <div class="row pref">
+        <div class="who"><div class="name" data-t>Proxy</div><div class="sub" id="proxySub"></div></div>
+        <div id="proxySegs" class="proxy-segs"></div>
+      </div>
+      <div class="row pref" id="pluginProxyRow">
+        <div class="who"><div class="name" data-t>Plugin downloads</div><div class="sub" id="pluginProxySub"></div></div>
+        <div id="pluginProxySegs" class="proxy-segs"></div>
+      </div>
+      <div id="githubList"></div>
+    </div>
+    <div class="row-head"><span class="label" data-t>Proxies</span></div>
+    <div class="list prefs" id="proxiesList"></div>
+    <div class="row-head"><span class="label" data-t>Local gateway</span></div>
+    <div class="list prefs" id="portList"></div>
+    <div class="list prefs" id="localKeyList"></div>
+    <div class="list prefs">
+      <div class="row pref" id="bareIdsRow">
+        <div class="who"><div class="name" data-t>Model ids without the provider</div><div class="sub" data-t>The gateway’s model list also names each model by its own id, as gpt-5.6-sol beside codex/gpt-5.6-sol, for apps moved from another proxy. One that several providers serve goes to them in the Providers order. Only lists it in place of the provider/model id</div></div>
+        <div id="bareIdsSegs"></div>
+      </div>
+    </div>
+    <div class="row-head" id="webPageHead"><span class="label" data-t>Browser access</span></div>
+    <div class="list prefs" id="webPageList"></div>
+    <div class="row-head" id="passkeyHead" hidden><span class="label" data-t>Browser access</span></div>
+    <div class="list prefs" id="passkeyList" hidden></div>
+  </section>
+  <section class="set-page" id="setPage-models" role="tabpanel" aria-labelledby="setTab-models">
+    <div class="row-head"><span class="label" data-t>Replies</span></div>
+    <div class="list prefs" id="replyList"></div>
+    <div class="row-head"><span class="label" data-t>Routing</span></div>
+    <div class="list prefs" id="routeList">
+      <div class="row pref" id="busyLoadRow">
+        <div class="who"><div class="name" data-t>Busy models last</div><div class="sub" data-t>A model its plugin says is busier than this goes after the others a request could go to, as its vendor makes it wait. One with no load reported in the last 5 minutes keeps its place</div></div>
+        <div id="busyLoadSegs"></div>
+      </div>
+      <div class="row pref" id="contextCapRow">
+        <div class="who"><div class="name" data-t>Longest context</div></div>
+        <div class="val" id="contextCapVal"></div>
+      </div>
+    </div>
+    <section class="adv-fold prefs-more" id="modelsMore">
+      <div class="adv-title" data-t>Advanced</div>
+      <div class="list prefs" id="modelsMoreList" data-parts="route models"></div>
+    </section>
+  </section>
+  <section class="set-page" id="setPage-privacy" role="tabpanel" aria-labelledby="setTab-privacy">
+    <div class="list prefs" id="privacyList">
+      <div id="requestArchive" hidden></div>
+      <div id="directContext" hidden></div>
+      <div id="shareList"></div>
+      <div id="discoveryList"></div>
+      <div id="signInOpenList"></div>
+    </div>
+    <section class="adv-fold prefs-more" id="privacyMore" hidden>
+      <div class="adv-title" data-t>Advanced</div>
+      <div class="list prefs" id="privacyMoreList" data-parts="keep check"></div>
+    </section>
+  </section>
+  <section class="set-page" id="setPage-sync" role="tabpanel" aria-labelledby="setTab-sync">
+    <div class="list prefs" id="syncList"></div>
+  </section>
+  <section class="set-page" id="setPage-plugins" role="tabpanel" aria-labelledby="setTab-plugins">
+    <div class="plugin-slot" data-slot="settings" hidden></div>
+  </section>
+  <section class="set-page" id="setPage-about" role="tabpanel" aria-labelledby="setTab-about">
+    <div class="about-groups" id="about"></div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span id="status" class="status" role="status" aria-atomic="true"></span>
+  <span class="grow"></span>
+</footer>
+
+<div class="modal" id="modal" hidden><div class="dialog"></div></div>
+
+<div id="pop" class="pop" hidden>
+  <div class="search">
+    <svg viewBox="0 0 16 16" width="13" height="13"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="m10.5 10.5 3 3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+    <input id="q" type="text" spellcheck="false" autocomplete="off" placeholder="Filter…" data-tp>
+  </div>
+  <div class="picker-body">
+    <nav id="pickerRail" aria-label="Model providers"></nav>
+    <ul id="list"></ul>
+  </div>
+  <div class="effort-control" id="effortControl" hidden>
+    <div class="effort-head"><span id="effortTitle"></span><b id="effortValue"></b></div>
+    <div class="effort-track">
+      <span class="effort-ticks" id="effortTicks" aria-hidden="true"></span>
+      <input id="effortRange" type="range" min="0" step="1" aria-labelledby="effortTitle">
+    </div>
+    <div class="effort-ends" aria-hidden="true"><span id="effortMin"></span><span id="effortMax"></span></div>
+  </div>
+</div>
+
+<!-- a subscription's own warm-up and resets, drawn here and shown in its provider's editor (PROV_PREFS) -->
+<div id="provPrefRows" hidden>
+  <div class="list prefs" id="codexResetList">
+    <div class="row pref" id="codexAutoResetRow" hidden>
+      <div class="who"><div class="name" data-t>Auto-use resets</div><div class="sub wraps" data-t>A ChatGPT account uses one of its resets by itself when its week is used up and no other account can answer, or before one expires unused. Off until turned on, account by account; each account's card on the Usage page has the same switch.</div></div>
+    </div>
+    <div class="row pref" id="codexResetLeadRow" hidden>
+      <div class="who"><div class="name" data-t>How early before one expires</div><div class="sub wraps" data-t>For every account with "before one expires" on: the reset about to run out unused is used this long before it does. Earlier loses what the account's windows have left then; the default is half an hour.</div></div>
+      <div id="codexResetLeadPick"></div>
+    </div>
+    <div class="row pref" id="codexResetDaysRow" hidden>
+      <div class="who"><div class="name" data-t>Days left for one used by itself</div><div class="sub wraps" data-t>Only a reset with this many days left before it expires is used by itself, the soonest first. Empty is any; using one by hand isn't held to it.</div></div>
+      <div id="codexResetDaysPick"></div>
+    </div>
+    <div class="row pref" id="codexResetWaitRow" hidden>
+      <div class="who"><div class="name" data-t>Wait for a week about to renew</div><div class="sub wraps" data-t>For every account with "when its week runs out" on: no reset is used for a used-up week that renews this soon anyway, unless the reset would expire by then. Until it renews, requests go on the account's credits or are refused.</div></div>
+      <div id="codexResetWaitPick"></div>
+    </div>
+  </div>
+  <div class="list prefs" id="claudeRunList"></div>
+  <div class="list prefs" id="claudeWarmList" data-feature="warmups">
+    <div class="row pref">
+      <div class="who"><div class="name" data-t>Warm up on reset</div><div class="sub" id="claudeWarmSub" title="Nothing is sent while the computer sleeps: a window that resets then starts when it wakes, and counts from then." data-tt></div></div>
+      <div id="claudeWarmSegs"></div>
+    </div>
+    <div class="row pref">
+      <div class="who"><div class="name" data-t>Daily warm-up</div><div class="sub" id="claudeWarmAtSub"></div></div>
+      <div id="claudeWarmAtSegs" class="warm-at"></div>
+    </div>
+    <div class="row pref warm-now" id="claudeWarmNowRow" hidden>
+      <div class="who"><div class="name" data-t>Warm up now</div><div class="sub" id="claudeWarmNowSub"></div></div>
+      <div id="claudeWarmNowBox"></div>
+    </div>
+  </div>
+</div>
+<!-- an agent's own settings, drawn here and shown in its sheet or opened row (AGENT_PREFS) -->
+<div id="agentPrefRows" hidden>
+  <div class="row pref" id="fullContextRow">
+    <div class="who"><div class="name" data-t>Long conversations</div><div class="sub" data-t>Codex, Claude Code and Grok Build compact at 272K or the size typed; the full window is slower and costlier. MegaPie's models only: a subscription's own models keep their own.</div></div>
+    <div id="fullContextSegs"></div>
+  </div>
+  <div class="row pref" id="codexAsyncRow">
+    <div class="who"><div class="name" data-t>Codex background compaction</div><div class="sub" data-t>Codex 0.163 and later summarise while a turn goes on, past the share of the window typed (65% when empty); a value set in its own config stays</div></div>
+    <div id="codexAsyncSegs"></div>
+  </div>
+  <div class="row pref" id="codexServiceTierRow">
+    <div class="who"><div class="name" data-t>Codex service tier</div></div>
+    <div class="val" id="codexServiceTierPick"></div>
+  </div>
+  <div class="row pref" id="codexClientRow">
+    <div class="who"><div class="name" data-t>Codex client</div></div>
+    <div class="val" id="codexClientPick"></div>
+  </div>
+</div>
+<script src="i18n.js"></script>
+<script src="kernel.js"></script>
+<!-- the built-in plugins' own scripts (pluginrt.Manifest.Client) -->
+<script src="plugins/gateway/keys.js"></script>
+<script src="plugins/gateway/client.js"></script>
+<script data-src="plugins/library/i18n.js"></script>
+<script data-src="plugins/library/client.js"></script>
+<script data-src="plugins/library/instructions/client.js"></script>
+<script data-src="plugins/library/mcp/client.js"></script>
+<script data-src="plugins/library/skills/client.js"></script>
+<script data-src="plugins/library/plugins/client.js"></script>
+<script data-src="plugins/library/mcp/keys.js"></script>
+<script src="plugins/library/entry.js"></script>
+<script data-src="routing/i18n.js"></script>
+<script data-src="routing/memberflow.js"></script>
+<script data-src="routing/client.js"></script>
+<script src="routing/entry.js"></script>
+<script src="plugins/usage/i18n.js"></script>
+<script src="plugins/usage/client.js"></script>
+<script src="routing/purposes.js"></script>
+<script src="app.js"></script>
+<script src="usage.js"></script>
+<script src="plugins.js"></script>
+<script src="pluginpages.js"></script>
+<script src="context.js"></script>
+<script src="plugins/usage/page.js"></script>
+<script src="localgateway.js"></script>
+<script src="plugins/gateway/settings.js"></script>
+<script src="routing/prefs.js"></script>
+<script src="start.js"></script>
+</body>
+</html>

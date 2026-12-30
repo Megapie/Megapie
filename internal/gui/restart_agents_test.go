@@ -1,0 +1,138 @@
+package gui
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/yetone/magpie/internal/agent"
+
+	"github.com/yetone/magpie/internal/update"
+)
+
+func TestRestartKeepsConnectedAgents(t *testing.T) {
+	for _, how := range []string{"plain", "fallback"} {
+		t.Run(how, func(t *testing.T) {
+			sandboxHome(t)
+			oldServed, oldDetect, oldRestore := servedHere, quitDetect, quitRestore
+			oldBundle, oldExe, oldRelaunch, oldHands := bundleOf, executable, relaunchBinary, handsOver
+			t.Cleanup(func() {
+				servedHere, quitDetect, quitRestore = oldServed, oldDetect, oldRestore
+				bundleOf, executable, relaunchBinary, handsOver = oldBundle, oldExe, oldRelaunch, oldHands
+			})
+			connected := []*agent.Agent{{ID: "codex", Name: "Codex"}}
+			servedHere = func() bool { return true }
+			quitDetect = func() []*agent.Agent { return connected }
+			restored := 0
+			quitRestore = func(as []*agent.Agent) ([]string, error) {
+				restored++
+				return []string{"codex"}, nil
+			}
+			bundleOf = func() string { return "" }
+			exe := filepath.Join(t.TempDir(), "magpie.exe")
+			if err := os.WriteFile(exe, []byte("old MegaPie"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			executable = func() (string, error) { return exe, nil }
+			handsOver = func() bool { return false } // Windows' relaunch path
+			launches := 0
+			relaunchBinary = func(path, aside string, window bool, view string) error {
+				if path != exe {
+					t.Fatalf("relaunch %q, want the app %q", path, exe)
+				}
+				launches++
+				return nil
+			}
+			switch how {
+			case "plain":
+				if !restartSelfNow(false, true, "settings") {
+					t.Fatal("plain restart was not arranged")
+				}
+			case "fallback":
+				ho := &handover{fallback: func() error { return relaunchBinary(exe, "", true, "settings") }}
+				if !ho.fail(errors.New("the successor could not take the socket")) {
+					t.Fatal("fallback restart was not arranged")
+				}
+			}
+			if launches != 1 {
+				t.Fatalf("arranged %d relaunches, want one", launches)
+			}
+			if restored != 0 {
+				t.Fatalf("a %s restart put the connected Codex back on its own provider", how)
+			}
+		})
+	}
+}
+
+func TestRestartFailureKeepsAgents(t *testing.T) {
+	for _, how := range []string{"plain", "fallback"} {
+		t.Run(how, func(t *testing.T) {
+			sandboxHome(t)
+			oldServed, oldDetect, oldRestore := servedHere, quitDetect, quitRestore
+			oldBundle, oldExe, oldRelaunch, oldHands := bundleOf, executable, relaunchBinary, handsOver
+			t.Cleanup(func() {
+				servedHere, quitDetect, quitRestore = oldServed, oldDetect, oldRestore
+				bundleOf, executable, relaunchBinary, handsOver = oldBundle, oldExe, oldRelaunch, oldHands
+			})
+			connected := []*agent.Agent{{ID: "codex", Name: "Codex"}}
+			servedHere = func() bool { return true }
+			quitDetect = func() []*agent.Agent { return connected }
+			restored := 0
+			quitRestore = func(as []*agent.Agent) ([]string, error) {
+				if len(as) != 1 || as[0] != connected[0] {
+					t.Fatalf("restoring a different set of connected agents: %+v", as)
+				}
+				restored++
+				return []string{"codex"}, nil
+			}
+			bundleOf = func() string { return "" }
+			exe := filepath.Join(t.TempDir(), "magpie.exe")
+			if err := os.WriteFile(exe, []byte("old MegaPie"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			executable = func() (string, error) { return exe, nil }
+			handsOver = func() bool { return false }
+			relaunchBinary = func(string, string, bool, string) error {
+				return &update.BlockedError{Err: errors.New("the successor was refused")}
+			}
+			var restarted bool
+			switch how {
+			case "plain":
+				restarted = restartSelfNow(false, true, "settings")
+			case "fallback":
+				ho := &handover{fallback: func() error { return relaunchBinary(exe, "", true, "settings") }}
+				restarted = ho.fail(errors.New("the successor could not take the socket"))
+			}
+			if restarted {
+				t.Fatal("a failed restart said the app could quit")
+			}
+			if restored != 0 {
+				t.Fatal("failed restart disconnected agents")
+			}
+		})
+	}
+}
+
+func TestRestartKeepsExplicitDisconnect(t *testing.T) {
+	oldDetect, oldRestore := quitDetect, quitRestore
+	t.Cleanup(func() {
+		quitDetect, quitRestore = oldDetect, oldRestore
+	})
+	connected := []*agent.Agent{{ID: "codex", Name: "Codex"}}
+	quitDetect = func() []*agent.Agent { return connected }
+	restored := 0
+	quitRestore = func(as []*agent.Agent) ([]string, error) {
+		if len(as) != 1 || as[0] != connected[0] {
+			t.Fatalf("explicit disconnect got different agents: %+v", as)
+		}
+		restored++
+		return []string{"codex"}, nil
+	}
+	if err := quitDisconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if restored != 1 {
+		t.Fatalf("explicit disconnect restored agents %d times, want once", restored)
+	}
+}

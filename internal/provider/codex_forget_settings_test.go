@@ -1,0 +1,62 @@
+package provider
+
+import (
+	"bytes"
+	"os"
+	"slices"
+	"testing"
+
+	"github.com/yetone/magpie/internal/settings"
+)
+
+// visamzh on X: an account removed from ChatGPT's provider stayed listed
+// under Resets and Warm up in its editor for good, with no way there to
+// clear it. Removing a Codex account drops what was set for it (its
+// auto-use resets, its own warm-up time and that time's zone), and leaves
+// the other account's as it was. A settings file that can't be read is
+// unknown: the account is still removed, and the file isn't written.
+func TestForgetCodexDropsWhatWasSetForIt(t *testing.T) {
+	home := signIn(t)
+	rememberLogins(true)
+	codexSignIn(t, home, "work@example.com", "r-work")
+	rememberLogins(true)
+	for _, u := range []string{"me@example.com", "work@example.com"} {
+		if err := SetCodexAutoResetCase(u, ResetCaseWeek, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := SetCodexAutoResetCase(u, ResetCaseExpiring, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := settings.Load(); len(s.CodexAutoReset) != 2 || len(s.CodexAutoResetOnly) != 2 {
+		t.Fatalf("set up: %v %v", s.CodexAutoReset, s.CodexAutoResetOnly)
+	}
+
+	// removed in another case than it was saved in
+	if err := ForgetLogin("codex", "ME@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	s := settings.Load()
+	if !slices.Equal(s.CodexAutoReset, []string{"work@example.com"}) {
+		t.Errorf("auto-use resets: %v", s.CodexAutoReset)
+	}
+	if len(s.CodexAutoResetOnly) != 1 || s.CodexAutoResetOnly["work@example.com"] != ResetCaseWeek {
+		t.Errorf("auto-use resets kept to one time: %v", s.CodexAutoResetOnly)
+	}
+
+	// settings that can't be read: the last account still goes (Codex
+	// signed out), and nothing is written over the file
+	bad := []byte(`{"codexAutoReset": ["work@example.com"],`)
+	if err := os.WriteFile(settings.Path(), bad, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ForgetLogin("codex", "work@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if ls := Logins("codex"); len(ls) != 0 {
+		t.Fatalf("still listed: %+v", ls)
+	}
+	if b, _ := os.ReadFile(settings.Path()); !bytes.Equal(b, bad) {
+		t.Fatalf("an unreadable settings file was written over: %s", b)
+	}
+}

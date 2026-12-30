@@ -1,0 +1,806 @@
+package update
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/proc"
+)
+
+// Released accepts release versions and excludes local development builds.
+func Released(v string) bool {
+	s := parse(v)
+	return s != nil && !describe.MatchString(s.pre) && !strings.Contains(s.pre, "dirty")
+}
+
+// describe matches what git describe adds after a tag: commits since, hash.
+var describe = lazyre.New(`^\d+-g[0-9a-f]+`)
+
+// Newer reports whether version a comes after b. A pre-release comes before
+// the release it leads up to.
+func Newer(a, b string) bool {
+	x, y := parse(a), parse(b)
+	if x == nil || y == nil {
+		return false
+	}
+	for i := range 3 {
+		if x.n[i] != y.n[i] {
+			return x.n[i] > y.n[i]
+		}
+	}
+	return comparePre(x.pre, y.pre) > 0
+}
+
+// comparePre orders two pre-releases the way semver does (§11): no
+// pre-release comes after any; otherwise identifier by identifier, numbers
+// as numbers ("beta.10" after "beta.9"), a number before a word, and a
+// shorter list before a longer one it starts.
+func comparePre(a, b string) int {
+	switch {
+	case a == b:
+		return 0
+	case a == "":
+		return 1
+	case b == "":
+		return -1
+	}
+	x, y := strings.Split(a, "."), strings.Split(b, ".")
+	for i := 0; i < len(x) && i < len(y); i++ {
+		m, errM := strconv.ParseUint(x[i], 10, 64)
+		n, errN := strconv.ParseUint(y[i], 10, 64)
+		switch {
+		case errM == nil && errN == nil:
+			if m != n {
+				return cmp.Compare(m, n)
+			}
+		case errM == nil:
+			return -1
+		case errN == nil:
+			return 1
+		default:
+			if c := strings.Compare(x[i], y[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	return cmp.Compare(len(x), len(y))
+}
+
+type semver struct {
+	n   [3]int
+	pre string
+}
+
+func parse(v string) *semver {
+	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	// build metadata ("+sha.5d0c1dc") plays no part in the order
+	v, _, _ = strings.Cut(v, "+")
+	v, pre, _ := strings.Cut(v, "-")
+	parts := strings.Split(v, ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	var s semver
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return nil
+		}
+		s.n[i] = n
+	}
+	s.pre = pre
+	return &s
+}
+
+// Bundle is the .app the running binary lives in, or "" when it is not in
+// one.
+func Bundle() string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	exe, err := Executable()
+	if err != nil {
+		return ""
+	}
+	// …/MegaPie.app/Contents/MacOS/megapie
+	app := filepath.Dir(filepath.Dir(filepath.Dir(exe)))
+	if filepath.Ext(app) != ".app" || filepath.Base(filepath.Dir(exe)) != "MacOS" {
+		return ""
+	}
+	return app
+}
+
+// (Go's EvalSymlinks fails on the current junction Scoop runs an app from,
+// "The system cannot find the path specified"), it is the path the binary
+// was started from, which still names it.
+func Executable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return resolved(exe), nil
+}
+
+// resolved is path with its symlinks resolved, or path when that fails.
+func resolved(path string) string {
+	if p, err := filepath.EvalSymlinks(path); err == nil {
+		return p
+	}
+	return path
+}
+
+// Writable reports whether magpie may replace what lives in dir.
+func Writable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".megapie-update-*")
+	if err != nil {
+		return false
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return true
+}
+
+// Relaunch opens bundle again once this process (pid) has exited: with its
+// window when window is set, else only its menu bar icon (`tray`, as a
+// login launch), which a restart by itself uses while no window was up.
+// Each try, and what it came to, is written to relaunch.log in magpie's
+// own folder. quiet, the restart is one magpie made by itself: the app
+// opens in the background (open -g), as it does too with no window, so it
+// takes no focus from the app the user is in (relaunchOpen).
+func Relaunch(bundle string, window, quiet bool) error {
+	return runAfterExit(os.Getpid(), relaunchCommand(bundle, window, quiet, relaunchLog()))
+}
+
+// openWaits are the pauses, in seconds, between tries of the relaunch's
+// open: about 13s in all. Just after magpie exits, LaunchServices can
+// still hold it as running and send the open to the process that is gone,
+// and open fails (-600, procNotFound; seen with the screen locked). Tried
+// once, nothing started magpie again until the user did, nine hours later.
+var openWaits = []string{"0.5", "1", "1", "2", "2", "3", "4"}
+
+// relaunchLogName is the file in magpie's folder the relaunch writes each
+// try of its open to, and the start it falls back to: the shell that runs
+// them has no output anyone sees, and a magpie that never came back left
+// only the system log to say why.
+const relaunchLogName = "relaunch.log"
+
+// relaunchLog is the relaunch's log file, made ready to append to; once it
+// is past 64KB the last one is kept as relaunch.log.old. "" when magpie's
+// folder can't be made: the tries then go unwritten.
+func relaunchLog() string {
+	h, err := appdir.Home()
+	if err != nil || h == "" {
+		return ""
+	}
+	dir := appdir.Config()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return ""
+	}
+	p := filepath.Join(dir, relaunchLogName)
+	if fi, err := os.Stat(p); err == nil && fi.Size() > 64<<10 {
+		os.Rename(p, p+".old")
+	}
+	return p
+}
+
+// relaunchCommand is the shell command Relaunch runs once magpie has
+// exited: open, tried again while it fails, and, when it never worked,
+// the bundle's own executable run straight, as the login launch agent
+// runs it. With the screen locked, magpie stayed closed after an update
+// even with the 13s of tries (molvqingtai, after fb23bca5c): LaunchServices
+// can go on refusing the open for as long as the session is locked, and a
+// program run by its path needs nothing from it to start.
+func relaunchCommand(bundle string, window, quiet bool, log string) string {
+	return relaunchScript(bundle, window, quiet, log, openWaits)
+}
+
+// relaunchScript is relaunchCommand with the pauses between opens.
+func relaunchScript(bundle string, window, quiet bool, log string, waits []string) string {
+	if log == "" {
+		log = os.DevNull
+	}
+	exe := filepath.Join(bundle, "Contents", "MacOS", bundleExecutable(bundle))
+	run := shellQuote(exe)
+	for _, a := range RelaunchArgs(window, "") {
+		run += " " + shellQuote(a)
+	}
+	var b strings.Builder
+	b.WriteString("log=" + shellQuote(log) + "; ")
+	b.WriteString(`note() { echo "$(date '+%Y-%m-%d %H:%M:%S %z') $*" >> "$log" 2>/dev/null; }; `)
+	// open's own exit status and what it said, on one line
+	b.WriteString(`try() { n=$((n+1)); e=$(` + relaunchOpen(bundle, window, quiet) + ` 2>&1 >/dev/null); s=$?; note "open try $n: exit $s $(printf '%s' "$e" | tr '\n' ' ')"; return $s; }; `)
+	b.WriteString("n=0; note " + shellQuote("MegaPie has exited; opening "+bundle) + "; ")
+	b.WriteString(retried("try", waits))
+	b.WriteString(" || { note \"open gave up after $n tries; starting \"" + shellQuote(run) + "; ")
+	b.WriteString("[ -x " + shellQuote(exe) + " ] || { note \"no executable at \"" + shellQuote(exe) + "; exit 1; }; ")
+	b.WriteString("exec " + run + " </dev/null >/dev/null 2>&1; }")
+	return b.String()
+}
+
+// bundleExecutableKey finds the program an app's Info.plist names.
+var bundleExecutableKey = lazyre.New(`<key>CFBundleExecutable</key>\s*<string>([^<]+)</string>`)
+
+// bundleExecutable is the name of the program in bundle's Contents/MacOS:
+// the one its Info.plist names, else this one's own when it runs from
+// that bundle, else megapie.
+func bundleExecutable(bundle string) string {
+	if b, err := os.ReadFile(filepath.Join(bundle, "Contents", "Info.plist")); err == nil {
+		if m := bundleExecutableKey.FindSubmatch(b); m != nil {
+			if name := strings.TrimSpace(html.UnescapeString(string(m[1]))); name != "" && !strings.ContainsRune(name, '/') {
+				return name
+			}
+		}
+	}
+	if exe, err := Executable(); err == nil && filepath.Dir(exe) == filepath.Join(bundle, "Contents", "MacOS") {
+		return filepath.Base(exe)
+	}
+	return "megapie"
+}
+
+// retried is a shell command that runs command until it succeeds, sleeping
+// each of waits in turn after a failure; the last try's status is its own.
+func retried(command string, waits []string) string {
+	if len(waits) == 0 {
+		return command
+	}
+	return fmt.Sprintf("for w in %s; do %s && exit 0; sleep $w; done; %s", strings.Join(waits, " "), command, command)
+}
+
+// runAfterExit starts a shell that runs command once pid has exited. The
+// shell is in a session of its own: launchd ends the process group of a
+// job whose process exits, so one left in magpie's group was killed as
+// magpie quit and the new version never opened. That is the launch agent
+// of Open at login without AbandonProcessGroup (ee16c657), and, on macOS
+// 13 at least, the job LaunchServices runs an app in when it is opened from
+// the Dock or Finder, which magpie can't set that key on (#2362).
+func runAfterExit(pid int, command string) error {
+	return startShell(fmt.Sprintf(`while kill -0 %d 2>/dev/null; do sleep 0.2; done; %s`, pid, command))
+}
+
+// shellPath is the shell startShell runs; tests stand in for it.
+var shellPath = "/bin/sh"
+
+// shellReady is how long startShell waits for its shell to say it runs.
+var shellReady = 10 * time.Second
+
+// startShell starts the shell running script in a session of its own, and
+// returns once the shell has run its first command. A started process is
+// not one that runs: on macOS 13 a magpie whose app was deleted had every
+// process it started ended before its first instruction, and Start, which
+// sees only that exec didn't fail, said nil. The handover waited 60s for a
+// new version no one had opened, the relaunch shell never wrote a line to
+// relaunch.log, and magpie quit with nothing to bring it back (#4983).
+// Now that is an error, and the caller runs on and says so.
+func startShell(script string) error {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	cmd := proc.Command(shellPath, "-c", "printf . >&3; exec 3>&-; "+script)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+	cmd.ExtraFiles = []*os.File{w} // its fd 3, to say it runs on
+	detach(cmd)
+	err = proc.StartReaped(cmd)
+	w.Close() // the shell's is the only end left: its end is EOF here
+	if err != nil {
+		return err
+	}
+	r.SetReadDeadline(time.Now().Add(shellReady))
+	var b [1]byte
+	if n, err := r.Read(b[:]); n == 1 {
+		return nil
+	} else if err == nil || err == io.EOF {
+		err = errors.New("it was ended before it ran")
+	}
+	cmd.Process.Kill()
+	return fmt.Errorf("the shell that opens the new version didn't run: %w", err)
+}
+
+// relaunchOpen is the open command Relaunch runs for bundle. -n asks
+// LaunchServices for a new instance: without it, open looks the app up
+// among those running first, and just after magpie exits LaunchServices
+// can still have the gone process registered as magpie. open then sends
+// it a reopen Apple event (aevt/rapp) rather than launching the bundle,
+// and fails with -600, procNotFound ("Specified target process … does
+// not exist", "LAUNCH: Launch failed in CSUI"; Linka's log on Discord,
+// macOS 27.0.1, v0.1.1308), as often as it is tried. A magpie that is in
+// fact up still has the one instance: the new process finds the instance
+// lock held and hands over to it (runningAlready in internal/gui).
+//
+// -g opens it in the background, unless it comes back with its window on
+// a restart the user asked for. Without it, LaunchServices brings magpie
+// to the front as it starts: a restart into an update with only the menu
+// bar icon to come back, or one magpie made by itself (Settings'
+// AutoRestart), took the focus from the app the user was typing in
+// (xyxyxy_15591 on Discord).
+func relaunchOpen(bundle string, window, quiet bool) string {
+	return openCommand(bundle, window, quiet)
+}
+
+// openCommand is the open of relaunchOpen and openBeside.
+func openCommand(bundle string, window, quiet bool) string {
+	g := ""
+	if quiet || !window {
+		g = "-g "
+	}
+	// gui, not a plain open: one with Show window when magpie opens Off
+	// shows the tray icon alone (gui.PlainOpen), and a restart with the
+	// window up brings it back
+	if window {
+		return fmt.Sprintf("open -n %s%q --args gui", g, bundle)
+	}
+	return fmt.Sprintf("open -n %s%q --args tray", g, bundle)
+}
+
+const besideStage = ".megapie-update"
+
+func cacheStage(exe string) string {
+	cache, err := appdir.SystemCache()
+	if err != nil || cache == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(exe))))
+	return filepath.Join(cache, "update", hex.EncodeToString(sum[:6]))
+}
+func dropStage(staged string) {
+	d := filepath.Dir(staged)
+	if filepath.Base(d) == besideStage || (len(filepath.Base(d)) == 12 && filepath.Base(filepath.Dir(d)) == "update") {
+		os.Remove(d)
+	}
+}
+
+// Older installations could leave temporary executables in these locations.
+func stagedFiles(exe string) []string {
+	name := filepath.Base(exe) + ".new"
+	out := []string{exe + ".new"}
+	dirs := []string{filepath.Join(filepath.Dir(exe), besideStage)}
+	if d := cacheStage(exe); d != "" {
+		dirs = append(dirs, d)
+	}
+	for _, d := range dirs {
+		out = append(out, filepath.Join(d, name))
+		es, _ := os.ReadDir(d)
+		for _, e := range es {
+			if strings.HasPrefix(e.Name(), name+"-") && e.Type().IsRegular() {
+				out = append(out, filepath.Join(d, e.Name()))
+			}
+		}
+	}
+	return out
+}
+
+// InstallBinary swaps a staged binary in for exe, the running one, which
+// keeps going until it exits.
+func InstallBinary(staged, exe string) error {
+	_, err := InstallBinaryAside(staged, exe)
+	return err
+}
+
+// InstallBinaryAside is InstallBinary, saying where the running exe was
+// moved to on Windows ("" elsewhere), for RelaunchBinary to put it back
+// should the new version not start. A download this computer won't start
+// (Smart App Control, #894) isn't put in: a *BlockedError, and the
+// download removed.
+func InstallBinaryAside(staged, exe string) (string, error) {
+	var old string
+	var linked bool
+	if runtime.GOOS == "windows" {
+		// tried once per download: a restart clicked again after a failed
+		// one doesn't start it again, which would have an antivirus that
+		// checks a program as it starts hold it again for the move below
+		if !trialled.passed(staged) {
+			if err := tryStart(staged); heldOpen(err) {
+				// held, not refused: kept, for a restart to try again
+				// once whatever holds it lets go
+				return "", &saidError{"couldn't start the new version to check it: another program still has the download open (often an antivirus checking it); try again in a minute, or let MegaPie through it", err}
+			} else if err != nil {
+				os.Remove(staged)
+				dropStage(staged)
+				return "", &BlockedError{Err: err}
+			}
+			trialled.note(staged)
+		}
+		// A running .exe cannot be overwritten, but it can be given a
+		// second name and then replaced (keepAside). What the last update
+		// kept aside may still be running too (a `magpie serve` started
+		// before it), and can't be removed or replaced then: this one goes
+		// beside it, under a name of its own. The download is kept, for
+		// another try.
+		RemoveOld(exe)
+		var err error
+		if old, linked, err = keepAside(exe); err != nil {
+			return "", err
+		}
+	}
+	err := moveIn(staged, exe)
+	if err != nil && linked && !heldOpen(err) {
+		// the download isn't held, so it is exe that Windows won't have
+		// replaced: another program has it open, or this Windows won't
+		// replace a running program even under a second name. It goes
+		// aside and the new version in after, as before keepAside, which
+		// waits out a hold on exe.
+		log.Printf("update: %s couldn't be replaced in place (%v); moving it aside", filepath.Base(exe), err)
+		removeFile(old)
+		linked = false
+		if old, err = moveAside(exe); err != nil {
+			return "", err
+		}
+		err = moveIn(staged, exe)
+	}
+	if err != nil {
+		if heldOpen(err) {
+			// the reason and what to do, shown as is in the version row
+			// and the Update pill's tooltip, without the paths
+			err = &saidError{fmt.Sprintf("couldn't put the new version in place of %s: another program still has the download open (often an antivirus checking it): let MegaPie through it and restart to update again, or download the new version and put it in place of this one", filepath.Base(exe)), err}
+		}
+		if linked {
+			// exe never left its place: only its second name goes (or,
+			// held, is cleared by the next start's RemoveOld)
+			removeFile(old)
+		} else if old != "" {
+			if restoreErr := moveIn(old, exe); restoreErr != nil {
+				return "", errors.Join(err, fmt.Errorf("couldn't restore %s from %s: %w", filepath.Base(exe), old, restoreErr))
+			}
+		} else if !NeedsAdmin(err) { // kept for InstallBinaryAsAdmin
+			os.Remove(staged)
+			dropStage(staged)
+		}
+		return "", err
+	}
+	dropStage(staged)
+	return old, nil
+}
+
+// saidError is err said in other words: what is shown, err what
+// errors.Is and errors.As find.
+type saidError struct {
+	said string
+	err  error
+}
+
+func (e *saidError) Error() string { return e.said }
+func (e *saidError) Unwrap() error { return e.err }
+
+// The steps of a swap, one call each, for tests to fail them or stop
+// between them as a power cut or a forced shutdown does: renameFile is
+// os.Rename, linkFile os.Link, replaceStep replaceFile (one rename over
+// what is there, on disk when it returns) and swapStep swapFiles.
+var (
+	renameFile  = os.Rename
+	linkFile    = os.Link
+	replaceStep = replaceFile
+	swapStep    = swapFiles
+)
+
+// errNoSwap is a volume that can't trade two names in one step.
+var errNoSwap = errors.New("this volume can't swap two files in one step")
+
+// asideWaits are the pauses between tries at moving the running exe aside:
+// an antivirus scanning it or a sync client (OneDrive) reading it holds it
+// open, which Windows won't rename under, for a moment, and lets go.
+var asideWaits = []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1500 * time.Millisecond}
+
+// heldFor is how long a file Windows says another program holds open is
+// waited for, past asideWaits, the last pause repeated: an antivirus that
+// checks a new program as it starts may hold a 50 MB download longer than
+// asideWaits' three seconds, and a restart that gave up then would fail
+// the same way on every click, each click's trial start having it checked
+// again (白菜 on Discord). The user clicked restart and sees "Restarting…"
+// meanwhile. A var for tests.
+var heldFor = 30 * time.Second
+
+// waitHeld is whether to try again after try i (from 0) failed with err,
+// begun at start, sleeping first when so: through asideWaits for any error
+// retry allows, then on while err is a file held open, up to heldFor.
+func waitHeld(i int, err error, start time.Time, retry bool) bool {
+	if !retry {
+		return false
+	}
+	if i < len(asideWaits) {
+		time.Sleep(asideWaits[i])
+		return true
+	}
+	if !heldOpen(err) || len(asideWaits) == 0 {
+		return false
+	}
+	pause := asideWaits[len(asideWaits)-1]
+	if time.Since(start)+pause > heldFor {
+		return false
+	}
+	time.Sleep(pause)
+	return true
+}
+
+// tryStart is canStart, tried again while another program holds the
+// download open, as moveIn waits for it: a scanner that checks a new
+// program holds its file from the moment it is written, and Windows then
+// won't start it ("being used by another process"), which is no refusal
+// of the program (mycf_711 on Discord).
+func tryStart(staged string) error {
+	start := time.Now()
+	for i := 0; ; i++ {
+		err := canStart(staged)
+		if err == nil || !waitHeld(i, err, start, heldOpen(err)) {
+			return err
+		}
+	}
+}
+
+// trialled is the download canStart last let through, by path, size and
+// time written, so a restart tried again on it doesn't start it again.
+var trialled trialNote
+
+type trialNote struct {
+	mu   sync.Mutex
+	path string
+	size int64
+	mod  time.Time
+}
+
+func (n *trialNote) passed(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.path == path && n.size == fi.Size() && n.mod.Equal(fi.ModTime())
+}
+
+func (n *trialNote) note(path string) {
+	fi, err := os.Stat(path)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if err != nil {
+		n.path = ""
+		return
+	}
+	n.path, n.size, n.mod = path, fi.Size(), fi.ModTime()
+}
+
+// Windows' errors for a file another program holds open without letting
+// it be renamed.
+const (
+	errSharingViolation syscall.Errno = 32
+	errLockViolation    syscall.Errno = 33
+)
+
+// moveIn moves from to exe, trying again for a few seconds while
+// something holds from open, as moveAside does for the running exe. On
+// Windows that is the download just after canStart's trial: an antivirus
+// that checks a program as its process starts can hold its file a moment
+// after the process has ended, and a move made at once failed the first
+// install of every update (#2272). Any other failure is returned at once.
+func moveIn(from, exe string) error {
+	start := time.Now()
+	for i := 0; ; i++ {
+		err := replaceStep(from, exe)
+		if err == nil || !waitHeld(i, err, start, heldOpen(err)) {
+			return err
+		}
+	}
+}
+
+// heldOpen is whether err is Windows refusing a file another program has
+// open.
+func heldOpen(err error) bool {
+	return errors.Is(err, errSharingViolation) || errors.Is(err, errLockViolation)
+}
+
+// keepAside keeps the running exe under a name of its own (oldName) for
+// RelaunchBinary to put back should the new version not start, and for
+// RemoveOld to clear once it has exited, with linked true when exe is
+// still in its place.
+//
+// It is a second name of the same file, a hard link, which Windows makes
+// for a running program, and moveIn then puts the new version over exe in
+// one rename that Windows allows once the running program has another
+// name. exe is never missing. It was moved aside (moveAside) and the new
+// one moved in after, and a magpie ended between the two, which Windows
+// does to what still runs at a shutdown, left no megapie.exe for the next
+// login to start: only megapie.exe.old and the download (xiaoyuZorro on X,
+// a work computer shut down every evening). moveIn waits up to heldFor
+// for an antivirus that holds the download, which it does right after
+// the trial start (#2272), so that gap was seconds long.
+//
+// A volume with no hard links (FAT, exFAT, some shares) moves it aside
+// as before.
+func keepAside(exe string) (string, bool, error) {
+	var err error
+	start := time.Now()
+	for i := 0; ; i++ {
+		old := oldName(exe)
+		if err = linkFile(exe, old); err == nil {
+			return old, true, nil
+		}
+		if !waitHeld(i, err, start, heldOpen(err)) {
+			break
+		}
+	}
+	if heldOpen(err) || errors.Is(err, fs.ErrNotExist) {
+		return "", false, asideError(exe, err)
+	}
+	log.Printf("update: no second name for %s (%v); moving it aside", filepath.Base(exe), err)
+	old, err := moveAside(exe)
+	return old, false, err
+}
+
+// moveAside moves the running exe out of the way of the new version, under
+// a name of its own, trying again for a few seconds while something has it
+// open. What it says when it can't is the reason and what to do: the error
+// is shown as is in the version row. On success it returns the actual name,
+// so a failed installation can put the running exe back.
+func moveAside(exe string) (string, error) {
+	var err error
+	start := time.Now()
+	for i := 0; ; i++ {
+		old := oldName(exe)
+		if err = renameFile(exe, old); err == nil {
+			return old, nil
+		}
+		if i == 0 {
+			os.Chmod(exe, 0o755) // a read-only exe: the attribute off
+		}
+		if !waitHeld(i, err, start, !errors.Is(err, fs.ErrNotExist)) {
+			break
+		}
+	}
+	return "", asideError(exe, err)
+}
+
+// asideError is why exe couldn't be kept aside, and what to do.
+func asideError(exe string, err error) error {
+	why := err.Error()
+	var le *os.LinkError
+	if errors.As(err, &le) {
+		why = le.Err.Error() // the paths are known; the reason is what's new
+	}
+	var hint string
+	switch {
+	case heldOpen(err):
+		hint = "another program has it open (often an antivirus or OneDrive): let MegaPie through it and restart to update again, or download the new version and put it in place of this one"
+	case errors.Is(err, fs.ErrPermission):
+		hint = "Windows doesn't let MegaPie change files in " + filepath.Dir(exe) + " (an antivirus' folder protection, or the folder's permissions): let MegaPie through, or download the new version and put it in place of this one"
+	default:
+		hint = "download the new version and put it in place of this one"
+	}
+	return fmt.Errorf("couldn't move %s aside to put the new version in: %s; %s", filepath.Base(exe), strings.TrimRight(why, ". 。"), hint)
+}
+
+// oldName is where a running exe is moved aside to: exe.old, or when
+// that is still there (in use), exe.old-2, exe.old-3…
+func oldName(exe string) string {
+	name := exe + ".old"
+	for n := 2; ; n++ {
+		if _, err := os.Lstat(name); os.IsNotExist(err) {
+			return name
+		}
+		name = fmt.Sprintf("%s.old-%d", exe, n)
+	}
+}
+
+// RemoveOld removes what earlier updates moved aside of exe, those no
+// longer running, and a new version that didn't start (putBack's
+// exe.blocked).
+func RemoveOld(exe string) {
+	os.Remove(exe + ".old")
+	os.Remove(exe + ".blocked")
+	olds, _ := filepath.Glob(exe + ".old-*")
+	for _, o := range olds {
+		os.Remove(o)
+	}
+}
+
+// Replaced reports whether exe is no longer the binary that was there when
+// this process looked (started, from os.Stat): another magpie installed an
+// update over it, and this one runs from where it was moved aside.
+func Replaced(exe string, started os.FileInfo) bool {
+	now, err := os.Stat(exe)
+	return err == nil && started != nil && (now.Size() != started.Size() || !now.ModTime().Equal(started.ModTime()))
+}
+
+// removeStaged removes every download of exe's next build: what nothing
+// will put in.
+func removeStaged(exe string) {
+	for _, staged := range stagedFiles(exe) {
+		os.Remove(staged)
+		dropStage(staged)
+	}
+}
+
+func fileHash(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// RelaunchBinary starts exe again: with its window on view when window is
+// set (the window was open), else as the tray app alone, as autostart
+// starts it. The new process waits for this one to exit before it takes
+// the gateway's port; see AwaitPredecessor. With old, where this one was
+// moved aside to (Windows), it waits for the new one to say it is up, and
+// when it can't start puts old back and says so (a *BlockedError): this
+// one then runs on rather than quitting.
+func RelaunchBinary(exe, old string, window bool, view string) error {
+	args := RelaunchArgs(window, view)
+	env := append(os.Environ(), "MAGPIE_REPLACES="+strconv.Itoa(os.Getpid()))
+	if old != "" {
+		return startChecked(exe, old, args, env)
+	}
+	_, _, err := launch(exe, args, env)
+	return err
+}
+
+// RelaunchArgs is what RelaunchBinary starts magpie with: `gui [view]` for
+// the window, `tray` for the tray icon alone.
+func RelaunchArgs(window bool, view string) []string {
+	switch {
+	case !window:
+		return []string{"tray"}
+	case view != "":
+		return []string{"gui", view}
+	}
+	return []string{"gui"}
+}
+
+// AwaitPredecessor blocks, for a while at most, until the magpie that
+// relaunched this one has exited (awaitGone).
+func AwaitPredecessor() {
+	reportStarted() // first: the one that started this waits for it
+	pid, err := strconv.Atoi(os.Getenv("MAGPIE_REPLACES"))
+	os.Unsetenv("MAGPIE_REPLACES")
+	if err != nil || pid <= 0 {
+		return
+	}
+	awaitGone(pid)
+}
+
+func Alive(pid int) bool { return alive(pid) }
+
+// OpenBeside opens bundle now, a new instance beside this one (open -n),
+// tried again while open fails: a restart that hands the gateway over
+// (internal/handoff) starts the new version before this one quits. With
+// window, its window; else its menu bar icon only, as Relaunch, in the
+// background as Relaunch's when quiet or with no window.
+func OpenBeside(bundle string, window, quiet bool) error {
+	return startShell(retried(openBeside(bundle, window, quiet), openWaits))
+}
+
+// openBeside is the open command OpenBeside runs for bundle.
+func openBeside(bundle string, window, quiet bool) string {
+	return openCommand(bundle, window, quiet)
+}
+
+// StartBeside starts exe now, beside this process, as RelaunchBinary's
+// args say: the new version of a restart that hands the gateway over. It
+// isn't told to wait for this one (MAGPIE_REPLACES): it takes the gateway
+// from it while it runs.
+func StartBeside(exe string, window bool, view string) error {
+	_, _, err := launch(exe, RelaunchArgs(window, view), os.Environ())
+	return err
+}

@@ -1,0 +1,78 @@
+// Run with Node's test runner and Playwright on the module path; see README.md.
+// #809 (Hu9956: 用量界面红框这行会延迟几秒才会出现 — 点到其他界面比如Agent，
+// 再点回用量界面就能复现): the allowances' head (Allowances, the trend, the
+// masking, Used/Left) stays while the period reloads and when it has no calls.
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { test } = require("node:test");
+const { chromium, webkit } = require("playwright");
+
+const assets = path.resolve(__dirname, "../assets");
+const quotas = [
+  { provider: "codex", name: "Codex", icon: "openai", plan: "Plus", windows: [{ name: "5 hours", used: 20 }] },
+  { provider: "trae-cn", name: "Trae CN", plan: "Free", user: "hu", windows: [{ name: "Credits", used: 3 }] },
+];
+
+function serve(lang, gate) {
+  const settings = { theme: "light", lang, quotaLeft: false, currency: "usd" };
+  return async (route) => {
+    const url = new URL(route.request().url());
+    const json = (data) => route.fulfill({ json: data });
+    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
+    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings });
+    if (url.pathname === "/api/settings") return json(settings);
+    if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true } });
+    if (url.pathname === "/api/usage/quotas") { await gate.quotas; return json(quotas); }
+    if (url.pathname === "/api/usage") { await gate.usage; return json({ calls: gate.calls, input: 10, output: 5, cost: 0, agents: [], models: [], days: [] }); }
+    if (url.pathname === "/api/groups") return json({ groups: [], models: [] });
+    if (url.pathname === "/api/plugins") return json({ plugins: [] });
+    if (url.pathname.startsWith("/api/")) return json({});
+    const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
+    const contentType = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" }[path.extname(file)];
+    try { await route.fulfill({ body: await fs.readFile(file), contentType }); } catch { await route.fulfill({ status: 404, body: "" }); }
+  };
+}
+
+for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  for (const lang of ["en", "zh"]) {
+    test(`${engine} ${lang}: the allowances' head stays while the page loads again`, async (t) => {
+      const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+      t.after(() => browser.close());
+      const page = await (await browser.newContext({ viewport: { width: 1000, height: 900 }, reducedMotion: "reduce" })).newPage();
+      page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
+      const errors = [];
+      page.on("pageerror", (e) => errors.push(e.message));
+      const gate = { usage: Promise.resolve(), quotas: Promise.resolve(), calls: 3 };
+      await page.route("**/*", serve(lang, gate));
+      await page.goto("http://magpie.test/?view=usage");
+      const head = page.locator("#quotaHead");
+      await page.locator(".subscription-card", { hasText: "Trae CN" }).waitFor();
+      await head.waitFor();
+      assert.equal(await page.locator(".subscription-card", { hasText: "Codex" }).isVisible(), true);
+
+      // away and back, with the vendors and the log both slow to answer
+      let free;
+      gate.usage = new Promise((r) => (free = r));
+      gate.quotas = gate.usage;
+      await page.click('nav button[data-view="agents"], button[data-view="agents"]');
+      await page.click('button[data-view="usage"]');
+      // the page shown before stays while it reads again (jiabubu on Discord)
+      await page.waitForFunction(() => document.querySelector("#usageReload.reading"));
+      assert.equal(await head.isVisible(), true, "the head went while the page loaded");
+      assert.equal(await page.locator(".subscription-card", { hasText: "Codex" }).isVisible(), true);
+      free();
+      await page.waitForFunction(() => !document.querySelector("#usageReload.reading, #view-usage.loading"));
+      assert.equal(await head.isVisible(), true);
+
+      // a period without calls keeps it over its cards
+      gate.calls = 0;
+      await page.click('button[data-view="agents"]');
+      await page.click('button[data-view="usage"]');
+      await page.waitForFunction(() => document.querySelector("#stats.empty"));
+      assert.equal(await head.isVisible(), true, "no calls hid the allowances' head");
+      assert.deepEqual(errors, []);
+    });
+  }
+}

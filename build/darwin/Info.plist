@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key><string>MegaPie</string>
+	<key>CFBundleDisplayName</key><string>MegaPie</string>
+	<key>CFBundleIdentifier</key><string>app.megapie</string>
+	<key>CFBundleExecutable</key><string>megapie</string>
+	<key>CFBundleIconFile</key><string>MegaPie</string>
+	<key>CFBundleIconName</key><string>AppIcon</string>
+	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
+	<key>CFBundleVersion</key><string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key><string>13.0</string>
+	<key>LSUIElement</key><true/>
+	<key>NSHighResolutionCapable</key><true/>
+	<key>NSLocalNetworkUsageDescription</key><string>MegaPie reaches Magpie or MegaPie on your other computers, and models served on your local network.</string>
+	<key>NSAppleEventsUsageDescription</key><string>Tools and agents MegaPie runs for you, such as MCP servers, can control other apps once you allow it.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key><string>app.megapie.import</string>
+			<key>CFBundleURLSchemes</key><array><string>megapie</string><string>magpie</string></array>
+		</dict>
+	</array>
+	<key>NSHumanReadableCopyright</key><string>yetone</string>
+</dict>
+</plist>

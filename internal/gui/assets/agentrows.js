@@ -1,0 +1,10 @@
+import "./actioncheck.js";
+import "./agentabout.js";
+import "./agentcompact.js";
+import "./agentspeed.js";
+import "./agentsuffix.js";
+import "./agentwindow.js";
+import "./hermesrows.js";
+import "./kimisub.js";
+import "./menucap.js";
+window.agentRows = true;

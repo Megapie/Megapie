@@ -1,0 +1,110 @@
+package agent
+
+import (
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/yetone/magpie/internal/legacy"
+	"github.com/yetone/magpie/internal/provider"
+)
+
+// Agents set up under the old name keep it until the user asks for the move;
+// then each one's config names megapie, on the same model, with nothing of
+// the old provider left.
+func TestAgentsMoveOffTheOldName(t *testing.T) {
+	t.Run("picked", func(t *testing.T) { moveOffTheOldName(t, false) })
+	t.Run("connected", func(t *testing.T) { moveOffTheOldName(t, true) })
+}
+
+func moveOffTheOldName(t *testing.T, connect bool) {
+	home := syncHome(t)
+	if err := provider.Save(provider.Provider{ID: "p", Name: "P", Key: "k", Chat: "http://127.0.0.1:1/v1", Responses: "http://127.0.0.1:1/v1", Models: []string{"m"}}); err != nil {
+		t.Fatal(err)
+	}
+	back := useID(legacy.Agents)
+	was := map[string]map[string]string{}
+	for _, a := range All() {
+		if a.Path == "" || !strings.HasPrefix(a.Path, home) || len(a.Fields) == 0 {
+			continue
+		}
+		f := a.Fields[0]
+		for _, o := range f.Options(a.Values()) {
+			if strings.HasPrefix(o.Value, "magpie/") {
+				os.MkdirAll(filepath.Dir(a.Path), 0o755)
+				var err error
+				if connect {
+					err = a.Connect()
+				}
+				if err == nil {
+					err = a.Apply(f.Key, o.Value)
+				}
+				if err != nil {
+					t.Logf("%s: not set up: %v", a.ID, err)
+				} else {
+					was[a.ID] = a.Values()
+				}
+				break
+			}
+		}
+	}
+	back()
+	if len(was) < 15 {
+		t.Fatalf("only %d agents set up: %v", len(was), slices.Sorted(maps.Keys(was)))
+	}
+
+	if !NamesDue() {
+		t.Fatal("nothing is due with every agent under the old name")
+	}
+	restore := magpieID
+	if m, _, w := StartNames(); len(m)+len(w) != 0 || magpieID != legacy.Agents {
+		t.Fatalf("before the user asked: moved %v, left %v, known by %s", m, w, magpieID)
+	}
+	for _, a := range All() {
+		if v := was[a.ID]; v != nil && !maps.Equal(a.Values(), v) {
+			t.Errorf("%s reads %v before the move, was %v", a.ID, a.Values(), v)
+		}
+	}
+	useID(restore)
+
+	TakeNames()
+	_, _, waiting := StartNames()
+	if len(waiting) > 0 || NamesDue() {
+		t.Fatalf("left on the old name: %v (due %v)", waiting, NamesDue())
+	}
+	for _, a := range All() {
+		v := was[a.ID]
+		if v == nil {
+			continue
+		}
+		want := maps.Clone(v)
+		if a.ID != "codex" {
+			newValues(want)
+		}
+		if got := a.Values(); !maps.Equal(got, want) {
+			t.Errorf("%s is on %v, want %v", a.ID, got, want)
+		}
+	}
+	old := regexp.MustCompile(`.*\bmagpie\b.*`)
+	filepath.WalkDir(home, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasPrefix(p, filepath.Join(home, ".config", "megapie")) {
+			return nil
+		}
+		if strings.Contains(filepath.Base(p), "magpie") {
+			t.Errorf("%s is left", p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Error(err)
+		}
+		for _, l := range old.FindAllString(strings.ReplaceAll(string(b), home, "~"), 4) {
+			t.Errorf("%s: %.200s", strings.TrimPrefix(p, home), strings.TrimSpace(l))
+		}
+		return nil
+	})
+}

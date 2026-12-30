@@ -1,0 +1,30 @@
+package settings
+
+import "testing"
+
+// Keep awake (xiao_wang24004 on X) is off by default, saved, and this
+// computer's own.
+func TestKeepAwakeKeptAndOwn(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if Load().KeepAwake {
+		t.Fatal("on by default")
+	}
+	s := Load()
+	s.KeepAwake, s.KeepAwakeDisplay = true, true
+	if err := Save(s); err != nil {
+		t.Fatal(err)
+	}
+	if l := Load(); !l.KeepAwake || !l.KeepAwakeDisplay {
+		t.Fatal("not kept")
+	}
+	from := Settings{}
+	from.KeepOwn(Load())
+	if !from.KeepAwake || !from.KeepAwakeDisplay {
+		t.Fatal("KeepOwn dropped it")
+	}
+	from = Settings{KeepAwake: true, KeepAwakeDisplay: true}
+	from.KeepOwn(Settings{})
+	if from.KeepAwake || from.KeepAwakeDisplay {
+		t.Fatal("another computer's turned on here")
+	}
+}

@@ -1,0 +1,14 @@
+//go:build !darwin && !windows && !linux
+
+package gateway
+
+import (
+	"crypto/x509"
+	"errors"
+)
+
+var errTrustHere = errors.New("MegaPie can't add a CA to this system's trusted certificates: add the local CA's file to them by hand")
+
+func osTrust(string, *x509.Certificate) error   { return errTrustHere }
+func osUntrust(string, *x509.Certificate) error { return errTrustHere }
+func osVerifies(leaf, _ *x509.Certificate) bool { return platformVerifies(leaf) }

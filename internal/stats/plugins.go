@@ -1,0 +1,107 @@
+package stats
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+func Site() string {
+	if h := os.Getenv("MAGPIE_SITE_HOST"); h != "" {
+		return strings.TrimRight(h, "/")
+	}
+	return "https://usemagpie.ai"
+}
+
+// Counts is what usemagpie.ai says of each plugin: the computers that
+// had it in the last seven days, how many of them first had it in those
+// days (Discover's Trending), and its likes.
+type Counts struct {
+	Users int `json:"users,omitempty"`
+	New   int `json:"new,omitempty"`
+	Likes int `json:"likes,omitempty"`
+}
+
+// Board is what usemagpie.ai counts: each plugin's, by Discover's key,
+// and each MCP server's, by its market id.
+type Board struct {
+	Plugins map[string]Counts `json:"plugins"`
+	Servers map[string]Counts `json:"servers"`
+}
+
+// PluginCounts asks usemagpie.ai each plugin's and each server's counts.
+func PluginCounts(ctx context.Context) (Board, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", Site()+"/api/plugins/stats", nil)
+	if err != nil {
+		return Board{}, err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return Board{}, err
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return Board{}, fmt.Errorf("plugin counts: %s", res.Status)
+	}
+	var out Board
+	if err := json.NewDecoder(http.MaxBytesReader(nil, res.Body, 4<<20)).Decode(&out); err != nil {
+		return Board{}, err
+	}
+	if out.Plugins == nil {
+		out.Plugins = map[string]Counts{}
+	}
+	if out.Servers == nil {
+		out.Servers = map[string]Counts{}
+	}
+	return out, nil
+}
+
+// Like likes the plugin Discover keys name, or takes the like back, under
+// this computer's id; the answer is its likes now. The page lets only a
+// plugin installed here be liked (gui), and the like says it is.
+func Like(ctx context.Context, name string, on bool) (int, error) {
+	id, err := InstallID()
+	if err != nil {
+		return 0, err
+	}
+	var out struct {
+		Likes int `json:"likes"`
+	}
+	err = post(ctx, "/api/plugins/like", map[string]any{"id": id, "plugin": name, "on": on}, &out)
+	return out.Likes, err
+}
+
+func post(ctx context.Context, path string, in any, out any) error {
+	body, _ := json.Marshal(in)
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "POST", Site()+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		var e struct{ Error string }
+		_ = json.NewDecoder(http.MaxBytesReader(nil, res.Body, 64<<10)).Decode(&e)
+		if e.Error != "" {
+			return fmt.Errorf("usemagpie.ai: %s", e.Error)
+		}
+		return fmt.Errorf("usemagpie.ai: %s", res.Status)
+	}
+	if out != nil {
+		return json.NewDecoder(http.MaxBytesReader(nil, res.Body, 64<<10)).Decode(out)
+	}
+	return nil
+}
