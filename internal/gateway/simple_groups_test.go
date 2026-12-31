@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -191,5 +192,77 @@ func TestSimpleGroupChatGPTAndAnotherProvider(t *testing.T) {
 	}
 	if !slices.Equal(got, []string{"acct-2", "acct-2", "acct-1"}) {
 		t.Fatalf("ChatGPT should follow quota, got %v", got)
+	}
+}
+
+// A group that is off has no say in where its model's name goes: to the
+// first provider that serves it, before the group was ever on and once it
+// is switched off again. Asked for by its own id, it says it is off.
+func TestSimpleGroupOffLeavesTheModelsName(t *testing.T) {
+	fresh(t)
+	routes.Forget()
+	a, b := &keyed{}, &keyed{}
+	serveOn(t, "spark-a", "a", []string{"qwen"}, a)
+	serveOn(t, "spark-b", "b", []string{"qwen"}, b)
+	s := New()
+	ask := func(model string, want int, says string) {
+		t.Helper()
+		if code, body := postAs(t, s, "", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, model)); code != want || !strings.Contains(body, says) {
+			t.Errorf("%s: %d %s, want %d %q", model, code, body, want, says)
+		}
+	}
+	ask("qwen", 200, "from a")
+	order, on := provider.Ordered, true
+	if err := provider.ConfigureGroup("auto-qwen", []string{"spark-b/qwen", "spark-a/qwen"}, &order, &on); err != nil {
+		t.Fatal(err)
+	}
+	ask("qwen", 200, "from b")
+	ask("auto/qwen", 200, "from b")
+	if err := provider.SwitchGroup("auto-qwen", false); err != nil {
+		t.Fatal(err)
+	}
+	ask("qwen", 200, "from a")
+	ask("auto/qwen", 404, "switched off")
+}
+
+// A picture goes to a group as it goes to its models. One nothing is known
+// of is asked, after those known to take pictures; one marked as taking none
+// has the group take none, and the refusal says so.
+func TestSimpleGroupPictures(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name string
+		a, b *bool // what a and b are marked as, nil for nothing
+		from string
+		says string
+	}{
+		{"nothing is known", nil, nil, "from a", ""},
+		{"only the second is known to take them", nil, &yes, "from b", ""},
+		{"one takes none", &yes, &no, "", "not every model in the group unheard-of is marked as taking them"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			routes.Forget()
+			ups := []*keyed{{}, {}}
+			for i, id := range []string{"a", "b"} {
+				serveOn(t, "spark-"+id, id, []string{"unheard-of"}, ups[i])
+				if in := []*bool{tc.a, tc.b}[i]; in != nil {
+					if err := provider.SetModelImage("spark-"+id+"/unheard-of", in); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			orderedTestGroup(t, "unheard-of", "spark-a/unheard-of", "spark-b/unheard-of")
+			code, body := postAs(t, New(), "", `{"model":"auto/unheard-of","messages":[{"role":"user","content":[{"type":"text","text":"read"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]}`)
+			if tc.says != "" {
+				if code != 400 || !strings.Contains(body, tc.says) || len(ups[0].tried)+len(ups[1].tried) != 0 {
+					t.Fatalf("%d %s, asked %v %v", code, body, ups[0].tried, ups[1].tried)
+				}
+				return
+			}
+			if code != 200 || !strings.Contains(body, tc.from) {
+				t.Fatalf("%d %s, want %q", code, body, tc.from)
+			}
+		})
 	}
 }

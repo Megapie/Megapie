@@ -32,7 +32,7 @@ func claudeWarmUsage(ctx context.Context) map[string]SubscriptionQuota {
 // (claude_dirs.go), "" for the one Claude Code is signed in to.
 func warmClaudeLogin(send func(ctx context.Context, configDir string) error) func(context.Context, string) error {
 	return func(ctx context.Context, user string) error {
-		if !claudeWarmEnabled() || !claudeWarmAvailable(claudeWarmUsage(ctx)[user], time.Now()) {
+		if !claudeWarmEnabled() || !claudeWarmAvailable(someLoginUsage(ctx, "claude", user)[user], time.Now()) {
 			return fmt.Errorf("Claude warm-up requires an available 5-hour allowance")
 		}
 		// the account's own proxy, which send's Claude Code runs with too
@@ -213,6 +213,30 @@ func claudeWarmEnabled() bool {
 	return claudeLoop.enabled
 }
 
+// claudeWarmUnread says q doesn't tell what the account's 5-hour window has
+// now: by q it isn't running, and q was read before it started over
+// (NotReadSince) or is one kept from before (AsOf).
+func claudeWarmUnread(q SubscriptionQuota) bool {
+	return slices.ContainsFunc(q.Windows, func(w QuotaWindow) bool {
+		return w.Name == "5 hours" && w.ResetsAt == nil && (w.NotReadSince != nil || q.AsOf != nil)
+	})
+}
+
+type warmReadKey struct{}
+
+// readToWarm is the Claude account user's reading for a warm-up, its /usage
+// run now when claudeWindows allows (warmRead).
+func readToWarm(ctx context.Context, user string) SubscriptionQuota {
+	forgetLoginReading(Login{Agent: "claude", User: user})
+	return someLoginUsage(context.WithValue(ctx, warmReadKey{}, true), "claude", user)[user]
+}
+
+// warmRead says ctx is readToWarm's.
+func warmRead(ctx context.Context) bool {
+	b, _ := ctx.Value(warmReadKey{}).(bool)
+	return b
+}
+
 func claudeWarmAvailable(q SubscriptionQuota, now time.Time) bool {
 	if q.Error != "" || q.ReadError != "" || q.ReadDeferred || q.AsOf != nil {
 		return false
@@ -239,7 +263,7 @@ func claudeWarmAvailable(q SubscriptionQuota, now time.Time) bool {
 // time of day where it has one (claudeWarmAtOf), read in the zone it was
 // set in.
 func claudeWarmer(send func(ctx context.Context, configDir string) error) windowWarmer {
-	return windowWarmer{path: claudeWarmPath(), now: time.Now, usage: claudeWarmUsage, send: warmClaudeLogin(send),
+	return windowWarmer{path: claudeWarmPath(), now: time.Now, usage: claudeWarmUsage, again: readToWarm, send: warmClaudeLogin(send),
 		claude: true, warmed: claudeWarmedNow, unread: claudeReadsHeld, held: claudeHeldFull, ownAt: claudeWarmAtOf,
 		zone: warmZone(settings.ClockClaudeWarm, settings.ClockClaudeWarmOf), pause: warmSpacing}
 }

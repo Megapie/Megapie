@@ -445,13 +445,14 @@
     clearTimeout(namedTimer);
     if (tries >= 60 || !mine?.plugins?.some((e) => !e.off && !e.named)) return;
     namedTimer = setTimeout(async () => {
-      if (view !== "plugins") return;
+      const here = view;
+      if (here !== "plugins" && here !== "discover") return;
       if (midway()) return awaitNamed(tries + 1);
       const mark = backAt;
       let m, p;
       try { [m, p] = await Promise.all([api("plugins"), api("providers")]); } catch { return awaitNamed(tries + 1); }
       // a read made since (an action's, the page's own load) stands
-      if (backAt !== mark || view !== "plugins" || midway()) return awaitNamed(tries + 1);
+      if (backAt !== mark || view !== here || midway()) return awaitNamed(tries + 1);
       const was = JSON.stringify([mine, providers?.plugins]);
       changed("m", mine = m);
       providers = p;

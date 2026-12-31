@@ -1239,12 +1239,12 @@ func store(f file) error {
 	if known {
 		f.Providers = stampEdited(f.Providers, was.Providers, f.stamps, time.Now().UTC())
 	}
-	b, err := json.MarshalIndent(f, "", "  ")
+	b, err := appdir.Contents(p, f, parseProviders)
 	if err != nil {
 		providerWriteMu.Unlock()
 		return err
 	}
-	if err := writeStored(p, append(b, '\n')); err != nil {
+	if err := writeStored(p, b); err != nil {
 		providerWriteMu.Unlock()
 		return err
 	}
@@ -1804,7 +1804,7 @@ func SavePicks(p Provider) error { return save(p, true, stampEdits) }
 func saveKept(p Provider) error { return save(p, false, stampKept) }
 
 func save(p Provider, picked bool, stamps stampMode) error {
-	if removedRelay(p.Preset) {
+	if RemovedRelay(p.Preset) {
 		return errorf("no preset %q — megapie presets lists them", p.Preset)
 	}
 	// a key given a Vertex AI provider is refused here, before normalize

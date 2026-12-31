@@ -43,6 +43,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/yetone/magpie/internal/steady"
 )
 
 // MoveName is the folder made in the one the user picks: config and cache
@@ -52,6 +54,8 @@ const MoveName = name
 const (
 	moveAsked  = "move-to.json"     // in Config: a move made at the next start
 	moveResult = "move-result.json" // in Config: why the last one wasn't made
+	// MoveNote stays beside a Library that another agent still uses.
+	MoveNote = ".megapie-moved"
 )
 
 // Place is where magpie's folders are.
@@ -284,6 +288,37 @@ func Move(root string) error {
 	return nil
 }
 
+func moveRecord(link, target string) string {
+	return filepath.Join(filepath.Dir(link), name) + "\x00" + target
+}
+
+// MovedByUs identifies a link made by Move, even after the old folder name changes.
+func MovedByUs(link, target string) bool {
+	path := filepath.Join(link, MoveNote)
+	want := moveRecord(link, target)
+	if fi, err := os.Lstat(path); err != nil || !fi.Mode().IsRegular() || fi.Size() != int64(len(want)) {
+		return false
+	}
+	b, err := os.ReadFile(path)
+	return err == nil && string(b) == want
+}
+
+func movedLink(target, link, previous string) error {
+	if err := dirLink(target, link); err != nil {
+		return err
+	}
+	path := filepath.Join(target, MoveNote)
+	record := []byte(moveRecord(link, target))
+	err := WriteNew(path, record)
+	if errors.Is(err, fs.ErrExist) && previous != link && MovedByUs(link, previous) {
+		err = steady.WriteFile(path, record, 0o600)
+	}
+	if err != nil {
+		return errors.Join(err, os.Remove(link))
+	}
+	return nil
+}
+
 // moveOne moves the folder magpie reaches at at so that it is at to: to
 // another disk with a link left at at, or home (to == at), the link
 // replaced by the folder.
@@ -314,11 +349,17 @@ func moveOne(at, to string) error {
 		}
 	}
 	if to == at { // home: the link replaced by its folder, renamed or copied here
+		clearNote := func() error {
+			if MovedByUs(at, cur) {
+				return os.Remove(filepath.Join(at, MoveNote))
+			}
+			return nil
+		}
 		if err := os.Remove(at); err != nil { // the link only
 			return err
 		}
 		if rename(cur, at) == nil {
-			return nil
+			return clearNote()
 		}
 		if err := dirLink(cur, at); err != nil {
 			return fmt.Errorf("can't link %s to %s again: %w", at, cur, err)
@@ -338,7 +379,7 @@ func moveOne(at, to string) error {
 			os.RemoveAll(tmp)
 			return err
 		}
-		return os.RemoveAll(cur)
+		return errors.Join(os.RemoveAll(cur), clearNote())
 	}
 	if err := emptyOrNone(to); err != nil {
 		return err
@@ -355,7 +396,7 @@ func moveOne(at, to string) error {
 		} else {
 			os.MkdirAll(filepath.Dir(at), 0o755)
 		}
-		return dirLink(to, at)
+		return movedLink(to, at, cur)
 	}
 	os.Remove(to) // an empty folder, which a rename can't go over on every system
 	renamed := rename(cur, to) == nil
@@ -382,7 +423,7 @@ func moveOne(at, to string) error {
 			return err
 		}
 	}
-	if err := dirLink(to, at); err != nil {
+	if err := movedLink(to, at, cur); err != nil {
 		switch {
 		case linked:
 			undoMove(renamed, cur, to)

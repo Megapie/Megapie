@@ -196,7 +196,7 @@ func remoteKeyCardOf(ctx context.Context, p Provider, name, key string, fresh bo
 	at := r.readAt
 	q.ReadAt = &at
 	if r.err != "" {
-		q.AsOf = &at
+		q.AsOf, q.ReadError = &at, r.err
 	}
 	q.GatewayKey, q.Windows = keyLimitCard(r.got)
 	if asked && r.err == "" && q.GatewayKey.Limited {

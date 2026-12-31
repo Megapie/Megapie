@@ -2506,7 +2506,8 @@ func (s *Settings) validate() error {
 	return nil
 }
 
-func persist(s Settings) error {
+// tidy is s with its lists as settings.json keeps them.
+func (s Settings) tidy() Settings {
 	s.AgentOrder, s.AgentsHidden, s.AgentsShown = ids(s.AgentOrder), ids(s.AgentsHidden), ids(s.AgentsShown)
 	s.UsageOrder = ids(s.UsageOrder)
 	s.PluginPageOrder = ids(s.PluginPageOrder)
@@ -2551,6 +2552,10 @@ func persist(s Settings) error {
 	if len(s.TrayUsages) > 0 {
 		s.TrayUsage = s.TrayUsages[0]
 	}
+	return s
+}
+
+func persist(s Settings) error {
 	// Load may have returned defaults or only part of an unreadable file.
 	// Do not replace it, including its permissions, with those values.
 	if b, err := steady.ReadFile(Path()); err == nil {
@@ -2583,7 +2588,10 @@ func persist(s Settings) error {
 	if err := os.MkdirAll(Dir(), 0o700); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(s, "", "  ")
+	b, err := appdir.Contents(Path(), s.tidy(), func(b []byte) (Settings, error) {
+		s, err := parse(b)
+		return s.tidy(), err
+	})
 	if err != nil {
 		return err
 	}
@@ -2602,7 +2610,7 @@ func persist(s Settings) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := edit.WriteAtomic(Path(), append(b, '\n')); err != nil {
+	if err := edit.WriteAtomic(Path(), b); err != nil {
 		return err
 	}
 	// a request holding the catalog holds the settings too: it sees these

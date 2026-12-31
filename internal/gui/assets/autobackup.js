@@ -273,7 +273,7 @@ function autoBackupAsk(b, when) {
       if (x.NeedKey?.length) lines.push(t("Needs a key: {names}", { names: x.NeedKey.join(", ") }));
       await import("./syncfiles.js");
       if (x.SignIns) lines.push(...signInsSaid(x.SignIns));
-      lines.push(...pluginsSaid(x));
+      lines.push(...pluginsSaid(x), ...leftOutSaid(x));
       if (x.SignInsLocked) lines.push(t("This backup's sign-ins are sealed with another passphrase, so they were left out."));
       const before = r.view?.backups?.find((k) => k.name === r.before);
       if (before) lines.push(t("What was here before is the version of {when}: restore it to undo.", { when: autoBackupWhen(before.made) }));

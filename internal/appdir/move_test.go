@@ -201,6 +201,20 @@ func TestMoveCopyFailsLeavesAll(t *testing.T) {
 	}
 }
 
+func TestMoveKeepsAnExistingNote(t *testing.T) {
+	cfg, _, disk := moveHome(t)
+	note := filepath.Join(cfg, ".megapie-moved")
+	if err := os.WriteFile(note, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Move(filepath.Join(disk, MoveName)); err == nil {
+		t.Error("moved over a file of the user's")
+	}
+	if readThrough(t, note) != "mine" {
+		t.Error("the user's file was replaced")
+	}
+}
+
 // The disk unplugged: magpie's folder leads nowhere, which is an error
 // main stops on, never an empty magpie; a move can't be made from it.
 func TestMovedDiskGoneIsUnreachable(t *testing.T) {

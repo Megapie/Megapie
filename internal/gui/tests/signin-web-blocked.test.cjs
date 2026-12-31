@@ -21,12 +21,12 @@ const plugin = { id: "fakeco", pid: "fakeco", name: "FakeCo", icon: "generic", s
 const URL_ = "https://accounts.x.ai/oauth2/device?user_code=AB12-CD34";
 
 // first is what /api/plugin-signin answers, then is what /api/signin/p1 does
-function server(lang, first, then, opens) {
+function server(lang, first, then, opens, desktop = false) {
   const payload = () => ({ providers: [{ id: "openai", name: "OpenAI", icon: "openai", preset: "openai", models: [], agents: [], key: { set: true, masked: "sk-…ab12" } }], presets: [], excluded: [], gateway: { running: true, window: true }, plugins: [plugin] });
   return async (route) => {
     const url = new URL(route.request().url());
     const json = (data) => route.fulfill({ json: data });
-    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
+    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true,desktop:${desktop}};` });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
     if (url.pathname === "/api/providers") return json(payload());
     if (url.pathname === "/api/groups") return json({ groups: [], pools: [] });
@@ -47,6 +47,7 @@ const installing = { id: "p1", agent: "fakeco", state: "installing", installing:
 const cases = [
   { name: "at the start", first: waiting },
   { name: "after the install", first: installing },
+  { name: "when the link arrives later", first: { ...waiting, url: "" } },
 ];
 const blocked = {
   en: "Your browser blocked the sign-in page",
@@ -55,6 +56,53 @@ const blocked = {
 const again = { en: "Open again", zh: "重新打开" };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(engine + ": cancel before the plugin replies never opens a page", async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ reducedMotion: "reduce" });
+    page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(60000);
+    const opens = [];
+    await page.route("**/*", server("en", waiting, waiting, opens, true));
+    let reply;
+    const start = new Promise((resolve) => { reply = resolve; });
+    await page.route("**/api/plugin-signin", (route) => reply(route));
+    await page.addInitScript(() => { window.open = () => null; });
+    await page.goto("http://127.0.0.1/?view=providers");
+    await page.locator("#addProvider").click();
+    const sheet = page.locator("#addSheet");
+    await sheet.locator('.tile[data-pick="FakeCo"]').click();
+    await sheet.getByRole("button", { name: "Sign in with Grok Build" }).click();
+    const route = await start;
+    await sheet.locator(".signing").getByRole("button", { name: "Cancel" }).click();
+    const next = page.waitForRequest((r) => /\/api\/(?:open|signin\/p1(?:\/cancel)?)$/.test(r.url()));
+    await route.fulfill({ json: waiting });
+    assert.equal(new URL((await next).url()).pathname, "/api/signin/p1/cancel");
+    assert.equal(await sheet.locator(".signing").count(), 0);
+    assert.deepEqual(opens, []);
+    assert.equal(page.context().pages().length, 1);
+  });
+
+  test(engine + ": only the local tray opens a blocked sign-in in the default browser", async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ reducedMotion: "reduce" });
+    page.setDefaultTimeout(15000);
+    page.setDefaultNavigationTimeout(60000);
+    const opens = [];
+    await page.route("**/*", server("en", installing, { ...waiting }, opens, true));
+    await page.addInitScript(() => { window.open = () => null; });
+    await page.goto("http://127.0.0.1/?view=providers");
+    await page.locator("#addProvider").click();
+    const sheet = page.locator("#addSheet");
+    await sheet.locator('.tile[data-pick="FakeCo"]').click();
+    await sheet.getByRole("button", { name: "Sign in with Grok Build" }).click();
+    await sheet.locator(".signlink").waitFor();
+    await page.waitForResponse((r) => r.url().endsWith("/api/signin/p1"));
+    assert.deepEqual(opens, [URL_], "one system open when the installer supplies a link");
+    assert.ok(!(await sheet.innerText()).includes(blocked.en));
+  });
+
   test(engine + ": a sign-in page the browser blocked says so, and Open again opens it", async (t) => {
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     t.after(() => browser.close());
@@ -90,11 +138,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await box.locator(".s", { hasText: blocked[lang] }).waitFor();
           assert.deepEqual(opens, [URL_], "the page was asked for once");
           assert.equal(await box.locator(".signlink code").textContent(), URL_, "the link is shown");
+          await box.locator("button", { hasText: again[lang] }).click();
+          assert.ok((await box.innerText()).includes(blocked[lang]), "a second refusal must keep the link and warning");
           await page.evaluate(() => { window.__clicked = true; });
           await box.locator("button", { hasText: again[lang] }).click();
           await box.locator(".s", { hasText: "Grok Build finishes it" }).waitFor();
           assert.equal(await box.locator(".s", { hasText: blocked[lang] }).count(), 0, "the blocked line is gone");
-          assert.deepEqual(opens, [URL_, URL_]);
+          assert.deepEqual(opens, [URL_, URL_, URL_]);
           assert.deepEqual(errors, []);
           await page.context().close();
         });

@@ -241,6 +241,7 @@ func TestGroupVideoGoesToMembersThatTakeIt(t *testing.T) {
 	saveVideoProvider(t, provider.Provider{ID: "peer", Name: "Peer", Anthropic: peerUp.URL, Key: "k", Models: []string{"v", "t", "u"}}, peerUp.URL)
 	orderedTestGroup(t, "v", "anth/v", "peer/v")
 	orderedTestGroup(t, "t", "anth/t", "peer/t")
+	orderedTestGroup(t, "u", "anth/u", "peer/u")
 	s := New()
 
 	rec := httptest.NewRecorder()
@@ -273,6 +274,12 @@ func TestGroupVideoGoesToMembersThatTakeIt(t *testing.T) {
 	bodies, models := anth.sent()
 	if rec.Code != 200 || len(bodies) != 1 || models[0] != "v" || !strings.Contains(bodies[0], videoData) {
 		t.Errorf("group video: %d %s; upstream %v to %v", rec.Code, rec.Body.String(), bodies, models)
+	}
+	// a group whose models nothing says of is asked, as each of them is
+	anth.reset()
+	rec = serveVideo(s, "/v1/messages", strings.Replace(reporterVideoBody, `"m1"`, `"auto/u"`, 1))
+	if bodies, _ := anth.sent(); rec.Code != 200 || len(bodies) != 1 || !strings.Contains(bodies[0], videoData) {
+		t.Errorf("group of unknown models: %d %s; upstream %v", rec.Code, rec.Body.String(), bodies)
 	}
 	// a request with no video keeps the members' order
 	anth.reset()

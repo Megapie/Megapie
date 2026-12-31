@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
@@ -445,6 +446,10 @@ func load() ([]Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	return parse(b)
+}
+
+func parse(b []byte) ([]Key, error) {
 	var keys []Key
 	if err := json.Unmarshal(b, &keys); err != nil {
 		return nil, err
@@ -1215,7 +1220,7 @@ func removedDefault(s settings.Settings) bool {
 }
 
 func save(keys []Key) error {
-	b, err := json.MarshalIndent(keys, "", "  ")
+	b, err := appdir.Contents(Path(), keys, parse)
 	if err != nil {
 		return err
 	}
@@ -1232,7 +1237,7 @@ func save(keys []Key) error {
 	if err := os.Chmod(Path(), 0o600); err != nil {
 		return err
 	}
-	return edit.WriteAtomic(Path(), append(b, '\n'))
+	return edit.WriteAtomic(Path(), b)
 }
 
 // The levels of Key.Admin.

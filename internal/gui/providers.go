@@ -5458,11 +5458,18 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		rw.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /api/open", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ URL string }
+		var in struct {
+			URL    string
+			SignIn bool
+		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		// Allow the Login Items pane alone for Open at login.
-		if strings.HasPrefix(in.URL, "https://") || strings.HasPrefix(in.URL, "http://") || strings.HasPrefix(in.URL, agent.CindyScheme) || strings.HasPrefix(in.URL, agent.LodyScheme) || strings.HasPrefix(in.URL, agent.AionUiScheme) || strings.HasPrefix(in.URL, agent.CherryStudioScheme) || in.URL == autostart.LoginItemsURL {
+		page := strings.HasPrefix(in.URL, "https://") || strings.HasPrefix(in.URL, "http://")
+		if page || strings.HasPrefix(in.URL, agent.CindyScheme) || strings.HasPrefix(in.URL, agent.LodyScheme) || strings.HasPrefix(in.URL, agent.AionUiScheme) || strings.HasPrefix(in.URL, agent.CherryStudioScheme) || in.URL == autostart.LoginItemsURL {
 			open := w.OpenURL
+			if tab, ok := w.(desktopTab); ok && page && in.SignIn {
+				open = tab.Windows.OpenURL
+			}
 			// an app's import link is handed over only when something
 			// here opens it: the system says nothing when nothing does,
 			// and Add magpie did nothing at all (sungt, 10-29)

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -107,6 +109,52 @@ func TestSyncKeepsAnAddressOnAnotherMachine(t *testing.T) {
 	}
 	if synced < len(moved)/2 {
 		t.Errorf("the sync wrote the new model into %d of %d files", synced, len(moved))
+	}
+}
+
+// An agent on a relay of the user's own, connected while the agents are being
+// synced (a provider just added, a backup being restored): it goes on this
+// magpie, address and key, whichever agent's sync is on. It got magpie's
+// model and stayed on the relay with the relay's key.
+func TestConnectDuringASync(t *testing.T) {
+	for name, syncing := range map[string]func(cl *Agent) *Agent{
+		"another agent's": func(*Agent) *Agent { return &Agent{ID: "other", Path: filepath.Join(t.TempDir(), "other.json")} },
+		"its own":         func(cl *Agent) *Agent { a := *cl; return &a },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("MAGPIE_ADDR", "")
+			home, path := claudeSettings(t, `{"model":"opus","env":{"ANTHROPIC_BASE_URL":"https://relay.example/anthropic","ANTHROPIC_AUTH_TOKEN":"sk-own"}}`)
+			if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1"}}); err != nil {
+				t.Fatal(err)
+			}
+			SyncCatalogSettled()
+			cl := claude(home)
+			a := syncing(cl)
+			on, rest, end := make(chan struct{}), make(chan struct{}), a.Sync
+			a.Sync = func() error {
+				close(on)
+				<-rest
+				if end != nil {
+					return end()
+				}
+				return nil
+			}
+			all := syncAgents
+			syncAgents = func() []*Agent { return []*Agent{a} }
+			t.Cleanup(func() { syncAgents = all })
+			SyncCatalogSoon()
+			<-on
+			err := cl.Apply("model", "fake/m1")
+			close(rest)
+			SyncCatalogSettled()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := func(k string) string { v, _ := edit.GetJSON(path, "env."+k); return v }
+			if u, k := env("ANTHROPIC_BASE_URL"), env("ANTHROPIC_AUTH_TOKEN"); u != gateway.URL() || k != gateway.Token || !cl.Wired() {
+				t.Errorf("connected, Claude Code sends to %s with %q:\n%s", u, k, readFile(path))
+			}
+		})
 	}
 }
 

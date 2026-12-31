@@ -19,14 +19,16 @@ import (
 
 var removedRelayPresets = []string{"yylx", "aigocode", "packyapi", "aihubmix", "302ai", "cherryin", "pipellm"}
 
-func removedRelay(id string) bool {
+// RemovedRelay says whether a provider added from the preset id isn't taken:
+// the preset is gone, and the provider with it.
+func RemovedRelay(id string) bool {
 	return id != "" && slices.Contains(removedRelayPresets, id)
 }
 
 func (f *file) dropRemovedRelays() {
 	n := 0
 	for i := range f.Providers {
-		if removedRelay(f.Providers[i].Preset) {
+		if RemovedRelay(f.Providers[i].Preset) {
 			continue
 		}
 		if n != i {
@@ -109,7 +111,7 @@ func LegacyPresetsForTest(ps ...PresetDef) func() {
 var legacyID = lazyre.New(`^[a-z0-9][a-z0-9-]{1,40}$`)
 
 func legacyValid(p PresetDef) bool {
-	if removedRelay(p.ID) || !legacyID.MatchString(p.ID) || builtinPreset(p.ID) != nil || strings.TrimSpace(p.Name) == "" {
+	if RemovedRelay(p.ID) || !legacyID.MatchString(p.ID) || builtinPreset(p.ID) != nil || strings.TrimSpace(p.Name) == "" {
 		return false
 	}
 	if p.Chat == "" && p.Responses == "" && p.Anthropic == "" && len(p.Regions) == 0 {

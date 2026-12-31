@@ -37,10 +37,10 @@ func (s *Server) blindTo(pid, model string, in *bool) bool {
 // reader turns on the model's switch rather than trying another model or
 // reinstalling the agent (KimYx0207 on X, over mark_li21's Codex paste): the
 // user's own answer, else what the provider's list says; for a group, that
-// none of its members is marked as taking images.
+// not all its members are marked as taking images.
 func textOnlyNote(p provider.Provider, model string, group string) string {
 	if group != "" {
-		return fmt.Sprintf("; no model in the group %s is marked as taking images: turn on Accepts images for one that does, in its provider's Model settings in MegaPie", group)
+		return fmt.Sprintf("; a group takes images when all its models do, and not every model in the group %s is marked as taking them: turn on Accepts images for one that does, in its provider's Model settings in MegaPie, or leave the others out of the group", group)
 	}
 	name := p.Name
 	if name == "" {

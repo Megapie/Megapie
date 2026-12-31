@@ -304,6 +304,12 @@ func vibeAt(at place) *Agent {
 			return ""
 		},
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(get()) {
+				return nil // the model set back does it all
+			}
+			return onceThen(path, func(file string, then func(func())) error { return unwire(file, then, "") })
+		},
 		Sync: func() error {
 			c, err := vibeRead(path)
 			if err != nil {

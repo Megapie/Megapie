@@ -345,7 +345,8 @@ func kun(home string) *Agent {
 		return c.selectModel(s, ours.ID, m)
 	}
 	// unwire takes magpie's connection out of Kun, its default going back
-	// to what it was, with model v where v isn't ""
+	// to what it was, with model v where v isn't "". A default picked in Kun
+	// since is the user's, and stands
 	unwire := func(c *kunClient, s kunState, ours kunProvider, v string) error {
 		var prev kunPrev
 		json.Unmarshal([]byte(unstashPeek(keyPrev)), &prev)
@@ -355,7 +356,7 @@ func kun(home string) *Agent {
 		if v != "" && prev.Provider == "" {
 			return errors.New("Kun had no provider of its own to use " + v + " with: add one in Kun's Settings > Providers")
 		}
-		if prev.Provider != "" {
+		if prev.Provider != "" && (v != "" || s.DefaultProviderID == ours.ID) {
 			if v == "" {
 				v = prev.Model
 			}
@@ -376,7 +377,7 @@ func kun(home string) *Agent {
 		forget(keyID, keyPrev, keySealed)
 		return nil
 	}
-	return &Agent{
+	a := &Agent{
 		ID: "kun", Name: "Kun", Icon: "kun",
 		Dir: dir, Path: path,
 		detect: func() bool {
@@ -486,6 +487,14 @@ func kun(home string) *Agent {
 			},
 		}},
 	}
+	a.Unwire = func() error {
+		model := a.Field("model")
+		if usesMagpie(model.Get()) {
+			return nil // the model set back does it all
+		}
+		return model.Set("")
+	}
+	return a
 }
 
 // kunMoved says base, magpie's connection's address, is the gateway's own

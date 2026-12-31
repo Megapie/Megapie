@@ -364,8 +364,6 @@ magpie.strings({
     "Each request an agent sends through MegaPie shows up here: who answered it, why, and each try.": "Agent 经 MegaPie 发出的每个请求都列在这里：由谁应答、为何选它，以及每次尝试。",
     "Earlier ones are kept by day, in the bar above.": "更早的请求按天保存，在上面的日期里查看。",
     "Earlier days": "更早的日期",
-    "routing…": "路由中…",
-    "queued…": "排队中…",
     "back in {d}": "{d}后恢复",
     "free · costs nothing": "免费 · 不花额度",
     "back at {time} · in {d}": "{time} 恢复 · 还有 {d}",

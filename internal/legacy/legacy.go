@@ -100,14 +100,11 @@ func Folder(p string) string {
 }
 
 func look(p string) (at string, there bool) {
-	if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
-		return p, err == nil
+	if InUse(p) {
+		return oldOf(p), true
 	}
-	old := oldOf(p)
-	if _, err := os.Lstat(old); err != nil || linksTo(old, p) {
-		return p, false
-	}
-	return old, true
+	_, err := os.Lstat(p)
+	return p, err == nil
 }
 
 // InUse says whether p's folder is still the one named magpie, which
@@ -116,6 +113,16 @@ func InUse(p string) bool {
 	old := oldOf(p)
 	_, err := os.Lstat(old)
 	return err == nil && !linksTo(old, p) && absentOrEmpty(p)
+}
+
+// Apart is the folder named magpie beside p when both hold files, "" when
+// not.
+func Apart(p string) string {
+	old := oldOf(p)
+	if absentOrEmpty(old) || linksTo(old, p) || absentOrEmpty(p) {
+		return ""
+	}
+	return old
 }
 
 // LinkDue says whether nothing is at the old name of p: Rename makes the

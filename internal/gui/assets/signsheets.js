@@ -357,8 +357,7 @@ window.followSignInNow = async function (id) {
     }
     if (signing?.id !== id) continue;
     if (st.state === "waiting" || st.state === "installing") {
-      // the CLI it needed is in: now the vendor's page can open
-      if (signing.state === "installing" && st.state === "waiting" && st.url && !st.opened && !signing.linkOnly) {
+      if (!signing.url && st.state === "waiting" && st.url && !st.opened && !signing.linkOnly) {
         signInPage(st.url, id);
       }
       if (signing.state !== st.state || signing.url !== st.url || signing.code !== st.code || signing.installDone !== st.installDone) {

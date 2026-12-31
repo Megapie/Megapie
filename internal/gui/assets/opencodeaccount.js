@@ -43,7 +43,7 @@ function renderOpenCodeAccount(a) {
     try {
       const r = await api("opencode/signin", {});
       openCodeWaiting = r.code || "";
-      api("open", { url: r.url }).catch(() => {});
+      openApprovalPage(r.url);
       renderProviders();
       openCodeWatch(openCodeWaiting);
     } catch (e) {

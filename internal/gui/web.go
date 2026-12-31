@@ -463,7 +463,7 @@ type desktopTab struct{ Windows }
 
 func (desktopTab) browserTab() {}
 
-// The browser opens sign-in pages itself. Only app links go to the OS.
+// The browser opens pages first. A blocked sign-in may ask /api/open for help.
 func (desktopTab) OpenURL(u string) error { return openOnHost(u) }
 
 // browserTab is a Windows that stands for a browser tab: magpie web's

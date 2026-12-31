@@ -624,8 +624,8 @@ func AutoRestore(name, app string) (Result, AutoBackup, error) {
 	if err != nil {
 		return Result{}, AutoBackup{}, err
 	}
-	var b Bundle
-	if err := json.Unmarshal(f.Bundle, &b); err != nil {
+	b, err := decodeBundle(f.Bundle)
+	if err != nil {
 		return Result{}, AutoBackup{}, ErrCorrupt
 	}
 	b.Created, b.App = f.Made, f.App

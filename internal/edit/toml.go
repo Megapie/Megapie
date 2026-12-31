@@ -637,6 +637,13 @@ func tomlFileOf(path string) (tomlFile, error) {
 	return doc, err
 }
 
+// TOMLFault is why a look finds nothing in the TOML file at path: it can't
+// be read or isn't TOML. nil when it is, isn't there or is empty.
+func TOMLFault(path string) error {
+	_, err := tomlFileOf(path)
+	return err
+}
+
 // keptKeys is keys to keep: each one's text, prefix and suffix copied out
 // of the file's text, and no room past the last.
 func keptKeys(keys []tomlKeySpan) []tomlKeySpan {

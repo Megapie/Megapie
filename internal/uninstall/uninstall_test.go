@@ -15,6 +15,8 @@ import (
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/library"
+	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // fakes puts a fake in for everything Run asks of the system, and records
@@ -22,18 +24,18 @@ import (
 func fakes(t *testing.T, list []*agent.Agent, isWired map[string]bool, failing map[string]error) *[]string {
 	t.Helper()
 	var did []string
-	wasAgents, wasWired, wasDisconnect := agents, wired, disconnectOne
+	wasAgents, wasConnected, wasDisconnect := agents, connected, disconnectOne
 	wasFailover, wasLeftovers, wasPort, wasRestart := endFailover, endLeftovers, portRollouts, restartCodexApp
 	wasService, wasAutostart, wasShortcut, wasScheme, wasExe := removeService, autostartOff, removeShortcut, removeScheme, executable
 	wasForget, wasTwin := forgetInstall, leaveTwin
 	t.Cleanup(func() {
 		forgetInstall, leaveTwin = wasForget, wasTwin
-		agents, wired, disconnectOne = wasAgents, wasWired, wasDisconnect
+		agents, connected, disconnectOne = wasAgents, wasConnected, wasDisconnect
 		endFailover, endLeftovers, portRollouts, restartCodexApp = wasFailover, wasLeftovers, wasPort, wasRestart
 		removeService, autostartOff, removeShortcut, removeScheme, executable = wasService, wasAutostart, wasShortcut, wasScheme, wasExe
 	})
 	agents = func() []*agent.Agent { return list }
-	wired = func(a *agent.Agent) bool { return isWired[a.ID] }
+	connected = func(a *agent.Agent) bool { return isWired[a.ID] }
 	disconnectOne = func(a *agent.Agent) error {
 		did = append(did, "disconnect "+a.ID)
 		if err := failing[a.ID]; err != nil {
@@ -331,5 +333,204 @@ func TestAfterExit(t *testing.T) {
 	}
 	if r.Failed() || !gone(t, settings) {
 		t.Fatalf("report %+v", r)
+	}
+}
+
+// An agent that couldn't be put back leaves magpie's files: what it had
+// before, the user's own key among it, is only there.
+func TestRunKeepsTheFilesWhenAnAgentIsLeft(t *testing.T) {
+	claude := &agent.Agent{ID: "claude", Name: "Claude Code"}
+	failing := map[string]error{"claude": errors.New("settings.json: permission denied")}
+	fakes(t, []*agent.Agent{claude}, map[string]bool{"claude": true}, failing)
+	settings := filepath.Join(appdir.Config(), "settings.json")
+	write(t, settings, "{}")
+
+	r := Run(context.Background())
+	if gone(t, settings) || !r.Failed() {
+		t.Fatalf("MegaPie's files deleted with Claude Code still on it: %q", r.Says())
+	}
+	if says := strings.Join(r.Says(), "\n"); !strings.Contains(says, "· kept "+appdir.Config()) {
+		t.Fatalf("doesn't say they stay:\n%s", says)
+	}
+
+	delete(failing, "claude") // the user mended settings.json
+	if r := Run(context.Background()); r.Failed() || !gone(t, settings) {
+		t.Fatalf("uninstalled again: %q", r.Says())
+	}
+}
+
+// home is an empty home of its own.
+func home(t *testing.T) string {
+	t.Helper()
+	h := t.TempDir()
+	testenv.SetHome(t, h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	return h
+}
+
+// A user who tried MegaPie on magpie's setup, never migrated it, and
+// uninstalls MegaPie still has magpie.
+func TestDataKeepsMagpiesFolders(t *testing.T) {
+	fakes(t, nil, map[string]bool{}, nil)
+	h := home(t)
+	providers := filepath.Join(h, ".config", "magpie", "providers.json")
+	cached := filepath.Join(h, ".cache", "magpie", "models.json")
+	write(t, providers, `{"providers":[]}`)
+	write(t, cached, "{}")
+	skill := filepath.Join(h, ".config", "magpie", "library", "skills", "docx", "SKILL.md")
+	write(t, skill, "# docx")
+
+	r := &Report{}
+	Data(r)
+	for _, p := range []string{providers, cached, skill} {
+		if gone(t, p) {
+			t.Errorf("%s, magpie's, deleted", p)
+		}
+	}
+	says := strings.Join(r.Says(), "\n")
+	for _, p := range []string{filepath.Join(h, ".config", "magpie"), filepath.Join(h, ".cache", "magpie")} {
+		if !strings.Contains(says, "· kept "+p) {
+			t.Errorf("doesn't say %s stays:\n%s", p, says)
+		}
+	}
+}
+
+func TestDataKeepsMovedMagpie(t *testing.T) {
+	h := home(t)
+	settings := filepath.Join(h, ".config", "magpie", "settings.json")
+	models := filepath.Join(h, ".cache", "magpie", "models.json")
+	write(t, settings, "{}")
+	write(t, models, "{}")
+	if _, err := appdir.AskMove(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if moved, err := appdir.MovePending(); err != nil || !moved {
+		t.Fatalf("move: %v, %v", moved, err)
+	}
+	r := &Report{}
+	Data(r)
+	if r.Failed() || gone(t, settings) || gone(t, models) {
+		t.Fatalf("lost Magpie's files after a move: %q", r.Says())
+	}
+}
+
+func TestDataLeavesUserLinkTargets(t *testing.T) {
+	for _, skills := range []bool{false, true} {
+		h := home(t)
+		root := filepath.Join(t.TempDir(), "megapie")
+		for _, name := range []string{"config", "cache"} {
+			dir := filepath.Join(root, name)
+			write(t, filepath.Join(dir, "notes.txt"), "mine")
+			if err := os.MkdirAll(filepath.Join(h, "."+name), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(dir, filepath.Join(h, "."+name, "megapie")); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skip(err)
+				}
+				t.Fatal(err)
+			}
+		}
+		if skills {
+			write(t, filepath.Join(root, "config", "library", "skills", "mine", "SKILL.md"), "mine")
+		}
+		r := &Report{}
+		Data(r)
+		if r.Failed() {
+			t.Fatalf("uninstall: %q", r.Says())
+		}
+		for _, name := range []string{"config", "cache"} {
+			link := filepath.Join(h, "."+name, "megapie")
+			if b, err := os.ReadFile(filepath.Join(link, "notes.txt")); err != nil || string(b) != "mine" {
+				t.Errorf("lost files in linked %s (skills %v): %v", name, skills, r.Says())
+			}
+		}
+	}
+}
+
+// The folders moved to another disk (megapie data move) go from there, not
+// only the links to them: the providers' keys are in them.
+func TestDataFollowsAMove(t *testing.T) {
+	fakes(t, nil, map[string]bool{}, nil)
+	home(t)
+	write(t, filepath.Join(appdir.Config(), "providers.json"), `{"providers":[]}`)
+	write(t, filepath.Join(appdir.Cache(), "models.json"), "{}")
+	ssd := t.TempDir()
+	if err := appdir.Move(filepath.Join(ssd, "megapie")); err != nil {
+		t.Fatal(err)
+	}
+	moved := filepath.Join(ssd, "megapie", "config", "providers.json")
+	if gone(t, moved) {
+		t.Fatal("not moved")
+	}
+	r := &Report{}
+	Data(r)
+	if r.Failed() || !gone(t, moved) || !gone(t, filepath.Join(ssd, "megapie", "cache")) || !gone(t, appdir.Config()) {
+		t.Fatalf("left on the other disk: %q", r.Says())
+	}
+
+	// with the Library in use only it stays, reached as before
+	home(t)
+	skill := filepath.Join(library.Dir(), "skills", "docx", "SKILL.md")
+	write(t, skill, "# docx")
+	write(t, filepath.Join(appdir.Config(), "providers.json"), `{"providers":[]}`)
+	ssd = t.TempDir()
+	if err := appdir.Move(filepath.Join(ssd, "megapie")); err != nil {
+		t.Fatal(err)
+	}
+	r = &Report{}
+	Data(r)
+	if r.Failed() || gone(t, skill) || !gone(t, filepath.Join(ssd, "megapie", "config", "providers.json")) {
+		t.Fatalf("with a skill in use: %q", r.Says())
+	}
+	if err := os.RemoveAll(filepath.Dir(skill)); err != nil {
+		t.Fatal(err)
+	}
+	r = &Report{}
+	Data(r)
+	if r.Failed() || !gone(t, filepath.Join(ssd, "megapie", "config")) {
+		t.Fatalf("empty Library still keeps the moved folder: %q", r.Says())
+	}
+}
+
+// Goose's config.yaml has a typo: uninstalling skipped Goose, said MegaPie
+// was uninstalled and deleted the only copy of what Goose had before.
+func TestRunSaysAConfigItCantRead(t *testing.T) {
+	fakes(t, nil, nil, nil)
+	connected, disconnectOne = (*agent.Agent).Connected, disconnect
+	h := home(t)
+	path := filepath.Join(h, ".config", "goose", "config.yaml")
+	if runtime.GOOS == "windows" {
+		path = filepath.Join(os.Getenv("APPDATA"), "Block", "goose", "config", "config.yaml")
+	}
+	write(t, path, "GOOSE_PROVIDER: openai\nGOOSE_MODEL: gpt-5\n")
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1"}}); err != nil {
+		t.Fatal(err)
+	}
+	goose, err := agent.Find("goose")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agents = func() []*agent.Agent { return []*agent.Agent{goose} }
+	if err := goose.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	good, _ := os.ReadFile(path)
+	write(t, path, string(good)+"oops: [\n")
+
+	r := Run(context.Background())
+	says := strings.Join(r.Says(), "\n")
+	if !strings.Contains(says, "! disconnected Goose: MegaPie can't read Goose's config.yaml") || gone(t, appdir.Config()) {
+		t.Fatalf("uninstalled with Goose still on MegaPie:\n%s", says)
+	}
+
+	write(t, path, string(good))
+	if r := Run(context.Background()); r.Failed() || !gone(t, appdir.Config()) {
+		t.Fatalf("mended: %q", r.Says())
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), "GOOSE_PROVIDER: openai") || !strings.Contains(string(b), "GOOSE_MODEL: gpt-5") {
+		t.Fatalf("Goose isn't back on its own model:\n%s", b)
 	}
 }

@@ -102,7 +102,7 @@ make cli
 
 ## 与 Magpie 的关系
 
-**不保证与 Magpie 兼容。** 首次启动会读取已有的 Magpie 配置，并询问是否迁移。带规则的旧路由组不会保留，切换前请先在 Magpie 里备份并退出它。
+**不保证与 Magpie 兼容。** 首次启动会读取已有的 Magpie 配置，并询问是否迁移。迁移前，Magpie 独有的设置原样保留；迁移后不再使用，原文件以 `.before-megapie` 结尾留在旁边。带规则的旧路由组不会保留，切换前请先在 Magpie 里备份并退出它。
 
 问题请报告到[本仓库的 Issues](https://github.com/Megapie/Megapie/issues)。
 
@@ -208,7 +208,7 @@ Open the link the terminal prints to manage MegaPie. It carries your sign-in key
 
 ### Relationship to Magpie
 
-**Compatibility with Magpie is not guaranteed.** On first start MegaPie reads existing Magpie settings and asks whether to migrate them. Old routing groups with rules are not kept, so back up in Magpie and quit it before switching.
+**Compatibility with Magpie is not guaranteed.** On first start MegaPie reads existing Magpie settings and asks whether to migrate them. Until you migrate, settings only Magpie has are left as they are; after it they are no longer used, and each original file stays beside the new one, ending in `.before-megapie`. Old routing groups with rules are not kept, so back up in Magpie and quit it before switching.
 
 Report problems in [this repository's issues](https://github.com/Megapie/Megapie/issues).
 

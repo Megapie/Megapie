@@ -232,7 +232,7 @@ func hasCurrentVideo(from provider.Protocol, body []byte) bool {
 // group, that takes none.
 func videoRefused(model, group string) string {
 	if group != "" {
-		return fmt.Sprintf("model %q does not support video input: no model of the routing group %s takes video. Add a member that takes video, or send frames as images", model, group)
+		return fmt.Sprintf("model %q does not support video input: a model in the routing group %s takes no video, so the group takes none. Leave it out of the group, or send frames as images", model, group)
 	}
 	return fmt.Sprintf("model %q does not support video input: its model list doesn't say it takes video. Send frames as images, or pick a model that takes video", model)
 }

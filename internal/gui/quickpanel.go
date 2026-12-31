@@ -3,6 +3,7 @@ package gui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -21,22 +22,44 @@ func PanelCost(amount float64) string {
 	return usage.FormatCost(amount, currency, rate)
 }
 
-func PanelAllowances(ctx context.Context, focus string, all bool, id, user string) []provider.SubscriptionQuota {
+func CachedPanelAllowances(focus string) []provider.SubscriptionQuota {
+	cards := provider.CachedCards(time.Now())
+	if len(cards) == 0 {
+		return nil
+	}
+	return panelQuotas(cards, focus)
+}
+
+func PanelAllowances(ctx context.Context, focus string, all bool, id, user string) ([]provider.SubscriptionQuota, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	provider.UsageSeen()
+	var err error
+	var cards []provider.SubscriptionQuota
 	switch {
 	case id != "":
-		provider.RefreshUsage(ctx, id, user)
+		err = provider.RefreshUsage(ctx, id, user)
+		cards = provider.Quotas(provider.KeptOnly(ctx))
 	case all:
-		provider.AskEveryClaudeUsage()
-		ctx = provider.Asked(ctx)
-	case provider.AskUsageOnOpen():
-		ctx = provider.Asked(ctx)
+		cards = provider.ReadAllCards(provider.WithFreshRemoteCards(ctx))
+	default:
+		if provider.AskUsageOnOpen() {
+			ctx = provider.Asked(ctx)
+		}
+		cards = provider.Quotas(ctx)
 	}
-	provider.UsageSeen()
+	return panelQuotas(cards, focus), errors.Join(err, ctx.Err())
+}
+
+func panelQuotas(qs []provider.SubscriptionQuota, focus string) []provider.SubscriptionQuota {
 	prefs := settings.Ref()
 	lang := TrayLanguage(prefs.Lang)
-	cards := trayNotAsked(lang, quotaCards(ctx))
+	qs = provider.InProviderOrder(qs)
+	qs = provider.WithWindowStarts(qs, usage.Clock())
+	qs = provider.WithWindowPeriods(qs)
+	qs = provider.WithModelsOff(qs)
+	qs = provider.WithAccountsOff(qs)
+	cards := trayNotAsked(lang, qs)
 	for _, c := range spendCaps(time.Now(), nil) {
 		cards = append(cards, c.trayCard(lang))
 	}
@@ -45,6 +68,7 @@ func PanelAllowances(ctx context.Context, focus string, all bool, id, user strin
 
 func panelCards(cards []provider.SubscriptionQuota, prefs *settings.Settings, focus string) []provider.SubscriptionQuota {
 	cards, _ = provider.FoldShared(cards)
+	now := time.Now()
 	shown := make([]provider.SubscriptionQuota, 0, len(cards))
 	for _, q := range cards {
 		if q.Off && provider.QuotaCardID(q) != focus {
@@ -56,6 +80,12 @@ func panelCards(cards []provider.SubscriptionQuota, prefs *settings.Settings, fo
 			continue
 		}
 		q.Windows = provider.PooledWindows(q.Windows)
+		for i, w := range q.Windows {
+			if w.ResetsAt == nil && w.NotReadSince == nil && w.ResetSecs > 0 {
+				at := resetAt(w, *cmp.Or(q.ReadAt, q.AsOf, &now))
+				q.Windows[i].ResetsAt = &at
+			}
+		}
 		shown = append(shown, q)
 	}
 	for i, q := range shown {

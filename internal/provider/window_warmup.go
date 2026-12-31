@@ -88,6 +88,9 @@ type windowWarmer struct {
 	now    func() time.Time
 	usage  func(context.Context) map[string]SubscriptionQuota // by user
 	send   func(ctx context.Context, user string) error
+	// again, when set, reads one account anew: one nobody uses is read by
+	// nothing else once its window has started over.
+	again func(ctx context.Context, user string) SubscriptionQuota
 	// expect is the windows every account has, one its usage leaves out
 	// taken as not started (Anthropic has none for an account never used).
 	expect []QuotaWindow
@@ -178,6 +181,9 @@ func (c windowWarmer) warmNow(ctx context.Context, which string, dayAts []string
 	changed, sent := false, 0
 	for _, user := range users {
 		q := usage[user]
+		if c.again != nil && claudeWarmUnread(q) {
+			q = c.again(ctx, user)
+		}
 		if c.claude && !claudeWarmAvailable(q, now) {
 			continue
 		}
@@ -592,15 +598,22 @@ func keepWarm(ctx context.Context, name string, w windowWarmer, prefs func() (wh
 // on each request it sends.
 const warmWait = 2 * time.Minute
 
-// timed is c with its usage read and each request it sends given d each:
+// timed is c with each read and each request it sends given d each:
 // a round's spacing (pause) is waited out on no clock but ctx's, so a
 // round of many accounts isn't cut short by its own pauses.
 func (c windowWarmer) timed(d time.Duration) windowWarmer {
-	usage, send := c.usage, c.send
+	usage, again, send := c.usage, c.again, c.send
 	c.usage = func(ctx context.Context) map[string]SubscriptionQuota {
 		ctx, cancel := context.WithTimeout(ctx, d)
 		defer cancel()
 		return usage(ctx)
+	}
+	if again != nil {
+		c.again = func(ctx context.Context, user string) SubscriptionQuota {
+			ctx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			return again(ctx, user)
+		}
 	}
 	c.send = func(ctx context.Context, user string) error {
 		ctx, cancel := context.WithTimeout(ctx, d)

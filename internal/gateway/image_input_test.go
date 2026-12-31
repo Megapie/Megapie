@@ -542,7 +542,7 @@ func TestTextOnlyRefusalSaysWhyAndWhere(t *testing.T) {
 	body := `{"model":"MODEL","messages":[{"role":"user","content":[{"type":"text","text":"read"},{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}]}]}`
 	for model, want := range map[string]string{
 		"probe/sol": "Accepts images is turned off for it in MegaPie, in Providers → Probe → Model settings",
-		"auto/text": "no model in the group text is marked as taking images",
+		"auto/text": "not every model in the group text is marked as taking them",
 	} {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(strings.Replace(body, "MODEL", model, 1))))

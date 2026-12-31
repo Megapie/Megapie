@@ -202,10 +202,14 @@ func syncGooseProvider(path string, at place) error {
 	return writeGooseProvider(path, at)
 }
 
-// removeGooseProvider takes magpie's custom provider file away once Goose's
-// model is no longer one of magpie's.
-func removeGooseProvider(path string) error {
-	if err := edit.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+// dropGooseProvider takes magpie's custom provider away from the Goose
+// config at cfg once its model is no longer one of magpie's: its file, and
+// the entry a new layout keeps for it; other providers' entries are kept.
+func dropGooseProvider(cfg string) error {
+	if err := edit.DelYAML(cfg, "providers."+gooseProviderID); err != nil {
+		return err
+	}
+	if err := edit.Remove(gooseProviderPath(cfg)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -303,11 +307,7 @@ func setGooseModel(cfg, v string) error {
 }
 
 // clearGooseModel takes the Goose config at cfg off any model, as goose's
-// clear_active_provider does, and drops magpie's own providers entry, as
-// magpie's custom provider goes with it; other providers' entries are kept.
+// clear_active_provider does.
 func clearGooseModel(cfg string) error {
-	if err := edit.DelYAMLTop(cfg, "active_provider", "GOOSE_PROVIDER", "GOOSE_MODEL"); err != nil {
-		return err
-	}
-	return edit.DelYAML(cfg, "providers."+gooseProviderID)
+	return edit.DelYAMLTop(cfg, "active_provider", "GOOSE_PROVIDER", "GOOSE_MODEL")
 }

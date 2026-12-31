@@ -20,6 +20,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/plugin"
+	"github.com/yetone/magpie/internal/spent"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -106,6 +107,8 @@ func isolate(t testing.TB) {
 	forgetClaudeCredential()
 	forgetClaudeStatus()
 	devinStatus.forget()
+	// nor what a vendor gave another test for a refresh token
+	codexGiven, siwcGiven, openCodeGiven = spent.Tokens[codexFresh]{}, spent.Tokens[siwcTokenReply]{}, spent.Tokens[openCodeAccount]{}
 	// nor Codex's keychain item (#2367): a test's has nothing in it,
 	// whatever the system
 	oldCodexKeychain, oldCodexHere := codexKeychain, codexKeychainHere

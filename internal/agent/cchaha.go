@@ -31,6 +31,7 @@ package agent
 // active would still reach the gateway.
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"os"
@@ -253,6 +254,15 @@ func ccHaha(home string) *Agent {
 		wasEntry := unstash(keyEntry)
 		wasActive := unstash(keyActive)
 		providers := idx.Get("providers").Array()
+		// id is magpie's entry: the one cc-haha is on, else the one magpie
+		// connected with
+		id := cmp.Or(madeID, gjson.Get(wasEntry, "id").String())
+		on := ours() || id != "" && curID == id
+		if on {
+			id = curID
+		} else if id == "" || !slices.ContainsFunc(providers, func(p gjson.Result) bool { return p.Get("id").String() == id }) {
+			return nil // the user has taken it out
+		}
 		elems := make([]json.RawMessage, 0, len(providers))
 		var order []string
 		for _, o := range idx.Get("providerOrder").Array() {
@@ -276,6 +286,8 @@ func ccHaha(home string) *Agent {
 			set = append(set, edit.KV{Path: "providerOrder", Value: order})
 		}
 		switch {
+		case !on:
+			// a provider picked in cc-haha since is the user's, and stands
 		case wasActive == "-":
 			del = append(del, "activeId")
 		case wasActive != "" && gjson.Valid(wasActive) && (gjson.Parse(wasActive).Type != gjson.String || slices.ContainsFunc(elems, func(e json.RawMessage) bool {
@@ -303,13 +315,19 @@ func ccHaha(home string) *Agent {
 		}); err != nil {
 			return err
 		}
-		return ccHahaSettingsOff(settings, curID)
+		return ccHahaSettingsOff(settings, id)
 	}
 	return atomic(&Agent{
 		ID: ccHahaID, Name: "cc-haha", Icon: "cc-haha",
 		Bin: "cc-haha", Dir: dir, Path: path,
 		sign:     func() bool { return (&Agent{ID: ccHahaID}).HasApp() },
 		ListOnly: true,
+		Unwire: func() error {
+			if ours() {
+				return nil // the model set back does it all
+			}
+			return disconnect()
+		},
 		Notice: func() string {
 			if Running(ccHahaApp...) {
 				return noticeCcHaha.String()

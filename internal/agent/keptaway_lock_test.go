@@ -37,11 +37,11 @@ func TestOwnWritesDuringASyncWithALinkedConfig(t *testing.T) {
 	}
 	want := []string{"codex", "claude"}
 	within(t, "settings.Save", func() error {
-		return synced(func() error {
+		return synced(&Agent{Path: settings.Path(), Sync: func() error {
 			s := settings.Load()
 			s.TrayUsages = slices.Clone(want)
 			return settings.Save(s)
-		})
+		}})
 	})
 	if got := settings.Load(); !slices.Equal(got.TrayUsages, want) || got.PluginProxy != "http://proxy.example:8080" {
 		t.Errorf("settings as written: tray cards %v, plugin proxy %q", got.TrayUsages, got.PluginProxy)

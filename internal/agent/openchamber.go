@@ -224,15 +224,13 @@ func openChamber(home, cfg string) *Agent {
 		if usesMagpie(m, file().small(), s.model(), s.small()) {
 			return relist()
 		}
-		if err := edit.DelJSON(ocPath, "provider."+magpieID, openCodeNativeKey); err != nil {
-			return err
-		}
-		return openCodePluginGone(ocPath)
+		return dropOpenCodeProvider(ocPath, "opencode", gatewayV1())
 	}
 	return &Agent{
 		ID: "openchamber", Name: "OpenChamber", Icon: "openchamber", Aliases: []string{"chamber"}, Spelled: openCodeSpelled(ocPath, gatewayV1),
 		// its model requests are its OpenCode's, and counted as OpenCode's
 		Bin: "openchamber", Dir: s.dir, Path: s.prefs(),
+		files: []string{ocPath},
 		Notice: func() string {
 			var notes []string
 			if usesMagpie(s.model()) {
@@ -255,6 +253,12 @@ func openChamber(home, cfg string) *Agent {
 			return openCodeWiringOff("OpenChamber", ocPath, gatewayV1(), hereKey())
 		},
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(s.model(), s.small()) {
+				return nil // the model set back does it all
+			}
+			return tidy()
+		},
 		Sync: func() error {
 			// and the copy under providers its own form writes (#3883)
 			return file().sync(usesMagpie(s.model(), s.small()))

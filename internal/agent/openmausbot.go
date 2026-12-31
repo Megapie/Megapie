@@ -713,7 +713,7 @@ func ombListedOnce() error {
 		return nil
 	}
 	if ombListStale(a.Path, a.Dir) {
-		return synced(a.Sync)
+		return synced(a)
 	}
 	if ombBotsPending(a.Path, a.Dir) {
 		return ombMoveBotsIdle(a.Path, a.Dir)

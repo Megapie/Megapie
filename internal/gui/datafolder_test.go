@@ -212,7 +212,7 @@ func TestDataFolderRename(t *testing.T) {
 	if restarts != 1 || appdir.Config() != old {
 		t.Fatalf("%d restarts, files in %s", restarts, appdir.Config())
 	}
-	if err := appdir.RenamePending(); err != nil { // as the one that starts
+	if err := appdir.RenamePending(nil); err != nil { // as the one that starts
 		t.Fatal(err)
 	}
 	if r := dataFolder().Rename; r != nil {

@@ -4,6 +4,7 @@
 package filelock
 
 import (
+	"cmp"
 	"errors"
 	"io/fs"
 	"log"
@@ -87,6 +88,9 @@ type Mutex struct {
 	mu sync.Mutex
 	// Path is the lock file: the file guarded, with ".lock".
 	Path func() string
+	// Wait is how long to wait for another magpie, the package's Wait when
+	// zero: longer for a lock held while a vendor answers.
+	Wait time.Duration
 	// Locked, when set, is called once both locks are held: to have the
 	// file guarded read afresh, not from what was parsed of it before
 	// another magpie wrote it.
@@ -96,7 +100,7 @@ type Mutex struct {
 
 func (m *Mutex) Lock() {
 	m.mu.Lock()
-	m.unlock, _ = Lock(m.Path(), Wait)
+	m.unlock, _ = Lock(m.Path(), cmp.Or(m.Wait, Wait))
 	if m.Locked != nil {
 		m.Locked()
 	}

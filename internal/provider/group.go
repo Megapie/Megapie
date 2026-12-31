@@ -542,6 +542,9 @@ var editionTwins = map[string]string{
 	"workbuddy-ai/deepseek-v4.1-flash-sg": "deepseek-v4.1-flash",
 }
 
+// GoneAutoGroup reports whether ref names a group magpie found that is gone
+// with its model: there is no such group now and no provider serves the
+// model.
 func GoneAutoGroup(ref string) bool {
 	gid, ok := GroupIDOf(ref)
 	if i := strings.LastIndex(gid, ":"); i > 0 && slices.Contains(MemberEfforts, gid[i+1:]) {
@@ -550,13 +553,12 @@ func GoneAutoGroup(ref string) bool {
 	if !ok || !strings.HasPrefix(gid, "auto-") || gid == "auto-" {
 		return false
 	}
-	if _, ok := groupOf(groupsIn(providerEntries()), gid); ok {
+	entries := providerEntries()
+	if _, ok := groupOf(sharedGroupsIn(entries), gid); ok {
 		return false
 	}
-	if slices.ContainsFunc(storedFile().Groups, func(g Group) bool { return g.ID == gid }) {
-		return false
-	}
-	return true
+	served, _ := groupCatalog(entries)
+	return !slices.ContainsFunc(served, func(e Entry) bool { return AutoGroupID(e.Model) == gid })
 }
 
 func foundGroups(entries []Entry) []Group {
@@ -802,7 +804,8 @@ func EachGroupAfter(id string, each func(gid string, ms []Member)) {
 // A request for the model is the group's then, as it would be for the
 // group's own id; failing those, the group whose name it is (groupNamed);
 // ok is false when no group has it. An id with a provider
-// in it ("a/m") names that provider's model, never a group.
+// in it ("a/m") names that provider's model, never a group. A group that is
+// off isn't one either: the name is its model's, as with no group.
 func GroupFor(id string) (string, bool) {
 	id = strings.TrimSuffix(strings.TrimSpace(id), "[1m]")
 	if id == "" || strings.Contains(id, "/") {
@@ -812,18 +815,22 @@ func GroupFor(id string) (string, bool) {
 }
 
 // groupForIn is GroupFor over the groups all, read once for many ids.
-func groupForIn(all []Group, id string) (string, bool) {
+func groupForIn(all []Group, id string) (string, bool) { return groupCalled(all, id, false) }
+
+// groupCalled is the group of all the bare id names: among those that are
+// on, or among those that are off (DisabledGroup).
+func groupCalled(all []Group, id string, off bool) (string, bool) {
 	k := Slug(catalog.RoutingModel(windowless(id)))
 	for _, gid := range []string{strings.ToLower(id), k, "auto-" + k} {
-		if g, ok := groupOf(all, gid); ok {
+		if g, ok := groupOf(all, gid); ok && g.Disabled == off {
 			return GroupPrefix + g.ID, true
 		}
 	}
 	// the name the user listed a group as (Group.ListedAs)
-	if gid, ok := listedIn(all, id); ok {
+	if gid, ok := listedIn(all, id, off); ok {
 		return gid, true
 	}
-	return groupNamed(all, id)
+	return groupNamed(all, id, off)
 }
 
 // groupNamed is the group whose name, not its id, the request gave: a
@@ -834,7 +841,7 @@ func groupForIn(all []Group, id string) (string, bool) {
 // 煮酒 on Discord, whose groups ZCode lists by name) only as it is
 // written. Only one group may have it, and a model a provider serves by
 // that id is the provider's, not the group's.
-func groupNamed(all []Group, id string) (string, bool) {
+func groupNamed(all []Group, id string, off bool) (string, bool) {
 	id = strings.TrimSpace(id)
 	k := Slug(catalog.RoutingModel(windowless(id)))
 	if id == "" {
@@ -842,7 +849,7 @@ func groupNamed(all []Group, id string) (string, bool) {
 	}
 	var hit *Group
 	for i, g := range all {
-		if g.Hidden || strings.TrimSpace(g.Name) == "" {
+		if g.Hidden || g.Disabled != off || strings.TrimSpace(g.Name) == "" {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSpace(g.Name), id) || k != "" && Slug(catalog.RoutingModel(windowless(g.Name))) == k {
@@ -1304,16 +1311,22 @@ func smallestWindow(entries []Entry, ms []Member) (n int, typed bool) {
 	return smallestWindowBy(entries, entriesBy(entries), ms)
 }
 
+// MembersImageInput is whether a group of ms takes images: not when one of
+// them is known not to, nil when that isn't known of each.
 func MembersImageInput(ms []Member) *bool {
 	models := ServedModels()
+	all := len(ms) > 0
 	for i := range ms {
-		m := &ms[i]
-		e := models.Lookup(m.Provider.ID, m.Model)
-		if e == nil || !e.Images || e.ImageInput != nil && !*e.ImageInput {
+		e := models.Lookup(ms[i].Provider.ID, ms[i].Model)
+		if e != nil && e.ImageInput != nil && !*e.ImageInput {
 			return ptrTo(false)
 		}
+		all = all && e != nil && e.Images
 	}
-	return ptrTo(len(ms) > 0)
+	if !all {
+		return nil
+	}
+	return &all
 }
 
 func smallestWindowBy(entries []Entry, find entryOf, ms []Member) (n int, typed bool) {
@@ -1413,18 +1426,24 @@ func SwitchGroup(id string, on bool) error {
 	return ConfigureGroup(id, nil, nil, &on)
 }
 
-// DisabledGroup is the group of the user's a model id names ("group/<id>",
-// or a model's as GroupFor takes it) when it is switched off.
+// DisabledGroup is the group that is switched off a model id names:
+// "group/<id>", or a name GroupFor would take were it on.
 func DisabledGroup(id string) (Group, bool) {
+	all := sharedGroups()
 	gid, ok := GroupIDOf(id)
 	if !ok {
-		if gid, ok = GroupFor(id); !ok {
+		name, bare := bareModelID(id)
+		if !bare {
 			return Group{}, false
 		}
-		gid = strings.TrimPrefix(gid, GroupPrefix)
+		ref, found := groupCalled(all, name, true)
+		if !found {
+			return Group{}, false
+		}
+		gid = strings.TrimPrefix(ref, GroupPrefix)
 	}
-	if g, ok := groupOf(sharedGroups(), gid); ok && g.Disabled {
-		return cloneGroups([]Group{g})[0], true
+	if g, ok := groupOf(all, gid); ok && g.Disabled {
+		return cloneGroup(g), true
 	}
 	return Group{}, false
 }

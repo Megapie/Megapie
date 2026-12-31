@@ -158,7 +158,7 @@ const reasonWords = (rs) => rs.flatMap((r, i) => [
 async function api(path, body, heads, signal) {
   // a web link is the browser's to open; an app's import link (cindy://)
   // is the host's, where that app and its database are
-  if (web && path === "open" && /^https?:/i.test(body.url)) { window.open(body.url, "_blank", "noopener"); return null; }
+  if (web && path === "open" && !body.signIn && /^https?:/i.test(body.url)) { window.open(body.url, "_blank", "noopener"); return null; }
   // a segment may be an agent id, and omp's named profiles are omp#<name>:
   // left raw, the browser reads #work as the fragment and the request
   // reaches the default omp row (#1187). Only # is encoded: ? = & stay a
@@ -11421,7 +11421,8 @@ async function startSignIn(agent, risky, site, o = {}) {
   if (subOf(agent)?.plugin) return startPluginSignIn(subOf(agent), pluginMethod(subOf(agent), site), {}, o);
   // linkAsked: this one kept to its link by the reader, not by Settings
   const keep = { site, forUser: o.user, picked: o.proxy, linkAsked: !!o.linkOnly };
-  signing = { agent, ...keep, proxy: o.proxy ?? signInProxyOf(agent, o.user), state: "starting" };
+  const flow = { agent, ...keep, proxy: o.proxy ?? signInProxyOf(agent, o.user), state: "starting" };
+  signing = flow;
   renderProviders();
   try {
     const body = { agent };
@@ -11433,27 +11434,48 @@ async function startSignIn(agent, risky, site, o = {}) {
     // that computer can show (YaCo on Discord); ChatGPT's is the device
     // page there already (codexWay), and no other has two links
     else if (remotePage && agent === "claude") body.away = true;
-    signing = { ...(await api("signin", body)), ...keep };
-    if (web && signing.url && !signing.linkOnly) signInPage(signing.url);
-    renderProviders();
-    copyCodeOnce();
-    followSignIn(signing.id);
+    return signInStarted(flow, await api("signin", body), keep);
   } catch (e) {
-    signing = { agent, ...keep, proxy: o.proxy ?? signInProxyOf(agent, o.user), state: "failed", error: e.message };
+    if (signing !== flow) return;
+    signing = { ...flow, state: "failed", error: e.message };
     renderProviders();
   }
 }
 
-// openSignInPage: in magpie web a new tab the browser may block, then Open
-// again (treeMan); no noopener, the one way to learn it, cut at once.
+function signInStarted(flow, st, keep) {
+  if (signing !== flow) {
+    if (st.id && (st.state === "waiting" || st.state === "installing")) api("signin/" + st.id + "/cancel", {}).catch(() => {});
+    return;
+  }
+  if (st.state === "done") return signedIn(st);
+  signing = { ...st, ...keep };
+  if (web && st.state === "waiting" && st.url && !st.opened && !st.linkOnly) signInPage(st.url);
+  renderProviders();
+  copyCodeOnce();
+  if (signingOpen()) followSignIn(st.id);
+}
+
+// window.open with noopener returns null even when the page opens. Detach
+// the opener immediately so a blocked tab can still be detected.
 const openBlocked = "\u0000blocked";
 function openSignInPage(url) {
   if (!web) return api("open", { url });
   let w = null;
   try { w = window.open(url, "_blank"); } catch {}
+  if (!w && desktop && /^https?:\/\//i.test(url)) return api("open", { url, signIn: true });
   if (!w) return Promise.reject(new Error(openBlocked));
   try { w.opener = null; } catch {}
   return Promise.resolve(null);
+}
+
+function openApprovalPage(url) {
+  openSignInPage(url).catch((e) => {
+    const link = el("a", "link", t("Open in browser"));
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    status(e.message === openBlocked ? t("Your browser blocked the sign-in page.") : e.message, "err", 15000, link);
+  });
 }
 
 // the sign-in's page opened; a page that can't open said in its sign-in
@@ -11514,11 +11536,12 @@ async function startPluginSignIn(sub, method, inputs = {}, o = {}) {
     method = 0;
   }
   const keep = { method, inputs, forUser: o.user, picked: o.proxy };
-  signing = { agent: sub.agent, ...keep, proxy: o.proxy ?? signInProxyOf(sub.agent, o.user), state: "starting" };
+  const flow = { agent: sub.agent, ...keep, proxy: o.proxy ?? signInProxyOf(sub.agent, o.user), state: "starting" };
+  signing = flow;
   renderProviders();
   try {
     const r = await api("plugin-signin/prompt", { provider: sub.pid, method, inputs });
-    if (signing?.agent !== sub.agent) return;
+    if (signing !== flow) return;
     if (r.prompt) {
       signing = { agent: sub.agent, ...keep, prompt: r.prompt, state: "prompt" };
       return renderProviders();
@@ -11533,15 +11556,10 @@ async function startPluginSignIn(sub, method, inputs = {}, o = {}) {
     const body = { provider: sub.pid, method, inputs };
     if (o.user) body.user = o.user;
     if (o.proxy != null) body.proxy = o.proxy;
-    signing = { ...(await api("plugin-signin", body)), ...keep };
-    // opened: the plugin's own CLI opened the page already (Grok Build's)
-    if (web && signing.url && !signing.opened && !signing.linkOnly) signInPage(signing.url);
-    renderProviders();
-    copyCodeOnce();
-    followSignIn(signing.id);
+    return signInStarted(flow, await api("plugin-signin", body), keep);
   } catch (e) {
-    if (signing?.agent !== sub.agent) return;
-    signing = { agent: sub.agent, ...keep, proxy: o.proxy ?? signInProxyOf(sub.agent, o.user), state: "failed", error: e.message };
+    if (signing !== flow) return;
+    signing = { ...flow, state: "failed", error: e.message };
     renderProviders();
   }
 }
@@ -11599,6 +11617,12 @@ function renderPluginAsk(sub) {
   if (signing.state === "method") {
     tt.append(el("span", "n", t("How do you sign in to {name}?", { name: sub.name })),
       el("span", "s", t("The plugin {spec} signs in and sends {name}'s requests; MegaPie only passes them on.", { spec: sub.plugin.spec, name: sub.name })));
+    const [current, another] = sub.plugin.methods;
+    if (sub.pid === "agy-cli" && current?.label === "Sign in with Google" && another?.label === "Add another Google account") {
+      tt.append(el("span", "s", t("If agy is signed in, {current} uses that account. Choose {another} to get a new Google sign-in link.", {
+        current: inLang(current.labels, current.label), another: inLang(another.labels, another.label),
+      })));
+    }
     signProxy(sub, tt, acts);
     const ch = el("div", "choices");
     box.append(close, ch);
@@ -11792,12 +11816,14 @@ function renderSigning(sub) {
     box.append(x);
     return box;
   }
-  tt.append(el("span", "n", t("Finish signing in to {name} in your browser", { name: sub.name })),
+  const waiting = !signing.url && !signing.opened;
+  tt.append(el("span", "n", waiting ? t("Waiting for {host}…", { host: sub.name }) : t("Finish signing in to {name} in your browser", { name: sub.name })),
     el("span", "s", signing.state === "starting" ? t("Starting the sign-in…")
-      : signing.linkOnly && !signing.opened && signing.linkAsked ? t("Copy the link below into a browser on the other computer.")
-      : signing.linkOnly && !signing.opened ? t("MegaPie didn't open the sign-in page, as set in Settings. Copy the link below into the browser you sign in with.")
+      : waiting ? signing.instructions || t("Signing in…")
       : signing.openError === openBlocked ? t("Your browser blocked the sign-in page from opening. Open it with Open again below, or copy the link into a browser.")
       : signing.openError ? t("MegaPie couldn't open your browser: {error}. Open the sign-in link below in a browser yourself.", { error: signing.openError })
+      : signing.linkOnly && !signing.opened && signing.linkAsked ? t("Copy the link below into a browser on the other computer.")
+      : signing.linkOnly && !signing.opened ? t("MegaPie didn't open the sign-in page, as set in Settings. Copy the link below into the browser you sign in with.")
       : sub.plugin && signing.instructions ? signing.instructions
       : signing.pasteCode ? t("MegaPie opened the sign-in page. Paste the code it shows below.")
       // a plugin's device code is in its own instructions
@@ -11806,7 +11832,7 @@ function renderSigning(sub) {
       : sub.agent === "factory" ? t("MegaPie opened Factory's sign-in page. Check it shows this code and confirm it; the account shows up here as soon as you're done.")
       : t("MegaPie opened GitHub's device page. Enter this code there; the account shows up here as soon as you're done.")));
   // "as set in Settings" leads there: Privacy's Open sign-in pages in the browser
-  if (signing.state !== "starting" && signing.linkOnly && !signing.opened && !signing.linkAsked) {
+  if (!waiting && !signing.openError && signing.linkOnly && !signing.opened && !signing.linkAsked) {
     const go = el("button", "text", t("Settings") + " ›");
     go.type = "button";
     go.onclick = (e) => openSettingsAt(e, "privacy", "#signInOpenRow");
@@ -11838,7 +11864,7 @@ function renderSigning(sub) {
     // a poll may have put a fresh copy of the same sign-in in its place
     const flow = signing;
     const same = () => signing && signing.id === flow.id && signing.agent === flow.agent;
-    open.onclick = () => api("open", { url: flow.url }).then(() => {
+    open.onclick = () => openSignInPage(flow.url).then(() => {
       if (same() && signing.openError) { signing = { ...signing, openError: "" }; renderProviders(); }
     }, (e) => {
       if (same()) { signing = { ...signing, openError: e.message }; renderProviders(); }

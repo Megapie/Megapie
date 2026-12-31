@@ -2014,23 +2014,6 @@ func sharedImageInput(a, b *bool) *bool {
 	return a
 }
 
-// anyImageInput is a group's answer from two of its members': it takes
-// images when one of them does (the gateway sends a request with an image
-// to the members that see, #756), is text-only when both are, and is
-// unknown otherwise.
-func anyImageInput(a, b *bool) *bool {
-	if a != nil && *a {
-		return a
-	}
-	if b != nil && *b {
-		return b
-	}
-	if a != nil && b != nil {
-		return a
-	}
-	return nil
-}
-
 // Serves reports whether key k can be asked for model: false only when the
 // vendor's lists say another of the provider's keys sees it and k doesn't.
 // A key no list marks — its own wasn't answered, or it was added since —

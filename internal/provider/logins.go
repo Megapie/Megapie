@@ -228,12 +228,14 @@ var loginAgents = []string{"claude", "codex"}
 
 // loginID is the account's stable id (#905): the one saved with it, or a
 // stand-in made of its name until the logins are next written — set then,
-// and kept through renames.
+// and kept through renames. The accounts of plugins have no other: gateway
+// keys, account groups, routing groups and agents hold ids Magpie saved, so
+// what is hashed stays as Magpie has it.
 func loginID(l savedLogin) string {
 	if l.ID != "" {
 		return l.ID
 	}
-	sum := sha256.Sum256([]byte("megapie login\n" + l.Agent + "\n" + accountKey(l.User)))
+	sum := sha256.Sum256([]byte("magpie login\n" + l.Agent + "\n" + accountKey(l.User)))
 	return hex.EncodeToString(sum[:8])
 }
 

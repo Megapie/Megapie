@@ -8,6 +8,7 @@ package oldname
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/legacy"
 	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
 	"github.com/yetone/magpie/internal/update"
 )
@@ -31,7 +33,20 @@ type Due struct {
 	// Agents is whether agents' configs, and with them their sessions, use
 	// the old name.
 	Agents bool `json:"agents,omitempty"`
+	// Recordings says the config folder has some (Recordings).
+	Recordings bool `json:"recordings,omitempty"`
 }
+
+// Recordings says whether the config folder has conversations Magpie
+// recorded. It deleted them after a while. MegaPie records none and leaves
+// those where they are.
+func Recordings() bool {
+	days, err := os.ReadDir(filepath.Join(appdir.Config(), RecordingsFolder))
+	return len(days) > 0 || err != nil && !errors.Is(err, fs.ErrNotExist)
+}
+
+// RecordingsFolder is where Magpie kept them, in the config folder.
+const RecordingsFolder = "gateway-conversations"
 
 // Look is what there is to move, nil for nothing.
 func Look() *Due {
@@ -41,7 +56,7 @@ func Look() *Due {
 	}
 	d := &Due{Agents: a}
 	if r != nil {
-		d.Renaming = *r
+		d.Renaming, d.Recordings = *r, Recordings()
 	}
 	d.Pending = appdir.RenameWanted()
 	return d
@@ -154,7 +169,7 @@ func Folders() error {
 	if r := appdir.RenameDue(); r != nil {
 		to = r.To
 	}
-	err := appdir.RenamePending()
+	err := appdir.RenamePending(provider.CarryClaudeAccounts)
 	if asked {
 		agent.TakeNames()
 	}

@@ -41,6 +41,7 @@ import (
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/spent"
 )
 
 // Account is the signed-in agent behind a provider.
@@ -1436,13 +1437,20 @@ func CodexTokenURLForTest(u string) func() {
 // can point it elsewhere.
 var CodexBase = "https://chatgpt.com/backend-api/codex"
 
+// refreshTimeout is how long a ChatGPT sign-in's refresh waits for OpenAI.
+const refreshTimeout = 30 * time.Second
+
+// refreshLockWait is how long a refresh waits for the one another MegaPie
+// has out: till that one is answered or given up on, and written.
+const refreshLockWait = refreshTimeout + filelock.Wait
+
 // codexMu keeps two refreshes of a Codex sign-in from running at once,
 // in this magpie and across magpies: the refresh token rotates, and the
 // second would send the one the first spent (refresh_token_reused). Two
 // magpies run at once while a restart hands the gateway over (xuanwo on
 // X), and beside a magpie run from a terminal. The sign-in is read after
 // it is taken, so one refreshed meanwhile is used as it is.
-var codexMu = filelock.Mutex{Path: func() string { return loginsPath() + ".codex.lock" }}
+var codexMu = filelock.Mutex{Path: func() string { return loginsPath() + ".codex.lock" }, Wait: refreshLockWait}
 
 type codexAuth struct {
 	AuthMode string `json:"auth_mode"`
@@ -1605,8 +1613,8 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 	// it, flushed and renamed in, never truncated in place, so a machine
 	// going down mid-write leaves the old one whole and a file held for a
 	// moment on Windows is waited out (#2239, #1505). A write that still
-	// fails loses the rotation, said in the log; the fresh access token in
-	// hand still serves this request.
+	// fails is said in the log and made again at the next ask (codexGiven);
+	// the fresh access token in hand still serves this request.
 	//
 	// Only over the sign-in this refresh started from, though. The refresh
 	// is a network round trip, and the store may hold another sign-in by
@@ -1675,12 +1683,6 @@ func forcedReason(ctx context.Context) string {
 	return codexRefreshForced
 }
 
-// codexRefresh renews the tokens of an auth.json-shaped sign-in in place,
-// every other field left as it was, and returns the new access token.
-// It is asked as codex-rs asks it (request_chatgpt_token_refresh): a JSON
-// body of client_id, grant_type, refresh_token and refresh_reason, with
-// no scope (a refresh keeps the scopes granted), and Codex's originator
-// and User-Agent.
 // sameRefreshToken says the sign-in b still holds refresh, the refresh
 // token a refresh started from.
 func sameRefreshToken(b []byte, refresh string) bool {
@@ -1688,45 +1690,20 @@ func sameRefreshToken(b []byte, refresh string) bool {
 	return json.Unmarshal(b, &a) == nil && refresh != "" && a.Tokens.RefreshToken == refresh
 }
 
+// codexRefresh renews the tokens of an auth.json-shaped sign-in in place,
+// every other field left as it was, and returns the new access token.
 func codexRefresh(ctx context.Context, raw map[string]any, reason string) (string, error) {
 	toks, _ := raw["tokens"].(map[string]any)
 	if toks == nil {
 		toks = map[string]any{}
 	}
 	refresh, _ := toks["refresh_token"].(string)
-	// Once sent, a refresh is waited for even when whoever asked gives up
-	// (a request the agent cancelled, a usage read's or the keep-alive's
-	// deadline): OpenAI rotates the refresh token as it answers, and an
-	// answer dropped leaves magpie holding the spent one, which the next
-	// refresh is refused for (refresh_token_reused). The account then
-	// read as signed out while its access token still served (willz on
-	// Discord). The ChatGPT API's refresh waits so already (siwcFresh).
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-	defer cancel()
-	body, _ := json.Marshal(map[string]string{"client_id": codexClientID, "grant_type": "refresh_token",
-		"refresh_token": refresh, "refresh_reason": reason})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, codexTokenURL, bytes.NewReader(body))
+	fresh, err := codexGiven.Renew(codexTokenURL, refresh, func() (codexFresh, string, error) {
+		f, err := askCodexRefresh(ctx, refresh, reason)
+		return f, f.RefreshToken, err
+	})
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	codexClientHeaders(req.Header, codexVersion())
-	res, err := Keyed(http.DefaultClient).Do(req)
-	if err != nil {
-		return "", errors.New("Codex token refresh: " + err.Error())
-	}
-	defer res.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	var fresh struct {
-		IDToken      string `json:"id_token"`
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	if res.StatusCode != 200 || json.Unmarshal(b, &fresh) != nil || fresh.AccessToken == "" {
-		return "", codexRefreshFailed(res.StatusCode, b)
 	}
 	toks["access_token"] = fresh.AccessToken
 	if fresh.IDToken != "" {
@@ -1738,6 +1715,52 @@ func codexRefresh(ctx context.Context, raw map[string]any, reason string) (strin
 	raw["tokens"] = toks
 	raw["last_refresh"] = time.Now().UTC().Format(time.RFC3339Nano)
 	return fresh.AccessToken, nil
+}
+
+// codexFresh is what OpenAI gives for a ChatGPT sign-in's refresh token.
+type codexFresh struct {
+	IDToken      string `json:"id_token"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+}
+
+var codexGiven spent.Tokens[codexFresh]
+
+// askCodexRefresh asks as codex-rs asks (request_chatgpt_token_refresh): a
+// JSON body of client_id, grant_type, refresh_token and refresh_reason, with
+// no scope (a refresh keeps the scopes granted), and Codex's originator
+// and User-Agent.
+func askCodexRefresh(ctx context.Context, refresh, reason string) (fresh codexFresh, err error) {
+	// Once sent, a refresh is waited for even when whoever asked gives up
+	// (a request the agent cancelled, a usage read's or the keep-alive's
+	// deadline): OpenAI rotates the refresh token as it answers, and an
+	// answer dropped leaves magpie holding the spent one, which the next
+	// refresh is refused for (refresh_token_reused). The account then
+	// read as signed out while its access token still served (willz on
+	// Discord). The ChatGPT API's refresh waits so already (siwcFresh).
+	if err := ctx.Err(); err != nil {
+		return fresh, err
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancel()
+	body, _ := json.Marshal(map[string]string{"client_id": codexClientID, "grant_type": "refresh_token",
+		"refresh_token": refresh, "refresh_reason": reason})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, codexTokenURL, bytes.NewReader(body))
+	if err != nil {
+		return fresh, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	codexClientHeaders(req.Header, codexVersion())
+	res, err := Keyed(http.DefaultClient).Do(req)
+	if err != nil {
+		return fresh, errors.New("Codex token refresh: " + err.Error())
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	if res.StatusCode != 200 || json.Unmarshal(b, &fresh) != nil || fresh.AccessToken == "" {
+		return codexFresh{}, codexRefreshFailed(res.StatusCode, b)
+	}
+	return fresh, nil
 }
 
 // ---- Copilot: a GitHub account -------------------------------------------------

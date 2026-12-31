@@ -241,11 +241,11 @@ func passedOnCards() []SubscriptionQuota {
 // reading). The accounts are asked one after another within usageSpread,
 // each bounded by subscriptionTimeout and holding back no other, so many
 // of them answer within the gateway's wait.
-func ReadAllCards(ctx context.Context) {
+func ReadAllCards(ctx context.Context) []SubscriptionQuota {
 	AskEveryClaudeUsage()
 	ForgetBalances()
 	forgetPlanQuotas()
-	Quotas(Asked(ctx))
+	return Quotas(Asked(ctx))
 }
 
 var remoteCardCache struct {
@@ -306,8 +306,17 @@ func remoteMagpies() []Provider {
 	return out
 }
 
+type freshRemoteCardsKey struct{}
+
+// WithFreshRemoteCards asks for the peer's latest readings, without
+// having it ask its vendors (RemoteCardsPath).
+func WithFreshRemoteCards(ctx context.Context) context.Context {
+	return context.WithValue(ctx, freshRemoteCardsKey{}, true)
+}
+
 // RemoteCards is every remote magpie's cards, named for this computer.
 func RemoteCards(ctx context.Context) []SubscriptionQuota {
+	fresh, _ := ctx.Value(freshRemoteCardsKey{}).(bool)
 	ps := remoteMagpies()
 	got := make([][]SubscriptionQuota, len(ps))
 	var wg sync.WaitGroup
@@ -317,8 +326,8 @@ func RemoteCards(ctx context.Context) []SubscriptionQuota {
 			defer wg.Done()
 			// its keys' own limits (#1547), read beside its cards
 			keys := make(chan []SubscriptionQuota, 1)
-			go func() { keys <- remoteKeyCards(ctx, p, false, "") }()
-			got[i] = cardsWithKeyLimits(remoteCards(ctx, p, false), <-keys)
+			go func() { keys <- remoteKeyCards(ctx, p, fresh, "") }()
+			got[i] = cardsWithKeyLimits(remoteCards(ctx, p, fresh), <-keys)
 		}()
 	}
 	wg.Wait()
@@ -335,9 +344,7 @@ func remoteCards(ctx context.Context, p Provider, fresh bool) []SubscriptionQuot
 	r, ok := c.m[id]
 	c.Unlock()
 	if !ok || fresh || time.Since(r.at) >= remoteCardsFor && !keptOnly(ctx) {
-		asked := time.Now()
-		cards, err := askRemote(ctx, p, http.MethodGet, RemoteCardsPath, remoteWait)
-		r = keepRemoteCards(id, asked, cards, err)
+		r, _ = readRemoteCards(ctx, p)
 	}
 	name := remoteName(p)
 	if len(r.cards) == 0 || r.held {
@@ -353,6 +360,11 @@ func remoteCards(ctx context.Context, p Provider, fresh bool) []SubscriptionQuot
 	}
 	scope := remoteCardScope(p)
 	out, hidden := namedRemoteCardsIn(p, scope, r.cards)
+	if fresh && r.err != "" {
+		for i := range out {
+			out[i].ReadError = r.err
+		}
+	}
 	if hidden && len(scope.untold) > 0 {
 		// cards left out as no group's providers are known: said, not
 		// silently gone (a Remote magpie before magpie_cards)
@@ -442,11 +454,11 @@ func IsRemoteCard(id string) bool {
 
 // refreshRemote has the remote magpie read its card again (every card,
 // for the remote's own), then keeps what it now has.
-func refreshRemote(ctx context.Context, p Provider, card, user string) {
+func refreshRemote(ctx context.Context, p Provider, card, user string) error {
 	// a key's limit card is read again with that key (or every key's)
 	if card == remoteKeyCard {
 		remoteKeyCards(ctx, p, true, user)
-		return
+		return ctx.Err()
 	}
 	if card == remoteGroupsCard {
 		// stands for no card there: every one is read again
@@ -464,10 +476,18 @@ func refreshRemote(ctx context.Context, p Provider, card, user string) {
 		path += "?" + q.Encode()
 	}
 	asked := time.Now()
-	if _, err := askRemote(ctx, p, http.MethodPost, path, remoteRefreshWait); err != nil {
+	_, err := askRemote(ctx, p, http.MethodPost, path, remoteRefreshWait)
+	if err != nil {
 		keepRemoteCards(remoteCardsID(p), asked, nil, err)
 	}
-	remoteCards(ctx, p, true)
+	_, readErr := readRemoteCards(ctx, p)
+	return errors.Join(err, readErr)
+}
+
+func readRemoteCards(ctx context.Context, p Provider) (remoteCardsRead, error) {
+	asked := time.Now()
+	cards, err := askRemote(ctx, p, http.MethodGet, RemoteCardsPath, remoteWait)
+	return keepRemoteCards(remoteCardsID(p), asked, cards, err), err
 }
 
 // keepRemoteCards keeps what a read of a remote's cards asked at asked

@@ -3464,7 +3464,6 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request, from provide
 	// accept text only. Reject a new image and omit images from history.
 	var imageInput *bool
 	if isGroup {
-		// whether a member takes them
 		imageInput = provider.MembersImageInput(ms)
 	} else {
 		_, imageInput = provider.ApplyImage(p.ID, model, false, provider.ListedImageInput(&p, model))
@@ -3488,10 +3487,7 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request, from provide
 		refused, name := false, ""
 		if isGroup {
 			name = g.Name
-			refused = slices.ContainsFunc(ms, func(m provider.Member) bool {
-				in := videoInput(m.Provider.ID, m.Model)
-				return in == nil || !*in
-			})
+			refused = slices.ContainsFunc(ms, func(m provider.Member) bool { return noVideo(m.Provider.ID, m.Model) })
 		} else {
 			refused = noVideo(p.ID, model)
 		}
@@ -3804,6 +3800,9 @@ func (s *Server) serveModel(w http.ResponseWriter, r *http.Request, from provide
 			turnedAway()
 			return
 		}
+	}
+	if isGroup && hasCurrentVideo(from, body) {
+		cands, pl.order = inputCandidates(cands, pl.order, acceptsVideo)
 	}
 	pin := strings.TrimSpace(r.Header.Get(AccountHeader))
 	if pin != "" {

@@ -92,10 +92,30 @@ func oiOn(at place, dir, path string) *Agent {
 		}
 		return nil
 	}
+	// stepOut takes magpie's entry out, and a file magpie made with it once
+	// nothing is left in it
+	stepOut := func() error {
+		made := at.unstash(keyNew) != ""
+		if err := dropEntry(); err != nil {
+			return err
+		}
+		if made {
+			if raw, err := edit.Read(path); err == nil && len(gjson.ParseBytes(raw).Map()) == 0 {
+				return edit.Remove(path)
+			}
+		}
+		return nil
+	}
 	return &Agent{
 		ID: oiID, Name: "oi", Icon: "oi", Spelled: prefixed,
 		Bin: "oi", Dir: dir, Path: path,
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(model()) {
+				return nil // the model set back does it all
+			}
+			return stepOut()
+		},
 		Notice: func() string {
 			if Running(`(^|/)oi( |$)`) {
 				return noticeOi.String()
@@ -132,28 +152,19 @@ func oiOn(at place, dir, path string) *Agent {
 					}
 					return setModel(v)
 				}
-				made := false
-				if ours() {
-					made = at.unstash(keyNew) != ""
+				on := ours()
+				if on {
 					// back to what the user had
 					if v == "" {
 						v = at.unstash(keyModel)
 					} else {
 						at.forget(keyModel)
 					}
-					if err := dropEntry(); err != nil {
-						return err
-					}
 				}
-				if err := setModel(v); err != nil {
+				if err := setModel(v); err != nil || !on {
 					return err
 				}
-				if made {
-					if raw, err := edit.Read(path); err == nil && len(gjson.ParseBytes(raw).Map()) == 0 {
-						return edit.Remove(path)
-					}
-				}
-				return nil
+				return stepOut()
 			},
 			Options: func(cur map[string]string) []Option {
 				var own []Option

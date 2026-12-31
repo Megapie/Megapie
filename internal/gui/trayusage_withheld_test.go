@@ -77,7 +77,7 @@ func TestTrayNotAskedSaysWhen(t *testing.T) {
 	other := provider.SubscriptionQuota{Provider: "codex", Name: "Codex", Error: provider.ErrUsageNotAsked.Error()}
 	in := []provider.SubscriptionQuota{notYet, read, other}
 	got := trayNotAsked("zh", in)
-	if got[0].Error != "MegaPie 只在你刷新时读取它的额度" || got[1].Error != "" || got[2].Error != other.Error {
+	if got[0].Error != "MegaPie 只在你刷新时读取它的额度" || !got[0].ReadWhenAsked || got[1].Error != "" || got[2].Error != other.Error {
 		t.Fatalf("%+v", got)
 	}
 	if in[0].Error != notYet.Error {

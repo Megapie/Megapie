@@ -233,17 +233,25 @@ func (a *Agent) drift(memo *valueMemo) *Drift {
 	// a config that can't be read has none of what magpie wrote in it, as
 	// far as each look at it can tell: the file is what is wrong, not that
 	if d != nil && a.Native == nil && !d.Unserved && (d.Kind == "unwired" || d.Kind == "replaced") {
-		for _, p := range append([]string{a.Path}, a.files...) {
-			if p == stashPath() {
-				continue // magpie's own
-			}
-			if why := unreadable(a.Name, p); why != "" {
-				d.Kind, d.Detail = "unwired", why
-				break
-			}
+		if why := a.faulty(); why != "" {
+			d.Kind, d.Detail = "unwired", why
 		}
 	}
 	return d
+}
+
+// faulty is unreadable for the agent's config files: what is wrong with the
+// first that can't be read now, "" when they all can.
+func (a *Agent) faulty() string {
+	for _, p := range append([]string{a.Path}, a.files...) {
+		if p == stashPath() {
+			continue // magpie's own
+		}
+		if why := unreadable(a.Name, p); why != "" {
+			return why
+		}
+	}
+	return ""
 }
 
 // driftRead is drift as the agent's files read.
@@ -717,6 +725,11 @@ func (a *Agent) Wired() bool {
 	return false
 }
 
+// Connected reports whether a Disconnect has something to take out: magpie
+// is in the agent's config (Wired), or magpie put it there and it hasn't
+// been disconnected since, whatever the config reads as now.
+func (a *Agent) Connected() bool { return a.Wired() || a.setUp() }
+
 // Pick sets a field from the Agents page's model picker. One of magpie's
 // models picked on an agent not connected yet connects it first, as its
 // switch does, then starts it on that model (the owner: the switch, and a
@@ -1152,7 +1165,7 @@ func (a *Agent) Disconnect() (err error) {
 		return a.Native.Execute(plan)
 	}
 	if !a.Wired() {
-		// nothing of magpie's in its config, but what magpie remembers
+		// on nothing of magpie's, but what magpie remembers
 		// setting would still show it changed outside magpie, among those
 		// connected: that goes, as at the end of a Disconnect (Alex on
 		// Discord: Disconnect said done and Nowledge Mem stayed there).
@@ -1160,8 +1173,18 @@ func (a *Agent) Disconnect() (err error) {
 		// magpie having set it up (setUp): a provider the user then
 		// named magpie in its config was taken for magpie's route and
 		// written over (chen on Discord). One magpie had set up is the
-		// user's switch-off, kept as a Disconnect keeps it.
+		// user's switch-off, kept as a Disconnect keeps it; its config
+		// unreadable doesn't say magpie is out of it, and nor does one of
+		// its own models with magpie's list waiting beside it (ListOnly).
 		if a.setUp() {
+			if why := a.faulty(); why != "" {
+				return errors.New(why)
+			}
+			if a.ListOnly && a.Unwire != nil {
+				if err := a.Unwire(); err != nil {
+					return err
+				}
+			}
 			stash(map[string]string{a.ID + disconnectedKey: "1"})
 		}
 		unstash(a.ID + ".connect.was")
@@ -1194,18 +1217,18 @@ func (a *Agent) Disconnect() (err error) {
 		err = off(a)
 	}
 	if err != nil {
-		// not done, and one made whole left the agent on magpie as it was:
-		// it is still connected, for the user to try again. Pi's row said
+		// not done: an agent still on magpie, as one made whole always is,
+		// is still connected, for the user to try again. Pi's row said
 		// it wasn't, and its next Disconnect took nothing out (setUp). A
 		// config that can't be read either doesn't say it is off, and one
 		// with a file left as an app wrote it meanwhile has the rest of
 		// magpie still in it.
-		if a.whole != nil && !said {
+		if !said {
 			a.offSeen = true
 			on := a.Wired()
 			a.offSeen = false
 			var left *edit.LeftError
-			if on || errors.As(err, &left) || unreadable(a.Name, a.Path) != "" {
+			if on || errors.As(err, &left) || a.faulty() != "" {
 				a.forgetDisconnected()
 			}
 		}
@@ -1493,7 +1516,7 @@ func unread(name, file string, err error) string {
 		}
 		return n.say("agent", name, "file", base, "line", strconv.Itoa(bad.Line))
 	}
-	why := err.Error()
+	why := strings.TrimPrefix(err.Error(), file+": ")
 	var at *fs.PathError
 	if errors.As(err, &at) {
 		why = at.Err.Error()
@@ -1507,18 +1530,22 @@ func unreadable(name, path string) string {
 	if !filepath.IsAbs(path) {
 		return ""
 	}
-	json := false
+	fault := func(string) error { return nil }
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".json", ".jsonc":
-		json = true
-	case ".toml", ".yaml", ".yml", ".conf", ".ini", ".env":
+		fault = func(p string) error { return edit.JSONFault(p, false) }
+	case ".toml":
+		fault = edit.TOMLFault
+	case ".yaml", ".yml":
+		fault = edit.YAMLFault
+	case ".conf", ".ini", ".env":
 	default:
 		return ""
 	}
 	// read itself first: what was read of it before may still answer
 	_, err := edit.Read(path)
-	if err == nil && json {
-		err = edit.JSONFault(path, false)
+	if err == nil {
+		err = fault(path)
 	}
 	if err == nil {
 		return ""

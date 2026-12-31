@@ -50,21 +50,59 @@ func (p *panel) stats() {
 	query := func() reportQuery {
 		return reportQuery{periods[p.period.Get()], provider.Get(), computer.Get(), day.Get()}
 	}
-	data := ui.NewAsync(query, func(ctx context.Context, q reportQuery) (usageapi.Ledger, error) {
+	refresh := ui.NewSignal(0)
+	data := ui.NewAsyncFunc(func() reportQuery {
+		refresh.Get()
+		return query()
+	}, func(ctx context.Context, q reportQuery) (usageapi.Ledger, error) {
 		return usageapi.LedgerPageContext(ctx, q.period, q.filter(), 0, 1)
-	})
-	heat := ui.NewAsync(func() [2]string { return [2]string{provider.Get(), computer.Get()} }, func(ctx context.Context, ids [2]string) (usage.Heatmap, error) {
+	}, nil)
+	heat := ui.NewAsyncFunc(func() [2]string {
+		refresh.Get()
+		return [2]string{provider.Get(), computer.Get()}
+	}, func(ctx context.Context, ids [2]string) (usage.Heatmap, error) {
 		return usage.HeatmapOfContext(ctx, usage.Filter{Provider: ids[0], Computer: ids[1]})
-	})
-	p.reload[usageTab] = func() { ui.Refresh(data); ui.Refresh(heat) }
+	}, nil)
+	state := p.refresh[usageTab]
+	state.Set(refreshState{busy: true})
+	manual := false
+	p.reload[usageTab] = func() {
+		manual = true
+		state.Set(refreshing(""))
+		refresh.Set(refresh.Peek() + 1)
+	}
+	ui.WatchFunc(func() refreshState {
+		if data.Err() != nil || heat.Err() != nil {
+			return refreshState{failed: true, message: word("Refresh failed")}
+		}
+		if ui.IsPending(func() { data.Get(); heat.Get() }) {
+			return refreshing("")
+		}
+		return refreshState{}
+	}, func(r, _ refreshState) {
+		if !r.busy {
+			if manual && !r.failed {
+				r.message = word("Usage refreshed")
+			}
+			manual = false
+		}
+		state.Set(r)
+	}, nil)
 	p.onTab(usageTab, func() {
-		whileVisible(10*time.Second, func() { ui.RefreshCoalesced(data) })
+		whileVisible(10*time.Second, func() {
+			if !state.Peek().busy {
+				ui.RefreshCoalesced(data)
+			}
+		})
 	})
 	ui.Effect(func() { p.period.Get(); day.Set("") })
 	ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true)).Children(func() {
 		segments(p.period, 25, "Today", "7 days", "30 days", "All")
 		ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Grow(1)).Children(func() {
-			panelBody(func() {
+			ui.Dynamic(func() {
+				if data.Err() != nil {
+					return
+				}
 				l := data.Get()
 				if len(l.Computers) > 0 {
 					var opts []usageapi.Named
@@ -111,7 +149,11 @@ func (p *panel) stats() {
 			})
 		})
 	})
-	panelBody(func() { heatmap(heat.Get(), p.metric.Get()) })
+	ui.Dynamic(func() {
+		if heat.Err() == nil {
+			heatmap(heat.Get(), p.metric.Get())
+		}
+	})
 }
 
 func pick(title string, choice *ui.Signal[string], opts []usageapi.Named) {

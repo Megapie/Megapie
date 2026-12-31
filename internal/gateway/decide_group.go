@@ -42,7 +42,7 @@ func decisionGroupOf(asked string) (g provider.Group, ms []provider.Member, ok b
 			return g, nil, false, 0, nil
 		}
 		if off, isOff := provider.DisabledGroup(ref); isOff {
-			return g, nil, false, http.StatusNotFound, fmt.Errorf("the routing group %s is switched off in MegaPie, so %q is not served; switch it on again on MegaPie's Routing page to use it", off.Name, asked)
+			return g, nil, false, http.StatusNotFound, errors.New(groupOff(&off, asked))
 		}
 		return g, nil, false, http.StatusNotFound, fmt.Errorf("MegaPie has no routing group %q", strings.TrimPrefix(ref, provider.GroupPrefix))
 	}

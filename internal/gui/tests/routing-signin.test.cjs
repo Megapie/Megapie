@@ -1,9 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Smart routing and the account Claude Code (or Codex) is signed in to are
-// two things (#209): the Routing field of a Claude subscription with two
-// accounts on says the routing picks for what comes through magpie, and
-// that the sign-in moves on to the next ticked account once it is 98%
-// used; in English and Chinese.
+// The request route and the agent's own sign-in are separate (#209).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -13,6 +9,7 @@ const { chromium, webkit } = require("playwright");
 const assets = path.resolve(__dirname, "../assets");
 const claude = {
   id: "claude", name: "Claude", icon: "anthropic", chat: "", responses: "", anthropic: "", catalog: "",
+  signInMoves: { mode: "moves", share: 98, byMagpie: true },
   models: [{ id: "claude-opus-5-5", name: "Claude Opus 5.5", on: true }], agents: [], fallback: [], headers: {}, keyList: [],
   account: { agent: "claude", agentName: "Claude Code", user: "a@example.com", plan: "max", logins: [
     { user: "a@example.com", plan: "max", active: true, on: true },
@@ -38,13 +35,13 @@ function serve(lang) {
 }
 
 const want = {
-  en: /Claude Code on its own uses the one it is signed in to, which MegaPie moves to the next ticked account with room once it is 98% used/,
-  zh: /Claude Code 直连时用它登录的账号，该账号用到 98% 时/,
+  en: { quota: "Quota first", order: "In order", moves: "When the account Claude Code is signed in to reaches 98%, MegaPie signs it in to the next ticked account with room. It stays on that one till it runs low too." },
+  zh: { quota: "额度优先", order: "按顺序", moves: "Claude Code 登录的账号用到 98% 时，MegaPie 把它登录到下一个已勾选且有额度的账号。之后一直用这个账号，直到它的额度也快用完。" },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh"]) {
-    test(`${engine} ${lang}: the Routing field says the sign-in follows Smart`, async (t) => {
+    test(`${engine} ${lang}: changing request routing keeps Claude Code's own sign-in threshold`, async (t) => {
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       const context = await browser.newContext({ viewport: { width: 900, height: 760 }, reducedMotion: "reduce" });
       const page = await context.newPage();
@@ -56,9 +53,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       t.after(() => browser.close());
       await page.goto("http://magpie.test/?view=providers");
       await page.locator(".row.provider", { hasText: "Claude" }).click();
-      const hint = page.locator(".editor .hint", { hasText: "98%" });
-      await hint.waitFor();
-      assert.match(await hint.textContent(), want[lang]);
+      const w = want[lang];
+      const line = page.locator(".editor .auto-switch .sign-in-moves");
+      await line.waitFor();
+      assert.equal(await line.textContent(), w.moves);
+      const route = page.locator(".editor .advanced");
+      assert.equal(await route.getByRole("button", { name: w.quota, exact: true }).getAttribute("aria-pressed"), "true");
+      const order = route.getByRole("button", { name: w.order, exact: true });
+      await order.click();
+      assert.equal(await order.getAttribute("aria-pressed"), "true");
+      assert.ok(await line.isVisible());
+      assert.equal(await line.textContent(), w.moves);
       assert.deepEqual(errors, []);
     });
   }

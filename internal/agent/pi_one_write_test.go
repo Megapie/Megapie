@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -67,6 +68,26 @@ func TestPiDisconnectDefaultFirst(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The copies kept while connected are the user's alone to read: models.json
+// has their own keys in it.
+func TestPiCopiesArePrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file modes")
+	}
+	for id, make := range piFamily {
+		_, settings, models := piConnected(t, make)
+		for _, p := range []string{settings, models} {
+			fi, err := os.Stat(p + ".before-megapie")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode().Perm() != 0o600 {
+				t.Errorf("%s: %s is %v", id, fi.Name(), fi.Mode().Perm())
+			}
+		}
 	}
 }
 

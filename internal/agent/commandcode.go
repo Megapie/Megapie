@@ -37,11 +37,27 @@ func commandCodeIn(at place) *Agent {
 		}
 		return edit.DelJSON(providers, "provider."+magpieID)
 	}
+	// offMagpie has Command Code ask another provider than magpie's
+	offMagpie := func() error {
+		if get("modelProvider") != magpieID {
+			return nil
+		}
+		return edit.DelJSON(path, "modelProvider")
+	}
 	return &Agent{
 		ID: "commandcode", Name: "Command Code", Icon: "commandcode", Aliases: []string{"command-code", "cmd"}, Spelled: prefixed,
 		UA:  []string{"command-code", "commandcode"},
 		Bin: "command-code", Dir: dir, Path: path,
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(get("model")) {
+				return nil // the model set back does it all
+			}
+			if err := offMagpie(); err != nil {
+				return err
+			}
+			return dropMagpie()
+		},
 		Sync: func() error {
 			return syncJSON(providers, "provider."+magpieID, theirsKept(providers, "provider."+magpieID, ccProviderJSON, "models"))
 		},
@@ -82,10 +98,8 @@ func commandCodeIn(at place) *Agent {
 					}
 					return edit.SetJSON(path, edit.KV{Path: "model", Value: v}, edit.KV{Path: "modelProvider", Value: magpieID})
 				}
-				if get("modelProvider") == magpieID {
-					if err := edit.DelJSON(path, "modelProvider"); err != nil {
-						return err
-					}
+				if err := offMagpie(); err != nil {
+					return err
 				}
 				if err := edit.SetJSON(path, edit.KV{Path: "model", Value: v}); err != nil {
 					return err

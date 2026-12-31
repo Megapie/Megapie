@@ -407,7 +407,7 @@ func TestRemoteMagpieKeyLimits(t *testing.T) {
 	peer.Unlock()
 	RefreshUsage(ctx, "office/"+remoteKeyCard, "")
 	ks = keyCards(RemoteCards(ctx))
-	if l := ks["laptop"]; l.AsOf == nil || l.Error != "" || len(l.Windows) != 1 || l.Windows[0].Amount != 2000 {
+	if l := ks["laptop"]; l.AsOf == nil || l.ReadError == "" || l.Error != "" || len(l.Windows) != 1 || l.Windows[0].Amount != 2000 {
 		t.Errorf("a failed read lost the numbers: %+v", l)
 	}
 	// with nothing read, the card says why: never "no limit" or zeros

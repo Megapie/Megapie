@@ -15,6 +15,7 @@ package backup
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/aes"
@@ -120,6 +121,14 @@ type Bundle struct {
 	// (library.CollectAgentFiles): only when the user asked for them
 	// (WithAgentFiles). Nil otherwise, and from a magpie before them.
 	AgentFiles *[]library.AgentFile `json:"agentFiles,omitempty"`
+	leftOut    []LeftOut
+}
+
+// LeftOut is something of magpie's that a backup made there has and MegaPie
+// doesn't, so a restore says it wasn't put in.
+type LeftOut struct {
+	What  string   // in English
+	Names []string `json:",omitempty"` // the user's own that go with it
 }
 
 // Usage is the usage history a backup carries, so a restore on a new
@@ -553,19 +562,69 @@ func Open(data []byte, pass string) (Bundle, error) {
 	return decodeBundle(plain)
 }
 
+// decodeBundle reads a bundle: its settings and groups as MegaPie reads
+// those in its own files, which may be magpie's as well.
 func decodeBundle(plain []byte) (Bundle, error) {
 	var b Bundle
 	data := struct {
 		*Bundle
 		Settings *json.RawMessage `json:"settings"`
+		Groups   json.RawMessage  `json:"groups"`
+		Library  struct {
+			MCP    []json.RawMessage `json:"mcp"`
+			Skills []json.RawMessage `json:"skills"`
+			Texts  map[string]string `json:"texts"`
+		} `json:"library"`
+		Profiles map[string]json.RawMessage `json:"profiles"`
+		Memory   json.RawMessage            `json:"memory"`
+		Searches []json.RawMessage          `json:"searches"`
 	}{Bundle: &b}
 	if err := json.Unmarshal(plain, &data); err != nil {
 		return Bundle{}, err
+	}
+	var own struct {
+		Redact         bool     `json:"redact"`
+		MTLS           bool     `json:"mtls"`
+		DisabledModels []string `json:"disabledModels"`
 	}
 	if data.Settings != nil {
 		b.Settings = new(settings.Settings)
 		if err := settings.DecodeStored(*data.Settings, b.Settings); err != nil {
 			return Bundle{}, err
+		}
+		if err := json.Unmarshal(*data.Settings, &own); err != nil {
+			return Bundle{}, err
+		}
+	}
+	var ruled, relays []string
+	if data.Groups != nil {
+		var err error
+		if b.Groups, ruled, err = provider.DecodeGroups(data.Groups); err != nil {
+			return Bundle{}, err
+		}
+	}
+	for _, p := range b.Providers {
+		if provider.RemovedRelay(p.Preset) {
+			relays = append(relays, cmp.Or(p.Name, p.ID))
+		}
+	}
+	for _, l := range []struct {
+		has   bool
+		what  string
+		names []string
+	}{
+		{len(data.Library.MCP)+len(data.Library.Skills)+len(data.Library.Texts) > 0, "library", nil},
+		{len(data.Profiles) > 0, "profiles", nil},
+		{data.Memory != nil, "memory", nil},
+		{len(data.Searches) > 0, "search APIs", nil},
+		{own.Redact, "masking", nil},
+		{own.MTLS, "client certificates", nil},
+		{len(own.DisabledModels) > 0, "disabled models", nil},
+		{len(ruled) > 0, "groups with rules", ruled},
+		{len(relays) > 0, "providers from relay presets", relays},
+	} {
+		if l.has {
+			b.leftOut = append(b.leftOut, LeftOut{What: l.what, Names: l.names})
 		}
 	}
 	if b.Plugins != nil {
@@ -668,6 +727,8 @@ type Result struct {
 	// AgentFiles is what putting the agents' own settings in did; nil
 	// when the backup had none, or they weren't asked for.
 	AgentFiles *library.AgentFilesResult `json:",omitempty"`
+	// LeftOut is what the backup has that MegaPie doesn't.
+	LeftOut []LeftOut `json:",omitempty"`
 }
 
 // keysHere is the backup's gateway keys with every key here it has never
@@ -710,7 +771,7 @@ func keysHere(file, here []access.Key, fileSettings *settings.Settings, cur sett
 // the agents' models that go through them resolve. Only agents on this
 // machine are set.
 func Restore(b Bundle, parts Parts) (Result, error) {
-	var r Result
+	r := Result{LeftOut: b.leftOut}
 	// the sign-ins first: the subscriptions the providers name are signed
 	// in to then, and aren't listed as not signed in (SignIn)
 	if parts.SignIns && b.SignIns != nil {

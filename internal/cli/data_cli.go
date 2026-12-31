@@ -76,6 +76,9 @@ func dataCmd(args []string) error {
 		return nil
 	case "rename":
 		if oldname.Look() == nil {
+			if old := appdir.Apart(); old != "" {
+				return fmt.Errorf("%s and %s both have files, so neither was touched: MegaPie uses %[2]s. To use what is in the other, quit MegaPie, move %[2]s away and run this again", old, appdir.Config())
+			}
 			fmt.Println("nothing is left under the old name: MegaPie's files are in", appdir.Config())
 			return nil
 		}
@@ -97,6 +100,12 @@ func dataCmd(args []string) error {
 		if m := oldname.Unseen(); m != nil {
 			for _, p := range m.Folders {
 				fmt.Println(green.Render("●"), p)
+				if p == appdir.Config() {
+					fmt.Println("  what MegaPie doesn't have is left out; each file as it was is kept beside the new one, as *" + appdir.Before)
+					if oldname.Recordings() {
+						fmt.Println("  conversations Magpie recorded stay in " + filepath.Join(p, oldname.RecordingsFolder) + ": MegaPie doesn't show or delete them")
+					}
+				}
 			}
 			if len(m.Agents) > 0 {
 				fmt.Println(green.Render("●"), "agents:", strings.Join(m.Agents, ", "))
@@ -122,7 +131,9 @@ const dataUsage = `megapie data                     where MegaPie keeps its file
 megapie data move <folder>       move them into <folder>/megapie (another disk), leaving a link where they were
 megapie data move --home         move them back
 megapie data rename              move what is still under the name magpie (folders, agents' configs and
-                                 sessions) to megapie, leaving links at the folders' old paths
+                                 sessions) to megapie, leaving links at the folders' old paths. What
+                                 MegaPie doesn't have (masking, client certificates, disabled models,
+                                 groups with rules) is left out, each file as it was kept beside it
 megapie data cancel              forget a move or rename asked for while MegaPie was running
 `
 

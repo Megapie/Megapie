@@ -115,7 +115,7 @@ window.qianwenSignIn = async (id, then, ref) => {
   if (waiting) return void (then && waiting.push(then));
   const r = await api(qianwenRoute(id, "/signin", ref), {});
   qianwenWaiting.set(at, then ? [then] : []);
-  api("open", { url: r.url }).catch(() => {});
+  openApprovalPage(r.url);
   // the editor, where it is drawn, says it waits (the panel has none); a
   // key's fold says so itself, keeping the key's box open
   if (!ref && providers) renderProviders();

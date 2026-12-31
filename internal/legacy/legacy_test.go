@@ -63,6 +63,9 @@ func TestRenameLeavesTwoFolders(t *testing.T) {
 	if InUse(p) {
 		t.Error("the other folder is offered for renaming")
 	}
+	if got := Apart(p); got != old {
+		t.Errorf("the folder beside it is %q, want %s", got, old)
+	}
 	if err := Rename(p, os.Symlink); err != nil {
 		t.Fatal(err)
 	}

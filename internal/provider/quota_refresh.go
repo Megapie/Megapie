@@ -93,10 +93,11 @@ func forgetLoginReading(l Login) {
 // account it has) again, whether a subscription's, a plan's or a key's
 // balance, and keeps it with the others, which aren't asked. The next
 // Quotas has it.
-func RefreshUsage(ctx context.Context, provider, user string) {
-	refreshCards(oneCardAsked(ctx), provider, user)
+func RefreshUsage(ctx context.Context, provider, user string) error {
+	_, _, _, err := refreshCards(oneCardAsked(ctx), provider, user)
 	// the menu bar shows the same card: it reads it again now (#2357)
 	toldUsage()
+	return err
 }
 
 // RefreshEach is RefreshUsage of each of cards, read side by side: a
@@ -145,7 +146,7 @@ func RefreshEach(ctx context.Context, cards []SubscriptionQuota) {
 // that has read no other card yet (the CLI) has nothing to merge it into,
 // so the cards come from the read itself, not from the caches.
 func RefreshReport(ctx context.Context, provider, user string, now time.Time) []Quota {
-	subs, plans, balances := refreshCards(oneCardAsked(ctx), provider, user)
+	subs, plans, balances, _ := refreshCards(oneCardAsked(ctx), provider, user)
 	plans, subs = seatCards(plans, subs)
 	subs, plans, balances = withSignInEnds(withAccountNames(subs), now), withKeyNames(plans), withKeyNames(balances)
 	return withServed(quotaReport(subs, plans, balances, now), LastServed())
@@ -153,10 +154,10 @@ func RefreshReport(ctx context.Context, provider, user string, now time.Time) []
 
 // refreshCards is RefreshUsage, with the cards it read: only the asked
 // card's provider (and account), each kind apart.
-func refreshCards(ctx context.Context, provider, user string) (subs, plans, balances []SubscriptionQuota) {
+func refreshCards(ctx context.Context, provider, user string) (subs, plans, balances []SubscriptionQuota, err error) {
 	// a remote magpie's card is read again there (remote_quotas.go)
 	if p, card, ok := remoteOf(provider); ok {
-		refreshRemote(ctx, p, card, user)
+		err = refreshRemote(ctx, p, card, user)
 		for _, q := range cardsWithKeyLimits(remoteCards(ctx, p, false), remoteKeyCards(ctx, p, false, "")) {
 			if card != "" && !strings.EqualFold(q.Provider, provider) || user != "" && !strings.EqualFold(q.User, user) {
 				continue
@@ -170,7 +171,7 @@ func refreshCards(ctx context.Context, provider, user string) (subs, plans, bala
 				subs = append(subs, q)
 			}
 		}
-		return subs, plans, balances
+		return subs, plans, balances, err
 	}
 	r := cardRefresh{provider, user}
 	ctx = context.WithValue(Asked(ctx), cardRefreshKey{}, r) // a card's refresh is the user asking
@@ -203,7 +204,7 @@ func refreshCards(ctx context.Context, provider, user string) (subs, plans, bala
 		subs = out
 	}()
 	wg.Wait()
-	return subs, plans, balances
+	return subs, plans, balances, ctx.Err()
 }
 
 // keepCardRead keeps q, an account's card read outside a refresh of it

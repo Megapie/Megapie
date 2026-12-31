@@ -10,7 +10,8 @@
 // - with 60 plugins and an address as long as they come, Import is still
 //   within reach.
 // - the lines after say which were added, which weren't installed and
-//   which the file leaves out; Export says the last too. They are in
+//   which the file leaves out; Export says the last too. What a backup made
+//   in magpie has that MegaPie doesn't is a line of its own. They are in
 //   sight, clear of the tabs held at the top, in a low window too.
 // In every language, at 980 and 420px, Chromium and WebKit, nothing wider
 // than the window. The API is faked; nothing is installed or written.
@@ -59,7 +60,8 @@ function serve(lang, theme, posts, look) {
     if (pathname === "/api/backup/look") { post(); return json({ plugins: look.plugins }); }
     if (pathname === "/api/backup/import") {
       const b = post();
-      return json({ Added: 1, Replaced: 0, Profiles: 0, Agents: 0, ...(b.plugins?.length ? { Plugins: b.plugins } : { PluginsSkipped: look.plugins }), PluginsLeft: ["my-plugin"] });
+      return json({ Added: 1, Replaced: 0, Profiles: 0, Agents: 0, ...(b.plugins?.length ? { Plugins: b.plugins } : { PluginsSkipped: look.plugins }), PluginsLeft: ["my-plugin"],
+        LeftOut: [{ What: "masking" }, { What: "groups with rules", Names: ["work", "home"] }] });
     }
     if (pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, pathname === "/" ? "index.html" : pathname);
@@ -177,6 +179,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           let said = await lines();
           assert.ok(said.includes(w("Plugins added: {names}", names(NEW))), said.join("\n"));
           assert.ok(said.includes(w(LEFT_THERE, names(["my-plugin"]))), said.join("\n"));
+          assert.ok(said.includes(lang === "en"
+            ? "In the backup, but MegaPie doesn't have it, so it wasn't put in: masking, groups with rules (work, home)"
+            : "备份里有、但 MegaPie 没有的功能，没有带过来：打码、带规则的路由组（work、home）"), said.join("\n"));
           await wide();
           await shot("2-installed");
           await click(button("Import"));

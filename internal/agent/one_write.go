@@ -25,13 +25,16 @@ import (
 // the field it sets.
 func oneWrite(at place, ask func(), on func(at place, files []string) *Agent, paths ...string) *Agent {
 	a := on(at, paths)
-	change := func(do func(in *Agent) error) error {
+	changeText := func(do func(in *Agent, files []string) error) error {
 		ask()
 		return at.once(func(at place, files []string) error {
 			in := on(at, files)
 			in.ID = a.ID // the row's: a config folder's
-			return do(in)
+			return do(in, files)
 		}, paths...)
+	}
+	change := func(do func(in *Agent) error) error {
+		return changeText(func(in *Agent, _ []string) error { return do(in) })
 	}
 	for i := range a.Fields {
 		key := a.Fields[i].Key
@@ -43,7 +46,15 @@ func oneWrite(at place, ask func(), on func(at place, files []string) *Agent, pa
 		a.Unwire = func() error { return change(func(in *Agent) error { return in.Unwire() }) }
 	}
 	if a.Sync != nil {
-		a.Sync = func() error { return change(func(in *Agent) error { return in.Sync() }) }
+		a.inOne = paths
+		a.Sync = func() error {
+			return changeText(func(in *Agent, files []string) error {
+				if err := in.Sync(); err != nil || a.keeps == nil {
+					return err
+				}
+				return a.keeps.inText(paths, files)
+			})
+		}
 	}
 	if a.Join != nil {
 		a.Join = func() (joined bool, err error) {

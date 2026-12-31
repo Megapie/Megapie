@@ -333,6 +333,38 @@ func TestAgentDisconnect(t *testing.T) {
 	}
 }
 
+// With a typo in config.toml, codex disconnect said "already disconnected"
+// and left Codex on MegaPie.
+func TestAgentDisconnectOfAConfigItCantRead(t *testing.T) {
+	cliHome(t)
+	path := writeHomeFile(t, filepath.Join(".codex", "config.toml"), "model = \"gpt-5.5\"\n")
+	oldRewired := agent.Rewired
+	t.Cleanup(func() { agent.Rewired = oldRewired })
+	agent.Rewired = func(string) {}
+	if _, err := printed(t, func() error { return run([]string{"codex", "a/only-a"}) }); err != nil {
+		t.Fatal(err)
+	}
+	good, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(good), "a/only-a") {
+		t.Fatalf("Codex isn't on a/only-a: %v\n%s", err, good)
+	}
+	if err := os.WriteFile(path, []byte(string(good)+"\noops = [\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := printed(t, func() error { return run([]string{"codex", "disconnect"}) })
+	if err == nil || !strings.Contains(err.Error(), "can't read Codex's config.toml") || out != "" {
+		t.Fatalf("disconnect with a config.toml it can't read: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(path, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = printed(t, func() error { return run([]string{"codex", "disconnect"}) })
+	b, _ := os.ReadFile(path)
+	if err != nil || !strings.Contains(out, "disconnected from MegaPie") || string(b) != "model = \"gpt-5.5\"\n" {
+		t.Fatalf("disconnect once it is mended: %v\n%s\n%s", err, out, b)
+	}
+}
+
 // magpie codex DEFAULT wrote model = "DEFAULT" into Codex's config, magpie
 // taken out with it, and magpie codex effort Default wrote
 // model_reasoning_effort = "Default". default is magpie's word in any

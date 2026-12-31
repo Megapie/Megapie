@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -41,8 +42,10 @@ func TestPiMagpieExtensionTakesOverTheBlock(t *testing.T) {
 	if strings.Contains(got, `"magpie"`) || !strings.Contains(got, `"mine"`) {
 		t.Fatalf("block not dropped or mine lost: %s", got)
 	}
-	if _, err := os.Stat(models + ".before-pi-magpie"); err != nil {
+	if fi, err := os.Stat(models + ".before-pi-magpie"); err != nil {
 		t.Fatalf("no backup: %v", err)
+	} else if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Errorf("the backup, the user's keys in it, is %v", fi.Mode().Perm())
 	}
 	if msg := pi(home).Check(); msg != "" {
 		t.Fatalf("check: %s", msg)

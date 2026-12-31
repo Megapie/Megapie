@@ -202,6 +202,29 @@ func penguinIn(at place) *Agent {
 		return edit.SetTOMLTop(file, edit.KV{Path: k, Value: edit.Raw(
 			"{ provider = " + penguinString(p) + ", model_id = " + penguinString(m) + " }")})
 	}
+	// stepOut takes magpie out of file, the config in onceThen: all but a
+	// default_model on it
+	stepOut := func(file string, then func(func())) error {
+		// a vision model picked among magpie's in Penguin goes
+		// with them
+		if c, err := readPenguin(file); err == nil && c.VisionModel != nil && c.VisionModel.Provider == magpieID {
+			if err := setRef(file, "vision_model", ""); err != nil {
+				return err
+			}
+		}
+		if err := dropMagpie(file); err != nil {
+			return err
+		}
+		made := unstashPeek(absentKey) == "1"
+		then(func() { forget(absentKey) })
+		// a file magpie made is taken away again once nothing
+		// is left in it
+		var left map[string]any
+		if raw, err := edit.Read(file); made && err == nil && edit.UnmarshalTOML(raw, &left) == nil && len(left) == 0 {
+			return edit.Remove(file)
+		}
+		return nil
+	}
 	// own reports whether Penguin has the entry v of the user's
 	own := func(v string) bool {
 		c, err := readPenguin(path)
@@ -223,6 +246,12 @@ func penguinIn(at place) *Agent {
 		// and not opened yet, it has made no ~/.penguin
 		sign:     func() bool { return (&Agent{ID: "penguin"}).HasApp() },
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(get()) {
+				return nil // the model set back does it all
+			}
+			return onceThen(path, stepOut)
+		},
 		Sync: func() error {
 			t, err := edit.GetTOMLTable(path, providerTable)
 			if err != nil {
@@ -307,33 +336,12 @@ func penguinIn(at place) *Agent {
 						v = was
 					}
 				}
-				made := unstashPeek(absentKey) == "1"
-				if err := edit.Once(path, func(file string) error {
+				return onceThen(path, func(file string, then func(func())) error {
 					if err := setRef(file, "default_model", v); err != nil {
 						return err
 					}
-					// a vision model picked among magpie's in Penguin goes
-					// with them
-					if c, err := readPenguin(file); err == nil && c.VisionModel != nil && c.VisionModel.Provider == magpieID {
-						if err := setRef(file, "vision_model", ""); err != nil {
-							return err
-						}
-					}
-					if err := dropMagpie(file); err != nil {
-						return err
-					}
-					// a file magpie made is taken away again once nothing
-					// is left in it
-					var left map[string]any
-					if raw, err := edit.Read(file); made && err == nil && edit.UnmarshalTOML(raw, &left) == nil && len(left) == 0 {
-						return edit.Remove(file)
-					}
-					return nil
-				}); err != nil {
-					return err
-				}
-				forget(absentKey)
-				return nil
+					return stepOut(file, then)
+				})
 			},
 			Options: func(cur map[string]string) []Option {
 				return withVia(penguinOwnOptions(path, cur["model"]), "penguin", magpieID+"/")

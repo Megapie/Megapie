@@ -81,6 +81,9 @@ func TestBareNameGoesToTheAgentsOwnSubscription(t *testing.T) {
 // for by its model's bare name (#750), stays the group's.
 func TestBareNameOfAGroupSetOnTheAgentStaysTheGroups(t *testing.T) {
 	ownFirstHome(t)
+	if err := selectTestGroups(true); err != nil {
+		t.Fatal(err)
+	}
 	var asked []string
 	var clients Agents
 	clients.SetToGroup = func(agent, gid string) bool {

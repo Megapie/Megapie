@@ -22,18 +22,22 @@ const agyRow = { id: "agy-cli", name: "Antigravity (local agy CLI)", icon: "anti
 const tui = { id: "agy-tui", pid: "agy-tui", name: "Antigravity (agy TUI)", icon: "antigravity-color", spec: "@magpie-community/opencode-agy-tui-auth@0.1.55", models: 4, methods: [{ type: "oauth", label: "Sign in with Google" }] };
 const withdrawn = [{ id: "antigravity", name: "Antigravity", instead: "Antigravity (agy TUI)", insteadId: "agy-tui", package: "@magpie-community/opencode-agy-tui-auth" }];
 
-function serve(lang, asked, signedIn) {
+function serve(lang, asked, signedIn, account) {
   return async (route) => {
     const url = new URL(route.request().url());
     const json = (data) => route.fulfill({ json: data });
-    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:false};` });
+    if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:${!!account}};` });
+    // A tray with sharing off serves Providers without the gateway client.
+    if (account && url.pathname.startsWith("/plugins/gateway/")) return route.fulfill({ contentType: "text/javascript", body: "" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
     if (url.pathname === "/api/providers") {
-      return json({ providers: signedIn ? [agyRow] : [], presets: [], excluded: [], gateway: { running: true, window: true },
-        plugins: [{ ...plugin, signedIn: !!signedIn }, tui], withdrawn, agyMove: ["b@x.com"] });
+      return json({ providers: signedIn ? [agyRow] : [{ id: "openai", name: "OpenAI", models: [], agents: [], key: { set: true, masked: "sk-…ab12" } }], presets: [], excluded: [], gateway: { running: true, window: true },
+        plugins: [{ ...plugin, signedIn: !!signedIn, methods: account?.methods || plugin.methods }, tui], withdrawn, agyMove: ["b@x.com"] });
     }
     if (url.pathname === "/api/groups") return json({ groups: [], pools: [] });
     if (url.pathname === "/api/plugin-signin/prompt") { asked.push(route.request().postDataJSON().provider); return json({}); }
+    if (account && url.pathname === "/api/plugin-signin") return json(account.start(route.request().postDataJSON()));
+    if (account && url.pathname === "/api/signin/s1") return json(account.state);
     if (url.pathname === "/api/plugin-signin") return json({ id: "s1", agent: "agy-cli", state: "waiting", url: "https://accounts.google.test/" });
     if (url.pathname.startsWith("/api/signin/")) return json({ id: "s1", agent: "agy-cli", state: "waiting" });
     if (url.pathname.startsWith("/api/")) return json({});
@@ -52,20 +56,18 @@ const L = {
 const launch = (engine) => engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" });
 const tr = (page, s, v) => page.evaluate(([s, v]) => t(s, v), [s, v]);
 
-async function open(browser, lang, asked, signedIn) {
+async function open(browser, lang, asked, signedIn, account) {
   const page = await (await browser.newContext({ viewport: { width: 900, height: 800 }, reducedMotion: "reduce" })).newPage();
   page.setDefaultTimeout(15000);
   page.setDefaultNavigationTimeout(60000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
-  await page.route("**/*", serve(lang, asked, signedIn));
+  await page.route("**/*", serve(lang, asked, signedIn, account));
   await page.goto("http://magpie.test/?view=providers");
   await page.locator("#movable .agy-move").waitFor({ timeout: 60000 });
   return { page, errors };
 }
 
-// with no provider the Add sheet is open from the start, and its button
-// steps aside while the sheet's head is in sight; otherwise it opens it
 async function addSheet(page) {
   await page.waitForFunction(() => typeof providers === "object" && providers);
   if (await page.locator("#addSheet").isHidden()) await page.locator("#addProvider").click();
@@ -126,7 +128,51 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
   }
 
-  // b75fa328c's rule: never again beside an account signed in
+  for (const state of ["waiting", "done", "new account"]) {
+    test(`${engine}: agy distinguishes its own session from a new Google sign-in (${state})`, async (t) => {
+      const browser = await launch(engine);
+      t.after(() => browser.close());
+      const account = {
+        methods: [{ type: "oauth", label: "Sign in with Google" }, { type: "oauth", label: "Add another Google account" }],
+        state: { id: "s1", agent: "agy-cli", state, url: "", user: "ada@g", again: true },
+        start: (body) => {
+          assert.equal(body.method, state === "new account" ? 1 : 0);
+          return account.state;
+        },
+      };
+      const { page, errors } = await open(browser, "en", [], true, account);
+      const sheet = await addSheet(page);
+      await sheet.locator('.tile[title*="local agy CLI"] .n').click();
+      const box = sheet.locator(".signing");
+      await box.getByText(/Choose Add another Google account to get a new Google sign-in link/).waitFor();
+      if (state === "new account") {
+        account.state = { id: "s1", agent: "agy-cli", state: "waiting", url: "https://accounts.google.test/approve", pasteCode: true };
+        await page.context().route("https://accounts.google.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<h1>Google authorization</h1>" }));
+        const popup = page.waitForEvent("popup");
+        await box.getByRole("button", { name: "Add another Google account" }).click();
+        const tab = await popup;
+        await tab.getByRole("heading", { name: "Google authorization" }).waitFor();
+        assert.equal(tab.url(), account.state.url);
+        assert.equal(await tab.evaluate(() => window.opener === null), true);
+        assert.equal(page.context().pages().length, 2);
+        assert.deepEqual(errors, []);
+        return;
+      }
+      await box.getByRole("button", { name: "Sign in with Google" }).click();
+      if (state === "waiting") {
+        await box.locator("button.via").waitFor();
+        assert.doesNotMatch(await box.innerText(), /in your browser|opened the sign-in page/);
+        assert.match(await box.innerText(), /agy|Antigravity/);
+      } else {
+        await page.locator("#status", { hasText: "already listed" }).waitFor();
+        await page.locator(".editor .accts .acc", { hasText: "ada@g" }).waitFor();
+        assert.equal(await box.count(), 0);
+      }
+      assert.equal(page.context().pages().length, 1);
+      assert.deepEqual(errors, []);
+    });
+  }
+
   test(`${engine}: with an agy-cli account, another is asked at once and the move line says no risk`, async (t) => {
     const browser = await launch(engine);
     t.after(() => browser.close());

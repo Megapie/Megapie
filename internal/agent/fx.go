@@ -124,6 +124,15 @@ func fxIn(at place) *Agent {
 		}
 		return get("model")
 	}
+	model := func() string {
+		if p := prov(); p != magpieID {
+			return own(p)
+		}
+		if m := fxModels(path)[magpieID]; m != "" {
+			return magpieID + "/" + m
+		}
+		return ""
+	}
 	dropMagpie := func() error {
 		keys := []string{"providers." + magpieID, "models." + magpieID}
 		if get("provider") == magpieID {
@@ -140,6 +149,12 @@ func fxIn(at place) *Agent {
 		// installed, never run, wasn't found).
 		detect:   func() bool { return agentDir(dir) || !Taken(dir) && at.fxVersion() != "" },
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(model()) {
+				return nil // the model set back does it all
+			}
+			return dropMagpie()
+		},
 		Sync: func() error {
 			return syncJSON(path, "providers."+magpieID, func() any { return fxProvider(fxModels(path)[magpieID]) })
 		},
@@ -158,15 +173,7 @@ func fxIn(at place) *Agent {
 		},
 		Fields: []Field{{
 			Key: "model", Label: "model",
-			Get: func() string {
-				if p := prov(); p != magpieID {
-					return own(p)
-				}
-				if m := fxModels(path)[magpieID]; m != "" {
-					return magpieID + "/" + m
-				}
-				return ""
-			},
+			Get: model,
 			Set: func(v string) error {
 				if ref, ok := strings.CutPrefix(v, magpieID+"/"); ok && isMagpie(ref) {
 					return edit.SetJSON(path,

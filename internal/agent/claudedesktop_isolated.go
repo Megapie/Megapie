@@ -151,9 +151,9 @@ func desktopClaudeRow(home string) *Agent {
 // other folder: ~/.claude's Claude Code, and the isolated Desktop's own
 // where it has one.
 func desktopClaudeSync(home string) {
-	_ = claude(home).Sync()
+	_ = synced(claude(home))
 	if isDir(desktopIsolatedClaudeDir(home)) {
-		_ = desktopClaudeRow(home).Sync()
+		_ = synced(desktopClaudeRow(home))
 	}
 }
 

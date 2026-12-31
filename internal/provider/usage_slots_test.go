@@ -163,7 +163,7 @@ func TestUsageRefreshWaitsItsTurnUncut(t *testing.T) {
 	})
 	forgetUsageReadings()
 	start := time.Now()
-	subs, _, _ := refreshCards(context.Background(), "codex", "")
+	subs, _, _, _ := refreshCards(context.Background(), "codex", "")
 	took := time.Since(start)
 	got := map[string]SubscriptionQuota{}
 	var order []string

@@ -734,6 +734,7 @@ func qwenOn(at place, dir, path string) *Agent {
 	// models are the pick (skipping the /auth prompt), stashing the user's
 	// own; with=false puts it back, or takes the key out where it never
 	// was, pruning the empty security.auth and security it would leave.
+	// Without the mark the type is the user's, and stays.
 	setAuth := func(with bool) error {
 		if with {
 			// the user's own value is stashed once, whatever it is —
@@ -747,6 +748,9 @@ func qwenOn(at place, dir, path string) *Agent {
 				stash(kv)
 			}
 			return edit.SetJSON(path, edit.KV{Path: qwenAuth, Value: "openai"})
+		}
+		if _, seen := stashShared()[keyAuthSeen]; !seen {
+			return nil
 		}
 		forget(keyAuthSeen)
 		if was := unstash(keyAuth); was != "" {
@@ -1087,6 +1091,26 @@ func qwenOn(at place, dir, path string) *Agent {
 		Bin: "qwen", Dir: dir, Path: path,
 		ListOnly:  true,
 		Telemetry: usageStatsTelemetry(at, path, "qwen"),
+		Unwire: func() error {
+			if usesMagpie(get()) {
+				return nil // the model set back does it all
+			}
+			// the auth type in the file is the one the user's model asks on
+			forget(keyAuth, keyAuthSeen)
+			if qwenOneX(at, path) {
+				if err := dropLegacy(); err != nil {
+					return err
+				}
+				return setProviders1x(false, "")
+			}
+			_, base := qwenModelOf(path)
+			if slices.ContainsFunc(qwenCustoms(path), func(c qwenCustom) bool { return c.ours && c.base == base }) {
+				if err := edit.DelJSON(path, qwenModelAt); err != nil {
+					return err
+				}
+			}
+			return setProviders(false, "")
+		},
 		Sync: func() error {
 			if ours1x() == nil && qwenOneX(at, path) {
 				// magpie's 0.x wiring under a qwen now 1.x, which lists

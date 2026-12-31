@@ -1,17 +1,21 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/legacy"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 // Agents set up under the old name keep it until the user asks for the move;
@@ -107,4 +111,47 @@ func moveOffTheOldName(t *testing.T, connect bool) {
 		}
 		return nil
 	})
+}
+
+// The Code tab's folder of the Claude Desktop MegaPie runs keeps its MCP
+// servers' sign-ins as it is renamed: Claude Code on a Mac keeps them in the
+// keychain, in an item it names for the folder's path.
+func TestDesktopFolderKeepsItsKeychainItem(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("only a Mac has the folder")
+	}
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	t.Setenv("USER", "tester")
+	bin, store := t.TempDir(), t.TempDir()
+	testenv.Program(t, filepath.Join(bin, "security"), `#!/bin/sh
+[ "$1" = -i ] && { read -r l; eval "set -- $l"; }
+cmd=$1; shift; s=; w=
+while [ $# -gt 0 ]; do case "$1" in -s) s=$2; shift;; -a) shift;; -w) [ $# -gt 1 ] && { w=$2; shift; };; esac; shift; done
+f="`+store+`/$s"
+case $cmd in
+find-generic-password) [ -f "$f" ] || exit 44; cat "$f";;
+add-generic-password) printf %s "$w" > "$f";;
+delete-generic-password) rm "$f";;
+esac
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	item := func(name string) string {
+		sum := sha256.Sum256([]byte(filepath.Join(home, name)))
+		return filepath.Join(store, "Claude Code-credentials-"+hex.EncodeToString(sum[:])[:8])
+	}
+	const signIns = `{"mcpOAuth":{"docs":{"accessToken":"t"}}}`
+	writeFile(t, filepath.Join(home, ".claude-magpie-desktop", ".claude.json"), "{}")
+	writeFile(t, item(".claude-magpie-desktop"), signIns)
+
+	moveDesktopFolders()
+	if _, err := os.Stat(filepath.Join(home, ".claude-megapie-desktop", ".claude.json")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(item(".claude-megapie-desktop")); string(got) != signIns {
+		t.Errorf("its item has %q", got)
+	}
+	if _, err := os.Stat(item(".claude-magpie-desktop")); err == nil {
+		t.Error("the old item is left")
+	}
 }

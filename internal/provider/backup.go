@@ -37,7 +37,7 @@ func Restore(ps []Provider) (added, replaced int, err error) {
 	}
 	for _, p := range ps {
 		p.IconURL = ""
-		if p.ID == "" || p.ID != Slug(p.ID) || ident.Is(p.ID) || removedRelay(p.Preset) {
+		if p.ID == "" || p.ID != Slug(p.ID) || ident.Is(p.ID) || RemovedRelay(p.Preset) {
 			continue
 		}
 		i := -1
@@ -132,7 +132,7 @@ func mirror(ps []Provider, gs []Group, settingsHere bool) error {
 	out := []Provider{}
 	for _, p := range ps {
 		p.IconURL = ""
-		if p.ID == "" || p.ID != Slug(p.ID) || ident.Is(p.ID) || removedRelay(p.Preset) {
+		if p.ID == "" || p.ID != Slug(p.ID) || ident.Is(p.ID) || RemovedRelay(p.Preset) {
 			continue
 		}
 		// a provider kept on this computer isn't replaced by another

@@ -23,7 +23,7 @@ import (
 // once: the second would spend a refresh token the first just rotated. It
 // holds across magpies too (#1674): the gateway's refresh and one by a
 // magpie run from a terminal would each spend the same refresh token.
-var savedTokenMu = filelock.Mutex{Path: func() string { return loginsPath() + ".renew.lock" }}
+var savedTokenMu = filelock.Mutex{Path: func() string { return loginsPath() + ".renew.lock" }, Wait: refreshLockWait}
 
 // SetLoginOn puts a saved account in use beside the agent's own, or takes
 // it out. The account the agent is signed in to is always in use. Either

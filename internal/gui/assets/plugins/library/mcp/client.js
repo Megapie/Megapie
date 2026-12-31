@@ -1962,23 +1962,36 @@ function libraryMCP(shared) {
     const h = s && health.get(s.name)?.h;
     return !!h && s.transport === "http" && h.state === "auth" && !!h.oauth && !h.agentSignIn?.length && h.why !== "own";
   }
+  async function startMCPPage(flow, label) {
+    const { name } = flow;
+    const st = await api("library/mcp-signin", typeof label === "string" ? { name, add: true, label } : { name });
+    if (mcpSigning !== flow) {
+      if (st.id) api("library/mcp-signin/" + st.id + "/cancel", {}).catch(() => {});
+      return;
+    }
+    if (web && st.url && !st.linkOnly && !st.openError) {
+      try { await openSignInPage(st.url); } catch (e) { st.openError = e.message; }
+    }
+    if (mcpSigning !== flow) return;
+    mcpSigning = { ...st, name };
+    return st;
+  }
+
   // a sign-in from a row's status, as the dialog's Sign in starts one; the
   // dialog opens when the user has something to do there: the browser
   // didn't open (the link to open by hand) or the sign-in failed
   async function signInFromRow(s) {
     const name = s.name;
-    mcpSigning = { name, state: "starting" };
+    const flow = mcpSigning = { name, state: "starting" };
     signMoved(name);
     try {
-      const st = await api("library/mcp-signin", { name });
-      if (mcpSigning?.name !== name || mcpSigning.id) return; // canceled
-      if (web && st.url && !st.linkOnly) api("open", { url: st.url }).catch(() => {});
-      mcpSigning = { ...st, name };
+      const st = await startMCPPage(flow);
+      if (!st) return;
       signMoved(name);
       if (st.openError || st.linkOnly) editServer(s);
       followSignIn(st.id, name);
     } catch (e) {
-      if (mcpSigning?.name !== name) return;
+      if (mcpSigning !== flow) return;
       mcpSigning = { name, state: "failed", error: t(e.message) };
       // made direct when it admits only the apps it lists (refusedAt)
       await api("library").then(take, () => {});
@@ -2042,16 +2055,20 @@ function libraryMCP(shared) {
       // or the user keeps sign-in pages to a browser of their own
       // (settings.SignInLinkOnly): the link to copy there, or open here
       if (sg?.state === "waiting" && (sg.openError || sg.linkOnly) && sg.url) {
-        box.append(sg.linkOnly
+        box.append(!sg.openError
           ? el("div", "note", t("MegaPie didn't open the sign-in page, as set in Settings. Copy the link below into the browser you sign in with."))
-          : el("div", "lib-signin-err", t("MegaPie couldn't open your browser: {error}. Open the sign-in link below in a browser yourself.", { error: sg.openError })));
+          : el("div", "lib-signin-err", sg.openError === openBlocked ? t("Your browser blocked the sign-in page.")
+            : t("MegaPie couldn't open your browser: {error}. Open the sign-in link below in a browser yourself.", { error: sg.openError })));
         const link = el("div", "lib-signin-link");
         const u = el("code", "", sg.url);
         u.title = sg.url;
         const cp = copyBtn(sg.url, t("Sign-in link"));
         cp.title = t("Copy link");
         link.append(u, cp);
-        if (sg.linkOnly) link.append(button(t("Open in browser"), "", () => browse(sg.url)));
+        if (/^https?:\/\//i.test(sg.url)) link.append(button(sg.linkOnly ? t("Open in browser") : t("Open again"), "", async () => {
+          try { await openSignInPage(sg.url); sg.openError = ""; } catch (e) { sg.openError = e.message; }
+          if (mcpSigning === sg) draw();
+        }));
         box.append(link);
       }
       // a browser that can't reach magpie's loopback callback (magpie on a
@@ -2109,24 +2126,21 @@ function libraryMCP(shared) {
       return f;
     }
     async function start(label) {
-      const was = name;
-      mcpSigning = { name, state: "starting" };
+      const flow = mcpSigning = { name, state: "starting" };
       draw();
       try {
         if (ready) {
           const saved = await ready();
           // canceled while it was saved
-          if (mcpSigning?.name !== was || mcpSigning.id) return;
-          name = saved;
-          mcpSigning = { name, state: "starting" };
+          if (mcpSigning !== flow) return;
+          name = flow.name = saved;
         }
-        const st = await api("library/mcp-signin", typeof label === "string" ? { name, add: true, label } : { name });
-        if (web && st.url && !st.linkOnly) api("open", { url: st.url }).catch(() => {});
-        mcpSigning = { ...st, name };
+        const st = await startMCPPage(flow, label);
+        if (!st) return;
         draw();
         followSignIn(st.id, name);
       } catch (e) {
-        if (!mcpSigning) return; // canceled
+        if (mcpSigning !== flow) return;
         // magpie's words in the reader's language, where it has them
         mcpSigning = { name, state: "failed", error: t(e.message) };
         draw();

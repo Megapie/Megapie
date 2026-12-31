@@ -38,6 +38,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/spent"
 )
 
 // ChatGPTAPIID is the subscription's id, as a provider and in logins.json.
@@ -394,6 +395,7 @@ type siwcTokenReply struct {
 	IDToken   string  `json:"id_token"`
 	ExpiresIn float64 `json:"expires_in"`
 	Scope     string  `json:"scope"`
+	at        time.Time
 }
 
 // siwcTokenError is the token endpoint's refusal, with its OAuth code.
@@ -445,6 +447,7 @@ func siwcPostToken(ctx context.Context, form url.Values) (siwcTokenReply, error)
 	if err := json.Unmarshal(b, &tok); err != nil {
 		return siwcTokenReply{}, fmt.Errorf("unreadable token answer: %w", err)
 	}
+	tok.at = time.Now()
 	return tok, nil
 }
 
@@ -461,7 +464,7 @@ func siwcFromToken(tok siwcTokenReply, c siwcCreds) (siwcCreds, error) {
 		return c, errors.New("OpenAI didn't grant MegaPie the use of the subscription through its API (" + siwcDirectScope + "): this ChatGPT account may not be eligible")
 	}
 	c.Access, c.Refresh, c.Scopes = tok.Access, tok.Refresh, scopes
-	c.Expires = time.Now().Add(time.Duration(tok.ExpiresIn * float64(time.Second))).UTC()
+	c.Expires = tok.at.Add(time.Duration(tok.ExpiresIn * float64(time.Second))).UTC()
 	if tok.IDToken != "" {
 		c.IDToken = tok.IDToken
 	}
@@ -476,7 +479,9 @@ var siwcDead = []string{"invalid_grant", "invalid_refresh_token", "token_expired
 // magpie and across magpies (two run at once while a restart hands the
 // gateway over): the refresh token rotates, and the second would send the
 // one the first used up. The account is looked up again once it is held.
-var siwcRefreshing = filelock.Mutex{Path: func() string { return loginsPath() + ".siwc.lock" }}
+var siwcRefreshing = filelock.Mutex{Path: func() string { return loginsPath() + ".siwc.lock" }, Wait: refreshLockWait}
+
+var siwcGiven spent.Tokens[siwcTokenReply]
 
 // siwcFresh is an account's credentials with an access token that isn't
 // about to expire, refreshed when it is, or when force is set (OpenAI
@@ -520,10 +525,13 @@ func siwcFresh(ctx context.Context, user string, force bool) (siwcCreds, error) 
 		}
 		return newer, err
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
 	defer cancel()
-	tok, err := siwcPostToken(ctx, url.Values{"grant_type": {"refresh_token"}, "client_id": {c.ClientID},
-		"refresh_token": {c.Refresh}, "resource": {siwcResource}})
+	tok, err := siwcGiven.Renew(siwcTokenURL, c.Refresh, func() (siwcTokenReply, string, error) {
+		tok, err := siwcPostToken(ctx, url.Values{"grant_type": {"refresh_token"}, "client_id": {c.ClientID},
+			"refresh_token": {c.Refresh}, "resource": {siwcResource}})
+		return tok, tok.Refresh, err
+	})
 	var te *siwcTokenError
 	dead := errors.As(err, &te) && slices.Contains(siwcDead, te.Code)
 	if err != nil {

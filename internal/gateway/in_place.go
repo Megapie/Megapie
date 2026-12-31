@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"net/http"
 	"slices"
 
@@ -122,13 +123,22 @@ func switchedOffOf(asked, model string) (string, bool) {
 	return "", false
 }
 
-// disabledGroupOf is the name of the group asked for when it is switched
-// off (provider.DisabledGroup).
+// disabledGroupOf is what is said of model when the group asked for is
+// switched off (provider.DisabledGroup).
 //
 //go:noinline
-func disabledGroupOf(asked string) (string, bool) {
-	g, ok := provider.DisabledGroup(asked)
-	return g.Name, ok
+func disabledGroupOf(asked, model string) (string, bool) {
+	if g, ok := provider.DisabledGroup(asked); ok {
+		return groupOff(&g, model), true
+	}
+	return "", false
+}
+
+func groupOff(g *provider.Group, model string) string {
+	if g.Incompatible {
+		return fmt.Sprintf("the routing group %s is one MegaPie no longer routes, so %q is not served: a group is one model at several providers. Pick a model, or a group of one, in its place", g.Name, model)
+	}
+	return fmt.Sprintf("the routing group %s is switched off in MegaPie, so %q is not served; switch it on from MegaPie's Routing groups page to use it", g.Name, model)
 }
 
 // decidesOnly is what is said of asked when it is a group of decision

@@ -206,7 +206,7 @@ func namedGroup(id string) (provider.Group, bool) {
 	if !ok {
 		ref, found := provider.GroupFor(id)
 		if !found {
-			return provider.Group{}, false
+			return provider.DisabledGroup(id)
 		}
 		gid = strings.TrimPrefix(ref, provider.GroupPrefix)
 	}

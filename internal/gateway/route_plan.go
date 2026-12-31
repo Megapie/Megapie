@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"fmt"
 	"net/http"
 	"slices"
 
@@ -23,8 +22,7 @@ func (m *modelRoute) generationModel(r *http.Request, p *provider.Provider, clie
 		if msg, off := switchedOffOf(m.id, m.named); off {
 			return "", &modelRefusal{404, "provider switched off", msg}
 		}
-		if name, off := disabledGroupOf(m.id); off {
-			msg := fmt.Sprintf("the routing group %s is switched off in MegaPie, so %q is not served; switch it on again on MegaPie's Routing page to use it", name, m.named)
+		if msg, off := disabledGroupOf(m.id, m.named); off {
 			return "", &modelRefusal{404, "group switched off", msg}
 		}
 		if msg, ok := decidesOnly(m.id); ok {

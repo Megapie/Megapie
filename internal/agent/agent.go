@@ -314,17 +314,24 @@ type Agent struct {
 	// by hand (yyddbds on Discord, Xiaomi MiMo), was written over with the
 	// whole catalog at every start. A list magpie wrote while connected
 	// waits, while the agent runs a model of its own, until a model of
-	// magpie's is picked again.
+	// magpie's is picked again or Disconnect takes it out (Unwire).
 	ListOnly bool
 	// Unwire, for an agent whose fields' default is the agent as installed
 	// rather than what it had before magpie (Codex, Claude Code, Gemini
 	// CLI), takes magpie out of its config and puts back what the stash
 	// kept: the endpoint, provider and model the user had. Disconnect runs
-	// it before the fields' defaults.
+	// it before the fields' defaults. A ListOnly agent's takes out the list
+	// waiting beside a model of its own, which stays; with a field still on
+	// one of magpie's, the field's default takes the list out instead.
 	Unwire func() error
 	// whole, for an agent whose every change is one write (oneWrite), runs
 	// do, a change of several fields, as one: on the agent do is given.
 	whole func(do func(in *Agent) error) error
+	// inOne are the files oneWrite writes for the agent. While synced runs,
+	// keeps is what its Sync keeps in their text: what is written to them
+	// meanwhile may be the user's connect.
+	inOne []string
+	keeps *kept
 	// Restore, for an agent whose files magpie copied aside before its
 	// first write (beforeMagpie), puts them back as they were where what
 	// Disconnect left says the same. Disconnect runs it last.

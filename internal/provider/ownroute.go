@@ -17,8 +17,8 @@ import (
 // in magpie serves (a provider whose Account.Agent is the agent: Codex's
 // ChatGPT accounts for Codex, Claude's for Claude Code), now goes to that
 // subscription, found groups on or off. What stays as it was:
-//   - a group the user made, or a found one they changed (no longer Auto),
-//     named by the bare id: theirs, routed as they set it;
+//   - a group the user made, named by the bare id: theirs, routed as they
+//     set it;
 //   - a found group magpie set one of the agent's fields to (the gateway's
 //     SetToGroup asks the agent's record): the user picked it for the agent;
 //   - an id with a provider in it, or a group's ref (auto/<model>,
@@ -75,8 +75,7 @@ func ownRouteIn(entries []Entry, all []Group, agent, id string) (to, group strin
 		return "", "", false
 	}
 	if gid, found := groupForIn(all, id); found {
-		g, _ := groupOf(all, strings.TrimPrefix(gid, GroupPrefix))
-		if !g.Auto {
+		if !strings.HasPrefix(gid, GroupPrefix+"auto-") {
 			return "", "", false // the user's own group: routed as they set it
 		}
 		group = gid

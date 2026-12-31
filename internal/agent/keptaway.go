@@ -2,7 +2,9 @@ package agent
 
 import (
 	"bytes"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/yetone/magpie/internal/access"
@@ -25,8 +27,65 @@ import (
 // goroutine and under whichever lock wrote it. settings.Save, the window's
 // size kept after a resize, writes under the lock settings.Load takes, and
 // a filter reading the settings waited on it for good (ylorn on Discord).
-func synced(sync func() error) error {
-	return edit.Filtered(keeping().away, sync)
+//
+// It is on for the files the agent's sync writes as it goes (inSteps) and no
+// others: an agent the user connected while one was synced kept the relay it
+// was on, with a model of magpie's.
+func synced(a *Agent) error {
+	k, its := keeping(), a.inSteps()
+	a.keeps = &k
+	defer func() { a.keeps = nil }()
+	return edit.Filtered(func(path string, data []byte) []byte {
+		if !its(path) {
+			return data
+		}
+		return k.away(path, data)
+	}, a.Sync)
+}
+
+// inSteps answers whether a path edit writes (a link's target, edit.Target)
+// is a file of the agent's its Sync writes as it goes: one in its folder,
+// beside its config, or named elsewhere (files, keyed), and not one of
+// oneWrite's (inText).
+func (a *Agent) inSteps() func(path string) bool {
+	home, _ := os.UserHomeDir()
+	named := func(ps ...string) (out []string) {
+		for _, p := range ps {
+			if p == "" || p == home {
+				continue
+			}
+			out = append(out, p)
+			if r, err := filepath.EvalSymlinks(p); err == nil && r != p {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	whole := named(a.inOne...)
+	files := named(slices.Concat([]string{a.Path}, a.files, a.keyed)...)
+	dirs := named(a.Dir, filepath.Dir(a.Path))
+	return func(path string) bool {
+		return !slices.Contains(whole, path) && (slices.Contains(files, path) || slices.ContainsFunc(dirs, func(dir string) bool {
+			return strings.HasPrefix(path, dir+string(filepath.Separator))
+		}))
+	}
+}
+
+// inText is away for a sync that makes its change on files, the text of
+// each of paths in memory (oneWrite).
+func (k kept) inText(paths, files []string) error {
+	for i, file := range files {
+		data, err := edit.ReadOnly(file)
+		if err != nil {
+			return err
+		}
+		if out := k.away(paths[i], data); !bytes.Equal(out, data) {
+			if err := edit.WriteAtomic(file, out); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // kept is what kept.away knows of this magpie, read before a sync's writes:

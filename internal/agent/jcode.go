@@ -300,6 +300,12 @@ func jcodeAt(at place) *Agent {
 			return ""
 		},
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(get()) {
+				return nil // the model set back does it all
+			}
+			return edit.Once(path, func(file string) error { return unwire(file, "") })
+		},
 		Sync: func() error {
 			c, err := jcodeRead(path)
 			if err != nil {

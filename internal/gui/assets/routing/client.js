@@ -4371,7 +4371,7 @@ function routingPage(part) {
       );
       bodies.replaceChildren(grid);
     }
-    // the headers both ways, folded (wireHeadersView, usage/page.js)
+    // the headers both ways, folded (wireHeadersView, callview.js)
     if (got.headers) bodies.append(wireHeadersView(got.headers, wireOpen.has(r.id), () => {
       if (wireOpen.has(r.id)) wireOpen.delete(r.id); else wireOpen.add(r.id);
       bodiesKey = "";

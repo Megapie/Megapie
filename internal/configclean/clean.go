@@ -8,6 +8,7 @@ import (
 	"os"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/library"
@@ -17,7 +18,12 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
+// Run takes what MegaPie no longer has out of its own files. A folder that is
+// still magpie's keeps it: the user may go on with magpie.
 func Run() error {
+	if appdir.Magpies() {
+		return nil
+	}
 	return errors.Join(
 		settings.Clean(),
 		library.CleanRemovedServers(),

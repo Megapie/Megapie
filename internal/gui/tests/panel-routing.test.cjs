@@ -86,7 +86,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const picked = await win.locator('.rt-req[aria-pressed="true"]').evaluateAll((rs) => rs.map((r) => r.querySelector(".to").textContent));
       assert.equal(picked.length, 1);
       assert.match(picked[0], /429/);
-      assert.match(await win.locator(".rt-log-head").textContent(), want[lang].story);
+      const story = win.locator(".rt-log-head");
+      await story.locator("span").first().waitFor({ state: "visible" });
+      assert.match(await story.textContent(), want[lang].story);
 
       assert.deepEqual(errors, []);
     });

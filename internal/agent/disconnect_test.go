@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -254,6 +255,77 @@ func TestGeminiUnknownAuthChangesNothing(t *testing.T) {
 		}
 		if got := read(); got != was || !g.Wired() || !reflect.DeepEqual(g.Values(), vals) {
 			t.Fatalf("%q changed Gemini CLI:\n%s\nwas\n%s", v, got, was)
+		}
+	}
+}
+
+// A config with a typo in it says nothing about magpie being out of it:
+// Disconnect said it was done, forgot what the user had before, and Goose
+// and Codex stayed on a gateway that uninstalling then took away. It says
+// which file it can't read, and once that is mended it disconnects.
+func TestDisconnectOfAConfigItCantRead(t *testing.T) {
+	codexHome(t, "", "")
+	broken := 0
+	for _, a := range All() {
+		// Snow's is a profile of magpie's own; Avibe's a fake of its API here
+		if a.Launch != nil || a.Native != nil || len(a.Fields) == 0 || a.ID == "snow" || a.ID == "avibe" {
+			continue
+		}
+		if a.Connect() != nil || !a.Wired() {
+			continue
+		}
+		raw, err := os.ReadFile(a.Path)
+		if err != nil {
+			continue
+		}
+		bad := map[string]string{".json": "{", ".jsonc": "{", ".toml": "oops = [", ".yaml": "oops: [", ".yml": "oops: ["}[filepath.Ext(a.Path)]
+		if bad == "" {
+			continue
+		}
+		broken++
+		if err := os.WriteFile(a.Path, append(raw, "\n"+bad+"\n"...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Disconnect(); err == nil {
+			t.Errorf("%s: disconnected with %s unreadable", a.ID, a.Path)
+		} else if !strings.Contains(err.Error(), filepath.Base(a.Path)) {
+			t.Errorf("%s: doesn't name the file: %v", a.ID, err)
+		}
+		if !a.Connected() {
+			t.Errorf("%s: reads as disconnected", a.ID)
+		}
+		if err := os.WriteFile(a.Path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Disconnect(); err != nil || a.Connected() {
+			t.Errorf("%s: mended, still connected: %v", a.ID, err)
+		}
+		if b := readFile(a.Path); strings.Contains(b, gateway.Addr()) || strings.Contains(b, "fake/m1") {
+			t.Errorf("%s: mended and disconnected, still on MegaPie:\n%s", a.ID, b)
+		}
+	}
+	if broken < 50 {
+		t.Fatalf("only %d agents' configs broken", broken)
+	}
+}
+
+// What the Agents page says of a connected agent whose config can't be read.
+func TestDriftOfAConfigItCantRead(t *testing.T) {
+	for id, bad := range map[string]string{"goose": "oops: [\n", "codex": "oops = [\n"} {
+		codexHome(t, "", "")
+		a, err := Find(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Connect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(a.Path, []byte(readFile(a.Path)+bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		d := a.Drift()
+		if d == nil || d.Kind != "unwired" || !strings.Contains(d.Detail, "MegaPie can't read "+a.Name+"'s "+filepath.Base(a.Path)) || strings.Contains(d.Detail, filepath.Dir(a.Path)) {
+			t.Errorf("%s: %+v", id, d)
 		}
 	}
 }

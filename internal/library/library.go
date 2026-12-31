@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/capre"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
@@ -286,20 +287,30 @@ func (l *Library) file() string {
 }
 
 func readSaved() (*Library, error) {
-	l := &Library{from: path()}
+	from := path()
 	savedMu.RLock()
-	b, err := edit.ReadOnly(l.from)
+	b, err := edit.ReadOnly(from)
 	savedMu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
-	if len(b) > 0 {
-		if err := json.Unmarshal(b, l); err != nil {
-			return nil, fmt.Errorf("%s: %w", l.from, err)
-		}
-		l.raw = b
-		l.MCP = slices.DeleteFunc(l.MCP, removedServer)
+	if len(b) == 0 {
+		return &Library{from: from}, nil
 	}
+	l, err := parseSaved(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", from, err)
+	}
+	l.from, l.raw = from, b
+	return l, nil
+}
+
+func parseSaved(b []byte) (*Library, error) {
+	l := &Library{}
+	if err := json.Unmarshal(b, l); err != nil {
+		return nil, err
+	}
+	l.MCP = slices.DeleteFunc(l.MCP, removedServer)
 	return l, nil
 }
 
@@ -394,11 +405,10 @@ func (l *Library) save() error {
 	l.Instructions.Agents = orNone(l.Instructions.Agents)
 	l.Instructions.Active = l.firstOn() // for a magpie from before Each
 	l.leaveUsersOut()
-	b, err := json.MarshalIndent(l, "", "  ")
+	out, err := appdir.Contents(l.file(), l, parseSaved)
 	if err != nil {
 		return err
 	}
-	out := append(b, '\n')
 	if len(l.raw) > 0 && bytes.Equal(l.raw, out) && !l.hasReshaped() {
 		noteRouterName(l)
 		return nil

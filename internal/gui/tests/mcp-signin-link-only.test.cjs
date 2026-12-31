@@ -20,7 +20,7 @@ function server(lang, web, st) {
     const req = route.request(), url = new URL(req.url());
     const json = (data, status) => route.fulfill({ status: status || 200, json: data });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:${web}};` });
-    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light", signInLinkOnly: true } });
+    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light", signInLinkOnly: !st.blocked } });
     if (url.pathname === "/api/providers") return json({ providers: [], presets: [], excluded: [], gateway: { running: true, window: true } });
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/groups") return json({ groups: [], pools: [] });
@@ -38,7 +38,7 @@ function server(lang, web, st) {
       });
     }
     // the start says it was kept to its link; a poll knows nothing of it
-    if (url.pathname === "/api/library/mcp-signin") return json({ id: "m1", server: "cloudflare-api", state: "waiting", url: MCP_LINK, linkOnly: true });
+    if (url.pathname === "/api/library/mcp-signin") return json({ id: "m1", server: "cloudflare-api", state: "waiting", url: MCP_LINK, linkOnly: !st.blocked });
     if (url.pathname.startsWith("/api/library/mcp-signin/")) return json({ id: "m1", server: "cloudflare-api", state: "waiting", url: MCP_LINK });
     if (url.pathname === "/api/usage/quotas") return json([]);
     if (url.pathname.startsWith("/api/")) return json({});
@@ -56,6 +56,40 @@ const W = {
 const overflow = (page) => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: a blocked MCP sign-in leaves the approval link in the editor`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ reducedMotion: "reduce" });
+    page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(60000);
+    await page.addInitScript(() => {
+      localStorage.setItem("magpie.libTab", "mcp");
+      localStorage.setItem("magpie.mcpPart", "servers");
+      window.open = () => null;
+    });
+    const st = { opens: [], blocked: true };
+    await page.route("**/*", server("en", true, st));
+    await page.goto("http://magpie.test/");
+    await page.locator('button[data-view="library"]').click();
+    await page.locator("#view-library .lib-row", { hasText: "cloudflare-api" }).click();
+    const lib = page.locator("#modal .lib-signin");
+    await lib.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.waitForResponse((r) => r.url().endsWith("/api/library/mcp-signin/m1"));
+    assert.deepEqual(await lib.locator(".lib-signin-link code").allTextContents(), [MCP_LINK]);
+    assert.match(await lib.innerText(), /blocked/);
+    const again = lib.getByRole("button", { name: "Open again" });
+    assert.ok(await again.isVisible());
+    assert.deepEqual(st.opens, []);
+
+    await lib.getByRole("button", { name: "Cancel" }).click();
+    await page.route("**/api/library/mcp-signin", (r) => r.fulfill({ json: {
+      id: "m2", state: "waiting", url: "invalid:fixture", openError: "not a web page",
+    } }));
+    await lib.getByRole("button", { name: "Sign in", exact: true }).click();
+    await lib.getByText(/not a web page/).waitFor();
+    assert.equal(await again.count(), 0, "a non-web address cannot be retried in the browser");
+  });
+
   for (const lang of Object.keys(W)) {
     for (const width of [1100, 420]) {
       for (const web of [false, true]) {

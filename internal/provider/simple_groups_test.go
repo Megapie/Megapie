@@ -32,6 +32,42 @@ func TestSimpleGroupCapabilities(t *testing.T) {
 	}
 }
 
+// What nothing says of a member is no limit on the group: it is told as
+// what its other members say, or as unknown, never as the least there is.
+func TestSimpleGroupUnknownCapabilities(t *testing.T) {
+	isolate(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", "")
+	yes, no := true, false
+	said := func(sees *bool) Entry {
+		return Entry{ID: "a/unheard-of", Model: "unheard-of", Provider: &Provider{ID: "a"}, Context: 256000, Output: 64000,
+			Images: *sees, ImageInput: sees, Inputs: map[bool][]string{true: {"text", "image"}, false: {"text"}}[*sees], Reasoning: true, Efforts: []string{"low", "high"}}
+	}
+	unsaid := Entry{ID: "b/unheard-of", Model: "unheard-of", Provider: &Provider{ID: "b"}}
+	if err := store(file{Groups: []Group{{ID: "auto-unheard-of", Members: []string{"a/unheard-of", "b/unheard-of"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sees := range []*bool{&yes, &no} {
+		got := groupEntries([]Entry{said(sees), unsaid})
+		if len(got) != 1 {
+			t.Fatalf("groups: %+v", got)
+		}
+		e := got[0]
+		if e.Context != 256000 || e.Output != 64000 || !e.Reasoning || !slices.Equal(e.Efforts, []string{"low", "high"}) {
+			t.Errorf("a member nothing is known of narrowed the group: context %d, output %d, reasoning %v %v", e.Context, e.Output, e.Reasoning, e.Efforts)
+		}
+		// one that takes no images is enough for the group to take none;
+		// one that does says nothing of the other
+		in, _ := e.Modalities()
+		if *sees && (e.Images || e.ImageInput != nil || in != nil) {
+			t.Errorf("images %v %v, inputs %v, want unknown", e.Images, e.ImageInput, in)
+		}
+		if !*sees && (e.Images || e.ImageInput == nil || !slices.Equal(in, []string{"text"})) {
+			t.Errorf("images %v %v, inputs %v, want text only", e.Images, e.ImageInput, in)
+		}
+	}
+}
+
 func TestSimpleGroupRoutingModes(t *testing.T) {
 	for _, v := range []string{"fast", "drain", "pace-drain", "usage", "pace", "weight", "free", "cheap", "expiring", "free-cheap", "fit", "manual"} {
 		if GroupRouting(v) {
@@ -245,5 +281,58 @@ func TestSimpleGroupMediaSelectionKeepsRestrictions(t *testing.T) {
 	}
 	if g := groups[1]; !g.Incompatible || !g.Disabled {
 		t.Fatalf("unticking a model reactivated an incompatible group: %s", g.ID)
+	}
+}
+
+// A group that is on goes on with the others when one of its members can't
+// be asked, whatever took it away; it can still be changed, and the member
+// is in its place again once it is back.
+func TestSimpleGroupGoesOnWithoutAMember(t *testing.T) {
+	member := func(id string, models ...string) Provider {
+		return Provider{ID: id, Name: id, Key: "k", Chat: "https://" + id + ".invalid/v1", Models: models}
+	}
+	for name, tc := range map[string]struct{ goes, back func() error }{
+		"its provider is removed":      {func() error { return Delete("a") }, func() error { return Save(member("a", "x")) }},
+		"its provider drops the model": {func() error { return Save(member("a", "y")) }, func() error { return Save(member("a", "x")) }},
+		"its vendor retires the model": {func() error { Retire("a", "x"); return nil }, func() error { Unretire("a", "x"); return nil }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			isolate(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", "")
+			do := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			routed := func(want ...string) {
+				t.Helper()
+				g, ms, ok := FindGroup("auto/x")
+				var got []string
+				for _, m := range ms {
+					got = append(got, m.ID)
+				}
+				if !ok || g.Disabled || !slices.Equal(got, want) {
+					t.Fatalf("auto/x: found %v, off %v, routes to %v, want %v", ok, g.Disabled, got, want)
+				}
+				if !slices.ContainsFunc(Catalog(), func(e Entry) bool { return e.ID == "auto/x" }) {
+					t.Fatal("auto/x is no longer among the models agents are offered")
+				}
+			}
+			do(Save(member("a", "x")))
+			do(Save(member("b", "x")))
+			do(SwitchGroup("auto-x", true))
+			routed("a/x", "b/x")
+			do(tc.goes())
+			routed("b/x")
+			do(SwitchGroup("auto-x", false))
+			do(SwitchGroup("auto-x", true))
+			rotate := Rotate
+			do(ConfigureGroup("auto-x", nil, &rotate, nil))
+			routed("b/x")
+			do(tc.back())
+			routed("a/x", "b/x")
+		})
 	}
 }

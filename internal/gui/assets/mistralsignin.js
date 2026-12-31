@@ -40,7 +40,7 @@ window.mistralSignIn = (side, key, save) => {
       const r = await api("mistral/signin", {});
       mistralFlow = { id: r.id, fill };
       waiting();
-      api("open", { url: r.url }).catch(() => {});
+      openApprovalPage(r.url);
       mistralWatch(mistralFlow, idle);
     } catch (e) {
       idle();

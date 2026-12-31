@@ -1495,6 +1495,14 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 		}
 		return nil
 	}
+	// stepped off magpie: its provider goes too, when nothing else on the
+	// file names one of its models
+	tidy := func() error {
+		if onMagpie() {
+			return relist()
+		}
+		return dropOpenCodeProvider(path, id, at.v1())
+	}
 	set := func(key string) func(string) error {
 		put := func(v string) error {
 			if key == "small_model" {
@@ -1510,13 +1518,7 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 				if err := put(""); err != nil {
 					return err
 				}
-				if onMagpie() {
-					return relist()
-				}
-				if err := edit.DelJSON(path, "provider."+magpieID, openCodeNativeKey); err != nil {
-					return err
-				}
-				return openCodePluginGone(path)
+				return tidy()
 			}
 			v, err := openCodeRefAt(at, path, id, v)
 			if err != nil {
@@ -1568,6 +1570,12 @@ func openCodeLike(at place, id, name, icon, bin, dir, auth string, ua []string, 
 			return openCodeWiringOff(name, path, at.v1(), openCodeKeyAt(id, at.gw()))
 		},
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(get("model"), file().small()) {
+				return nil // the model set back does it all
+			}
+			return tidy()
+		},
 		Sync: func() error {
 			// a model of magpie's chosen, but its provider gone from the
 			// file: put it back, or the agent has nothing to send it to
@@ -1822,7 +1830,8 @@ func (b beforeMagpie) take() {
 		raw, err := os.ReadFile(b.at.real(f))
 		switch {
 		case err == nil:
-			if edit.WriteAtomic(b.copied(f), raw) != nil {
+			// it may hold the user's keys
+			if edit.WritePrivate(b.copied(f), raw) != nil {
 				os.Remove(b.copied(f))
 			}
 		case errors.Is(err, fs.ErrNotExist):
@@ -2197,7 +2206,13 @@ func gooseIn(at place, cfg string) *Agent {
 				"base_url", at.v1(), "headers.Authorization", "Bearer "+gooseKey(at))
 		},
 		ListOnly: true,
-		Sync:     func() error { return syncGooseProvider(provider, at) },
+		Unwire: func() error {
+			if usesMagpie(gooseModel(path)) {
+				return nil // the model set back does it all
+			}
+			return dropGooseProvider(path)
+		},
+		Sync: func() error { return syncGooseProvider(provider, at) },
 		// goose loads custom_providers when it starts
 		Notice: func() string {
 			if p, _ := gooseActive(path); p == gooseProviderID && Running(`Goose\.app/`, `(^|/)goose( |$)`) {
@@ -2224,7 +2239,7 @@ func gooseIn(at place, cfg string) *Agent {
 					if err := clearGooseModel(path); err != nil {
 						return err
 					}
-					return removeGooseProvider(provider)
+					return dropGooseProvider(path)
 				}
 				// a model of magpie's: magpie as a custom provider of
 				// Goose's, each model with its window and whether Goose
@@ -2578,6 +2593,15 @@ func crushAt(at place, path, data string) *Agent {
 			return setPick(edit.KV{Path: obj, Value: next})
 		}
 	}
+	// stepped off magpie: its provider goes too, when neither pick is on it
+	tidy := func() error {
+		large := pairGet(pick, "models.large.provider", "models.large.model")()
+		small := pairGet(pick, "models.small.provider", "models.small.model")()
+		if usesMagpie(large, small) {
+			return nil
+		}
+		return edit.DelJSON(path, "providers."+magpieID)
+	}
 	setter := func(pKey, mKey string) func(string) error {
 		pair := replacePick(strings.TrimSuffix(pKey, ".provider"))
 		return func(v string) error {
@@ -2585,12 +2609,7 @@ func crushAt(at place, path, data string) *Agent {
 				if err := delPick(strings.TrimSuffix(pKey, ".provider")); err != nil {
 					return err
 				}
-				large := pairGet(pick, "models.large.provider", "models.large.model")()
-				small := pairGet(pick, "models.small.provider", "models.small.model")()
-				if usesMagpie(large, small) {
-					return nil
-				}
-				return edit.DelJSON(path, "providers."+magpieID)
+				return tidy()
 			}
 			if ref, ok := strings.CutPrefix(v, magpieID+"/"); ok && isMagpie(ref) {
 				if err := set(edit.KV{Path: "providers." + magpieID, Value: provider()}); err != nil {
@@ -2614,6 +2633,7 @@ func crushAt(at place, path, data string) *Agent {
 				"base_url", at.v1(), "api_key", at.gwKey())
 		},
 		ListOnly: true,
+		Unwire:   tidy,
 		Sync: func() error {
 			return syncJSON(path, "providers."+magpieID, provider)
 		},

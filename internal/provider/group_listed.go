@@ -150,9 +150,9 @@ func ListedAsOf(id string) string {
 // listedIn is the group of all listed as the bare id, by its own id
 // (GroupFor): never one a provider serves a model by that id, which is
 // that provider's.
-func listedIn(all []Group, id string) (string, bool) {
+func listedIn(all []Group, id string, off bool) (string, bool) {
 	i := slices.IndexFunc(all, func(g Group) bool {
-		return !g.Hidden && g.ListedAs != "" && strings.EqualFold(g.ListedAs, id)
+		return !g.Hidden && g.Disabled == off && g.ListedAs != "" && strings.EqualFold(g.ListedAs, id)
 	})
 	if i < 0 {
 		return "", false

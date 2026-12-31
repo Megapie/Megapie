@@ -16,6 +16,7 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/legacy"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // dueNamesKey, in the stash, holds the agents still to be moved to
@@ -103,7 +104,13 @@ func moveDesktopFolders() (moved []string) {
 		if !legacy.InUse(p) {
 			continue
 		}
-		if err := legacy.Rename(p, func(target, link string) error { return os.Symlink(filepath.Base(target), link) }); err != nil {
+		// its MCP servers' sign-ins, which Claude Code keeps by its path
+		done, err := provider.CarryClaudeDir(legacy.Folder(p), p)
+		if err == nil {
+			err = legacy.Rename(p, func(target, link string) error { return os.Symlink(filepath.Base(target), link) })
+			done(err == nil)
+		}
+		if err != nil {
 			log.Printf("renaming %s: %v", legacy.Folder(p), err)
 			continue
 		}

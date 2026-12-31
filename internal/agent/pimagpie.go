@@ -31,7 +31,7 @@ func dropPiBlock(modelsPath string, off func() string) error {
 	}
 	if raw, err := os.ReadFile(modelsPath); err == nil {
 		if _, e := os.Stat(modelsPath + ".before-pi-magpie"); e != nil {
-			if err := edit.WriteAtomic(modelsPath+".before-pi-magpie", raw); err != nil {
+			if err := edit.WritePrivate(modelsPath+".before-pi-magpie", raw); err != nil {
 				return err
 			}
 		}

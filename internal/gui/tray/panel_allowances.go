@@ -5,8 +5,10 @@ package tray
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,42 +17,131 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/yetone/magpie/internal/gui"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 func (p *panel) allowances(focus string) {
-	type request struct {
-		provider, user string
-		n              int
+	c := ui.Current()
+	ctx, cancel := context.WithCancel(context.Background())
+	ui.OnCleanup(cancel)
+	cards, source := ui.NewAsyncSource[[]provider.SubscriptionQuota]()
+	state := p.refresh[allowancesTab]
+	read := func(q provider.SubscriptionQuota, manual bool) {
+		if state.Peek().busy {
+			return
+		}
+		id := provider.QuotaCardID(q)
+		if manual {
+			state.Set(refreshing(id))
+		} else {
+			state.Set(refreshState{busy: true})
+		}
+		go func() {
+			if !manual {
+				if previous := gui.CachedPanelAllowances(focus); len(previous) > 0 {
+					c.Post(func() {
+						source.Resolve(previous)
+						state.Set(refreshing(""))
+					})
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			next, err := gui.PanelAllowances(ctx, focus, manual, q.Provider, q.User)
+			c.Post(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				r := allowanceResult(next, id, manual, err)
+				if err != nil && len(next) == 0 {
+					source.Stale(errors.New(r.message))
+				} else {
+					source.Resolve(next)
+				}
+				state.Set(r)
+			})
+		}()
 	}
-	ask := ui.NewSignal(request{})
-	cards := ui.NewAsync(ask.Get, func(ctx context.Context, r request) ([]provider.SubscriptionQuota, error) {
-		return gui.PanelAllowances(ctx, focus, r.n > 0, r.provider, r.user), nil
-	})
-	reload := func(q provider.SubscriptionQuota) { ask.Set(request{q.Provider, q.User, ask.Peek().n + 1}) }
+	reload := func(q provider.SubscriptionQuota) { read(q, true) }
 	p.reload[allowancesTab] = func() { reload(provider.SubscriptionQuota{}) }
-	panelBody(func() { p.quotaList(cards.Get(), time.Now(), reload) })
+	source.OnRetry(p.reload[allowancesTab])
+	read(provider.SubscriptionQuota{}, false)
+	panelBody(func() { p.quotaList(cards.Get(), reload) })
 }
 
-func (p *panel) quotaList(qs []provider.SubscriptionQuota, now time.Time, reload func(provider.SubscriptionQuota)) {
+func allowanceResult(cards []provider.SubscriptionQuota, id string, manual bool, err error) refreshState {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return refreshState{failed: true, card: id, message: word("Refresh timed out")}
+	}
+	if err != nil {
+		return refreshState{failed: true, card: id, message: word("Refresh failed")}
+	}
+	if !manual {
+		return refreshState{}
+	}
+	r := refreshState{card: id, message: word("Allowances refreshed")}
+	for _, q := range cards {
+		if id != "" && provider.QuotaCardID(q) != id {
+			continue
+		}
+		if q.Error == "" && q.ReadError == "" {
+			continue
+		}
+		if id != "" {
+			return refreshState{failed: true, card: id, message: word("Refresh failed")}
+		}
+		name := cmp.Or(q.Name, q.Provider)
+		if gui.TrayRenewal(q) || q.ReadWhenAsked && q.ReadError == "" {
+			r = refreshState{failed: true, card: provider.QuotaCardID(q), message: word("Refresh %s separately", name)}
+			continue
+		}
+		if !q.ReadDeferred || q.ReadError != "" {
+			return refreshState{failed: true, card: provider.QuotaCardID(q), message: word("Refresh failed") + " · " + name}
+		}
+	}
+	return r
+}
+
+func (p *panel) quotaClock(qs []provider.SubscriptionQuota, read time.Time) *ui.Signal[time.Time] {
+	c := ui.Current()
+	clock := ui.NewSignal(read)
+	next := read
+	p.onTab(allowancesTab, func() {
+		if now := c.Now(); !now.Before(next) {
+			clock.Set(now)
+		}
+		ui.Watch(clock.Get, func(now, _ time.Time) {
+			minutes := int(now.Sub(read) / time.Minute)
+			if minutes > 0 {
+				p.age.Set(word("Checked %d min ago", minutes))
+			} else {
+				p.age.Set(word("Checked just now"))
+			}
+			next = read.Add(time.Duration(minutes+1) * time.Minute)
+			for _, q := range qs {
+				for _, w := range q.Windows {
+					if at := w.ResetsAt; at != nil && at.After(now) && at.Before(next) {
+						next = *at
+					}
+				}
+			}
+			ui.OnCleanup(c.After(next.Sub(c.Now()), func() { clock.Set(c.Now()) }))
+		})
+	})
+	return clock
+}
+
+func (p *panel) quotaList(qs []provider.SubscriptionQuota, reload func(provider.SubscriptionQuota)) {
 	if len(qs) == 0 {
 		p.age.Set("")
 		emptyPanel("No allowances to show", "No allowance reported")
 		link("View providers", func() { p.ShowMain("providers") })
 		return
 	}
-	c := ui.Current()
-	read := c.Now()
-	p.onTab(allowancesTab, func() {
-		update := func() {
-			if minutes := int(c.Now().Sub(read) / time.Minute); minutes > 0 {
-				p.age.Set(word("Updated %d min ago", minutes))
-			} else {
-				p.age.Set(word("Updated just now"))
-			}
-		}
-		update()
-		whileVisible(time.Minute, update)
-	})
+	read := ui.Current().Now()
+	clock := p.quotaClock(qs, read)
+	lang := gui.TrayLanguage(settings.Ref().Lang)
 	for i, q := range qs {
 		if i == 0 || qs[i-1].Provider != q.Provider || qs[i-1].From != q.From || qs[i-1].Plan != q.Plan {
 			top := 0
@@ -60,7 +151,7 @@ func (p *panel) quotaList(qs []provider.SubscriptionQuota, now time.Time, reload
 			ui.Row().Style(s.Height(17), s.MarginTop(top), s.Align(s.Center), s.Gap(8), s.TextColor(muted)).Children(func() {
 				p.icon(q.Icon, 14)
 				name := cmp.Or(q.Name, q.Provider)
-				if q.From != "" {
+				if q.From != "" && q.From != name && !strings.HasSuffix(name, " · "+q.From) {
 					name += " · " + q.From
 				}
 				ui.Text(strings.ToUpper(name)).Style(stretch, one, s.FontSize(10.5), s.FontWeight(s.Medium), s.LetterSpacing(.735)).Tooltip(name)
@@ -70,6 +161,8 @@ func (p *panel) quotaList(qs []provider.SubscriptionQuota, now time.Time, reload
 			})
 		}
 		show := ui.NewSignal(false)
+		renew := gui.TrayRenewal(q)
+		retry := func() { reload(q) }
 		who := cmp.Or(q.Alias, q.User, q.Name, q.Provider)
 		gotoQuota := func() { p.ShowMain(gui.QuotaView(provider.QuotaCardID(q))) }
 		ui.Column().Style(tile, s.Padding(10, 12), s.Gap(6)).OnHover(show.Set).Children(func() {
@@ -77,15 +170,12 @@ func (p *panel) quotaList(qs []provider.SubscriptionQuota, now time.Time, reload
 				ui.Text(who).Style(one, s.FontSize(12.5), s.Cursor(s.CursorPointer), s.Hover(s.TextColor(accent))).Tooltip(cmp.Or(q.User, who)).Role(ui.RoleButton).Focusable().OnClick(gotoQuota)
 				if !strings.HasPrefix(q.Provider, "spend:") {
 					label := word("Refresh") + " " + who
-					button(label, func() { reload(q) }).Tooltip(label).Style(s.Size(18), s.NoShrink(true), s.Opacity(func() float32 {
-						if show.Get() {
-							return 1
-						}
-						return 0
-					}), s.FocusVisible(s.Opacity(1))).Children(func() { ui.Icon(refreshIcon).Style(s.Size(12), s.TextColor(muted)) })
+					p.refreshButton(label, provider.QuotaCardID(q), retry, func() bool {
+						return q.Error != "" || q.ReadError != "" || show.Get()
+					})
 				}
 			})
-			if q.Error != "" {
+			if q.Error != "" && !renew {
 				msg := word("Allowance unavailable — hover for why")
 				if q.ReadWhenAsked {
 					msg = q.Error
@@ -93,15 +183,28 @@ func (p *panel) quotaList(qs []provider.SubscriptionQuota, now time.Time, reload
 				ui.Text(msg).Style(s.TextColor(muted), s.FontSize(11), s.MinHeight(15)).Tooltip(q.Error)
 				return
 			}
-			if len(q.Windows) == 0 && q.Balance == "" {
+			if !renew && len(q.Windows) == 0 && q.Balance == "" {
 				ui.Text(word("No allowance reported")).Style(s.TextColor(muted), s.FontSize(11))
 			}
-			quotaMeters(q, now)
+			if slices.ContainsFunc(q.Windows, func(w provider.QuotaWindow) bool { return w.ResetsAt != nil }) {
+				q.ReadAt = cmp.Or(q.ReadAt, q.AsOf, &read)
+				ui.Dynamic(func() { quotaMeters(q, clock.Get()) })
+			} else {
+				quotaMeters(q, read)
+			}
 			if q.Balance != "" {
 				ui.Text(word("Balance")+" · "+q.Balance).Style(s.FontSize(11), s.TextColor(detail))
 			}
 			if q.AsOf != nil {
-				ui.Text(word("as of %s, couldn't be read just now", q.AsOf.Local().Format(word("Jan 2 15:04")))).Style(s.TextColor(muted), s.FontSize(11)).Tooltip(q.ReadError)
+				ui.Text(gui.TrayReadingTime(lang, q)).Style(s.TextColor(muted), s.FontSize(11)).Tooltip(q.ReadError)
+			}
+			if renew {
+				label := word("Refresh to have agy renew its sign-in and read this allowance")
+				button(label, retry).Disabled(func() bool { return p.refresh[allowancesTab].Get().busy }).Style(s.Justify(s.Start), s.MinHeight(19)).Children(func() {
+					ui.Text(label).Style(s.FontSize(11.5), s.TextColor(accent))
+				})
+			} else if q.ReadError != "" && q.AsOf == nil {
+				ui.Text(word("Refresh failed")).Style(s.FontSize(11), s.TextColor(warn)).Tooltip(q.ReadError)
 			}
 		})
 	}
@@ -152,17 +255,20 @@ func resetLabel(at, now time.Time) string {
 		return word("Reset time passed")
 	}
 	clock := provider.ResetClock(at, now)
-	if prefix, t, ok := strings.Cut(clock, " "); ok {
+	if strings.Count(clock, " ") == 2 {
+		clock = at.Local().Format(word("Jan 2 15:04"))
+	} else if prefix, t, ok := strings.Cut(clock, " "); ok {
 		clock = word(prefix) + " " + t
 	}
-	d := at.Sub(now)
-	left := word("in %d min", max(1, int(d.Round(time.Minute)/time.Minute)))
-	if d >= 24*time.Hour {
-		left = word("in %d days", int(d.Round(24*time.Hour)/(24*time.Hour)))
-	} else if d >= time.Hour {
-		left = word("in %d hours", int(d.Round(time.Hour)/time.Hour))
+	minutes := max(1, int(at.Sub(now).Round(time.Minute)/time.Minute))
+	if minutes < 60 {
+		return clock + " · " + word("in %dm", minutes)
 	}
-	return clock + " · " + left
+	hours := (minutes + 30) / 60
+	if hours < 48 {
+		return clock + " · " + word("in %dh", hours)
+	}
+	return clock + " · " + word("in %dd", (hours+12)/24)
 }
 
 func quotaMeters(q provider.SubscriptionQuota, now time.Time) {
@@ -173,7 +279,10 @@ func quotaMeters(q provider.SubscriptionQuota, now time.Time) {
 	var rows []row
 	var names, resets, pcts float32
 	style := s.FontSize(11)
-	width := func(t string) float32 { return float32(math.Ceil(float64(ui.ShapeText(t, style, 0).Width))) }
+	pct := s.Of(style, s.FontWeight(s.Semibold))
+	width := func(t string, font s.Attr) float32 {
+		return float32(math.Ceil(float64(ui.Current().ShapeText(t, font, 0).Width)))
+	}
 	for _, w := range q.Windows {
 		if w.ModelsOff {
 			continue
@@ -193,7 +302,9 @@ func quotaMeters(q provider.SubscriptionQuota, now time.Time) {
 			if q.ReadAt != nil {
 				start = *q.ReadAt
 			}
-			if w.Used > 0 || w.Period == 0 || (w.ResetsAt.Sub(start)-time.Duration(w.Period)*time.Second).Abs() >= 10*time.Minute {
+			if w.ResetsAt.After(start) && !now.Before(*w.ResetsAt) {
+				item.value = word("reset at %s, not read since", provider.ResetClock(*w.ResetsAt, now))
+			} else if w.Used > 0 || w.Period == 0 || (w.ResetsAt.Sub(start)-time.Duration(w.Period)*time.Second).Abs() >= 10*time.Minute {
 				item.reset = resetLabel(*w.ResetsAt, now)
 			}
 		case w.Period > 0:
@@ -203,10 +314,10 @@ func quotaMeters(q provider.SubscriptionQuota, now time.Time) {
 			}
 		}
 		rows = append(rows, item)
-		names = max(names, width(item.name))
-		resets = max(resets, width(item.reset))
+		names = max(names, width(item.name, style))
+		resets = max(resets, width(item.reset, style))
 		if item.value == "" {
-			pcts = max(pcts, width(percent(w.Used))+1)
+			pcts = max(pcts, width(percent(w.Used), pct)+1)
 		}
 	}
 	for _, item := range rows {
@@ -240,7 +351,7 @@ func quotaMeters(q provider.SubscriptionQuota, now time.Time) {
 					mark(*w.Marker/100, fg)
 				}
 			})
-			ui.Text(percent(w.Used)).Style(s.Width(pcts), s.FontWeight(s.Semibold), s.TextAlign(s.End), one, s.NoShrink(true))
+			ui.Text(percent(w.Used)).Style(pct, one, s.MinWidth(pcts), s.TextAlign(s.End), s.NoShrink(true))
 			if resets > 0 {
 				ui.Text(item.reset).Style(s.Width(min(resets, 152)), s.TextAlign(s.End), s.TextColor(muted), one)
 			}

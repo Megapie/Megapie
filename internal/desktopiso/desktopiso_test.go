@@ -388,6 +388,31 @@ func TestCopyRunningAsksPgrep(t *testing.T) {
 	}
 }
 
+// Running tells a Desktop on dir from one on another folder.
+func TestRunningOnAFolder(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("only a Mac has the folder")
+	}
+	dir := filepath.Join(t.TempDir(), "Claude-Magpie-3p")
+	if on, err := Running(dir); on || err != nil {
+		t.Errorf("nothing running: %v %v", on, err)
+	}
+	cmd := exec.Command("/bin/sh", "-c", "read x", "Claude", "--user-data-dir="+dir)
+	if _, err := cmd.StdinPipe(); err != nil { // open, so read waits
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	if on, err := Running(dir); !on || err != nil {
+		t.Errorf("one running: %v %v", on, err)
+	}
+	if on, err := Running(dir + "-other"); on || err != nil {
+		t.Errorf("one on another folder: %v %v", on, err)
+	}
+}
+
 func TestUpgradeClaudeLauncher(t *testing.T) {
 	registered := noRegister(t)
 	home := t.TempDir()

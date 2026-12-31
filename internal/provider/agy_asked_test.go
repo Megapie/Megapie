@@ -200,7 +200,7 @@ func TestAgyUsageReadWhenAsked(t *testing.T) {
 
 	// an agy-cli that could start agy acp or its TUI isn't asked
 	agyPluginVersion = func(plugin.Provider) string { return "0.1.185" }
-	subs, _, _ := refreshCards(oneCardAsked(ctx), card, "")
+	subs, _, _, _ := refreshCards(oneCardAsked(ctx), card, "")
 	if got := reads(); len(got) != 3 {
 		t.Fatalf("an agy-cli older than %s was asked: %q", agyPrintOnlyMin, got)
 	}
@@ -288,7 +288,7 @@ func TestAgyKeptReadingIsAsOfItsRefresh(t *testing.T) {
 	}
 
 	agyPluginVersion = func(plugin.Provider) string { return "0.1.185" }
-	subs, _, _ := refreshCards(oneCardAsked(ctx), card, "")
+	subs, _, _, _ := refreshCards(oneCardAsked(ctx), card, "")
 	if len(subs) != 1 || !strings.Contains(subs[0].ReadError, "older than "+agyPrintOnlyMin) {
 		t.Fatalf("a refresh with an old agy-cli: %+v", subs)
 	}
@@ -556,7 +556,7 @@ func TestAgyCLIManualRefreshPerAccount(t *testing.T) {
 	}
 
 	// Displaced keyring-only stale@x.com under SwitchOnly is still refused with zero reads.
-	subs, _, _ := refreshCards(oneCardAsked(ctx), card, "stale@x.com")
+	subs, _, _, _ := refreshCards(oneCardAsked(ctx), card, "stale@x.com")
 	if len(readUsers) != 1 {
 		t.Fatalf("displaced stale@x.com under SwitchOnly triggered read %v", readUsers)
 	}
@@ -592,7 +592,7 @@ func TestAgyCLIManualRefreshPerAccount(t *testing.T) {
 
 	// 3. Old agy-cli (< 0.1.186) is still refused on named refresh with zero reads.
 	agyPluginVersion = func(plugin.Provider) string { return "0.1.185" }
-	subs, _, _ = refreshCards(oneCardAsked(ctx), card, "b@x.com")
+	subs, _, _, _ = refreshCards(oneCardAsked(ctx), card, "b@x.com")
 	if len(readUsers) != 3 {
 		t.Fatalf("old agy-cli triggered read %v", readUsers)
 	}

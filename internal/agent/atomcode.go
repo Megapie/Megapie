@@ -113,11 +113,34 @@ func atomcodeIn(at place) *Agent {
 	dropMagpie := func(file string) error {
 		return edit.SetTOMLTablesMatching(file, atomcodeAccountNames, atomcodeTablePrefixes, nil)
 	}
+	// had is the default k the user had before magpie, where AtomCode still
+	// has it
+	had := func(k string) string {
+		if d := stashLoad()[key+":"+k]; !usesMagpie(d) && own(d) {
+			return d
+		}
+		return ""
+	}
 	return atomic(&Agent{
 		ID: "atomcode", Name: "AtomCode", Icon: "atomcode", Spelled: prefixed, NoNames: true,
 		UA:  []string{"atomcode"},
 		Bin: "atomcode", Dir: dir, Path: path,
 		ListOnly: true,
+		Unwire: func() error {
+			if usesMagpie(cur()) {
+				return nil // the model set back does it all
+			}
+			return edit.Once(path, func(file string) error {
+				// a default_model picked since leaves the default_provider
+				// written beside it on magpie's
+				if usesMagpie(get("default_provider")) {
+					if err := putBack(file, "default_provider", had("default_provider")); err != nil {
+						return err
+					}
+				}
+				return dropMagpie(file)
+			})
+		},
 		Sync: func() error {
 			ts, err := edit.TOMLTables(path)
 			if err != nil {
@@ -196,13 +219,6 @@ func atomcodeIn(at place) *Agent {
 				}
 				// magpie was in use: the defaults the user had come back
 				// where AtomCode still has them
-				saved := stashLoad()
-				had := func(k string) string {
-					if d := saved[key+":"+k]; !usesMagpie(d) && own(d) {
-						return d
-					}
-					return ""
-				}
 				p, m := had("default_provider"), had("default_model")
 				if err := edit.Once(path, func(file string) error {
 					if err := putBack(file, "default_provider", p); err != nil {

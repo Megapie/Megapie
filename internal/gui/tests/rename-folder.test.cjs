@@ -1,6 +1,6 @@
 // Settings › About › Config folder › Migrate…, there only while a folder is
-// still named magpie: it names each folder and its new name, Cancel posts
-// nothing, Migrate posts it and says MegaPie restarts. With another MegaPie
+// still named magpie: it names each folder and its new name, and what isn't
+// migrated, Cancel posts nothing, Migrate posts it and says MegaPie restarts. With another MegaPie
 // serving it says it waits, and a refusal is shown.
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
@@ -23,7 +23,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.setDefaultNavigationTimeout(60000);
         const errors = [], posts = [];
         page.on("pageerror", (e) => errors.push(e.message));
-        const rename = { from: ["~/.config/magpie", "~/.cache/magpie"], to: ["~/.config/megapie", "~/.cache/megapie"], agents: true };
+        const rename = { from: ["~/.config/magpie", "~/.cache/magpie"], to: ["~/.config/megapie", "~/.cache/megapie"], agents: true, recordings: true };
         const view = { config: rename.from[0], cache: rename.from[1], rename };
         let answer;
         const settings = { dir: "~/.config/magpie", oldFolder: true };
@@ -42,7 +42,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await ask.locator(".rename-folder-path").allTextContents(), ["~/.config/magpie → ~/.config/megapie", "~/.cache/magpie → ~/.cache/megapie"]);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "wider than the window");
         const [box, ...lines] = await ask.evaluate((e) => [e, ...e.querySelectorAll("p.lib-confirm:not(:empty)")].map((x) => x.getBoundingClientRect().width));
-        assert.ok(lines.length === 5 && lines.every((l) => l > box * .85), `text ${lines} in a dialog ${box} wide`);
+        assert.ok((await ask.innerText()).includes(w("MegaPie doesn't have these, so they are off here already and aren't migrated: masking, client certificates, disabled models, groups with rules, providers from seven relay presets, and choosing by price or speed (such a group goes in order). Each file as it was stays beside the new one (*.before-megapie).")), "says nothing of what isn't migrated");
+        assert.ok((await ask.innerText()).includes(w("Conversations Magpie recorded stay in the config folder, under gateway-conversations: MegaPie doesn't show or delete them.")), "says nothing of the recorded conversations");
+        assert.ok(lines.length === 7 && lines.every((l) => l > box * .85), `text ${lines} in a dialog ${box} wide`);
         if (process.env.ARTIFACT_DIR) await page.screenshot({ path: `${process.env.ARTIFACT_DIR}/${engine}-${lang}-${width}-rename.png` });
         await ask.locator("button", { hasText: w("Cancel") }).click();
         await ask.waitFor({ state: "detached" });

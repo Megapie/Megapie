@@ -32,3 +32,14 @@ func TestLoginIDStable(t *testing.T) {
 		t.Fatal("another account had the same id")
 	}
 }
+
+// A plugin's account has no login of its own saved here: the id a gateway
+// key, an account group or an agent holds it by, saved by Magpie, is made of
+// its name each time and still names it.
+func TestLoginIDAsMagpieSavedIt(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if got := LoginID("grok", "API key"); got != "90c6032cd2061274" {
+		t.Errorf("Grok's account is %s here, 90c6032cd2061274 in what Magpie saved", got)
+	}
+}

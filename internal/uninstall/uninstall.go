@@ -91,7 +91,7 @@ var (
 	removeScheme   = unregisterScheme
 	forgetInstall  = update.ForgetInstallDir
 	executable     = os.Executable
-	wired          = (*agent.Agent).Wired
+	connected      = (*agent.Agent).Connected
 	disconnectOne  = disconnect
 )
 
@@ -103,7 +103,7 @@ var codexAppWait = 30 * time.Second
 func Connected() []*agent.Agent {
 	var out []*agent.Agent
 	for _, a := range agents() {
-		if wired(a) {
+		if connected(a) {
 			out = append(out, a)
 		}
 	}
@@ -202,23 +202,42 @@ func System(r *Report) {
 	}
 }
 
-// Folders are magpie's own folders Data removes, and the Library's folder
-// when it keeps that.
-func Folders() (remove []string, keep string) {
+// Folders are magpie's own folders Data removes, and those it keeps, each
+// with why. A setup still under the name magpie, which the user never had
+// migrated, is magpie's: it stays.
+func Folders() (remove []string, kept []Done) {
 	home, _ := os.UserHomeDir()
+	at := appdir.Where()
+	if due := appdir.RenameDue(); due != nil {
+		for _, p := range due.From {
+			kept = append(kept, Done{What: p, Err: "magpie's, never migrated to MegaPie"})
+		}
+	}
+	theirs := func(p string) bool {
+		return slices.ContainsFunc(kept, func(k Done) bool { return within(p, k.What) })
+	}
+	for _, folder := range []struct{ link, target string }{{at.Config, at.ConfigAt}, {at.Cache, at.CacheAt}} {
+		if folder.target != "" && !theirs(folder.link) && !appdir.MovedByUs(folder.link, folder.target) {
+			kept = append(kept, Done{What: folder.link, Err: "linked folder with no matching MegaPie move record"})
+		}
+	}
+	inUse := !theirs(at.Config) && libraryInUse()
+	if inUse {
+		kept = append(kept, Done{What: library.Dir(), Err: "skills and servers your agents use from MegaPie's Library"})
+	}
 	add := func(p string) {
-		if removable(p, home) && !slices.Contains(remove, p) {
+		if removable(p, home) && !theirs(p) && !slices.Contains(remove, p) {
 			remove = append(remove, p)
 		}
 	}
-	cfg := appdir.Config()
-	if libraryInUse() {
-		keep = library.Dir()
+	add(at.Config)
+	add(at.Cache)
+	if !theirs(at.Cache) {
+		add(at.CacheAt)
 	}
-	add(cfg)
-	add(appdir.Cache())
 	oldCfg, oldLinks := appdir.OldLinks()
-	if keep == "" { // agents may reach what is kept by the old path
+	if !inUse && !theirs(at.Config) {
+		add(at.ConfigAt)
 		add(oldCfg)
 	}
 	for _, l := range oldLinks {
@@ -239,7 +258,7 @@ func Folders() (remove []string, keep string) {
 			out = append(out, p)
 		}
 	}
-	return out, keep
+	return out, kept
 }
 
 // libraryInUse says whether the Library holds skills, servers or hooks:
@@ -265,12 +284,12 @@ func libraryInUse() bool {
 // magpie, usage, caches. With the Library in use, everything in magpie's
 // folder but it goes.
 func Data(r *Report) {
-	remove, keep := Folders()
+	remove, kept := Folders()
 	for _, p := range remove {
 		d := Done{What: p}
 		var err error
-		if keep != "" && within(keep, p) {
-			err = removeAllBut(p, keep)
+		if i := slices.IndexFunc(kept, func(k Done) bool { return within(k.What, p) }); i >= 0 {
+			err = removeAllBut(p, kept[i].What)
 		} else {
 			err = os.RemoveAll(p)
 		}
@@ -279,9 +298,7 @@ func Data(r *Report) {
 		}
 		r.Data = append(r.Data, d)
 	}
-	if keep != "" {
-		r.Kept = append(r.Kept, Done{What: keep, Err: "skills and servers your agents use from MegaPie's Library"})
-	}
+	r.Kept = append(r.Kept, kept...)
 }
 
 // removeAllBut removes dir but keep, which is inside it.
@@ -297,7 +314,7 @@ func removeAllBut(dir, keep string) error {
 	for _, e := range es {
 		p := filepath.Join(dir, e.Name())
 		switch {
-		case samePath(p, keep):
+		case samePath(p, keep), e.Name() == appdir.MoveNote:
 		case within(keep, p):
 			errs = append(errs, removeAllBut(p, keep))
 		default:
@@ -309,14 +326,16 @@ func removeAllBut(dir, keep string) error {
 
 // Run uninstalls magpie: agents, then the system, then its files. The
 // app runs Data itself once it has quit (WebView2 holds its folder open
-// while it runs), so it calls Agents and System only.
+// while it runs), so it calls Agents and System only. With anything left on
+// magpie its files stay, as in the app: what an agent had before magpie,
+// the user's own key among it, is only there.
 func Run(ctx context.Context) *Report {
-	r := &Report{}
-	// the service first: one still serving would put magpie back
-	System(r)
-	Agents(ctx, r)
+	r := KeepData(ctx)
+	if r.Failed() {
+		r.Kept = append(r.Kept, Done{What: appdir.Config(), Err: "what your agents had before MegaPie is in it; fix what is marked ! and uninstall again"})
+		return r
+	}
 	Data(r)
-	r.Exe, _ = executable()
 	return r
 }
 
@@ -328,6 +347,7 @@ func Run(ctx context.Context) *Report {
 // uninstalling).
 func KeepData(ctx context.Context) *Report {
 	r := &Report{}
+	// the service first: one still serving would put magpie back
 	System(r)
 	Agents(ctx, r)
 	r.Exe, _ = executable()

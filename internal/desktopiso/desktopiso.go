@@ -439,7 +439,7 @@ var quitCopy = func(twin string) error {
 // 1 is none; any other failure is not known, and nothing is removed from
 // under a Desktop that may still run.
 func copyRunning(pat string) (bool, error) {
-	_, err := askTool("/usr/bin/pgrep", "-f", pat)
+	_, err := askTool("/usr/bin/pgrep", "-f", "--", pat)
 	var ee *exec.ExitError
 	switch {
 	case err == nil:

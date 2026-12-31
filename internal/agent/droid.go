@@ -619,6 +619,12 @@ func droidIn(at place) *Agent {
 		UA:  []string{"factory-cli"},
 		Bin: "droid", Dir: dir, Path: path,
 		ListOnly: true,
+		Unwire: func() error {
+			if starts() != "" {
+				return nil // the model set back does it all
+			}
+			return write(false, "", nil)
+		},
 		Sync: func() error {
 			// droid started on one of magpie's models is on magpie with none
 			// of its entries left too: they are what it lost

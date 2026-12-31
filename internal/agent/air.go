@@ -310,6 +310,15 @@ func airAt(home, cfg string, a *Agent, path string, done notice) *Agent {
 	model := func() string { v, _ := edit.GetJSON(ocPath, "model"); return v }
 	// command is the OpenCode acp.json's Magpie starts
 	command := func() string { v, _ := edit.GetJSON(path, entry+".command"); return v }
+	dropMagpie := func() error {
+		if err := edit.DelJSON(path, entry); err != nil {
+			return err
+		}
+		if err := edit.Remove(ocPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
 	a.Path = path
 	a.Notice = func() string {
 		if !ours() {
@@ -360,6 +369,12 @@ func airAt(home, cfg string, a *Agent, path string, done notice) *Agent {
 		return openCodeShutsMagpie(openCodeShared(cfg), !ok || n[0] >= 2)
 	}
 	a.ListOnly = true
+	a.Unwire = func() error {
+		if usesMagpie(model()) {
+			return nil // the model set back does it all
+		}
+		return dropMagpie()
+	}
 	a.Sync = func() error {
 		var mended error
 		if ours() {
@@ -372,13 +387,7 @@ func airAt(home, cfg string, a *Agent, path string, done notice) *Agent {
 		Get: model,
 		Set: func(v string) error {
 			if v == "" {
-				if err := edit.DelJSON(path, entry); err != nil {
-					return err
-				}
-				if err := edit.Remove(ocPath); err != nil && !os.IsNotExist(err) {
-					return err
-				}
-				return nil
+				return dropMagpie()
 			}
 			ref, ok := strings.CutPrefix(v, magpieID+"/")
 			if !ok || !isMagpie(ref) {

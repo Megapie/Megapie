@@ -3,12 +3,14 @@ package cli
 import (
 	"context"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/term"
 
+	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/daemon"
 	"github.com/yetone/magpie/internal/gateway"
 	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
@@ -64,9 +66,9 @@ func uninstallCmd(args []string) error {
 		}
 	}
 	connected := uninstall.Connected()
-	remove, keep := uninstall.Folders()
+	remove, kept := uninstall.Folders()
 	if keepData {
-		remove, keep = nil, ""
+		remove, kept = nil, nil
 	}
 	if !yes {
 		if !term.IsTerminal(int(os.Stdin.Fd())) {
@@ -87,14 +89,16 @@ func uninstallCmd(args []string) error {
 		for _, p := range remove {
 			fmt.Println("  · deletes", p)
 		}
-		if keep != "" {
-			fmt.Println("  · keeps", keep, "(skills and servers your agents use)")
+		for _, k := range kept {
+			fmt.Printf("  · keeps %s (%s)\n", k.What, k.Err)
 		}
 		if keepData {
 			fmt.Println("  · keeps MegaPie's settings, providers and usage, for a MegaPie installed again")
-			fmt.Print("Uninstall MegaPie? [y/N] ")
-		} else {
+		}
+		if slices.Contains(remove, appdir.Config()) {
 			fmt.Print("Uninstall MegaPie? Your providers, keys and usage in MegaPie can't be brought back. [y/N] ")
+		} else {
+			fmt.Print("Uninstall MegaPie? [y/N] ")
 		}
 		line, _ := stdin().ReadString('\n')
 		if a := strings.ToLower(strings.TrimSpace(line)); a != "y" && a != "yes" {

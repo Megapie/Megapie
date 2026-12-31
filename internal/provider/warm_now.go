@@ -41,6 +41,11 @@ func WarmNow(ctx context.Context, agent, user string) error {
 	if claudeWarmSend == nil {
 		return errors.New("Claude Code isn't available to send the warm-up")
 	}
+	// a press is the user asking what the account has left, as its card's
+	// refresh is
+	if err := RefreshUsage(ctx, agent, ls[i].User); err != nil {
+		return err
+	}
 	if err := warmClaudeLogin(claudeWarmSend)(ctx, ls[i].User); err != nil {
 		return err
 	}

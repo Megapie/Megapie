@@ -474,6 +474,12 @@ func ompAt(at place, dir string, entry func() ompProviderEntry) *Agent {
 		// a list of models is the user's own
 		SplitSuffix: ompSplit,
 		ListOnly:    true,
+		Unwire: func() error {
+			if slices.ContainsFunc(roles, func(r Field) bool { return ompOnMagpie(r.Get()) }) {
+				return nil // the last role set back does it all
+			}
+			return dropMagpie()
+		},
 		Sync: func() error {
 			models := pick("models")
 			if err := syncYAML(at, models, "providers."+magpieID, func() any { return ompProvider(models) }); err != nil {

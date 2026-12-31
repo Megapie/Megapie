@@ -552,6 +552,16 @@ func openClawAt(at place) *Agent {
 		Bin: "openclaw", Dir: dir, Path: path,
 		Notice:   func() string { return noticeOpenClaw.String() },
 		ListOnly: true,
+		Unwire: func() error {
+			s, err := openClawRead(path)
+			if err != nil || s == nil {
+				return err
+			}
+			if ours(gjson.ParseBytes(s)) {
+				return nil // the model set back does it all
+			}
+			return unwire("")
+		},
 		Sync: func() error {
 			s, err := openClawRead(path)
 			if err != nil {

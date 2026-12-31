@@ -15,7 +15,9 @@ window.renameFolderAsk = async function (opening) {
   ed.append(head);
   if (r.from?.length) {
     ed.append(...r.from.map((f, i) => el("p", "lib-confirm rename-folder-path", f + " → " + r.to[i])));
-    ed.append(el("p", "lib-confirm", t("Settings, providers, sign-ins, plugins and environment all come along. The old paths stay as links, so agents and magpie plugins keep working.")));
+    ed.append(el("p", "lib-confirm", t("Settings, providers, sign-ins, plugins and environment come along. The old paths stay as links, so agents and magpie plugins keep working.")));
+    ed.append(el("p", "lib-confirm", t("MegaPie doesn't have these, so they are off here already and aren't migrated: masking, client certificates, disabled models, groups with rules, providers from seven relay presets, and choosing by price or speed (such a group goes in order). Each file as it was stays beside the new one (*.before-megapie).")));
+    if (r.recordings) ed.append(el("p", "lib-confirm", t("Conversations Magpie recorded stay in the config folder, under gateway-conversations: MegaPie doesn't show or delete them.")));
   }
   if (r.agents) ed.append(el("p", "lib-confirm", t("The agents you connected and their old sessions change from magpie to megapie. Quit open agents first; one in use is migrated when MegaPie next starts.")));
   ed.append(el("p", "lib-confirm", t("MegaPie restarts to do it.")));

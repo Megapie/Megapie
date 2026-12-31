@@ -277,9 +277,18 @@ func (f ocFile) pluginSynced() error {
 	return edit.WriteAtomic(path, []byte(want))
 }
 
-// openCodePluginGone takes magpie's plugin beside the OpenCode config at
-// path out, once magpie's provider is out of it.
-func openCodePluginGone(path string) error {
+func dropOpenCodeProvider(path, id, v1 string) error {
+	var drop []string
+	for _, p := range []struct{ key, options string }{{openCodeV1Key, ".options."}, {openCodeNativeKey, ".settings."}} {
+		base, _ := edit.GetJSON(path, p.key+p.options+"baseURL")
+		key, _ := edit.GetJSON(path, p.key+p.options+"apiKey")
+		if sameGateway(base, v1) && givenKey(key, id) {
+			drop = append(drop, p.key)
+		}
+	}
+	if err := edit.DelJSON(path, drop...); err != nil {
+		return err
+	}
 	return ocFile{path: path}.pluginSynced()
 }
 

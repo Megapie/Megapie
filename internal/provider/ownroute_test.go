@@ -20,12 +20,16 @@ func ownEntries() []Entry {
 }
 
 // A bare name the asking agent's own subscription serves goes there,
-// whether found groups are on (a group of it found) or off (none), and
-// says the found group it went past; a group the user made by that name,
-// a provider's id, a group's ref and another agent's request don't.
+// whether found groups are on, off or none, and says the one it went past
+// when that is on; a group the user made by that name, a provider's id, a
+// group's ref and another agent's request don't.
 func TestOwnRoute(t *testing.T) {
 	entries := ownEntries()
-	on := autoGroups(entries, nil)
+	off := autoGroups(entries, nil)
+	on := cloneGroups(off)
+	for i := range on {
+		on[i].Disabled = false
+	}
 	for _, c := range []struct {
 		name      string
 		groups    []Group
@@ -33,7 +37,8 @@ func TestOwnRoute(t *testing.T) {
 		to, group string
 	}{
 		{"on", on, "codex", "gpt-6-astra", "codex/gpt-6-astra", "group/auto-gpt-6-astra"},
-		{"off", nil, "codex", "gpt-6-astra", "codex/gpt-6-astra", ""},
+		{"off", off, "codex", "gpt-6-astra", "codex/gpt-6-astra", ""},
+		{"none", nil, "codex", "gpt-6-astra", "codex/gpt-6-astra", ""},
 		{"1m mark", on, "codex", "gpt-6-astra[1m]", "codex/gpt-6-astra", "group/auto-gpt-6-astra"},
 		{"another agent", on, "claude", "gpt-6-astra", "", ""},
 		{"no agent", on, "", "gpt-6-astra", "", ""},

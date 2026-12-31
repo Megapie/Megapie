@@ -732,7 +732,7 @@ func run(args []string) error {
 		if len(a.Fields) == 0 && a.Import != nil {
 			return fmt.Errorf("remove MegaPie in %s", a.Name)
 		}
-		if !a.Wired() {
+		if !a.Connected() {
 			fmt.Printf("%s is already disconnected from MegaPie\n", a.Name)
 			return nil
 		}

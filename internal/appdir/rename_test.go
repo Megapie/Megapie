@@ -35,7 +35,7 @@ func renameHome(t *testing.T) (config, cache string) {
 // A setup from magpie stays where it is until the user asks.
 func TestRenameOnlyWhenAsked(t *testing.T) {
 	config, cache := renameHome(t)
-	if err := errors.Join(RenamePending(), LinkOldNames()); err != nil {
+	if err := errors.Join(RenamePending(nil), LinkOldNames()); err != nil {
 		t.Fatal(err)
 	}
 	if Config() != filepath.Join(config, "magpie") || Cache() != filepath.Join(cache, "magpie") {
@@ -51,7 +51,7 @@ func TestRenameOnlyWhenAsked(t *testing.T) {
 	if !RenameDue().Pending || !RenameAsked() {
 		t.Fatal("not asked for")
 	}
-	if err := RenamePending(); err != nil {
+	if err := RenamePending(nil); err != nil {
 		t.Fatal(err)
 	}
 	if Config() != filepath.Join(config, "megapie") || Cache() != filepath.Join(cache, "megapie") {
@@ -99,7 +99,7 @@ func TestRenameFailureIsKept(t *testing.T) {
 	if err := AskRename(); err != nil {
 		t.Fatal(err)
 	}
-	if err := RenamePending(); err == nil {
+	if err := RenamePending(nil); err == nil {
 		t.Skip("this system renames in a folder that can't be written")
 	}
 	if Config() != filepath.Join(config, "magpie") {
@@ -155,7 +155,7 @@ func TestRenameTakesLogsAndSystemCache(t *testing.T) {
 	if strings.Contains(Logs(), "megapie") {
 		t.Fatalf("the log MegaPie left isn't kept in use: %s", Logs())
 	}
-	if err := errors.Join(AskRename(), RenamePending()); err != nil {
+	if err := errors.Join(AskRename(), RenamePending(nil)); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(Logs(), logs) {
@@ -171,14 +171,14 @@ func TestRenameTakesLogsAndSystemCache(t *testing.T) {
 // it already: the next start does the rest.
 func TestAnEarlierRenameIsFinished(t *testing.T) {
 	renameHome(t)
-	if err := Rename(); err != nil {
+	if err := Rename(nil); err != nil {
 		t.Fatal(err)
 	}
 	logs, cache := magpieLogs(t)
 	if !RenameAsked() {
 		t.Fatal("the rest isn't due")
 	}
-	if err := RenamePending(); err != nil {
+	if err := RenamePending(nil); err != nil {
 		t.Fatal(err)
 	}
 	checkRest(t, logs, cache)

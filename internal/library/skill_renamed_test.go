@@ -35,7 +35,7 @@ func TestSkillLinksOutliveTheRename(t *testing.T) {
 	if err != nil || before != filepath.Join(config, "magpie/library/skills/notes") {
 		t.Fatalf("%q, %v", before, err)
 	}
-	if err := appdir.Rename(); err != nil {
+	if err := appdir.Rename(nil); err != nil {
 		t.Fatal(err)
 	}
 	if !ours(link, "notes") {

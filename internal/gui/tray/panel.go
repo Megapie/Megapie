@@ -87,6 +87,7 @@ func glyph(size int, path string) *ui.SVG {
 }
 
 var (
+	checkIcon    = glyph(16, "M2.5 8.5l3.5 3.5 7.5-8")
 	refreshIcon  = glyph(16, "M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3")
 	openIcon     = glyph(16, "M6 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V10M9 2h5v5M14 2 8 8")
 	settingsIcon = glyph(24, "M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2zM12 9a3 3 0 1 1 0 6a3 3 0 1 1 0-6z")
@@ -98,9 +99,11 @@ type panel struct {
 	*host
 	tab, period, metric, split *ui.Signal[int]
 	reload                     [tabCount]func()
+	refresh                    [tabCount]*ui.Signal[refreshState]
 	age                        *ui.Signal[string]
 	icons                      map[string]ui.ImageSource
 	code                       string
+	still                      bool
 }
 
 func (p *panel) icon(name string, size float32) {
@@ -151,50 +154,109 @@ func iconButton(key string, icon *ui.SVG, click func()) {
 	button(label, click).Tooltip(label).Style(s.Size(26)).Children(func() { ui.Icon(icon).Style(s.Size(14), s.TextColor(muted)) })
 }
 
-func segments(choice *ui.Signal[int], height int, labels ...string) {
-	wide := height == 26
-	row := ui.Row().Style(s.Height(height), s.Align(s.Center), s.NoShrink(true))
-	if wide {
-		row.Style(s.Gap(2.5), s.PaddingX(12))
-	} else {
-		row.Style(s.Padding(2), s.Radius(8), s.Background(ink("#ffffff", "#2e2f36")))
+type refreshState struct {
+	busy, failed  bool
+	card, message string
+}
+
+func refreshing(card string) refreshState {
+	return refreshState{busy: true, card: card, message: word("Refreshing…")}
+}
+
+func (p *panel) refreshButton(label, card string, click func(), show func() bool) {
+	state := func() refreshState {
+		if card != "" {
+			return p.refresh[allowancesTab].Get()
+		}
+		return p.refresh[p.tab.Get()].Get()
 	}
-	row.Children(func() {
-		for i, key := range labels {
-			label := word(key)
-			on := func() bool { return choice.Get() == i }
-			b := button(label, func() { choice.Set(i) }).Checked(on).Style(s.Height(s.Fill), s.Dynamic(func() s.Attr {
-				if on() {
-					if wide {
-						return s.Of(active, s.Background(face))
-					}
-					return active
-				}
-				return s.Hover(s.Background(rail))
-			}))
-			fs := float32(11)
-			if wide {
-				b.Style(stretch, s.Radius(7))
-				fs = 12
-			} else {
-				b.Style(s.PaddingX(8), s.Radius(5))
-				if height == 25 {
-					fs = 11.5
-					b.Style(s.PaddingX(9))
-				}
+	busy := func() bool { return state().busy }
+	active := func() bool { return card == "" || state().card == card }
+	btn := button(label, click).Tooltip(label).Disabled(busy).DimDisabled(false).Busy(func() bool { return busy() && active() })
+	size := 14
+	if show == nil {
+		btn.KeyShortcuts(ui.Cmd, ui.KeyR).Tooltip(label + "  " + ui.ShortcutText(ui.Cmd, ui.KeyR)).Style(s.Size(26))
+	} else {
+		size = 12
+		btn.Style(s.Size(18), s.NoShrink(true), s.Opacity(func() float32 {
+			if show() || active() {
+				return 1
 			}
-			b.Children(func() {
-				ui.Text(label).Style(one, s.FontSize(fs), s.TextColor(func() s.Color {
-					if on() {
-						return fg
-					}
-					return muted
-				}), s.FontWeight(func() s.Weight {
-					if wide && on() {
-						return s.Semibold
-					}
-					return s.Regular
-				}))
+			return 0
+		}), s.FocusVisible(s.Opacity(1)))
+	}
+	btn.Children(func() {
+		ui.Dynamic(func() {
+			r := state()
+			switch {
+			case active() && r.busy:
+				ui.Spinner().Label(word("Refreshing…")).Style(s.Size(size+2), s.TextColor(accent))
+			case active() && r.failed:
+				ui.Icon(refreshIcon).Style(s.Size(size), s.TextColor(warn))
+			case active() && r.message != "":
+				ui.Icon(checkIcon).Style(s.Size(size), s.TextColor(good))
+			default:
+				ui.Icon(refreshIcon).Style(s.Size(size), s.TextColor(muted))
+			}
+		})
+	})
+}
+
+func (p *panel) refreshNote() {
+	tab := p.tab.Get()
+	r := p.refresh[tab].Get()
+	text, color := r.message, muted
+	switch {
+	case r.busy:
+		color = accent
+	case r.failed:
+		color = warn
+	case text != "":
+		color = good
+	case tab == allowancesTab:
+		text = p.age.Get()
+	}
+	if text != "" {
+		ui.Text(text).Style(s.FontSize(12), s.TextColor(color), one).Tooltip(text)
+	}
+}
+
+func (p *panel) tabs() {
+	tabs := ui.TabsBase(p.tab)
+	tabs.List.Style(s.Height(26), s.MarginX(11.5)).Children(func() {
+		thumb := ui.Box().PassThrough(true).Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Width(s.Percent(100.0/tabCount)), s.Height(s.Fill), s.PaddingX(1), s.Dynamic(func() s.Attr {
+			return s.TranslatePercent(float32(p.tab.Get())*100, 0)
+		}))
+		if !p.still {
+			thumb.Style(ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 170 * time.Millisecond}}))
+		}
+		thumb.Children(func() { ui.Box().Style(active, s.Background(face), s.Radius(7), s.Grow(1)) })
+		for i, key := range [...]string{"Routing", "Allowances", "Usage"} {
+			label := word(key)
+			shortcut := ui.Key1 + ui.Key(i)
+			tab := tabs.Tab().Label(label).KeyShortcuts(ui.Cmd, shortcut).Style(stretch, center, s.Height(s.Fill), s.Radius(7), s.Cursor(s.CursorPointer), s.TextColor(muted),
+				s.Hover(s.Background(rail)), s.Checked(s.Background(s.Transparent), s.FontWeight(s.Semibold), s.TextColor(fg)))
+			tab.Children(func() { ui.Text(label).Style(one, s.FontSize(12)) })
+			ui.Shortcut(ui.Cmd, shortcut, func() {
+				p.tab.Set(i)
+				tab.Focus()
+			})
+		}
+	})
+}
+
+func segments(choice *ui.Signal[int], height int, labels ...string) {
+	parts := ui.SegmentedBase(choice)
+	fs, pad := float32(11), 8
+	if height == 25 {
+		fs, pad = 11.5, 9
+	}
+	parts.Group.Style(s.Height(height), s.Padding(2), s.Radius(8), s.Background(ink("#ffffff", "#2e2f36"))).Children(func() {
+		for _, key := range labels {
+			label := word(key)
+			parts.Segment().Label(label).Style(center, s.Height(s.Fill), s.PaddingX(pad), s.Radius(5), s.Cursor(s.CursorPointer), s.TextColor(muted),
+				s.Hover(s.Background(rail)), s.Checked(active, s.TextColor(fg))).Children(func() {
+				ui.Text(label).Style(one, s.FontSize(fs))
 			})
 		}
 	})
@@ -215,7 +277,17 @@ func (h *host) panelView(card, theme string, zoom int) {
 		metric: ui.NewSignal(h.metric), split: ui.NewSignal(h.split),
 		age: ui.NewSignal(""), icons: make(map[string]ui.ImageSource),
 	}
-	prefsNow := settings.Shared()
+	for tab := range p.refresh {
+		state := ui.NewSignal(refreshState{})
+		p.refresh[tab] = state
+		ui.Watch(state.Get, func(r, _ refreshState) {
+			if !r.busy && !r.failed && r.message != "" {
+				ui.OnCleanup(c.After(2*time.Second, func() { state.Set(refreshState{}) }))
+			}
+		})
+	}
+	prefsNow := settings.Ref()
+	p.still = prefsNow.ReduceMotion
 	p.code = "monospace"
 	if f := prefsNow.CodeFont; f != nil {
 		p.code = f.Family
@@ -241,16 +313,19 @@ func (h *host) panelView(card, theme string, zoom int) {
 			})
 			ui.Spacer()
 			ui.Show(func() bool { return p.tab.Get() != routingTab }, func() {
-				iconButton("Refresh", refreshIcon, func() {
-					if reload := p.reload[p.tab.Peek()]; reload != nil {
+				refresh := func() {
+					tab := p.tab.Peek()
+					if reload := p.reload[tab]; reload != nil && !p.refresh[tab].Peek().busy {
 						reload()
 					}
-				})
+				}
+				ui.Shortcut(ui.Cmd, ui.KeyR, refresh)
+				p.refreshButton(word("Refresh"), "", refresh, nil)
 			})
 			iconButton("Open MegaPie", openIcon, open)
 			iconButton("Settings", settingsIcon, prefs)
 		})
-		segments(p.tab, 26, "Routing", "Allowances", "Usage")
+		p.tabs()
 		visited := ui.NewSignal([tabCount]bool{})
 		ui.Watch(p.tab.Get, func(tab, _ int) {
 			height.Set(root.LayoutBounds().H)
@@ -260,16 +335,12 @@ func (h *host) panelView(card, theme string, zoom int) {
 		})
 		for tab, draw := range [...]func(){p.routing, func() { p.allowances(card) }, p.stats} {
 			ui.Show(func() bool { return visited.Get()[tab] }, func() {
-				ui.ScrollView().Hidden(func() bool { return p.tab.Get() != tab }).
+				ui.ScrollView().Role(ui.RoleTabPanel).Hidden(func() bool { return p.tab.Get() != tab }).
 					Style(s.Grow(1), s.MinHeight(0), s.Padding(11, 12, 12), s.Gap(8)).Children(draw)
 			})
 		}
 		ui.Row().Style(s.Height(36), s.Padding(0, 8, 2, 14), s.BorderWidth(1, 0, 0, 0), s.BorderColor(rule), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-			ui.Dynamic(func() {
-				if age := p.age.Get(); p.tab.Get() == allowancesTab && age != "" {
-					ui.Text(age).Style(s.FontSize(12), s.TextColor(muted))
-				}
-			})
+			ui.Dynamic(p.refreshNote)
 			ui.Spacer()
 			link("Quit", quit)
 		})
@@ -295,12 +366,25 @@ func whileVisible(every time.Duration, refresh func()) {
 	ui.OnCleanup(func() { stop() })
 }
 
+func placeholder(width int) {
+	ui.Box().Style(s.Background(rail), s.Width(width), s.Height(8), s.Radius(4))
+}
+
 func panelBody(draw func()) {
 	ui.Errored(func(err error, retry func()) {
 		ui.Text(err.Error()).Style(s.TextColor(bad), s.FontSize(12))
 		link("Retry", retry)
 	}, func() {
-		ui.Loading(func() { ui.Text(word("Loading…")).Style(s.TextColor(muted), s.Margin(14, 4)) }, func() { ui.Dynamic(draw) })
+		ui.Loading(func() {
+			ui.Text(word("Loading…")).Style(s.TextColor(muted), s.Height(21), s.MarginLeft(4))
+			for i := range 4 {
+				ui.Column().Style(tile, s.Padding(20, 12), s.Gap(15)).Children(func() {
+					placeholder(112 + i%2*42)
+					placeholder(278)
+					placeholder(220)
+				})
+			}
+		}, func() { ui.Dynamic(draw) })
 	})
 }
 

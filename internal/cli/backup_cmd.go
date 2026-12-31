@@ -229,6 +229,16 @@ func restoreCmd(args []string) error {
 	if len(r.PluginsSkipped) > 0 {
 		fmt.Println(muted.Render("Plugins not installed: " + strings.Join(r.PluginsSkipped, ", ") + ". To install them, run it again with --plugins, or add one with megapie plugin add <plugin>."))
 	}
+	if len(r.LeftOut) > 0 {
+		var what []string
+		for _, l := range r.LeftOut {
+			if len(l.Names) > 0 {
+				l.What += " (" + strings.Join(backup.ShownNames(l.Names), ", ") + ")"
+			}
+			what = append(what, l.What)
+		}
+		fmt.Println(muted.Render("In the backup, but MegaPie doesn't have it, so it wasn't put in: " + strings.Join(what, ", ")))
+	}
 	if len(r.PluginsLeft) > 0 {
 		fmt.Println(muted.Render("Plugins added from a folder or file aren't in the backup: " + strings.Join(r.PluginsLeft, ", ") + ". To use them here, copy them from the other computer and add them with megapie plugin add <path>."))
 	}

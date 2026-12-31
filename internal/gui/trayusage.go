@@ -411,7 +411,22 @@ func trayAsOf(lang string, q provider.SubscriptionQuota) string {
 	if q.AsOf == nil {
 		return ""
 	}
-	return "\n" + TrayText(lang, "as of %s, couldn't be read just now", q.AsOf.Local().Format(TrayText(lang, "Jan 2 15:04")))
+	return "\n" + TrayReadingTime(lang, q)
+}
+
+func TrayReadingTime(lang string, q provider.SubscriptionQuota) string {
+	key := "as of %s, couldn't be read just now"
+	switch {
+	case TrayRenewal(q), q.ReadWhenAsked && q.ReadError == "":
+		key = "as of %s"
+	case q.ReadDeferred && q.ReadError == "":
+		key = "as of %s, not refreshed this time"
+	}
+	return TrayText(lang, key, q.AsOf.Local().Format(TrayText(lang, "Jan 2 15:04")))
+}
+
+func TrayRenewal(q provider.SubscriptionQuota) bool {
+	return strings.HasPrefix(cmp.Or(q.ReadError, q.Error), "agy's sign-in is due to be renewed. Refresh")
 }
 
 func resetAt(w provider.QuotaWindow, now time.Time) time.Time {
@@ -536,6 +551,7 @@ func trayNotAsked(lang string, cards []provider.SubscriptionQuota) []provider.Su
 	for i, q := range cards {
 		if provider.UsageNotAsked(q) {
 			cards[i].Error = TrayText(lang, trayAskedOnly)
+			cards[i].ReadWhenAsked = true
 		}
 	}
 	return cards

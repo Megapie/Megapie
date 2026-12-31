@@ -31,7 +31,9 @@ import (
 
 // claudeDirsRoot holds the saved Claude accounts' config directories, and
 // the sign-ins being made.
-func claudeDirsRoot() string { return filepath.Join(filepath.Dir(Path()), "claude-accounts") }
+func claudeDirsRoot() string { return claudeDirsIn(filepath.Dir(Path())) }
+
+func claudeDirsIn(config string) string { return filepath.Join(config, "claude-accounts") }
 
 // claudeAccountDir is the config directory a saved Claude account runs
 // Claude Code in.
@@ -57,6 +59,9 @@ func claudeDirService(dir string) string {
 // marked "sign in again" and passed over while Claude Code itself still
 // ran on it.
 var errClaudeKeychainUnread = errors.New("the keychain holding this Claude account's sign-in couldn't be read (out of reach from this session, or locked); nothing was changed")
+
+// errClaudeKeychainUnwritten is one that took no item (CarryClaudeDir).
+var errClaudeKeychainUnwritten = errors.New("the keychain didn't take this Claude account's sign-in; nothing was changed")
 
 // errClaudeKeychainLeft is errClaudeKeychainUnread for a keychain left
 // alone on purpose (MAGPIE_NO_KEYCHAIN): unknown the same way, said as
@@ -138,13 +143,77 @@ func clearClaudeDir(dir string) {
 		return
 	}
 	if claudeKeychain {
-		if _, err := securityRun(keychainWait, false, "delete-generic-password", "-s", claudeDirService(dir), "-a", claudeKeychainAccount()); err == nil {
-			// a read of the item answered before it went, and not taken yet,
-			// is not handed out after
-			forgetKeychainRuns()
-		}
+		dropClaudeItem(dir)
 	}
 	_ = os.Remove(filepath.Join(dir, ".credentials.json"))
+}
+
+// dropClaudeItem takes the keychain item for config directory dir away.
+func dropClaudeItem(dir string) {
+	if _, err := securityRun(keychainWait, false, "delete-generic-password", "-s", claudeDirService(dir), "-a", claudeKeychainAccount()); err == nil {
+		// a read of the item answered before it went, and not taken yet,
+		// is not handed out after
+		forgetKeychainRuns()
+	}
+}
+
+// CarryClaudeDir has the keychain item for config directory from, which
+// Claude Code names for its path (claudeDirService), follow it to the path
+// to: it is copied to its name there, before the directory is renamed, and
+// what it answers takes away the one of the two whose path isn't the
+// directory's then. An item that couldn't be read or written is an error,
+// with nothing changed.
+func CarryClaudeDir(from, to string) (done func(renamed bool), err error) {
+	done = func(bool) {}
+	if !claudeKeychain || discoveryOff() || settings.KeychainOff() {
+		return done, nil
+	}
+	out, err := securityRun(keychainAsk, false, "find-generic-password", "-s", claudeDirService(from), "-a", claudeKeychainAccount(), "-w")
+	if keychainItemMissing(err) {
+		return done, nil
+	}
+	if err != nil {
+		return nil, errClaudeKeychainUnread
+	}
+	b, _ := keychainText(bytes.TrimSpace(out))
+	if _, err := securityAdd(keychainWait, claudeDirService(to), claudeKeychainAccount(), string(b)); err != nil {
+		return nil, errClaudeKeychainUnwritten
+	}
+	return func(renamed bool) {
+		if renamed {
+			dropClaudeItem(from)
+		} else {
+			dropClaudeItem(to)
+		}
+	}, nil
+}
+
+// CarryClaudeAccounts is CarryClaudeDir for each saved account's config
+// directory, as Config is renamed (appdir.Carry).
+func CarryClaudeAccounts(from, to string) (done func(renamed bool), err error) {
+	from, to = claudeDirsIn(from), claudeDirsIn(to)
+	dirs, err := os.ReadDir(from)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	var each []func(renamed bool)
+	done = func(renamed bool) {
+		for _, d := range each {
+			d(renamed)
+		}
+	}
+	for _, d := range dirs {
+		if !d.IsDir() {
+			continue
+		}
+		one, err := CarryClaudeDir(filepath.Join(from, d.Name()), filepath.Join(to, d.Name()))
+		if err != nil {
+			done(false)
+			return nil, err
+		}
+		each = append(each, one)
+	}
+	return done, nil
 }
 
 // forgetClaudeDir removes a saved account's config directory altogether.

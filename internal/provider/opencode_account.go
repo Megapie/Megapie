@@ -61,6 +61,7 @@ import (
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/redact"
+	"github.com/yetone/magpie/internal/spent"
 )
 
 // openCodeClientID is the client OpenCode signs in as.
@@ -69,6 +70,8 @@ const openCodeClientID = "opencode-cli"
 // openCodeRefreshMargin is how long before it runs out a token is
 // refreshed (Credential.expiring).
 const openCodeRefreshMargin = 5 * time.Minute
+
+const openCodeRefreshTimeout = 10 * time.Second
 
 // openCodeRefreshPause is how long a refresh that failed (not refused) is
 // not tried again; the token goes on while it lasts.
@@ -97,6 +100,8 @@ var openCodeAccountMu sync.Mutex
 // openCodeRefreshing lets one refresh run at a time; a request waits for
 // it no longer than its own context.
 var openCodeRefreshing = make(chan struct{}, 1)
+
+var openCodeGiven spent.Tokens[openCodeAccount]
 
 // openCodeRefreshFailed is when a refresh last failed for want of an
 // answer, under openCodeRefreshing.
@@ -483,12 +488,12 @@ var errOpenCodeEnded = errors.New("OpenCode ended the sign-in: sign in again")
 // access and refresh token, and the org the Console names. A 400
 // invalid_grant ends the sign-in.
 func openCodeRefresh(ctx context.Context, had string) (openCodeAccount, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	wait, cancel := context.WithTimeout(ctx, openCodeRefreshTimeout)
 	defer cancel()
 	select {
 	case openCodeRefreshing <- struct{}{}:
-	case <-ctx.Done():
-		return openCodeAccount{}, ctx.Err()
+	case <-wait.Done():
+		return openCodeAccount{}, wait.Err()
 	}
 	defer func() { <-openCodeRefreshing }()
 	openCodeAccountMu.Lock()
@@ -508,16 +513,11 @@ func openCodeRefresh(ctx context.Context, had string) (openCodeAccount, error) {
 	case openCodeConsoleTestOnly():
 		return openCodeAccount{}, errors.New("a test never refreshes at the real OpenCode Console")
 	}
-	status, raw, err := openCodeConsoleJSON(ctx, http.MethodPost, openCodeServer(a.Server)+"/auth/device/token", "", map[string]any{
-		"grant_type":    "refresh_token",
-		"refresh_token": a.Refresh,
-		"client_id":     openCodeClientID,
+	fresh, err := openCodeGiven.Renew(openCodeServer(a.Server), a.Refresh, func() (openCodeAccount, string, error) {
+		fresh, err := askOpenCodeRefresh(ctx, a)
+		return fresh, fresh.Refresh, err
 	})
-	var r openCodeTokenReply
-	if err == nil && json.Unmarshal(raw, &r) != nil {
-		err = fmt.Errorf("OpenCode answered the refresh %d %s", status, volcHead(raw))
-	}
-	if err == nil && status == http.StatusBadRequest && r.Error == "invalid_grant" {
+	if errors.Is(err, errOpenCodeEnded) {
 		openCodeAccountMu.Lock()
 		defer openCodeAccountMu.Unlock()
 		if now, ok := readOpenCodeAccount(); ok && now.Refresh == a.Refresh {
@@ -525,9 +525,6 @@ func openCodeRefresh(ctx context.Context, had string) (openCodeAccount, error) {
 			_ = saveOpenCodeAccount(&now)
 		}
 		return openCodeAccount{}, errOpenCodeEnded
-	}
-	if err == nil && (status/100 != 2 || r.Access == "") {
-		err = fmt.Errorf("OpenCode answered the refresh %d %s", status, volcHead(raw))
 	}
 	if err != nil {
 		openCodeRefreshFailed = time.Now()
@@ -541,18 +538,43 @@ func openCodeRefresh(ctx context.Context, had string) (openCodeAccount, error) {
 		// signed out, or in again, while this asked
 		return openCodeAccount{}, errors.New("the OpenCode sign-in changed")
 	}
-	now.Access = r.Access
+	return fresh, saveOpenCodeAccount(&fresh)
+}
+
+// askOpenCodeRefresh is a with the tokens the Console gives for its refresh
+// token. Once sent, it is waited for even when whoever asked gives up: the
+// Console rotates the refresh token as it answers.
+func askOpenCodeRefresh(ctx context.Context, a openCodeAccount) (openCodeAccount, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openCodeRefreshTimeout)
+	defer cancel()
+	status, raw, err := openCodeConsoleJSON(ctx, http.MethodPost, openCodeServer(a.Server)+"/auth/device/token", "", map[string]any{
+		"grant_type":    "refresh_token",
+		"refresh_token": a.Refresh,
+		"client_id":     openCodeClientID,
+	})
+	if err != nil {
+		return a, err
+	}
+	var r openCodeTokenReply
+	unreadable := json.Unmarshal(raw, &r) != nil
+	if !unreadable && status == http.StatusBadRequest && r.Error == "invalid_grant" {
+		return a, errOpenCodeEnded
+	}
+	if unreadable || status/100 != 2 || r.Access == "" {
+		return a, fmt.Errorf("OpenCode answered the refresh %d %s", status, volcHead(raw))
+	}
+	a.Access = r.Access
 	if r.Refresh != "" {
-		now.Refresh = r.Refresh
+		a.Refresh = r.Refresh
 	}
-	now.Expires = 0
+	a.Expires = 0
 	if r.ExpiresIn > 0 {
-		now.Expires = time.Now().Add(time.Duration(r.ExpiresIn * float64(time.Second))).UnixMilli()
+		a.Expires = time.Now().Add(time.Duration(r.ExpiresIn * float64(time.Second))).UnixMilli()
 	}
-	if r.OrgID != nil && *r.OrgID != "" && *r.OrgID != now.OrgID {
-		now.OrgID, now.OrgName = *r.OrgID, *r.OrgID
+	if r.OrgID != nil && *r.OrgID != "" && *r.OrgID != a.OrgID {
+		a.OrgID, a.OrgName = *r.OrgID, *r.OrgID
 	}
-	return now, saveOpenCodeAccount(&now)
+	return a, nil
 }
 
 // openCodeAccountRefused takes a 401 to a request signed with the

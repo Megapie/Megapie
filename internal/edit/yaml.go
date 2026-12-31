@@ -404,6 +404,23 @@ func parseYAMLRoot(b []byte) (*yaml.Node, error) {
 	return root, nil
 }
 
+// YAMLFault is why the YAML file at path can't be edited: it can't be read
+// or isn't one valid document. nil when it is, isn't there or is empty. The
+// file is looked through once each time it changes.
+func YAMLFault(path string) error {
+	fault, err := readKept("yaml fault", path, func(b []byte) (error, error) {
+		_, fault := parseYAMLDocument(TrimBOM(b))
+		return fault, nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fault
+}
+
 // loadYAMLForEdit validates input even when the requested key is unchanged
 // or missing.
 func loadYAMLForEdit(path string) (*yaml.Node, error) {

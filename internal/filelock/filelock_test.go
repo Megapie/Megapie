@@ -68,6 +68,29 @@ func TestLockAcrossProcesses(t *testing.T) {
 	unlock()
 }
 
+// A Mutex with a Wait of its own waits that long, not the package's: a
+// lock held while a vendor answers is held longer than one for a write.
+func TestMutexWaitsItsOwnWait(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.json.lock")
+	holder := exec.Command(os.Args[0], "-test.run=^TestLockHolder$", "-test.count=1")
+	holder.Env = append(os.Environ(), "MAGPIE_FILELOCK_HOLD="+path)
+	out, _ := holder.StdoutPipe()
+	if err := holder.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { holder.Process.Kill(); holder.Wait() })
+	if line, _ := bufio.NewReader(out).ReadString('\n'); line != "locked\n" {
+		t.Fatalf("the other MegaPie: %q", line)
+	}
+	m := Mutex{Path: func() string { return path }, Wait: 300 * time.Millisecond}
+	start := time.Now()
+	m.Lock()
+	m.Unlock()
+	if took := time.Since(start); took < m.Wait || took > Wait/2 {
+		t.Fatalf("waited %v for another MegaPie, want %v", took, m.Wait)
+	}
+}
+
 // #1665: each take asked the system to make the lock file's folder before
 // it opened the file, ~190 times in a Windows start's first 25s, each one
 // work an antivirus filter driver adds its own to. The folder is made only

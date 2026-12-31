@@ -97,6 +97,18 @@ func TestClaudeReadOnlyWhenAsked(t *testing.T) {
 			age(5 * time.Hour)
 			AwaitAllowance(bg, "claude", user)
 		}},
+		{"a window to warm", func(t *testing.T, user, _ string, _ func(time.Duration)) {
+			over := time.Now().Add(-time.Minute)
+			claudeUsage.Lock()
+			claudeUsage.m = map[string]claudeUsageEntry{strings.ToLower(user): {at: over.Add(-time.Hour), tried: over.Add(-time.Hour),
+				ws: []QuotaWindow{{Name: "5 hours", Span: 5 * time.Hour, Used: 40, ResetsAt: &over}}}}
+			claudeUsage.Unlock()
+			claudeUsedSince = func(time.Time) bool { return false }
+			w := claudeWarmer(nil)
+			w.path, w.pause = filepath.Join(t.TempDir(), "claude-warmup.json"), nil
+			w.send = func(context.Context, string) error { return nil }
+			w.warmNow(bg, "all", nil)
+		}},
 	} {
 		for _, reads := range []string{"", "asked"} {
 			t.Run(c.name+"/"+reads, func(t *testing.T) {

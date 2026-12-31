@@ -67,6 +67,27 @@ const words = {
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(`${engine}: a blocked device page keeps its link with the OpenCode code`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ reducedMotion: "reduce" });
+    page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(60000);
+    await page.addInitScript(() => { window.open = () => null; });
+    const posts = [];
+    await page.context().route("**/*", serve("en", posts, { asked: 0 }));
+    await page.goto("http://magpie.test/?view=providers&edit=zen");
+    const box = page.locator(".editor .opencode-account");
+    await box.getByRole("button", { name: words.en.signIn }).click();
+    await box.getByText(words.en.confirm, { exact: true }).waitFor();
+    const link = page.getByRole("link", { name: "Open in browser" });
+    const [tab] = await Promise.all([page.waitForEvent("popup"), link.click()]);
+    await tab.waitForURL(PAGE);
+    assert.equal(await tab.evaluate(() => window.opener === null), true);
+    assert.deepEqual(posts.filter((p) => p.method === "TAB"), [{ method: "TAB", path: PAGE }]);
+    assert.equal(posts.filter((p) => p.method === "POST").length, 1, "reuses the original sign-in");
+  });
+
   for (const [lang, w] of Object.entries(words)) {
     for (const width of [900, 420]) {
       test(`${engine} ${lang} ${width}px: an OpenCode provider's editor signs in to the OpenCode account`, async (t) => {

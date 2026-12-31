@@ -169,6 +169,26 @@ func TestBrowserMainSignIn(t *testing.T) {
 	}
 }
 
+func TestOnlyTrayCanOpenBlockedSignIn(t *testing.T) {
+	sandboxHome(t)
+	owner := &opens{}
+	const link = "https://example.invalid/authorize"
+	for _, w := range []Windows{webHost{}, appWebHost{app: owner}, desktopTab{owner}} {
+		page := webPageHandler(t, w, nil)
+		rec := httptest.NewRecorder()
+		page.ServeHTTP(rec, httptest.NewRequest("POST", "/api/open", strings.NewReader(`{"url":"`+link+`","signIn":true}`)))
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("%T: %d", w, rec.Code)
+		}
+		if _, ok := w.(desktopTab); !ok && len(owner.links) != 0 {
+			t.Fatalf("%T opened a page on the app's computer", w)
+		}
+	}
+	if len(owner.links) != 1 || owner.links[0] != link {
+		t.Fatalf("tray did not open the blocked page exactly once: %v", owner.links)
+	}
+}
+
 func TestOpeningPagesDoesNotClaimGateway(t *testing.T) {
 	onePortHome(t)
 	was := served.Swap(nil)

@@ -95,6 +95,12 @@ window.pluginsSaid = function (r) {
   return lines;
 };
 
+// leftOutSaid: what of magpie's a backup has that MegaPie doesn't, as lines
+window.leftOutSaid = function (r) {
+  const names = r.LeftOut?.map((l) => l.Names ? t("{what} ({names})", { what: t(l.What), names: l.Names.join(t(", ")) }) : t(l.What)).join(t(", "));
+  return names ? [t("In the backup, but MegaPie doesn't have it, so it wasn't put in: {names}", { names })] : [];
+};
+
 window.importForm = function () {
   const ed = el("div", "editor sync-form");
   let chosen = null;
@@ -182,7 +188,7 @@ window.importForm = function () {
       if (r.SignIn?.length) lines.push(r.SignIns
         ? t("This backup's settings use {names}, which isn't signed in on this computer, and the backup has no sign-in for it. To use it here, sign in in Providers › Add a provider; if you don't, nothing needs doing.", { names: subNames(r.SignIn) })
         : t("This backup's settings use {names}, which isn't signed in on this computer. A backup carries settings, not sign-ins: to use it here, sign in in Providers › Add a provider; if you don't, nothing needs doing.", { names: subNames(r.SignIn) }));
-      lines.push(...pluginsSaid(r));
+      lines.push(...pluginsSaid(r), ...leftOutSaid(r));
       if (r.Usage != null) lines.push(t("Usage history: {n} calls added", { n: r.Usage }));
       const ar = r.AgentFiles, agentName = (id) => ({ claude: "Claude Code", codex: "Codex", pi: "Pi", omp: "omp" })[id] || state?.agents?.find((a) => a.id === id)?.name || id;
       const names = ar?.written?.map(agentName).join(t(", "));

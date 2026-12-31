@@ -126,10 +126,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await err.textContent(), w.down);
         const code = lib.locator(".lib-signin-link code");
         assert.equal(await code.textContent(), MCP_LINK);
-        assert.ok(await lib.locator(".lib-signin-link button").isVisible(), "a copy button beside the link");
+        assert.ok(await lib.locator(".lib-signin-link button.copy").isVisible(), "a copy button beside the link");
+        const retry = lib.getByRole("button", { name: w.again, exact: true });
+        assert.ok(await retry.isVisible(), "a retry beside the link");
         const box2 = await code.boundingBox(), modal = await page.locator("#modal .lib-editor").boundingBox();
         assert.ok(box2.x + box2.width <= modal.x + modal.width + 1, "the link stays inside the editor");
         assert.equal(await overflow(page), 0, "nothing past the right edge");
+        await Promise.all([page.waitForResponse((r) => r.url().endsWith("/api/open")), retry.click()]);
+        await err.waitFor({ state: "detached" });
+        assert.deepEqual(st.opens, [LINK, LINK, MCP_LINK]);
+        assert.equal(await err.count(), 0, "a successful retry clears the error");
         await ctx.close();
         assert.deepEqual(errors, []);
       });
