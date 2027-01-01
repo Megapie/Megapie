@@ -65,48 +65,28 @@ func internetSettings(t *testing.T, vals map[string]any) {
 	}
 }
 
-// @bitssly on X, on Windows itself: a VPN app turned off leaves Internet
-// Options' proxy on, at its loopback port. Read from the registry, with
-// the real check of the port: direct while nothing listens, the proxy
-// again once something does.
-func TestWindowsDeadSystemProxyGoesDirect(t *testing.T) {
+func TestWindowsKeepsUnavailableSystemProxy(t *testing.T) {
 	clearProxyEnv(t)
-	shellSays(t, nil)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { l.Close() })
 	addr := l.Addr().String()
-	l.Close()
 	internetSettings(t, map[string]any{"ProxyEnable": 1, "ProxyServer": addr, "ProxyOverride": "<local>"})
-	if p, ok := system(); !ok || p.URL != "http://"+addr {
-		t.Fatalf("system() = %+v, %v; want the registry's proxy", p, ok)
-	}
-	oldDial, oldRead := dialShell, readSystem
-	dialShell, readSystem = dialPort, system
-	t.Cleanup(func() { dialShell, readSystem = oldDial, oldRead })
-	sysCache.at = time.Time{}
-	shellPorts.Lock()
-	shellPorts.seen = nil
-	shellPorts.Unlock()
-
-	if got := proxyFor(t, "https://api.example/"); got != "" {
-		t.Fatalf("the dead registry proxy was taken: %q", got)
-	}
-	if got, from := Describe(); from != "down" || got != "http://"+addr {
-		t.Fatalf("Describe = %q (%s), want down", got, from)
-	}
-	if env := Env([]string{"PATH=C:\\"}); envVal(env, "HTTPS_PROXY") != "" {
-		t.Fatalf("a CLI was given the dead registry proxy: %q", env)
-	}
-
-	l, err = net.Listen("tcp", addr)
-	if err != nil {
-		t.Skipf("the port was taken meanwhile: %v", err)
-	}
-	defer l.Close()
-	time.Sleep(shellDown + 100*time.Millisecond)
+	old := readSystem
+	readSystem = system
+	t.Cleanup(func() { readSystem = old })
+	sysCache.at = zero
 	if got := proxyFor(t, "https://api.example/"); got != "http://"+addr {
-		t.Fatalf("the proxy came back and wasn't taken: %q", got)
+		t.Fatalf("expected the registry proxy at %s, got %q", addr, got)
 	}
+	if got := proxyFor(t, "http://intranet/"); got != "" {
+		t.Fatalf("ignored the registry's <local> exception: %q", got)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sysCache.at = zero
+	checkUnavailableSystemProxy(t, addr)
 }

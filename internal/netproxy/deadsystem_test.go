@@ -1,11 +1,14 @@
 package netproxy
 
 import (
+	"errors"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -47,6 +50,17 @@ func TestUnavailableSystemProxyDoesNotGoDirect(t *testing.T) {
 	clearProxyEnv(t)
 	addr := freePort(t)
 	sysCache.p = Proxy{URL: "http://" + addr}
+	checkUnavailableSystemProxy(t, addr)
+	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := proxyFor(t, "https://api.example/"); got != "" {
+		t.Errorf("direct still uses %q", got)
+	}
+}
+
+func checkUnavailableSystemProxy(t *testing.T, addr string) {
+	t.Helper()
 	if got := proxyFor(t, "https://api.example/"); got != "http://"+addr {
 		t.Errorf("HTTP bypassed the system proxy: %q", got)
 	}
@@ -56,11 +70,19 @@ func TestUnavailableSystemProxyDoesNotGoDirect(t *testing.T) {
 	if got := envVal(Env([]string{"PATH=/bin"}), "HTTPS_PROXY"); got != "http://"+addr {
 		t.Errorf("CLI bypassed the system proxy: %q", got)
 	}
-	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
-		t.Fatal(err)
+	refused := errors.New("proxy refused the connection")
+	var tried []string
+	defer netguard.Hold(func(target string) error {
+		tried = append(tried, target)
+		return refused
+	})()
+	c := &http.Client{Transport: Dispatch(&http.Transport{Proxy: Func})}
+	res, err := c.Get("https://192.0.2.1/")
+	if err == nil {
+		res.Body.Close()
 	}
-	if got := proxyFor(t, "https://api.example/"); got != "" {
-		t.Errorf("direct still uses %q", got)
+	if !errors.Is(err, refused) || len(tried) != 1 || tried[0] != addr {
+		t.Fatalf("got %v after dialing %v, want one refusal from %s", err, tried, addr)
 	}
 }
 

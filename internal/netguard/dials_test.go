@@ -28,9 +28,7 @@ var apart = map[string]string{
 	"internal/gateway/upstream_transport.go plainVendorTransport": "each is given to netproxy.Dispatch",
 
 	// this computer only
-	"internal/netproxy/shell.go dialPort":                        "a loopback proxy's port (listening)",
 	"internal/gateway/gateway.go Taken":                          "the gateway's own address",
-	"internal/cli/web_cli.go answers":                            "127.0.0.1",
 	"internal/gui/pageservice.go pageServiceTransport":           "a page's service, on loopback",
 	"internal/gui/dev_on.go backendClient":                       "the dev build's own backend",
 	"internal/mcpbridge/hub.go direct":                           "the gateway, on this computer",

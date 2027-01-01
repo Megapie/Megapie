@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -54,7 +55,7 @@ func FreePort(t *testing.T) int {
 // pooled one from the polls above would answer from the old port forever
 // and say nothing about new connections to it.
 func Answers(p int) bool {
-	c := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	c := &http.Client{Timeout: time.Second, Transport: &http.Transport{DisableKeepAlives: true, DialContext: netguard.Dial(nil)}}
 	res, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/", p))
 	if err != nil {
 		return false
