@@ -93,6 +93,8 @@ flowchart TB
 | Windows | `megapie-windows-amd64.exe` 或 `megapie-windows-arm64.exe` |
 | Linux | `megapie-linux-amd64-*.tar.gz` 或 `megapie-linux-arm64-*.tar.gz`。托盘需要 [GTK 4.14 及以上版本](https://github.com/egoist/mygo/blob/v1.0.0-beta.19/internal/linux/ffi.go#L1043-L1056) |
 
+在 **设置 → 关于** 查看当前运行的完整版本号。macOS 的 Finder 会省略开发版的构建尾号。
+
 ## 编译并运行
 
 需要 Go 1.27.5、Make 和 POSIX Shell。
@@ -192,7 +194,7 @@ flowchart TB
 
 ### Network and browser access
 
-- Choose **Follow system** or **Direct** in Settings. Provider requests, sign-in, plugin downloads and backups share that choice. Configure the proxy in the operating system or service environment. MegaPie no longer uses proxy addresses or credentials previously saved in the app. MegaPie no longer uses proxy addresses or credentials saved in earlier versions.
+- Choose **Follow system** or **Direct** in Settings. Provider requests, sign-in, plugin downloads and backups share that choice. Configure the proxy in the operating system or service environment. MegaPie no longer uses proxy addresses or credentials previously saved in the app.
 - Add a subscription by signing in on the Providers page.
 - On the desktop, **Share this page** controls access through a shared link. **Off** keeps access through the menu bar or tray. **This computer** enables a link on the loopback interface for local use or a tunnel. **Local network** listens on all network interfaces.
 - To manage a server from a browser, open the link containing the sign-in key. Anyone with that link can manage the instance. Keep it private.
@@ -206,6 +208,8 @@ flowchart TB
 | macOS 13 or later (Apple silicon) | `megapie-mac-arm64-*.zip` |
 | Windows | `megapie-windows-amd64.exe` or `megapie-windows-arm64.exe` |
 | Linux | `megapie-linux-amd64-*.tar.gz` or `megapie-linux-arm64-*.tar.gz`. The tray needs [GTK 4.14 or later](https://github.com/egoist/mygo/blob/v1.0.0-beta.19/internal/linux/ffi.go#L1043-L1056) |
+
+Open **Settings → About** to see the full version of the running app. On macOS, Finder omits the build suffix on development builds.
 
 ### Build and run
 
