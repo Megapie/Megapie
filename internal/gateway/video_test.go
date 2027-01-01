@@ -106,10 +106,13 @@ func (g *grokMedia) body(path string, i int) string {
 	return g.sent[path][i]
 }
 
-func request(t *testing.T, s *Server, method, path, ct, body string) (int, map[string]any, []byte, http.Header) {
+func request(t *testing.T, s *Server, method, path, ct, body string, pin ...string) (int, map[string]any, []byte, http.Header) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	if len(pin) > 0 && pin[0] != "" {
+		req.Header.Set(AccountHeader, pin[0])
+	}
 	if ct != "" {
 		req.Header.Set("Content-Type", ct)
 	}
@@ -462,6 +465,12 @@ func TestVideoRequestsAreTurnedAway(t *testing.T) {
 		{"content of an id that isn't one", "GET", "/v1/videos/nonsense/content", ``, 404, "isn't the id of a video"},
 	} {
 		code, obj, raw, _ := request(t, s, c.method, c.path, "application/json", c.body)
+		if c.name == "the vendor's limit is said" {
+			if code != c.code || obj["code"] != "invalid-argument" || obj["error"] != c.want {
+				t.Fatalf("vendor error: %d %s", code, raw)
+			}
+			continue
+		}
 		if code != c.code || !strings.Contains(errorOf(obj), c.want) {
 			t.Errorf("%s: %d %s", c.name, code, raw)
 		}

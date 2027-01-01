@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -80,80 +79,6 @@ func TestRestEndsWithTheWindowItNamed(t *testing.T) {
 			readAs(1, tc.reset)
 			if !resting() {
 				t.Fatal("the rest ended, though no window it named has")
-			}
-		})
-	}
-}
-
-// A ChatGPT account held whole (codexHolds) till its week's reset is let go
-// with that week, and only then.
-func TestCodexHoldEndsWithItsWindow(t *testing.T) {
-	fresh(t)
-	const user = "moved-hold@example.com"
-	far := time.Now().Add(50 * time.Hour).Truncate(time.Second)
-	who := strings.ToLower(user)
-	codexHolds.Lock()
-	if codexHolds.m == nil {
-		codexHolds.m = map[string]codexHold{}
-	}
-	codexHolds.m[who] = codexHold{until: far, why: failQuota}
-	codexHolds.Unlock()
-	t.Cleanup(func() { liftCodexHold(user) })
-	held := func() bool {
-		codexHolds.Lock()
-		defer codexHolds.Unlock()
-		_, ok := codexHolds.m[who]
-		return ok
-	}
-	windowMoved("codex", user, []time.Time{far.Add(-5 * time.Hour)})
-	if !held() {
-		t.Fatal("another window started again, and the hold till the week's reset ended")
-	}
-	windowMoved("codex", user, []time.Time{far.Add(-time.Minute)})
-	if held() {
-		t.Fatal("its week started again, and the account is still held till the old reset")
-	}
-}
-
-// A rest that ended first, by itself or with a restart, leaves its notice,
-// "429 out of quota" till the time the vendor gave: it goes with the window
-// too, and stands beside a reading that says nothing of that window.
-func TestLimitNoticeEndsWithTheWindowItNamed(t *testing.T) {
-	said := []byte(`{"error":{"message":"You've hit your usage limit. Try again later.","type":"usage_limit_reached"}}`)
-	for _, tc := range []struct {
-		name  string
-		told  func(agent, user string, until time.Time)
-		rests bool
-		stays bool
-	}{
-		{"its week reset early", func(a, u string, at time.Time) { windowMoved(a, u, []time.Time{at.Add(time.Minute)}) }, false, false},
-		{"its week read full and started again", func(a, u string, _ time.Time) { restarted(a, u) }, false, false},
-		{"another window started again", func(a, u string, at time.Time) { windowMoved(a, u, []time.Time{at.Add(-5 * time.Hour)}) }, false, true},
-		{"another account's week", func(a, _ string, at time.Time) { windowMoved(a, "you@example.com", []time.Time{at}) }, false, true},
-		{"only read roomier", func(a, u string, _ time.Time) { renewed(a, u) }, false, true},
-		{"still resting for something else", func(a, u string, at time.Time) { windowMoved(a, u, []time.Time{at.Add(-5 * time.Hour)}) }, true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := limitedAccount(t)
-			id := c.restKey()
-			until := time.Now().Add(50 * time.Hour).Truncate(time.Second)
-			r := New().restAfter(&c, http.StatusTooManyRequests, http.Header{"X-Ratelimit-Reset": {fmt.Sprint(until.Unix())}}, said)
-			n, ok := noticeOf(t, id)
-			if r.Why != failQuota || !ok || n.Until.Sub(until).Abs() > time.Minute {
-				t.Fatalf("rested %+v with notice %+v (%v), want one out of quota till %v", r, n, ok, until)
-			}
-			if !tc.rests {
-				expire(id)
-				restartNotices()
-			}
-			tc.told(c.p.Account.Agent, c.p.Account.User, until)
-			if _, ok := noticeOf(t, id); ok != tc.stays {
-				t.Fatalf("the notice stands: %v, want %v", ok, tc.stays)
-			}
-			// written, so a restart doesn't bring it back
-			restartNotices()
-			if _, ok := noticeOf(t, id); ok != tc.stays {
-				t.Fatalf("after a restart the notice stands: %v, want %v", ok, tc.stays)
 			}
 		})
 	}

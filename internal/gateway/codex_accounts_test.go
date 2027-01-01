@@ -78,17 +78,13 @@ func usedUp(t *testing.T, tried, models *[]string) {
 	t.Cleanup(func() { provider.CodexBase = was })
 }
 
-// Codex on one of its own models, signed in to a ChatGPT account that has
-// used its allowance up, with another of its accounts on in magpie: the
-// turn goes on to that one, asked for the model Codex asked for, and the
-// first sits out until ChatGPT says it is back — two hours, not an hour
-// at a time (#147).
-func TestCodexOwnModelMovesToNextAccount(t *testing.T) {
+func TestCodexGroupMovesToNextAccount(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	var tried, models []string
 	usedUp(t, &tried, &models)
-
-	code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5")
+	code, body := codexPost(t, `{"model":"auto/gpt-5.5","stream":true,"input":"ping"}`)
 	if code != 200 || !strings.Contains(body, "pong") {
 		t.Fatalf("status %d: %s", code, body)
 	}
@@ -105,7 +101,7 @@ func TestCodexOwnModelMovesToNextAccount(t *testing.T) {
 		t.Errorf("rests %v, not ChatGPT's two hours", rest)
 	}
 	tried, models = nil, nil
-	codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
+	codexPost(t, `{"model":"auto/gpt-5.5","stream":true,"input":"ping"}`)
 	if strings.Join(tried, ",") != "acct-2" {
 		t.Fatalf("second turn tried %v", tried)
 	}
@@ -648,10 +644,10 @@ func TestCodexPoolForwardsCodexHeaders(t *testing.T) {
 	req.Header.Set("x-oai-attestation", "device-proof")
 	req.Header.Set("x-openai-actor-authorization", "Bearer someone")
 	s.Handler().ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage_limit_reached") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if len(heads) != 2 {
+	if len(heads) != 1 {
 		t.Fatalf("%d requests upstream", len(heads))
 	}
 	for i, h := range heads {
@@ -735,7 +731,11 @@ func TestCodexPoolTurnStateStaysWithItsAccount(t *testing.T) {
 			req.Header.Set("x-codex-turn-state", state)
 		}
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+		if refuse1 {
+			if rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage_limit_reached") {
+				t.Fatalf("status %d: %s", rec.Code, rec.Body)
+			}
+		} else if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
 		mu.Lock()
@@ -756,16 +756,12 @@ func TestCodexPoolTurnStateStaysWithItsAccount(t *testing.T) {
 	one("sent", ask("state-acct-1-2", ""), "acct-1", "state-acct-1-2")
 	one("made up", ask("made-up", ""), "acct-1", "")
 	one("another turn", ask("", "t2"), "acct-1", "")
-	// acct-1 out: acct-2 gets the turn without acct-1's state
 	mu.Lock()
 	refuse1 = true
 	mu.Unlock()
 	got := ask("", "t1")
-	if len(got) != 2 || got[0].Get("chatgpt-account-id") != "acct-1" || got[1].Get("chatgpt-account-id") != "acct-2" {
-		t.Fatalf("moved: %v", got)
-	}
-	if got[0].Get("x-codex-turn-state") == "" || got[1].Get("x-codex-turn-state") != "" {
-		t.Errorf("state on the wrong account: %v", got)
+	if len(got) != 1 || got[0].Get("chatgpt-account-id") != "acct-1" || got[0].Get("x-codex-turn-state") == "" {
+		t.Fatalf("lost turn binding: %v", got)
 	}
 }
 

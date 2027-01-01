@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
+
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -41,21 +41,6 @@ func deepseekWebToolsModel(p provider.Provider, to provider.Protocol, model stri
 	}
 	base := strings.ToLower(model[strings.LastIndexByte(model, '/')+1:])
 	return base == "deepseek-flash" || strings.HasPrefix(base, "deepseek-v4.1-flash")
-}
-
-// deepseekWebToolsRefused is the unfit key remembering a provider+model whose
-// upstream rejected deepseek_web_search / deepseek_read_url with 400 so later
-// turns stay on web_search_20250305.
-func deepseekWebToolsRefused(model string) string { return "deepseek_web_tools\x00" + model }
-
-// deepseekWebToolsRefusal reports whether a 400 error body from DeepSeek
-// refused the swapped native web tools by naming deepseek_web_search or
-// deepseek_read_url. Generic "tools:" errors without those names (such as a
-// broken client tool schema) do not match, avoiding unnecessary retries or
-// false markUnfit.
-func deepseekWebToolsRefusal(status int, errBody []byte) bool {
-	return status == http.StatusBadRequest &&
-		(bodyHas(errBody, "deepseek_web_search") || bodyHas(errBody, "deepseek_read_url"))
 }
 
 // anthropicThinkingOn reports whether an Anthropic Messages body has thinking

@@ -4,9 +4,11 @@ package usage
 // format is shared by both indexes (packedRowsVersion, row_disk.go).
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -200,10 +202,15 @@ func upPartsOf(m [3]uint8, up int) *UpParts {
 	return &UpParts{System: part(0), Tools: part(1), Images: part(2)}
 }
 
+// rowEstimate is what the gateway estimated of a chunk's row (Record.EstInput
+// …). Few rows have one, so they are kept beside the rows, by row.
+type rowEstimate struct{ row, in, cached, out int32 }
+
 type rowChunk struct {
 	Archive   []byte
 	Locations []*time.Location
 	Rows      []packedRow
+	estimates []rowEstimate
 	Strings   []string
 	// Shapes are the rows' strings but rowVaried's, each set kept once:
 	// in every row they were 140 of its 328 bytes, and the page holds every
@@ -422,6 +429,10 @@ func (c *rowChunk) add(r Row, msg string, order int64, failed bool) {
 			p.Flags |= rowCompaction
 		}
 	}
+	if e := (rowEstimate{int32(len(c.Rows)), tokensOf(int64(r.EstInput)), tokensOf(int64(r.EstCacheRead)), tokensOf(int64(r.EstOutput))}); e.in != 0 || e.cached != 0 || e.out != 0 {
+		c.estimates = append(c.estimates, e)
+		c.Bytes += int64(unsafe.Sizeof(e))
+	}
 	c.Rows = append(c.Rows, p)
 	if c.codexActors.ids != nil || r.codexActor != "" {
 		before := c.codexActors.bytes()
@@ -457,6 +468,10 @@ func tinyOf(n int) uint8 {
 func (c *rowChunk) row(i int) Row {
 	p := &c.Rows[i]
 	r := Row{Record: Record{RouteID: p.RouteID, Time: p.Time(), PriceOffset: p.priceOffset(), Input: int(p.Tokens[0]), Output: int(p.Tokens[1]), CacheRead: int(p.Tokens[2]), CacheWrite: int(p.Tokens[3]), CacheWrite1h: int(p.Tokens[5]), Reasoning: int(p.Tokens[4]), Millis: int64(p.Millis), TTFT: int64(p.TTFT), FirstText: int64(p.FirstText), FirstReasoning: int64(p.FirstReasoning), ReasoningHidden: p.Flags&rowReasoningHidden != 0, CacheUnknown: p.Flags&rowCacheUnknown != 0, Socket: p.Flags&rowSocket != 0, Sent: int64(p.Sent), Flow: int64(p.Flow), Own: int64(p.Own), Retried: int64(p.Retried), Queued: int64(p.Queued), Status: int(p.Status), Tries: int(p.Tries), UpBytes: int(p.UpBytes), DownBytes: int(p.DownBytes), ImageFilesSaved: int(p.FilesSaved), ImageFiles: int(p.ImageFiles), HandedOn: p.Flags&rowHandedOn != 0, Rejected: p.Flags&4 != 0, SessionOfficialLogin: p.Flags&8 != 0}, Cost: p.Cost, Priced: p.Flags&1 != 0, Swapped: p.Flags&2 != 0, Routed: p.Flags&32 != 0}
+	if at, ok := slices.BinarySearchFunc(c.estimates, int32(i), func(e rowEstimate, row int32) int { return cmp.Compare(e.row, row) }); ok {
+		e := c.estimates[at]
+		r.EstInput, r.EstCacheRead, r.EstOutput = int(e.in), int(e.cached), int(e.out)
+	}
 	if p.Flags&rowCredits != 0 {
 		credits := p.Credits
 		r.Credits = &credits

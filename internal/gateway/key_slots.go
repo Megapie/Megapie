@@ -30,12 +30,9 @@ import (
 // count_tokens isn't held, as a provider's MaxConcurrency doesn't count
 // it, nor MCP, nor a GET (a poll, a list).
 //
-// A route whose requests go through serve's tries (lazy) waits there, in
-// the try (keySlot), so a streaming agent is kept alive as it is while it
-// waits for a provider's slot (keepQueued); the others (eager) wait before
-// their handler begins. A way of a lazy route that asks upstream outside a
-// try (forward, codexUpstreamOn) waits there, so nothing reaches a vendor
-// unheld.
+// A lazy route waits for the key slot in serve alongside the provider
+// slot. Eager routes wait before their handler begins. A lazy route that
+// asks upstream outside a try (forward, codexUpstreamOn) waits there.
 //
 // A key set to queue none (NoQueue, hxy920830 on X: an agent's limit
 // without the queue) has nothing wait: a request that finds every slot of

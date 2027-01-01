@@ -21,7 +21,6 @@ package library
 // in the entry), and magpie's would be home (#4382, cuipengcx90).
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -62,6 +61,8 @@ type runSpec struct {
 	// Idle is how long the server is kept with nothing asked of it, 0
 	// for runIdle, -1 for as long as magpie runs (Server.idleFor)
 	Idle time.Duration `json:"idle,omitempty"`
+	// Settings: it is MegaPie's settings server (isSettings)
+	Settings bool `json:"settings,omitempty"`
 }
 
 // idle is how long a session's server of this spec is kept with nothing
@@ -89,7 +90,7 @@ func specOf(s *Server) (runSpec, bool) {
 	if len(unset) > 0 {
 		return runSpec{}, false
 	}
-	r := runSpec{Command: cmd, Args: slices.Clone(args), Env: env}
+	r := runSpec{Command: cmd, Args: slices.Clone(args), Env: env, Settings: isSettings(s)}
 	if s.KeepAlive || s.IdleTimeout > 0 {
 		r.Idle = -1
 		if d := s.idleFor(runIdle); d > 0 {
@@ -231,6 +232,22 @@ func runSpecOf(name string) (runSpec, bool) {
 	return specOf(forSerena(npxDirect(s), "codex"))
 }
 
+// runFor is the spec of the server called name for the caller of r, false
+// when it answered r itself: there is none, or the caller isn't given it,
+// as the hub wouldn't give it either (gateway.HubVisitor).
+func runFor(w http.ResponseWriter, r *http.Request, name string) (runSpec, bool) {
+	spec, ok := runSpecOf(name)
+	if !ok {
+		http.Error(w, "MegaPie gives Codex no server called "+name, http.StatusNotFound)
+		return spec, false
+	}
+	if why := gateway.HubVisitorOf(r.Context()).Refusal(gateway.HubServer{Name: name, Program: true, Settings: spec.Settings}); why != "" {
+		http.Error(w, "the MCP server "+name+" "+why, http.StatusForbidden)
+		return spec, false
+	}
+	return spec, true
+}
+
 type runSession struct {
 	id, name string
 	ended    chan struct{}
@@ -370,7 +387,7 @@ func (s *runSession) deliver(c *runChild, line []byte, id json.RawMessage, metho
 		return
 	}
 	if !s.toClient(line) && len(id) > 0 {
-		_ = c.send(rpcError(id, -32603, "the client has no stream open for this request"))
+		go c.tell(rpcError(id, -32603, "the client has no stream open for this request"))
 	}
 }
 
@@ -412,10 +429,11 @@ func (s *runSession) close(ch chan []byte) {
 
 // runChild is a server magpie started for a session.
 type runChild struct {
+	*lineWriter // into in, its stdin
+
 	tree  *proc.Tree
 	in    io.WriteCloser
 	errs  *tail
-	wmu   sync.Mutex
 	mu    sync.Mutex
 	waits map[string]chan json.RawMessage
 	done  chan struct{}
@@ -436,13 +454,6 @@ func (c *runChild) ended() bool {
 func (c *runChild) end() {
 	c.in.Close()
 	c.tree.Kill()
-}
-
-func (c *runChild) send(b []byte) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	_, err := c.in.Write(append(slices.Clip(b), '\n'))
-	return err
 }
 
 // wait is where the reply to id comes; closed with none when the server
@@ -524,7 +535,7 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 		out.Close()
 		return nil, nil, fmt.Errorf("couldn't start %s: %w", spec.Command, err)
 	}
-	c := &runChild{tree: tree, in: in, errs: errs, waits: map[string]chan json.RawMessage{}, done: make(chan struct{})}
+	c := &runChild{lineWriter: newLineWriter(in), tree: tree, in: in, errs: errs, waits: map[string]chan json.RawMessage{}, done: make(chan struct{})}
 	waited := make(chan struct{})
 	before, grace := beforeServerRead, proc.OutputGrace
 	go func() {
@@ -548,8 +559,7 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 			c.mu.Unlock()
 		}()
 		before(waited)
-		sc := bufio.NewScanner(out)
-		sc.Buffer(make([]byte, 64*1024), 64<<20)
+		sc := serverLines(out, 64<<20)
 		for sc.Scan() {
 			var m struct {
 				ID     json.RawMessage `json:"id"`
@@ -584,7 +594,7 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 		ch := c.wait(id)
 		defer c.unwait(id)
 		req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-		if err := c.send(req); err != nil {
+		if err := c.send(ctx, req); err != nil {
 			sendErr = err
 			h := failed("start", err.Error())
 			return nil, &h
@@ -625,11 +635,11 @@ func runStart(s *runSession, spec runSpec, init json.RawMessage) (*runChild, jso
 	if op.md != nil {
 		c.md = op.md
 		if l := op.md.listen("magpie-run-listen"); l != nil {
-			_ = c.send(l)
+			c.tell(l)
 		}
 		return c, runModernInit(op.md, init), nil
 	}
-	_ = c.send(initializedNote)
+	c.tell(initializedNote)
 	return c, op.init.Result, nil
 }
 
@@ -738,7 +748,7 @@ func (c *runChild) runModern(ctx context.Context, s *runSession, id json.RawMess
 			cur = json.RawMessage(fmt.Sprintf(`"magpie-run-r%d"`, runRounds.Add(1)))
 			again, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": cur, "method": req.Method, "params": c.md.params(params)})
 			reply = c.wait(cur)
-			if c.send(again) != nil {
+			if c.send(ctx, again) != nil {
 				c.unwait(cur)
 				return
 			}
@@ -915,9 +925,8 @@ func (Hub) ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		http.Error(w, "the body isn't JSON", http.StatusBadRequest)
 		return
 	}
-	spec, ok := runSpecOf(name)
+	spec, ok := runFor(w, r, name)
 	if !ok {
-		http.Error(w, "MegaPie gives Codex no server called "+name, http.StatusNotFound)
 		return
 	}
 	if m.Method == "initialize" {
@@ -946,7 +955,7 @@ func (Hub) ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		switch {
 		case c == nil || m.Method == "notifications/initialized":
 		case c.md == nil || m.Method == "notifications/cancelled":
-			_ = c.send(line.Bytes())
+			c.tell(line.Bytes())
 		case m.Method == "":
 			// the client's answer to what the server asked for
 			// (runModern), under magpie's id
@@ -998,7 +1007,7 @@ func (Hub) ServeRun(w http.ResponseWriter, r *http.Request, name string) {
 		send = c.md.body(send)
 		reply = c.runModern(r.Context(), s, m.ID, send, reply)
 	}
-	if err := c.send(send); err != nil {
+	if err := c.send(r.Context(), send); err != nil {
 		c.unwait(m.ID)
 		runReply(w, rpcError(m.ID, -32603, "the server "+name+" ended"))
 		return
@@ -1096,8 +1105,11 @@ func runStream(w http.ResponseWriter, r *http.Request, name, sid string) {
 		http.Error(w, "a GET here is an event stream", http.StatusNotAcceptable)
 		return
 	}
-	spec, ok := runSpecOf(name)
-	if !ok || sid == "" {
+	spec, ok := runFor(w, r, name)
+	if !ok {
+		return
+	}
+	if sid == "" {
 		http.Error(w, "no session", http.StatusNotFound)
 		return
 	}
@@ -1174,7 +1186,7 @@ func hasCursor(params json.RawMessage) bool {
 
 func cancelled(c *runChild, id json.RawMessage) {
 	b, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": id, "reason": "the client went"}})
-	_ = c.send(b)
+	go c.tell(b)
 }
 
 func runReply(w http.ResponseWriter, b []byte) {

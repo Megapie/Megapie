@@ -85,12 +85,7 @@ func TestFastOfferedPresetGetsPriority(t *testing.T) {
 	}
 }
 
-// Fast on a model the user said serves it, turned away by the upstream
-// before any output, is asked again once at the usual speed and at the same
-// effort (#8107); the next request asks for Fast again. Without the user's
-// word the refusal reaches the client as the upstream said it, and an
-// error that isn't about the tier is never asked again.
-func TestFastOfferedRefusedOnceAtSameEffort(t *testing.T) {
+func TestFastOfferedRefusalKeepsTierAndEffort(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Responses, provider.Chat} {
 		t.Run(string(proto), func(t *testing.T) {
 			f := &fake{t: t, reply: optionalFieldReply(proto)}
@@ -127,19 +122,14 @@ func TestFastOfferedRefusedOnceAtSameEffort(t *testing.T) {
 			}
 			for turn := range 2 {
 				bodies = nil
-				if code, reply := postTo(t, srv, "/v1/responses", codexFastAsk("priority")); code != 200 {
+				if code, reply := postTo(t, srv, "/v1/responses", codexFastAsk("priority")); code != 400 || !strings.Contains(reply, "Invalid service_tier argument") {
 					t.Fatalf("turn %d: %d: %s", turn, code, reply)
 				}
-				if len(bodies) != 2 {
-					t.Fatalf("turn %d: %d calls, want 2", turn, len(bodies))
+				if len(bodies) != 1 {
+					t.Fatalf("turn %d: %d calls, want 1", turn, len(bodies))
 				}
-				tier, first, _ := tierSentOf(t, bodies[0])
-				_, again, has := tierSentOf(t, bodies[1])
-				if tier != "priority" || has {
-					t.Errorf("turn %d: asked %q then with a tier %v, want priority then none", turn, tier, has)
-				}
-				if first == "" || again != first {
-					t.Errorf("turn %d: effort %q then %q, want the same", turn, first, again)
+				if tier, effort, has := tierSentOf(t, bodies[0]); !has || tier != "priority" || effort != "high" {
+					t.Errorf("turn %d: tier %q effort %q", turn, tier, effort)
 				}
 			}
 
@@ -150,33 +140,6 @@ func TestFastOfferedRefusedOnceAtSameEffort(t *testing.T) {
 				t.Errorf("another field's error: %d, asked %d times without the tier; want the 400, never", code, tierless())
 			}
 		})
-	}
-}
-
-func TestTierValueRefused(t *testing.T) {
-	for _, c := range []struct {
-		status int
-		body   string
-		want   bool
-	}{
-		{400, openAITierRefusal, true},
-		{400, `{"error":{"message":"Invalid value: 'priority'. Supported values are: 'auto' and 'default'.","param":"service_tier","code":"invalid_value"}}`, true},
-		{422, `{"detail":[{"loc":["body","service_tier"],"msg":"Input should be 'auto' or 'default'","type":"literal_error"}]}`, true},
-		{400, `{"error":{"message":"service_tier priority is not available for this model"}}`, true},
-		{400, `{"error":{"message":"'priority' is not supported for 'service_tier' on this model"}}`, true},
-		{400, `{"error":{"message":"服务等级不支持"}}`, true},
-		{400, `service_tier is not supported`, true},
-		// another field, or no refusal of the tier
-		{400, `{"error":{"message":"Unsupported value: 'temperature' does not support 0.2 with this model.","param":"temperature","code":"unsupported_value"}}`, false},
-		{422, `{"detail":[{"loc":["body","temperature"],"msg":"service_tier is invalid","type":"value_error"}]}`, false},
-		{400, `{"error":{"message":"Your input is too long"}}`, false},
-		{400, `{"error":{"message":"the model gpt-6.2-astra does not exist"}}`, false},
-		{429, openAITierRefusal, false},
-		{500, openAITierRefusal, false},
-	} {
-		if got := tierValueRefused(c.status, []byte(c.body)); got != c.want {
-			t.Errorf("%d %s: %v, want %v", c.status, c.body, got, c.want)
-		}
 	}
 }
 

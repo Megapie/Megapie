@@ -3,16 +3,17 @@ package proc
 import (
 	"bytes"
 	"encoding/binary"
+	"strings"
 
 	"golang.org/x/sys/unix"
 )
 
-// commandLine is a process's command line as ps prints it, its arguments
-// apart by a space; "" when it can't be read.
-func commandLine(pid int) string {
+// argv is a process's command line, the program first; nil when it can't
+// be read.
+func argv(pid int) []string {
 	b, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil {
-		return ""
+		return nil
 	}
 	return procArgs(b)
 }
@@ -20,12 +21,12 @@ func commandLine(pid int) string {
 // procArgs reads kern.procargs2: the argument count, the path the process
 // was started from, NULs to fill up, then the arguments and after them the
 // environment, each ended by a NUL.
-func procArgs(b []byte) string {
+func procArgs(b []byte) []string {
 	if len(b) < 4 {
-		return ""
+		return nil
 	}
 	n := int(binary.NativeEndian.Uint32(b))
 	_, rest, _ := bytes.Cut(b[4:], []byte{0})
-	args := bytes.Split(bytes.TrimLeft(rest, "\x00"), []byte{0})
-	return string(bytes.Join(args[:min(max(n, 0), len(args))], []byte(" ")))
+	args := strings.Split(string(bytes.TrimLeft(rest, "\x00")), "\x00")
+	return args[:min(max(n, 0), len(args))]
 }

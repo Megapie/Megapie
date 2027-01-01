@@ -75,17 +75,17 @@ function serve(lang, posts) {
 }
 
 const words = {
-  en: { line: "Only after every other account, key and fallback", on: (who) => `${who} spends its credits only after everything else`,
+  en: { line: "Prefer other eligible accounts and keys", on: (who) => `${who} spends its credits only after everything else`,
     behind: "Me@example.com has used up its allowance and goes on on its credits, which it is set to spend only after everything else: it is tried after every other account, key and fallback.",
     moved: "Me@example.com answered this conversation last, but it is on its credits now, set to spend them only after everything else, so the conversation moves to" },
-  zh: { line: "仅在其他账号、密钥和备用都用不上时", on: (who) => `${who} 仅在其他都用不上时才使用积分`,
+  zh: { line: "优先使用其他可用账号和密钥", on: (who) => `${who} 仅在其他都用不上时才使用积分`,
     behind: "Me@example.com 额度已用尽、改用积分，且设为最后使用积分：排在所有其他账号、密钥和备用之后。",
     moved: "此会话上次由 Me@example.com 回答；它已改用积分，且设为最后使用积分，因此换到" },
 };
 
 const keys = [
-  "Only after every other account, key and fallback",
-  "On: past its windows, it goes after every other account, key and fallback, so its credits are spent last. Click to turn it off.",
+  "Prefer other eligible accounts and keys",
+  "When the allowance runs out, MegaPie puts this account last so that other eligible accounts and keys take priority. Click to turn this off.",
   "Off: past its windows, it answers on its credits when Routing comes to it.",
   "{who} spends its credits when its windows run out",
   "{who} spends its credits only after everything else",

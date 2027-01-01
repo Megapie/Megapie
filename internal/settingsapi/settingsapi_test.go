@@ -153,29 +153,20 @@ func minus(a, b []string) []string {
 	return out
 }
 
-// Setting one key through Body leaves every other the user set as it
-// is, and a key the save keeps when it isn't sent is set even to its
-// zero value.
-func TestBodySetsOneKeyOnly(t *testing.T) {
+// Setting one key leaves every other the user set as it is, and a key the
+// save keeps when it isn't sent is set even to its zero value.
+func TestSetChangesOneKeyOnly(t *testing.T) {
 	home(t)
 	s := settings.Defaults()
-	s.Theme, s.NoBird, s.ReduceMotion, s.Currency, s.Proxy = "dark", true, true, "cny", "http://127.0.0.1:7890"
+	s.Theme, s.NoBird, s.ReduceMotion, s.Currency, s.Proxy = "dark", true, true, "cny", "direct"
 	two := 2
-	s.RefusalRetries = &two
+	s.ProviderUngroupedAt = &two
 	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
 	set := func(key, value string) settings.Settings {
 		t.Helper()
-		cur, err := settings.LoadChecked()
-		if err != nil {
-			t.Fatal(err)
-		}
-		body, err := Body(cur, key, json.RawMessage(value))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := Apply(body, false); err != nil {
+		if err := Set(key, json.RawMessage(value)); err != nil {
 			t.Fatalf("%s=%s: %v", key, value, err)
 		}
 		return settings.Load()
@@ -186,7 +177,7 @@ func TestBodySetsOneKeyOnly(t *testing.T) {
 	}
 	got = set("lang", `"zh"`)
 	if got.Lang != "zh" || got.Theme != "dark" || !got.ReduceMotion || got.Currency != "cny" ||
-		got.Proxy != "http://127.0.0.1:7890" || got.RefusalRetries == nil || *got.RefusalRetries != 2 {
+		got.Proxy != "direct" || got.ProviderUngroupedAt == nil || *got.ProviderUngroupedAt != 2 {
 		t.Errorf("setting lang changed what the user set: %+v", got)
 	}
 }
@@ -219,29 +210,16 @@ func TestRefusedValueWritesNothing(t *testing.T) {
 		"updateSource":      `"cloudflare"`,
 		"whatsNew":          `"always"`,
 	} {
-		cur := settings.Load()
-		body, err := Body(cur, key, json.RawMessage(value))
-		switch key {
-		case "usageAlert", "updateChannel", "updateSource", "whatsNew",
-			"trayUsageEvery", "trayAnthropicMark", "trayCurrency", "totalCurrency", "quotaEvery", "timeZone", "inUncached":
-			if err == nil {
-				t.Errorf("Body accepted retired setting %s", key)
-			}
-		default:
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := Apply(body, false); err == nil {
-				t.Errorf("%s=%s was saved", key, value)
-			}
+		if err := Set(key, json.RawMessage(value)); err == nil {
+			t.Errorf("%s=%s was saved", key, value)
 		}
 		after, _ := os.ReadFile(settings.Path())
 		if !bytes.Equal(before, after) {
 			t.Fatalf("%s=%s was refused but settings.json changed", key, value)
 		}
 	}
-	if _, err := Body(settings.Load(), "port", json.RawMessage(`1`)); err == nil {
-		t.Error("Body took port, which has a route of its own")
+	if err := Set("port", json.RawMessage(`1`)); err == nil {
+		t.Error("Set took port, which has a route of its own")
 	}
 }
 
@@ -268,71 +246,19 @@ func TestQuitNoAskKeptUnlessSent(t *testing.T) {
 	}
 }
 
-func TestReplyModelSaves(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		cur  string // replyModel saved now
-		body string
-		want string // replyModel saved, "" the model asked for
-	}{
-		{"page picks vendor", settings.ReplyMember, `{"replyModel":"vendor","memberModel":true}`, settings.ReplyVendor},
-		{"page picks asked", settings.ReplyMember, `{"replyModel":""}`, ""},
-		{"page picks member", "", `{"replyModel":"member"}`, settings.ReplyMember},
-		{"old page, vendor kept", settings.ReplyVendor, `{"memberModel":false}`, settings.ReplyVendor},
-		{"ignore legacy enable", settings.ReplyVendor, `{"memberModel":true}`, settings.ReplyVendor},
-		{"ignore legacy disable", settings.ReplyMember, `{"memberModel":false}`, settings.ReplyMember},
-		{"old page, member kept", settings.ReplyMember, `{"memberModel":true}`, settings.ReplyMember},
-		{"another page's save", settings.ReplyVendor, `{"theme":"dark"}`, settings.ReplyVendor},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			home(t)
-			if err := settings.Save(settings.Settings{ReplyModel: c.cur}); err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := Apply([]byte(c.body), false); err != nil {
-				t.Fatal(err)
-			}
-			if got := settings.Load().ReplyModel; got != c.want {
-				t.Errorf("replyModel %q, want %q", got, c.want)
-			}
-		})
-	}
-	t.Run("reset", func(t *testing.T) {
-		home(t)
-		if err := settings.Save(settings.Settings{ReplyModel: settings.ReplyMember}); err != nil {
-			t.Fatal(err)
-		}
-		cur := settings.Load()
-		body, err := Body(cur, "replyModel", json.RawMessage(`""`))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, _, err := Apply(body, false); err != nil {
-			t.Fatal(err)
-		}
-		if got := settings.Load().ReplyModel; got != "" {
-			t.Errorf("reset left replyModel %q", got)
-		}
-	})
-}
-
-// Concise output is drawn by the gateway's settings script, not the core
-// page. A save from a page or script that doesn't send the switch leaves it
-// as it is rather than resetting it to off (#8530).
-func TestConciseOutputSurvivesASaveThatDoesNotSendIt(t *testing.T) {
+func TestRemovedModelSettingsCannotBeSet(t *testing.T) {
 	home(t)
-	videoModel(t)
-	cur := settings.Load()
-	cur.ConciseOutput = true
-	if err := settings.Save(cur); err != nil {
-		t.Fatal(err)
+	in, _, err := Apply([]byte(`{"theme":"dark","memberModel":true,"replyModel":"member","conciseOutput":true,"noLoopGuard":true,"busyLoad":70,"contextCap":12345,"contextCapAll":true}`), false)
+	if err != nil || in.Theme != "dark" {
+		t.Fatalf("old page: %q %v", in.Theme, err)
 	}
-	in, _, err := Apply([]byte(`{"theme":"light"}`), false)
-	if err != nil {
-		t.Fatal(err)
+	for _, key := range []string{"memberModel", "replyModel", "conciseOutput", "noLoopGuard", "busyLoad", "contextCap", "contextCapAll"} {
+		if Known(key) || Set(key, json.RawMessage(`null`)) == nil {
+			t.Errorf("accepted %s", key)
+		}
 	}
-	if !in.ConciseOutput || !settings.Load().ConciseOutput {
-		t.Error("a theme save reset conciseOutput to off")
+	if settings.Load().Theme != "dark" {
+		t.Fatal("lost the saved theme")
 	}
 }
 
@@ -422,5 +348,23 @@ func TestDirectContextPreference(t *testing.T) {
 			t.Fatalf("after %s, directContext=%v, archive=%t", step.body, got, next.RequestArchiveLocal)
 		}
 		cur = next
+	}
+}
+
+func TestRetiredSleepSettingsCannotBeEnabled(t *testing.T) {
+	for _, key := range []string{"keepAwake", "keepAwakeDisplay"} {
+		if Known(key) {
+			t.Errorf("CLI still lists %s", key)
+		}
+	}
+	for _, web := range []bool{false, true} {
+		s, err := Merge([]byte(`{"theme":"dark","keepAwake":true,"keepAwakeDisplay":true}`), settings.Settings{}, web)
+		if err != nil || s.Theme != "dark" {
+			t.Fatalf("web=%v: theme=%q, err=%v", web, s.Theme, err)
+		}
+		raw, err := json.Marshal(s)
+		if err != nil || bytes.Contains(raw, []byte(`"keepAwake`)) {
+			t.Fatalf("web=%v: settings %s, err=%v", web, raw, err)
+		}
 	}
 }

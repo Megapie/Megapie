@@ -189,9 +189,6 @@ async function api(path, body, heads, signal) {
       err.code = data.code;
       if (data.offline === "stage" || data.offline === "disconnect") err.offline = data.offline;
     }
-    // a proxy's failure magpie can explain (netproxy.Why): proxies.js says
-    // it in the reader's language
-    if (data?.code === "proxy_why") err.proxy = data;
     // magpie has no models to connect an agent to yet: said in the
     // reader's language
     if (data?.code === "no_models") err.message = t("Add a provider or subscription in MegaPie first, then connect {agent}", { agent: data.agent });
@@ -1144,8 +1141,8 @@ function connectLine(a, kind) {
     if (a.through) say(t("On MegaPie through the {app} app · goes off only with it", { app: a.through }), "on");
     // through magpie only for failover (#1385): the line says so
     else if (a.failover) {
-      say(t("Goes through MegaPie only to fail over to your other ChatGPT accounts"));
-      words.title = t("MegaPie set openai_base_url in {agent}'s config.toml, so a request the ChatGPT account {agent} is signed in to has no allowance for goes on to your other ChatGPT accounts on in MegaPie. {agent} keeps to its own models. To stop it, tick Only switch {agent}'s sign-in under Providers › ChatGPT, or switch those accounts off; connecting {agent} adds MegaPie's models.", { agent: a.name });
+      say(t("Uses an earlier MegaPie gateway setting"));
+      words.title = t("MegaPie previously set openai_base_url in {agent}'s config.toml. Direct requests stay on the signed-in account. To switch accounts when quota runs out, choose a routing group for the model.", { agent: a.name });
     }
     else if (sw?.p.switchOnly) say(t("Switching accounts only"));
     else if (a.id === "agy") say(t("Once connected, start it with MegaPie's command"));
@@ -5424,7 +5421,7 @@ function renderProviders(quiet) {
   // an editor waits for advgroups.js, so its rows never move after it draws
   // (#7051), and the rows for agentmodelpick.js, in the same wait: a second
   // wait of their own drew an open editor again after whoever opened it had
-  // put the focus in it (Routing's Set a fallback), and the page for the
+  // put the focus in it, and the page for the
   // catalog under its list (addcatalog.js), which would come in late
   advMod();
   if (!advMod.done && (editing || !window.agentModelUses || !window.drawCatalog)) return void advMod.p.then(() => renderProviders(quiet)).catch(statusErr);
@@ -5466,7 +5463,6 @@ function renderProviders(quiet) {
     if (p.move && p.move.state !== "plugin") name.append(deprecatedBadge());
     // its vendor may suspend the account (riskmark.js, MichaelRyanWX on X)
     window.riskMark?.(name, !p.keptTo && p.account?.agent);
-    if (p.proxyGone) name.append(Object.assign(el("span", "badge off", t("Proxy missing: {name}", { name: p.proxyGone })), { title: t("This provider's proxy isn't on this computer, so its requests fail until another is picked") }));
     const n = p.models.filter((m) => m.on).length;
     // rate windows: what it bills at now (#2463)
     if (p.rateNow > 0) {
@@ -5534,14 +5530,11 @@ function renderProviders(quiet) {
     row.onclick = async () => {
       if (!await leaveDraft()) return;
       // a list drawn before the fresh one is in (#1519) leaves out what the
-      // editor shows (headers, proxies): the row opens on the fresh one
+      // editor shows (headers, extra body): the row opens on the fresh one
       if (providers.last && !await loadProviders().then(() => provById(p.id), statusErr)) return;
       reEdit(open ? null : p.id);
     }; // the preset sheet stays as it is under the dialog
     list.append(row);
-    // never on a kept list (#1519): it leaves out the proxies, headers and
-    // extra body, so a Save from it cleared them (xnny's accounts' own
-    // proxies); the fresh list's draw opens it
     if (open && !providers.last) dialog = renderEditor(p);
   }
   self.pvGroups?.();
@@ -5807,7 +5800,6 @@ function renderMovable() {
   try { hid = localStorage.getItem("magpie.deprecatedHidden") || ""; } catch {}
   const ids = ps.map((p) => p.id).join(",");
   const unmoved = providers.unmoved || [], wd = providers.withdrawn || [];
-  const noSubs = !!(state?.settings?.noAccountDiscovery || prefs?.noAccountsEnv);
   // the line moving Antigravity's accounts to agy is in agymove.js,
   // imported when there are any (@tongzhenbao on X); while it is drawn it
   // says what the withdrawn plugin's line would, with the Move itself
@@ -5816,8 +5808,7 @@ function renderMovable() {
   // (egress.js, @alterxyz4 on X), and retired built-ins whose accounts
   // haven't moved (unmoved.js): each imported when there are any
   const eg = providers.providers.some((p) => p.egress?.state === "unsupported") && (window.egressLine ? egressLine() : void import("./egress.js").then(renderMovable, () => {}));
-  box.hidden = (!ps.length || hid === ids) && !unmoved.length && !wd.length && !noSubs && !agy && !eg;
-  if (noSubs) box.append(discoveryOffLine());
+  box.hidden = (!ps.length || hid === ids) && !unmoved.length && !wd.length && !agy && !eg;
   for (const p of unmoved) window.unmovedLine ? box.append(unmovedLine(p)) : import("./unmoved.js").then(renderMovable, () => {});
   if (eg) box.append(eg);
   if (agy) box.append(agy);
@@ -5840,14 +5831,6 @@ function renderMovable() {
     reEdit(ps[0].id);
   };
   box.append(depLine("", ps.length > 1 ? t("These built-in subscriptions are deprecated: {names}", { names }) : t("{name}'s built-in subscription is deprecated", { name: names }), [t(DEPRECATED_WHY), t("Moving keeps your accounts, models and agents as they are.")].join(locale === "zh" ? "" : " "), hide, review));
-}
-
-// discoveryOffLine: subscription accounts are off in Settings › Privacy & Security,
-// so none of them works; said here, with the way to the switch
-function discoveryOffLine() {
-  const go = el("button", "text action", t("Settings › Privacy & Security"));
-  go.onclick = (e) => openSettingsAt(e, "privacy", "#discoveryList .row");
-  return depLine("discovery-off", t("Subscription accounts are off"), prefs?.noAccountsEnv ? t("Off for this run: MAGPIE_NO_ACCOUNTS is set") : t("MegaPie reads none of your agents' sign-ins, so no subscription works. API-key providers work as before."), go);
 }
 
 // depLine: one quiet line over the Providers list: an amber dot, what
@@ -6626,89 +6609,6 @@ function modelPrefsOfDraft() {
   return x && Object.keys(x).length ? x : undefined;
 }
 
-// proxyPicker: one provider's proxy (#237): Settings', none or its own,
-// as proxyMode ("" global, "direct", "custom") and proxyURL
-const PROXY_HINT = {
-  "": "Follows the proxy in Settings",
-  direct: "Requests to it go direct, whatever the proxy in Settings",
-  custom: "Requests to it go through this proxy: http://, https:// or socks5://",
-  saved: "Requests to it go through this saved proxy, kept in Settings",
-};
-// the named proxies of Settings › Network, chosen as "@id" wherever a proxy can be
-function savedProxyList() { return prefs?.proxies || []; }
-function savedProxyName(ref) {
-  const p = savedProxyList().find((x) => x.id === String(ref || "").slice(1));
-  return p ? p.name : t("A proxy that is gone");
-}
-// a Saved mode beside the others, once a proxy is saved (or one is chosen)
-function withSavedMode(modes, saved) {
-  return savedProxyList().length || saved ? [...modes, ["saved", t("Saved")]] : modes;
-}
-function firstSavedRef() {
-  const p = savedProxyList()[0];
-  return p ? "@" + p.id : "";
-}
-// savedProxyButton: the saved proxy chosen, a menu of the others
-function savedProxyButton(ref, onPick) {
-  const b = el("button", "text proxy-saved", ref ? savedProxyName(ref) : t("Choose a proxy"));
-  b.type = "button";
-  b.setAttribute("aria-haspopup", "menu");
-  b.title = b.textContent;
-  b.onclick = (e) => {
-    e.stopPropagation();
-    const opts = savedProxyList().map((x) => ({ v: "@" + x.id, name: x.name, literalName: true }));
-    openProtoMenu(b, opts, ref || "", (v) => {
-      ref = v;
-      b.textContent = b.title = savedProxyName(v);
-      onPick(v);
-    }, "Choose a proxy");
-  };
-  return b;
-}
-function proxyRowParts(curMode, curURL, curRef, choices, onSet) {
-  const addr = input(curURL || "", "http://127.0.0.1:7890");
-  addr.className = "proxy-url";
-  addr.classList.toggle("off", curMode !== "custom");
-  const login = proxyLoginRow(addr, (v) => onSet({ url: v }));
-  const saved = savedProxyButton(curRef, (v) => onSet({ ref: v }));
-  const place = (v) => {
-    addr.classList.toggle("off", v !== "custom");
-    addr.classList.toggle("gone", v === "saved");
-    login.classList.toggle("off", v !== "custom");
-    login.classList.toggle("gone", v === "saved");
-    saved.hidden = v !== "saved";
-  };
-  const seg = segs(withSavedMode(choices, curMode === "saved"), curMode || "", (v) => {
-    const patch = { mode: v };
-    if (v === "saved" && !onSet().ref) {
-      patch.ref = firstSavedRef();
-      saved.textContent = saved.title = savedProxyName(patch.ref);
-    }
-    onSet(patch);
-    place(v);
-  });
-  seg.classList.add("proxy-mode");
-  place(curMode || "");
-  const row = el("div", "proxy-row"), at = el("div", "proxy-at");
-  at.append(addr, saved);
-  row.append(seg, at);
-  return { row, login, saved };
-}
-function proxyPicker() {
-  const box = el("div", "stack proxy-pick");
-  const hint = el("div", "hint", t(PROXY_HINT[draft.proxyMode || ""]));
-  const { row, login, saved } = proxyRowParts(draft.proxyMode, draft.proxyURL, draft.proxyRef, [["", t("Global proxy")], ["direct", t("Direct")], ["custom", t("Custom")]], (p) => {
-    if (!p) return { ref: draft.proxyRef };
-    if ("mode" in p) { draft.proxyMode = p.mode; hint.textContent = t(PROXY_HINT[p.mode]); }
-    if ("url" in p) draft.proxyURL = p.url;
-    if ("ref" in p) draft.proxyRef = p.ref;
-  });
-  box.append(row, login, hint);
-  // its Test, of a saved proxy (IcyLiqu1d on X) or Custom's as typed (7up6666 on X), is in proxies.js
-  import("./proxies.js").then(() => proxyPickTest(box, saved, hint), () => {});
-  return box;
-}
-
 // gatewayKeysRow: the gateway keys that may use a saved provider, ticked
 // here as in each key's models (justforlxz on X), by providerkeys.js
 // the agents that may use a provider (CyberCaius on Discord) and the
@@ -6728,7 +6628,7 @@ function gatewayKeysRow(p) {
 // keeps its height as the pills come: Advanced, opening, grows to the
 // height it ends at
 function budgetRow(p) {
-  const b = el("div", "budgets"), row = p?.id && !p.account ? field(t("Budget"), b, t("A local estimate of what this computer sent the provider, at the Usage page's prices; the vendor's bill may differ. Past a budget, requests go to a group's other providers and the fallbacks; with none, they are refused until it renews")) : [];
+  const b = el("div", "budgets"), row = p?.id && !p.account ? field(t("Budget"), b, t("This local estimate uses the prices shown on the Usage page. The vendor’s bill may differ. Once a budget is reached, this provider is unavailable until the budget resets.")) : [];
   if (row.length) {
     b.append(el("button", "rt-cond", "…"));
     modDraw("budgetFill", () => import("./budget.js"), () => budgetFill(p, b));
@@ -6762,9 +6662,6 @@ function concurrencyField(p) {
   };
   noqBox.onchange = () => { draft.noQueue = noqBox.checked; noqShown(); };
   noqShown();
-  // seconds its streamed reply may take to begin (GoForceX on X)
-  const first = input(draft.firstToken ?? "", t("Default"), "number");
-  first.classList.add("first-token");
   // requests a minute (coeo91: OpenRouter's free models take 20)
   const rpm = input(draft.maxRPM ?? "", t("No limit"), "number");
   rpm.classList.add("rpm");
@@ -6776,7 +6673,7 @@ function concurrencyField(p) {
   // rows are drawn whole and Advanced measured once
   const ses = self.sessionsField ? sessionsField() : [el("span")];
   if (!self.sessionsField) ses[0].hidden = 1, import("./provlimits.js").then(() => ses[0].isConnected && ses[0].replaceWith(...sessionsField()), () => {});
-  for (const [b, max, k] of [[box, 1000, "concurrency"], [queue, 10000, "queueLimit"], [wait, 3600, "queueWait"], [first, 600, "firstToken"], [rpm, 10000, "maxRPM"], [accounts, 1000, "maxAccounts"]]) {
+  for (const [b, max, k] of [[box, 1000, "concurrency"], [queue, 10000, "queueLimit"], [wait, 3600, "queueWait"], [rpm, 10000, "maxRPM"], [accounts, 1000, "maxAccounts"]]) {
     b.min = "0";
     b.max = String(max);
     b.step = "1";
@@ -6788,12 +6685,11 @@ function concurrencyField(p) {
   }
   return [
     ...field(t("Requests at once"), box, (plugin ? t("Over it, requests queue and go out in order; empty takes the plugin's {n}, 0 is no limit", { n: plugin }) : t("Over it, requests queue and go out in order; 0 or empty is no limit"))),
-    ...field(t("Accounts at once"), accounts, t("How many of its accounts or keys take requests at once, the first in the list; the next takes over when one runs out or fails. 0 is no limit")),
-    ...field(t("Requests per minute"), rpm, t("How many requests each key or account sends in any minute, retries included; one more waits for room, up to 2 minutes. 0 or empty is no limit")),
+    ...field(t("Accounts at once"), accounts, t("Use up to this many accounts or keys at once, in list order. Set 0 for no limit.")),
+    ...field(t("Requests per minute"), rpm, t("Maximum requests per minute for each key or account. Extra requests wait up to 2 minutes. Set 0 or leave blank for no limit.")),
     ...ses,
     ...queueField,
     ...field(t("Queue wait"), wait, t("Seconds a request waits for a free slot before the next key or account is asked; with none left it is refused. 0 or empty waits as long as it takes")),
-    ...field(t("Slow to start"), first, t("Seconds a streamed reply may take to begin before the next key, account or member is asked; the last is asked again once, then waited for. Empty follows the group")),
   ];
 }
 // priceRateField: a relay's rate on the official price (#819), which
@@ -7000,19 +6896,13 @@ const advMod = () => (advMod.p ||= Promise.all([import("./advgroups.js"), import
 const groupAdvanced = (b) => self.advGroups?.(b);
 // advancedSet says whether a setting under the editor's Advanced is set,
 // which opens it: none hides behind a fold
-// limitRestBody: the rests and retries limitrest.js's rows set, for Save
-// and for the editor's draft (provider.LimitRestOff, RateRestOff,
-// LimitRestCap, RetryInPlaceOff)
-function limitRestBody(body, d) {
-  return Object.assign(body, { limitRestOff: !!d.limitRestOff, rateRestOff: !!d.rateRestOff, limitRestCap: d.limitRestCap || 0, retryInPlaceOff: !!d.retryInPlaceOff, retryCount: d.retryCount ?? -1, retryCodes: d.retryCodes || "", passCodes: d.passCodes || "" });
-}
 function advancedSet(d, p) {
   return (d.headers || []).some(([k]) => (k || "").trim()) || !!(d.extraBody || "").trim() || !!(d.replyHeaders || d.passHeaders || "").trim() ||
-    !!d.proxyMode || Object.values(d.accountProxies || {}).some((x) => x?.mode) || Object.values({ ...d.keyPriceRates, ...(d.endpointPriceRates || p?.endpointPriceRates) }).some((v) => String(v).trim()) ||
-    [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts, p?.displayName].some((v) => String(v ?? "").trim()) ||
+    Object.values({ ...d.keyPriceRates, ...(d.endpointPriceRates || p?.endpointPriceRates) }).some((v) => String(v).trim()) ||
+    [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts, p?.displayName].some((v) => String(v ?? "").trim()) ||
     !!d.rateWindows?.length ||
-    !!(d.searches || d.authHeader || d.passUserAgent === false || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.codexAsSent || d.balanceToken || d.limitRestOff || d.rateRestOff || d.limitRestCap || d.noQueue || d.retryInPlaceOff || d.retryCount != null || d.retryCodes || d.passCodes || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || d.passErrors || p?.streamOff || p?.streamOnly || p?.replayReasoning || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
-    !!d.fallback?.length || !!(p?.balanceToken?.set || p?.maxImages || p?.imageSide || p?.budgets) ||
+    !!(d.searches || d.authHeader || d.passUserAgent === false || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.codexAsSent || d.balanceToken || d.noQueue || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || p?.streamOff || p?.streamOnly || p?.replayReasoning || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
+    !!(p?.balanceToken?.set || p?.maxImages || p?.imageSide || p?.budgets) ||
     !!(p?.accessKey && (p.accessKey.id || p.accessKey.secretSet));
 }
 function priceRateError(ed) {
@@ -7028,15 +6918,15 @@ function priceRateError(ed) {
 function concurrencyDraft(p) {
   const s = (k, z) => (z ? p?.[k] != null : p?.[k]) ? String(p[k]) : "";
   return { concurrency: s("maxConcurrency", 1), priceRate: s("priceRate"), queueLimit: s("queueLimit"), queueWait: s("queueWait"), noQueue: !!p?.noQueue,
-    firstToken: s("firstToken"), maxRPM: s("maxRPM"), maxSessions: s("maxSessions"), maxAccounts: s("maxAccounts", 1), keyPriceRates: { ...p?.keyPriceRates },
+    maxRPM: s("maxRPM"), maxSessions: s("maxSessions"), maxAccounts: s("maxAccounts", 1), keyPriceRates: { ...p?.keyPriceRates },
     endpointPriceRates: { ...p?.endpointPriceRates } };
 }
-// queueOfDraft: { queueLimit, queueWait, firstToken, maxRPM, maxSessions } as saved, 0 for none, or { bad },
+// queueOfDraft: { queueLimit, queueWait, maxRPM, maxSessions } as saved, 0 for none, or { bad },
 // with noQueue when the draft has it (left out, a save keeps it)
 function queueOfDraft() {
   const out = {};
   if (draft.noQueue != null) out.noQueue = !!draft.noQueue;
-  for (const [k, max] of [["queueLimit", 10000], ["queueWait", 3600], ["firstToken", 600], ["maxRPM", 10000], ["maxSessions", 1000]]) {
+  for (const [k, max] of [["queueLimit", 10000], ["queueWait", 3600], ["maxRPM", 10000], ["maxSessions", 1000]]) {
     const v = String(draft[k] ?? "").trim();
     if (!v) { out[k] = 0; continue; }
     if (!/^\d+$/.test(v) || +v > max) return { bad: k };
@@ -7058,16 +6948,6 @@ function concurrencyError(ed, c = "concurrency", m = t("Requests at once: a whol
   return editorError(m, "warn");
 }
 const accountsError = (ed) => concurrencyError(ed, "max-accounts", t("Accounts at once: a whole number from 0 to 1000"));
-function proxyDraft(p) {
-  const v = (p?.proxy || "").trim();
-  // each account's own (accountProxies), by its name in lower case
-  const accountProxies = {};
-  for (const [u, x] of Object.entries(p?.accountProxies || {})) {
-    accountProxies[u] = x === "direct" ? { mode: "direct", url: "" } : x.startsWith("@") ? { mode: "saved", url: "", ref: x } : { mode: "custom", url: x };
-  }
-  const ref = v.startsWith("@");
-  return { proxyMode: !v ? "" : v === "direct" ? "direct" : ref ? "saved" : "custom", proxyURL: v && v !== "direct" && !ref ? v : "", proxyRef: ref ? v : "", accountProxies };
-}
 // asTyped: the editor's form as it stands, for Refresh and the Tests to
 // ask with before a Save — a key just pasted over the saved one is the one
 // tried, and nothing is saved by it. Outside the editor, nothing.
@@ -7087,8 +6967,6 @@ function asTyped() {
   // the extra body typed, when it reads; one that doesn't is the saved one's
   const xb = extraBodyOf(draft.extraBody);
   if (xb.value) body.extraBody = xb.value;
-  const proxy = draft.proxyMode === undefined ? null : proxyOfDraft();
-  if (proxy !== null) body.proxy = proxy;
   // asked unchecked as it would be saved; magpie takes it only for a
   // provider of the user's own
   body.insecureTLS = !!draft.insecureTLS;
@@ -7104,89 +6982,6 @@ function asTyped() {
   return body;
 }
 const CERT_FIELDS = ["clientCert", "clientKey", "serverCA", "serverPin"];
-
-// proxyOfDraft is the draft's proxy as it is saved, or null when Custom
-// has no address yet.
-function proxyOfDraft() {
-  if (draft.proxyMode === "direct") return "direct";
-  if (draft.proxyMode === "saved") return draft.proxyRef || null;
-  if (draft.proxyMode !== "custom") return "";
-  return (draft.proxyURL || "").trim() || null;
-}
-
-// keyProxyPicker is accountProxyPicker (acctfind.js, which an editor
-// waits for) for a provider's keys (Beyfish_Wang
-// on X: 不同 key 走不同的代理), each by its fingerprint, named as the
-// Accounts list names it. null for a provider with one key.
-const KEY_PROXY_HINT = "Each key can go through a proxy of its own; Provider's proxy is the one above";
-function keyProxyPicker(p) {
-  return proxyLines((p?.keyList || []).map((k) => ({ k: k.id, name: keyShown(k), key: k.id, info: k })), KEY_PROXY_HINT, true);
-}
-// proxyLines: a line for each account or key, keys folded as keyFold
-// does (@NetRozee on X); a key not drawn keeps its proxy.
-// A key's own price rate draws its lines here too (keyrates.js):
-// lineOf draws one, own says it has a value of its own, cls is the box's.
-function proxyLines(items, hint, foldKeys, { lineOf = proxyLine, own = (it) => !!draft.accountProxies[it.k]?.mode, cls = "acct-proxies" } = {}) {
-  if (items.length < 2) return null;
-  draft.accountProxies = draft.accountProxies || {};
-  const box = el("div", cls);
-  const tail = el("div", "hint", t(hint));
-  if (!foldKeys || items.length <= KEYS_FOLD) {
-    for (const it of items) box.append(lineOf(it));
-    box.append(tail);
-    return box;
-  }
-  // the first few, and those with a value of their own; All N keys opens
-  // the whole list on a filter (keysopen.js), Show fewer clears it and
-  // comes back here
-  const draw = () => {
-    const add = (n) => box.insertBefore(n, tail);
-    for (const it of items.filter((it, i) => i < KEYS_FIRST || own(it)).slice(0, KEYS_PAGE)) add(lineOf(it));
-    const more = el("button", "text acct-proxy-more", t("All {n} keys", { n: items.length }));
-    more.type = "button";
-    more.onclick = () => import("./keysopen.js").then(() => proxyLinesOpen(box, items, lineOf, tail, draw), statusErr);
-    add(more);
-  };
-  box.append(tail);
-  draw();
-  return box;
-}
-// proxyLine: one account's or key's line of proxyLines. The lines share one
-// import of their Test: an import() each settles in a turn of its own in
-// Chromium, and the held dialog was measured again after every one (#11275)
-let proxyTests = null;
-function proxyLine(it) {
-  const k = it.k, cur = draft.accountProxies[k] || { mode: "", url: "" };
-  const line = el("div", "acct-proxy");
-  if (it.user) line.dataset.user = it.user;
-  if (it.key) line.dataset.key = it.key;
-  const who = el("span", "who", it.name);
-  who.title = it.name;
-  const { row, login, saved } = proxyRowParts(cur.mode, cur.url, cur.ref, [["", t("Provider's proxy")], ["direct", t("Direct")], ["custom", t("Custom")]], (p) => {
-    const now = draft.accountProxies[k] || {};
-    if (!p) return now;
-    draft.accountProxies[k] = { ...now, ...("url" in p && !now.mode ? { mode: "custom" } : {}), ...p };
-  });
-  line.append(who, row, login);
-  (proxyTests ||= import("./proxies.js")).then(() => proxyPickTest(line, saved, null, k), () => { proxyTests = null; });
-  return line;
-}
-// accountProxiesOfDraft is each account's own proxy as it is saved — the
-// accounts that follow the provider's left out — or { missing: user } when
-// one's Custom has no address yet.
-function accountProxiesOfDraft() {
-  const out = {};
-  for (const [u, x] of Object.entries(draft.accountProxies || {})) {
-    if (x.mode === "direct") out[u] = "direct";
-    else if (x.mode === "saved" && x.ref) out[u] = x.ref;
-    else if (x.mode === "custom") {
-      const v = (x.url || "").trim();
-      if (!v) return { missing: u };
-      out[u] = v;
-    }
-  }
-  return { map: out };
-}
 
 // a key's own price rate (@tnt12231 on X), in keyrates.js, and any other
 // part keyrates.js draws for a provider with two or more keys (f)
@@ -8344,7 +8139,7 @@ function baseAPIOf(p) {
 
 // draftOf is a saved provider as its editor's form holds it.
 function draftOf(p) {
-  return { id: p.id, name: p.name, preset: p.preset, chat: p.chat, responses: p.responses, anthropic: p.anthropic, gemini: p.gemini || "", decisions: p.decisions, catalog: p.catalog, decide: p.decide || "", key: "", api: baseAPIOf(p), chosen: pickedOf(p), match: [...p.match || []], matched: p.matched || [], none: !!p.noModels, best: !!p.bestInFamily, free: !!p.freeOnly, away: p.picksAway || [], picking: !!p.picksAway?.[0], extra: [], headers: headerRows(p.headers), extraBody: extraBodyText(p.extraBody), replyHeaders: (p.replyHeaders || []).join(", "), passHeaders: (p.passHeaders || []).join(", "), icon: p.icon || "", iconFrom: p.iconFrom || "", fallback: [...(p.fallback || [])], unlisted: !!p.unlisted, hideGrouped: !!p.hideGrouped, hiddenDrawers: [...(p.hiddenDrawers || [])], hiddenVideomakers: [...(p.hiddenVideomakers || [])], hiddenApiModels: [...(p.hiddenApiModels || [])], searches: !!p.searches, countFree: !!p.countFree, billing: p.billing || "", insecureTLS: !!p.insecureTLS, http1: !!p.http1, clientCert: p.clientCert || "", clientKey: p.clientKey || "", serverCA: p.serverCA || "", serverPin: p.serverPin || "", resolve: p.resolve, addresses: [...(p.addresses || [])], socket: p.socket || "", ...limitRestBody({}, p), retryCount: p.retryCount ?? null, noBalanceProbe: !!p.noBalanceProbe, upstreamProviders: !!p.upstreamProviders, passErrors: !!p.passErrors, imageFilesOff: !!p.imageFilesOff, nativeFetch: !!p.nativeFetch, flex: !!p.flex, nativeCompaction: !!p.nativeCompaction, codexAsSent: !!p.codexAsSent, passUserAgent: p.passUserAgent !== false, pinUpstream: !!p.pinUpstream, authHeader: p.authHeader || "", balanceURL: p.balanceURL || "", balancePath: p.balancePath || "", balanceMethod: p.balanceMethod || "", modelsURL: p.modelsURL || "", listOff: !!p.listOff, contexts: contextsText(p.contexts), outputs: contextsText(p.outputs), compacts: contextsText(p.compacts), keysUrl: p.keysUrl || "", ...proxyDraft(p), ...concurrencyDraft(p), rateWindows: (p.rateWindows || []).map((w) => ({ ...w })) };
+  return { id: p.id, name: p.name, preset: p.preset, chat: p.chat, responses: p.responses, anthropic: p.anthropic, gemini: p.gemini || "", decisions: p.decisions, catalog: p.catalog, decide: p.decide || "", key: "", api: baseAPIOf(p), chosen: pickedOf(p), match: [...p.match || []], matched: p.matched || [], none: !!p.noModels, best: !!p.bestInFamily, free: !!p.freeOnly, away: p.picksAway || [], picking: !!p.picksAway?.[0], extra: [], headers: headerRows(p.headers), extraBody: extraBodyText(p.extraBody), replyHeaders: (p.replyHeaders || []).join(", "), passHeaders: (p.passHeaders || []).join(", "), icon: p.icon || "", iconFrom: p.iconFrom || "", unlisted: !!p.unlisted, hideGrouped: !!p.hideGrouped, hiddenDrawers: [...(p.hiddenDrawers || [])], hiddenVideomakers: [...(p.hiddenVideomakers || [])], hiddenApiModels: [...(p.hiddenApiModels || [])], searches: !!p.searches, countFree: !!p.countFree, billing: p.billing || "", insecureTLS: !!p.insecureTLS, http1: !!p.http1, clientCert: p.clientCert || "", clientKey: p.clientKey || "", serverCA: p.serverCA || "", serverPin: p.serverPin || "", resolve: p.resolve, addresses: [...(p.addresses || [])], socket: p.socket || "", noBalanceProbe: !!p.noBalanceProbe, upstreamProviders: !!p.upstreamProviders, imageFilesOff: !!p.imageFilesOff, nativeFetch: !!p.nativeFetch, flex: !!p.flex, nativeCompaction: !!p.nativeCompaction, codexAsSent: !!p.codexAsSent, passUserAgent: p.passUserAgent !== false, pinUpstream: !!p.pinUpstream, authHeader: p.authHeader || "", balanceURL: p.balanceURL || "", balancePath: p.balancePath || "", balanceMethod: p.balanceMethod || "", modelsURL: p.modelsURL || "", listOff: !!p.listOff, contexts: contextsText(p.contexts), outputs: contextsText(p.outputs), compacts: contextsText(p.compacts), keysUrl: p.keysUrl || "", ...concurrencyDraft(p), rateWindows: (p.rateWindows || []).map((w) => ({ ...w })) };
 }
 
 // duplicateProvider opens the Add form on a copy of p, its key p's unless another is pasted (#268).
@@ -8384,11 +8179,6 @@ function renderEditor(p, presetID) {
 function drawEditor(p, presetID) {
   const pr = presetID ? providers.presets.find((x) => x.id === presetID) : p?.preset ? providers.presets.find((x) => x.id === p.preset) : null;
   const isNew = !p, custom = !pr && !p?.account, decides = !!(p?.decide || pr?.decide);
-  // Rests, what sets its keys and accounts aside, is
-  // limitrest.js's row: a provider of the user's and a plugin's, a moved
-  // built-in's among them (provider.TakesLimitRestOff)
-  const restOff = custom || p?.takesLimitRestOff;
-  const restRow = () => { const at = document.createComment(""), of = draft; advIn.append(at); import("./limitrest.js").then(() => draft === of && limitRestRow({ draft, at }), statusErr); };
   // a preset added again only through "Add another"
   const another = isNew && !!pr?.added;
   // Model settings folded afresh (#868)
@@ -8651,7 +8441,7 @@ function drawEditor(p, presetID) {
       // a subscription whose agent keeps a sign-in of its own says so,
       // moved onto its plugin too (#4393)
       const ownSays = sub.own && (a.logins || []).some((l) => l.own) ? " " + t("{agent} itself stays signed in as it is.", { agent: a.agentName && a.agentName !== a.agent ? a.agentName : p.name }) : "";
-      ed.append(...field(t(sub.plugin?.keys ? "Keys" : "Accounts"), renderAccounts(a, p), (p.switchOnly && (p.routing || sub.own || sub.plugin) ? t("MegaPie only switches {agent}'s own sign-in between these accounts; no requests go through MegaPie.", { agent: a.agentName || p.name }) : p.routing ? t("Tick every account to use; Routing says how requests spread over them.") + (sub.own ? " " + t("Only requests through MegaPie use them; {agent} itself stays signed in as it is.", { agent: a.agentName || p.name }) : "") : sub.single ? t("{agent} keeps one account; the gateway runs it for every request. Signing in to another replaces it.", { agent: a.agentName }) : sub.plugin ? t("The gateway tries the ticked accounts that list the model first, in order, and moves on to the next when one is out of quota or fails.") + ownSays : sub.own || p.isolated ? t("The gateway uses the first. Tick more and it moves on to the next when the one before it is out of quota.") + ownSays : a.agent === "claude" ? t("{agent} signs in to the first. Tick more and MegaPie moves on to the next when the one before it is out of quota.", { agent: a.agentName }) : t("{agent} signs in to the first. Tick more and MegaPie moves on to the next when the one before it is out of quota. Sessions already running keep theirs until restarted.", { agent: a.agentName })) + (a.agent === "claude" && p.signInMoves?.byMagpie ? " " + t("A session begun on another account may ask: Copy to … goes on in a copy; switch back to resume it.") : "") + (p.switchOnly || p.isolated ? "" : alone)));
+      ed.append(...field(t(sub.plugin?.keys ? "Keys" : "Accounts"), renderAccounts(a, p), (p.switchOnly && (p.routing || sub.own || sub.plugin) ? t("MegaPie only switches {agent}'s own sign-in between these accounts; no requests go through MegaPie.", { agent: a.agentName || p.name }) : p.routing ? t("Tick every account to use; Routing says how requests spread over them.") + (sub.own ? " " + t("Only requests through MegaPie use them; {agent} itself stays signed in as it is.", { agent: a.agentName || p.name }) : "") : sub.single ? t("{agent} keeps one account; the gateway runs it for every request. Signing in to another replaces it.", { agent: a.agentName }) : sub.plugin ? t("The gateway prefers selected accounts that list the model. Only a routing group can switch accounts after a quota error.") + ownSays : sub.own || p.isolated ? t("The gateway uses the first available account. Only a routing group can switch accounts after a quota error.") + ownSays : a.agent === "claude" ? t("{agent} signs in to the first. Tick more and MegaPie moves on to the next when the one before it is out of quota.", { agent: a.agentName }) : t("{agent} signs in to the first. Tick more and MegaPie moves on to the next when the one before it is out of quota. Sessions already running keep theirs until restarted.", { agent: a.agentName })) + (a.agent === "claude" && p.signInMoves?.byMagpie ? " " + t("A session begun on another account may ask: Copy to … goes on in a copy; switch back to resume it.") : "") + (p.switchOnly || p.isolated ? "" : alone)));
       ed.append(...pluginOptionsField(sub, true));
       if ((a.logins || []).filter((l) => l.active || l.on).length > 1) advIn.append(...routingAdvanced(p));
       if (p.move) ed.append(...renderMove(p));
@@ -8684,20 +8474,12 @@ function drawEditor(p, presetID) {
     advIn.append(...field(t("Context window"), contextPicks(p, cx), t("How long a request the models take, told to the agents; empty leaves it to the vendor and models.dev")));
     advIn.append(...outputField(p));
     advIn.append(...compactField(p));
-    if (p.carriesCompaction) advIn.append(...nativeCompactionField(() => true, a.agent === "codex")[0]);
-    advIn.append(...field(t("Fallback"), renderFallback(p), fallbackHint(p)));
-    const proxies = el("div", "stack");
-    proxies.append(proxyPicker());
-    const perAccount = subOf(a.agent) ? self.accountProxyPicker?.(a, p) : null;
-    if (perAccount) proxies.append(perAccount);
-    advIn.append(...field(t("Proxy"), proxies));
+    if (p.carriesCompaction) advIn.append(...nativeCompactionField(() => true)[0]);
     advIn.append(...concurrencyField(p), ...gatewayKeysRow(p), ...agentAccountsRow(p), ...apartRow(p));
     advIn.append(...priceRateField(), ...countFreeField(), ...billingField(), ...rateWindowsField());
     if (p.cline) advIn.append(...upstreamField());
     // built-in ChatGPT/Codex answers over Responses WebSocket (#10767)
     if (p.takesSocket) advImport("WebSocket", import("./socketrow.js"), (at) => socketRow({ p, pr, draft, at }));
-    // a plugin's accounts likewise (SenseNova's 429s, on X)
-    if (restOff) restRow();
     ed.append(...pluginOptionsField(subOf(a.agent)));
     // a plugin's provider is reached inside magpie: its plugin:// URLs go
     // nowhere to show or test
@@ -8724,14 +8506,6 @@ function drawEditor(p, presetID) {
       if (cpx.error) return compactError(ed, cpx.error);
       const maxImages = self.maxImagesOf?.(ed);
       if (maxImages === false) return;
-      const proxy = proxyOfDraft();
-      if (proxy === null) return proxyError(ed);
-      const own = accountProxiesOfDraft();
-      if (own.missing) {
-        const line = [...ed.querySelectorAll(".acct-proxy")].find((x) => x.dataset.user.toLowerCase() === own.missing);
-        focusStill(line?.querySelector(".proxy-url"));
-        return editorError(t("Proxy of {user}: type its address, like http://127.0.0.1:7890", { user: line?.querySelector(".who")?.textContent || line?.dataset.user || own.missing }), "warn");
-      }
       const maxConcurrency = concurrencyOfDraft();
       if (maxConcurrency === undefined) return concurrencyError(ed);
       const maxAccounts = concurrencyOfDraft("maxAccounts");
@@ -8745,8 +8519,7 @@ function drawEditor(p, presetID) {
       if (priceTypedError(ed)) return;
       const picked = accountModelsDraft(p);
       if (picked === false) return pickError();
-      const body = { id: p.id, models: chosenIds(), byHand: addedIds(), match: draft.match, noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), ...awayDropped(p), unlisted: draft.unlisted, hideGrouped: draft.hideGrouped, ...self.mediaHidden?.(draft), fallback: draft.fallback, contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, imageSide: self.imageSideOf?.(ed), proxy, accountProxies: own.map, maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction && { nativeCompaction: !!draft.nativeCompaction }), ...(p.takesSocket && { socket: draft.socket || "" }), displayName: draft.displayName, ...routingOfDraft(p) };
-      if (restOff) limitRestBody(body, draft);
+      const body = { id: p.id, models: chosenIds(), byHand: addedIds(), match: draft.match, noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), ...awayDropped(p), unlisted: draft.unlisted, hideGrouped: draft.hideGrouped, ...self.mediaHidden?.(draft), contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, imageSide: self.imageSideOf?.(ed), maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction && { nativeCompaction: !!draft.nativeCompaction }), ...(p.takesSocket && { socket: draft.socket || "" }), displayName: draft.displayName, ...routingOfDraft(p) };
       saving(saveBtn, t("Saving…"));
       saveAccountModelsDraft(picked).then(() => savePluginOptions(subOf(a.agent))).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, t("{name} saved", { name: p.name })), (e) => { doneSaving(saveBtn); editorError(tRefusal(e.message || String(e))); }); };
     bar.append(cancel, saveBtn);
@@ -8954,11 +8727,6 @@ function drawEditor(p, presetID) {
   passIn.classList.add("pass-headers");
   passIn.oninput = () => { draft.passHeaders = passIn.value; };
   advIn.append(...field(t("Request headers to pass"), passIn, t("Headers of the agent's request passed on as sent, separated by commas. The agent's value stands over a header above. Keys, cookies and the connection's own never are.")));
-  const proxies = el("div", "stack");
-  proxies.append(proxyPicker());
-  const perKey = keyProxyPicker(p);
-  if (perKey) proxies.append(perKey);
-  advIn.append(...field(t("Proxy"), proxies));
   advIn.append(...concurrencyField(p), ...gatewayKeysRow(p), ...budgetRow(p), ...agentAccountsRow(p));
   advIn.append(...priceRateField(), ...keyRateField(p, "endpointRateField", p?.rateEndpoints?.length > 1), ...keyRateField(p, "topUpRateField", custom || p?.topUpRate), ...keyRateField(p), ...countFreeField(), ...billingField(), ...rateWindowsField());
 
@@ -9032,11 +8800,7 @@ function drawEditor(p, presetID) {
   // hands back socketable without the vendors that have none, for save too
   let socketable = () => /^\s*https?:\/\//i.test(addressOf("responses"));
   advImport("WebSocket", import("./socketrow.js"), (at) => (socketable = socketRow({ p, pr, draft, at, socketable, addressOf, show: (f) => { showSocket = f; f(); } })));
-  // what its keys rest for (LimitRests, zoecats, asterwyx)
-  if (restOff) restRow();
-
-  // Errors and Streaming (passerrors.js)
-  if (p ? p.takesPassErrors : custom) advImport("Errors", import("./passerrors.js"), (at) => passErrorsRows(at, draft, p));
+  if (p ? p.takesStreamOff : custom) advImport("Streaming", import("./streammodes.js"), (at) => streamModeRows(at, draft, p));
 
   // a vendor's own rows (vendorrows.js): DeepSeek's image files (#5407),
   // Volcengine Ark's Flex tier on its pay as you go (ark_flex.go)
@@ -9225,8 +8989,7 @@ function drawEditor(p, presetID) {
       showCompaction = () => { refresh(); showSent(); };
     }
   }
-  if (p && !decideOnly(p)) advIn.append(...field(t("Fallback"), renderFallback(p), fallbackHint(p)));
-  else if (custom) {
+  if (custom && (!p || decideOnly(p))) {
     const ex = input(draft.extra.join(", "), t("model ids, comma separated · e.g. gpt-5.5, claude-sonnet-5"));
     const pick = addFormModels(ex);
     ex.oninput = () => { draft.extra = typedIds(ex.value); pick.draw(); };
@@ -9418,7 +9181,7 @@ function drawEditor(p, presetID) {
     if (custom) { body.icon = draft.icon || "generic"; body.iconFrom = draft.iconFrom || ""; body.modelsURL = (draft.modelsURL || "").trim(); }
     if (balSlot) { body.balanceURL = (draft.balanceURL || "").trim(); body.balancePath = (draft.balancePath || "").trim(); body.balanceMethod = draft.balanceMethod || ""; body.presetBalance = !custom; }
     if (p?.takesListOff) body.listOff = !!draft.listOff;
-    if (p) { body.match = draft.match; body.fallback = draft.fallback; body.unlisted = draft.unlisted; body.hideGrouped = draft.hideGrouped; Object.assign(body, self.mediaHidden?.(draft)); body.noModels = noneChosen(); body.bestInFamily = bestChosen(); body.freeOnly = freeChosen(); Object.assign(body, awayDropped(p)); body.modelPrefs = modelPrefsOfDraft(); Object.assign(body, routingOfDraft(p)); }
+    if (p) { body.match = draft.match; body.unlisted = draft.unlisted; body.hideGrouped = draft.hideGrouped; Object.assign(body, self.mediaHidden?.(draft)); body.noModels = noneChosen(); body.bestInFamily = bestChosen(); body.freeOnly = freeChosen(); Object.assign(body, awayDropped(p)); body.modelPrefs = modelPrefsOfDraft(); Object.assign(body, routingOfDraft(p)); }
     body.searches = !!draft.searches && searchable();
     for (const k of ["connectAgents", "reportAgents", "mediaURL", "mediaAPI", "quotaGroups", "balanceEvery", "streamOff", "streamOnly", "replayReasoning"]) if (draft[k] != null) body[k] = draft[k];
     body.pinUpstream = !!draft.pinUpstream;
@@ -9430,13 +9193,11 @@ function drawEditor(p, presetID) {
     if (certTakes()) for (const k of CERT_FIELDS) body[k] = onHTTPS() ? (draft[k] || "").trim() : "";
     pinBody(body, certTakes());
     if (socketable()) body.socket = draft.socket || "";
-    if (restOff) limitRestBody(body, draft);
     body.noBalanceProbe = !!draft.noBalanceProbe;
     if ((p?.preset || pr?.id) === "remote-magpie") body.upstreamProviders = !!draft.upstreamProviders;
     // a vendor's own rows send theirs (vendorrows.js, imported when the
     // editor drew them); not loaded, the server keeps what was saved
     window.vendorBody?.(body, draft, p);
-    if (p ? p.takesPassErrors : custom) body.passErrors = !!draft.passErrors;
     if (!decideOnly(p || pr)) { body.nativeCompaction = !!draft.nativeCompaction && carriesCompaction(); body.codexAsSent = !!draft.codexAsSent; }
     if (uaPassable()) body.passUserAgent = draft.passUserAgent !== false;
     const cx = parseContexts(draft.contexts || "");
@@ -9451,17 +9212,6 @@ function drawEditor(p, presetID) {
       body.compacts = cpx.map;
       if ((body.maxImages = self.maxImagesOf?.(ed)) === false) return;
       body.imageSide = self.imageSideOf?.(ed);
-    }
-    body.proxy = proxyOfDraft();
-    if (body.proxy === null) return proxyError(ed);
-    if (perKey) {
-      const own = accountProxiesOfDraft();
-      if (own.missing) {
-        const line = ed.querySelector(`.acct-proxy[data-key="${own.missing}"]`);
-        focusStill(line?.querySelector(".proxy-url"));
-        return editorError(t("Proxy of {user}: type its address, like http://127.0.0.1:7890", { user: line?.querySelector(".who")?.textContent || own.missing }), "warn");
-      }
-      body.accountProxies = own.map;
     }
     body.maxConcurrency = concurrencyOfDraft();
     if (body.maxConcurrency === undefined) return concurrencyError(ed);
@@ -9599,18 +9349,11 @@ function outputField(p, at = el("span")) {
   return [...field(t("Max output"), sizePicks(ox, "outputs", [8e3, 16e3, 32e3, 64e3, 128e3], null, limitsSaid), t("The most a reply may hold, told to the agents as their max tokens and sent as max_tokens on Anthropic's API when the agent names none; empty leaves it to the vendor and models.dev")), at];
 }
 
-// nativeCompactionField: Codex's own compaction on the provider (#1099),
-// where the wire carries it; show says when, for typed URLs. chatgpt: the
-// ChatGPT subscription, whose other accounts may read an account's
-// compaction too (poolReader, #7384); a key, Copilot or any other
-// provider's is read by its writer alone
-function nativeCompactionField(show, chatgpt = false) {
+function nativeCompactionField(show) {
   const [ntk, ncb] = tick(t("Codex compacts on this provider"), !!draft.nativeCompaction);
   ntk.classList.add("native-compaction");
   ncb.onchange = () => { draft.nativeCompaction = ncb.checked; };
-  const row = chatgpt
-    ? field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, MegaPie writes the summary. A conversation compacted this way continues on the ChatGPT account that compacted it, or on another of your ChatGPT accounts when that one can't: another provider is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on your ChatGPT accounts."))
-    : field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, MegaPie writes the summary. A conversation compacted this way continues only on this provider and account: another is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on this provider and account."));
+  const row = field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, MegaPie writes the summary. A conversation compacted this way continues only on this provider and account: another is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on this provider and account."));
   const refresh = shownWhile(row, show);
   refresh();
   return [row, refresh];
@@ -9649,11 +9392,6 @@ function contextError(ed, v) {
 }
 
 const pickError = () => editorError(t("Pick at least one model for the account, or choose All models"), "warn");
-
-function proxyError(ed) {
-  focusStill(ed.querySelector(".proxy-url"));
-  return editorError(t("Proxy: type its address, like http://127.0.0.1:7890"), "warn");
-}
 
 function outputError(ed, v) {
   focusStill(ed.querySelector("input.outputs"));
@@ -10228,9 +9966,6 @@ function emptyModelsHint(p) {
   if (providers?.fetching && !p.fetched && !p.listError) return "Asking your resource for its deployments with this key…";
   return "No deployments came back for this key. Fetch models again, or type a deployment's name as a model id.";
 }
-// queuedSaid: a model test's result its vendor queued, which is no answer:
-// routing gives way to the next member at once, and the last one's wait
-// can end in the queue's 503 (@sufeng1894 on X)
 const queuedSaid = (x) => t("Queued at its vendor, not answered: {queue}", { queue: x.queued });
 // testSaid is a failed test's words: the vendor's as they came, with their
 // status, and magpie's hint after them translated (tHint); magpie's own
@@ -10311,7 +10046,7 @@ function renderModels(p) {
       // its id as agents and the gateway name it, to paste where a model is
       // typed (ARNO, Discord: 右击菜单除了测试模型外，还能添加拷贝模型id的功能)
       acts.push({ name: "Copy model ID", icon: COPY_ICON, tip: id, run: () => copy(id, id, null, t("Model ID {model} copied", { model: id })) });
-      // the API, image input, kind and proxy items (modelorder.js)
+      // the API, image input and kind items (modelorder.js)
       import("./modelorder.js").then(() => openRowMenu(c, [...acts, ...modelActs(c, p, id, { apis, apiNow, draw, setImages })], { x: e.clientX, y: e.clientY }), statusErr);
     };
     // the API it is asked on, when one is picked (or staged)
@@ -10322,8 +10057,6 @@ function renderModels(p) {
       c.append(tag);
     }
     if (p.marksKinds && !decidesModel(p, id)) kindTag(c, modelKindNow(p, id));
-    // its own proxy, once modelorder.js is in (it is, as an editor opens)
-    window.modelProxyTag?.(c, p, id);
   };
   const box = el("div", "models");
   const chips = el("div", "mchips");
@@ -11144,7 +10877,7 @@ function kindTag(c, kind) {
 // the draft and made with Save (01huadalang on Discord)
 const ROUTINGS = [
   ["", "Quota first", "Use available quota before it resets. Keys with no quota information follow their listed order."],
-  ["order", "In order", "Requests go to the first; the next takes over when the one before runs out of quota, hits a rate limit or fails."],
+  ["order", "In order", "Use the first available account or key in the list."],
   ["rotate", "In turn", "Each new turn goes to the next provider, account or key. Tool calls stay on the same one. DeepSeek may reuse a cached conversation."],
 ];
 const ROTATION = new Set(ROUTINGS.map((r) => r[0]).filter(Boolean));
@@ -11177,79 +10910,6 @@ function renderRouting(p) {
   showHint(current);
   wrap.append(segsSay(choices, ROUTINGS.map((r) => t(r[2]))), hint);
   return [el("label", "", t("Routing")), wrap];
-}
-
-// renderFallback: where requests go when this provider can't take them —
-// out of quota, rate limited, overloaded or down — tried top to bottom.
-function renderFallback(p) {
-  const box = el("div", "fallback");
-  const list = el("div", "fbl");
-  const sugg = el("div", "mchips");
-  const q = input("", t("add a model or routing group: filter, or type provider/model…"));
-  const all = [];
-  // a routing group too, routed as itself (01huadalang)
-  for (const g of providers.gateway?.groups || []) all.push({ id: g.id, label: g.name, g: g.providers?.join(" ") || "" });
-  for (const o of providers.providers) {
-    if (!o.ready || o.off) continue;
-    const on = o.models.filter((m) => m.on);
-    // its own other models too, when it has more than one: an aggregator
-    // whose popular model cools down goes on to another of its models
-    // (big fish on Discord)
-    if (o.id === p.id && on.length < 2) continue;
-    const tells = modelTells(on);
-    for (const m of on) all.push({ id: o.id + "/" + m.id, label: o.name + " · " + (m.name || m.id) + (tells.has(m.id) ? " · " + tells.get(m.id) : ""), icon: o.icon });
-  }
-  const tell = () => el("span", "mtell", t("routing group"));
-  let open = false;
-  const add = (id) => { if (id && !draft.fallback.includes(id)) draft.fallback.push(id); q.value = ""; draw(); };
-  const draw = () => {
-    list.replaceChildren();
-    draft.fallback.forEach((id, i) => {
-      const known = all.find((x) => x.id === id);
-      const row = el("div", "fbrow");
-      const g = id.startsWith("group/");
-      row.append(el("span", "i", String(i + 1)), g ? svg(FAN, 16, 1.5) : icon(known?.icon || "generic"), el("span", "n", known ? known.label : id), ...(g ? [tell()] : []), el("span", "grow"));
-      if (!known) row.title = t(g ? "No routing group {id} now; it is skipped" : "No provider serves {id} now; it is skipped", { id });
-      if (i) {
-        const up = el("button", "text", t("Up"));
-        up.onclick = () => { draft.fallback.splice(i - 1, 0, draft.fallback.splice(i, 1)[0]); draw(); };
-        row.append(up);
-      }
-      const rm = el("button", "text", t("Remove"));
-      rm.onclick = () => { draft.fallback.splice(i, 1); draw(); };
-      row.append(rm);
-      list.append(row);
-    });
-    sugg.replaceChildren();
-    if (!open && !q.value.trim()) return;
-    const f = q.value.trim().toLowerCase();
-    const hits = all.filter((x) => !draft.fallback.includes(x.id) && hasWords(x.id + " " + x.label + " " + (x.g ?? ""), f));
-    for (const x of hits.slice(0, 12)) {
-      const c = el("button", "mchip");
-      c.append(...(x.g != null ? [svg(FAN, 12, 1.5), el("span", "", x.label), tell()] : [el("span", "", x.label)]));
-      c.title = x.id;
-      c.onmousedown = (e) => e.preventDefault(); // keep the box focused
-      c.onclick = () => add(x.id);
-      sugg.append(c);
-    }
-    // only the first dozen are drawn: the rest are said to be there
-    if (hits.length > 12) sugg.append(el("span", "hint", t("{n} more — type to narrow", { n: hits.length - 12 })));
-    if (!hits.length && f) sugg.append(el("span", "hint", f.includes("/") ? t("Enter adds {id}", { id: q.value.trim() }) : t("No model or routing group matches")));
-  };
-  q.onfocus = () => { open = true; draw(); };
-  q.onblur = () => { open = false; draw(); };
-  q.oninput = draw;
-  q.onkeydown = (e) => {
-    e.stopPropagation();
-    if (e.key === "Enter" && q.value.trim()) add(q.value.trim().includes("/") ? q.value.trim() : sugg.querySelector(".mchip")?.title);
-    else if (e.key === "Escape") cancelEdit();
-  };
-  box.append(list, q, sugg);
-  draw();
-  return box;
-}
-function fallbackHint(p) {
-  return t("When {name} is out of quota, rate limited or down, a request goes to these instead, top first. It only happens before any of the reply is sent, and {name} then sits out a minute.", { name: p.name });
 }
 
 // ---------- subscriptions ----------
@@ -11399,17 +11059,12 @@ const AGY_NO_USAGE = "Reading it runs agy's /usage for the account, about a doze
 const hasLogins = (agent) => providers?.providers?.some((p) => p.account?.agent === agent && p.account.logins?.length);
 
 async function startSignIn(agent, risky, site, o = {}) {
-  const ask = (state) => signAsk({ agent, state, forUser: o.user, picked: o.proxy });
+  const ask = (state) => signAsk({ agent, state, forUser: o.user });
   if (signingOpen()) api("signin/" + signing.id + "/cancel", {}).catch(() => {});
   if (signing?.behind) api("signin/" + signing.behind + "/cancel", {}).catch(() => {});
   if (subOf(agent)?.risk && !risky && !o.user && !hasLogins(agent)) {
     return ask("risk");
   }
-  // the Add sheet's Claude and ChatGPT, and their Add another, ask where
-  // first, as nothing has opened yet (0xYaCo on X), with the proxy to go
-  // through and its Test (YaCo on Discord); nothing opens here when
-  // Settings keeps sign-in pages to their link, or for a page on another
-  // computer
   if (o.where && !site && awayOf(subOf(agent)) && !remotePage && !(prefs || state?.settings)?.signInLinkOnly) {
     return ask("where");
   }
@@ -11420,15 +11075,14 @@ async function startSignIn(agent, risky, site, o = {}) {
   }
   if (subOf(agent)?.plugin) return startPluginSignIn(subOf(agent), pluginMethod(subOf(agent), site), {}, o);
   // linkAsked: this one kept to its link by the reader, not by Settings
-  const keep = { site, forUser: o.user, picked: o.proxy, linkAsked: !!o.linkOnly };
-  const flow = { agent, ...keep, proxy: o.proxy ?? signInProxyOf(agent, o.user), state: "starting" };
+  const keep = { site, forUser: o.user, linkAsked: !!o.linkOnly };
+  const flow = { agent, ...keep, state: "starting" };
   signing = flow;
   renderProviders();
   try {
     const body = { agent };
     if (site) body.site = site;
     if (o.user) body.user = o.user;
-    if (o.proxy != null) body.proxy = o.proxy;
     if (o.linkOnly) body.linkOnly = true;
     // a page on another computer than magpie: Claude's code page, which
     // that computer can show (YaCo on Discord); ChatGPT's is the device
@@ -11488,15 +11142,6 @@ function signInPage(url, id = signing.id) {
 // followSignIn polls a running sign-in until it finishes (signsheets.js).
 const followSignIn = (id) => import("./signsheets.js").then(() => followSignInNow(id), () => {});
 
-// signInProxyOf: the proxy an account's sign-in goes through when none is
-// picked, as the server picks it (#1663): the account's own, else its
-// subscription's, else the global one ("")
-function signInProxyOf(agent, user) {
-  const p = providers?.providers?.find((x) => x.account?.agent === agent);
-  const own = user && p?.accountProxies?.[String(user).trim().toLowerCase()];
-  return own || (p?.proxy || "").trim();
-}
-
 // signedIn: a sign-in done — the account opened in the editor.
 async function signedIn(st) {
   const was = pvIds();
@@ -11530,13 +11175,13 @@ async function startPluginSignIn(sub, method, inputs = {}, o = {}) {
   }
   if (method == null) {
     if (ms.length > 1) {
-      signing = { agent: sub.agent, state: "method", forUser: o.user, picked: o.proxy };
+      signing = { agent: sub.agent, state: "method", forUser: o.user };
       return renderProviders();
     }
     method = 0;
   }
-  const keep = { method, inputs, forUser: o.user, picked: o.proxy };
-  const flow = { agent: sub.agent, ...keep, proxy: o.proxy ?? signInProxyOf(sub.agent, o.user), state: "starting" };
+  const keep = { method, inputs, forUser: o.user };
+  const flow = { agent: sub.agent, ...keep, state: "starting" };
   signing = flow;
   renderProviders();
   try {
@@ -11555,7 +11200,6 @@ async function startPluginSignIn(sub, method, inputs = {}, o = {}) {
     }
     const body = { provider: sub.pid, method, inputs };
     if (o.user) body.user = o.user;
-    if (o.proxy != null) body.proxy = o.proxy;
     return signInStarted(flow, await api("plugin-signin", body), keep);
   } catch (e) {
     if (signing !== flow) return;
@@ -11575,7 +11219,7 @@ async function pluginAnswer(sub, value) {
       signing = { ...flow, error: r.error, value };
       return renderProviders();
     }
-    startPluginSignIn(sub, flow.method, r.inputs, { user: flow.forUser, proxy: flow.picked });
+    startPluginSignIn(sub, flow.method, r.inputs, { user: flow.forUser });
   } catch (e) {
     if (signing === flow) { signing = { ...flow, error: e.message, value }; renderProviders(); }
   }
@@ -11623,13 +11267,13 @@ function renderPluginAsk(sub) {
         current: inLang(current.labels, current.label), another: inLang(another.labels, another.label),
       })));
     }
-    signProxy(sub, tt, acts);
+    if (acts.childElementCount) tt.append(acts);
     const ch = el("div", "choices");
     box.append(close, ch);
     sub.plugin.methods.forEach((m, i) => {
       const b = el("button", "text primary", inLang(m.labels, m.label) || t(m.type === "api" ? "API key" : "Browser"));
       b.dataset.method = String(i);
-      b.onclick = () => startPluginSignIn(sub, i, {}, { user: flow.forUser, proxy: flow.picked });
+      b.onclick = () => startPluginSignIn(sub, i, {}, { user: flow.forUser });
       ch.append(b);
     });
     return box;
@@ -11651,7 +11295,7 @@ function renderPluginAsk(sub) {
     if (sub.moved && sub.plugin.methods.length > 1 && !Object.keys(flow.inputs || {}).length) {
       const other = el("button", "link other-ways", t("Other ways to sign in…"));
       other.onclick = () => {
-        signing = { agent: sub.agent, state: "method", forUser: flow.forUser, picked: flow.picked };
+        signing = { agent: sub.agent, state: "method", forUser: flow.forUser };
         renderProviders();
       };
       acts.append(other);
@@ -11704,18 +11348,6 @@ function cancelSignIn() {
   if (signing?.behind) api("signin/" + signing.behind + "/cancel", {}).catch(() => {});
   signing = null;
   renderProviders();
-}
-
-// A sign-in goes through its account's proxy (#1663); another can be
-// picked: proxyShown and proxyName are in signsheets.js.
-
-// signProxy: the proxy a sign-in goes through and its Test (signsheets.js).
-// Loaded late, they fill acts in place: a redraw would swap the buttons
-// under a press
-function signProxy(sub, tt, acts = el("span", "acts")) {
-  if (window.signProxyRow) return signProxyRow(sub, tt, acts);
-  tt.append(acts);
-  import("./signsheets.js").then(() => acts.isConnected && signProxyRow(sub, tt, acts, 1), () => {});
 }
 
 // copilotHostSwitch: the link from a Copilot sign-in to the other place it
@@ -11772,7 +11404,7 @@ function awayWay(sub, cls = "link") {
   if (!awayOf(sub)) return null;
   const flow = signing;
   const b = el("button", cls + " another-computer", t("Sign in on another computer…"));
-  b.onclick = () => startSignIn(sub.agent, true, flow.site, { user: flow.forUser, proxy: flow.picked, linkOnly: 1 });
+  b.onclick = () => startSignIn(sub.agent, true, flow.site, { user: flow.forUser, linkOnly: 1 });
   return b;
 }
 function renderSigning(sub) {
@@ -11785,8 +11417,8 @@ function renderSigning(sub) {
   if (signing.state === "export") return window.accountExportSheet(sub);
   if (signing.state === "import" || signing.state === "importing" || signing.state === "imported") return window.renderLoginImport(sub);
   if (signing.state === "method" || signing.state === "prompt" || signing.state === "key") return renderPluginAsk(sub);
-  // a way to start it again keeps who, the proxy, and another computer
-  const o = { user: signing.forUser, proxy: signing.picked, linkOnly: signing.linkAsked };
+  // a way to start it again keeps who and another computer
+  const o = { user: signing.forUser, linkOnly: signing.linkAsked };
   if (signing.state === "failed") {
     box.append(el("span", "mark", "!"));
     // after the vendor's page was done, whose tab may say "signed in"
@@ -11800,7 +11432,7 @@ function renderSigning(sub) {
     const ghe = copilotHostSwitch(sub);
     if (ghe) acts.append(ghe);
     if (sub.agent === "codex" && !sub.plugin && signing.site === "device") acts.append(codexWay(sub, true, o));
-    signProxy(sub, tt, acts);
+    if (acts.childElementCount) tt.append(acts);
     box.append(close, again);
     return box;
   }
@@ -11875,10 +11507,7 @@ function renderSigning(sub) {
     tt.append(link);
     const ghe = copilotHostSwitch(sub);
     if (ghe) acts.append(ghe);
-    signProxy(sub, tt, acts);
-  } else if (signing.state === "waiting") {
-    // a sign-in run by the vendor's CLI, no page of magpie's to show
-    signProxy(sub, tt);
+    if (acts.childElementCount) tt.append(acts);
   }
   if (signing.pasteCallback || signing.pasteCode || signing.pasteKey) {
     const flow = signing;
@@ -12218,7 +11847,7 @@ function renderAccounts(a, p) {
     // ahead of its pace, when it goes on again is what matters: a line of its
     // own, under its windows, as a key's (keySpendFill)
     const heldLine = held?.pace ? el("div", "key-rest-line key-cap-line") : line;
-    if (held) heldLine.append(capHeldNote(held, held.cap, several, direct, !p?.capStop && p?.fallback?.length));
+    if (held) heldLine.append(capHeldNote(held, held.cap, several, direct));
     // stopped for a while: when it is used again
     if (l.offUntil) line.append(el("span", "using", t("Back at {time}", { time: restBack(l.offUntil) })));
     line.append(el("span", "grow"));
@@ -12900,10 +12529,8 @@ function capHeldOf(q, capFor, paced = () => 0) {
 function directNote(agent) {
   return t("{agent} is signed in to this account and asks its vendor itself, not through MegaPie, so with no other account on to move it to, {agent} goes on using it past the cap. Add another account, or pick {agent}'s models via MegaPie, for the cap to hold it", { agent });
 }
-// fallsBack: past every account's cap, requests go on to the provider's
-// fallbacks (Stop at the caps off)
-function capHeldNote(held, cap, several, direct, fallsBack) {
-  const alone = several ? "" : "\n" + (fallsBack ? t("With no other account on, requests go to this provider's fallbacks until then") : t("With no other account on, requests are refused with a usage-cap error until then"));
+function capHeldNote(held, cap, several, direct) {
+  const alone = several ? "" : "\n" + t("With no other account on, requests are refused with a usage-cap error until then");
   if (held.pace) {
     // ahead of its pace: when time has caught up, the date once that is
     // over a day away
@@ -12927,7 +12554,7 @@ function capHeldNote(held, cap, several, direct, fallsBack) {
     const n = el("span", "using acap-held", held.back ? t("{names} at its cap · back {in}", { names, in: untilText(held.back) }) : t("{names} at its cap", { names }));
     n.title = t("{names} is at {n}%, past this account's {cap}% cap, so MegaPie sends the requests it counts to the other accounts until it renews; other models still use this account", { names, n: Math.round(held.used), cap })
       + back
-      + (several ? "" : "\n" + (fallsBack ? t("With no other account on, those requests go to this provider's fallbacks until then") : t("With no other account on, those requests are refused with a usage-cap error until then")));
+      + (several ? "" : "\n" + t("With no other account on, those requests are refused with a usage-cap error until then"));
     return n;
   }
   const n = el("span", "using acap-held", held.back ? t("At its cap · back {in}", { in: untilText(held.back) }) : t("At its cap"));
@@ -15745,9 +15372,9 @@ function creditsRow(q, cls) {
 }
 function creditsTitle(on, q) {
   if (q?.wallet) return t(on ? "On: once one of this account's windows is used up, its provider bills further requests to the account's wallet balance, so a task goes on. Click to turn it off."
-    : "Off: once one of this account's windows is used up, by MegaPie's latest reading (refreshed about every minute), MegaPie holds it till the window renews, and requests go to your other accounts, groups and fallbacks rather than spending its wallet balance. With none of them left, a request is refused with why.");
+    : "When a usage window runs out, MegaPie pauses this account until the window resets. Its wallet balance stays untouched.");
   return t(on ? "On: once one of this account's windows is used up, ChatGPT answers on the account's credits, if it holds any, so a task goes on. Click to turn it off."
-    : "Off: once one of this account's windows is used up, by MegaPie's latest reading (refreshed about every minute), MegaPie holds it till the window renews, and requests go to your other accounts, groups and fallbacks rather than spending its credits. With none of them left, a request is refused with why, unless Auto-use resets is on and its week is used up: then a reset is used first.");
+    : "When a usage window runs out, MegaPie pauses this account until the window resets. Its credits stay untouched.");
 }
 
 function creditsButton(q) {
@@ -17032,7 +16659,7 @@ function tabKeys(tabs, sel) {
 // Settings: a tab per part (#471), kept in the address (?tab=privacy) and
 // remembered; a part with no row here has none. A click leaves the page
 // where it is; picked in the sidebar, a part opens at its top (navSubs).
-const SET_TABS = ["general", "usage", "network", "models", "privacy", "sync", "plugins", "about"];
+const SET_TABS = ["general", "usage", "network", "privacy", "sync", "plugins", "about"];
 let setTab = "general";
 try { const k = localStorage.getItem("magpie.settingsTab"); if (SET_TABS.includes(k)) setTab = k; } catch {}
 let setShown = setTab; // the part shown: the one picked, or the first there
@@ -17161,7 +16788,7 @@ function setPreload() {
   setHolds = [];
   let map = {};
   try { if (HTMLScriptElement.supports?.("importmap")) map = JSON.parse($('script[type="importmap"]')?.textContent || "{}").imports || {}; } catch {}
-  for (const n of "appearance gatewaymodepref guideback generalmore loginallow autoresetown acctfind currencyprefs agentcompact proxies pluginproxy githubtoken replymodel riskmark egress keepheld accountdiscovery skillcheckpref passkeys ramuse clirow autobackup".split(" "))
+  for (const n of "appearance gatewaymodepref guideback generalmore loginallow autoresetown acctfind currencyprefs agentcompact githubtoken riskmark egress skillcheckpref ramuse clirow autobackup".split(" "))
     document.head.append(Object.assign(document.createElement("link"), { rel: "modulepreload", fetchPriority: "low", href: new URL(map[`./${n}.js`] || `./${n}.js`, location.href).href }));
 }
 async function setShow() {
@@ -17201,15 +16828,6 @@ function renderSettings() {
   $("#traySegs").replaceChildren(segs(TRAYS.map(([id, name]) => [id, t(name)]), s.tray || "panel", (tray) => savePrefs({ ...keep, tray })));
   $("#traySegs").parentElement.hidden = $("#loginSegs").parentElement.hidden = !desktop;
   modDraw("drawGeneralMore", () => import("./generalmore.js"), () => drawGeneralMore(s, keep));
-  // the display kept on too (#975)
-  // its line says what it does, index.html's data-on or data-display;
-  // data-en keeps it on a language change
-  const awakeSub = $("#keepAwakeRow .sub"), aw = awakeSub.dataset;
-  aw.en = aw[s.keepAwake && s.keepAwakeDisplay ? "display" : "on"];
-  awakeSub.textContent = t(aw.en);
-  $("#keepAwakeSegs").replaceChildren(segsSay(segs([["off", t("Off")], ["on", t("On")], ["display", t("Screen on too")]],
-    !s.keepAwake ? "off" : s.keepAwakeDisplay ? "display" : "on",
-    (v) => savePrefs({ ...keep, keepAwake: v !== "off", keepAwakeDisplay: v === "display" })), [t(aw.on), t(aw.on), t(aw.display)]));
   $("#gatewayPauseRow").hidden = !s.gatewayPaused;
   if (s.gatewayPaused) {
     const resume = el("button", "text", t("Resume"));
@@ -17241,13 +16859,12 @@ function renderSettings() {
   renderAutoResetOwn(s);
   renderTrayUsage(s, keep);
   renderProxy(s, keep);
-  modDraw("renderSavedProxies", () => import("./proxies.js"), () => renderSavedProxies(s));
   modDraw("renderGitHubToken", () => import("./githubtoken.js"), () => renderGitHubToken(s));
-  renderReplies(s, keep);
+  renderClaudeRun(s, keep);
   renderSharing(s, keep);
   renderArchive();
   renderDirectContext(s, keep);
-  modDraw("renderDiscovery", () => import("./accountdiscovery.js"), () => renderDiscovery(s, keep));
+  $("#signInOpenRow .val").replaceChildren(segsOO(!s.signInLinkOnly, (v) => savePrefs({ ...keep, signInLinkOnly: !v })));
   modDraw("renderSkillCheck", () => import("./skillcheckpref.js"), () => renderSkillCheck(s, keep));
   renderLocalGateway(s);
   for (const section of magpie.contributions("settings")) {
@@ -17586,153 +17203,12 @@ const TRAY_TOTALS = [["usage:today", "Tokens and cost today"], ["usage:7d", "Tok
 // how often magpie checks for updates by itself, in minutes (settings.UpdateEveries)
 
 
-// renderProxy: the proxy for vendors with none of their own, and update checks (#1832); its
-// login in fields of its own, split as url.Parse does (last @, then first :).
-function proxyFields(value) {
-  const [, scheme = "", auth, rest] = /^([a-z][\w+.-]*:\/\/)?([^/?#]*)(.*)$/is.exec((value || "").trim());
-  const at = auth.lastIndexOf("@"), info = at < 0 ? "" : auth.slice(0, at), c = info.indexOf(":");
-  const eu = c < 0 ? info : info.slice(0, c), ep = c < 0 ? "" : info.slice(c + 1);
-  const dec = (v) => { try { return decodeURIComponent(v); } catch { return v; } };
-  return { address: scheme + auth.slice(at + 1) + rest, username: dec(eu), password: dec(ep), eu, ep };
-}
-function proxyAddress(a, f, user, pass) {
-  a = (a || "").trim();
-  if (!a || !(user || pass)) return a;
-  const enc = (t, l, e) => t === l && e !== undefined ? e : encodeURIComponent(t);
-  const [, scheme = "", rest] = /^([a-z][\w+.-]*:\/\/)?(.*)$/is.exec(a);
-  return scheme + enc(user, f.username, f.eu) + (pass ? ":" + enc(pass, f.password, f.ep) : "") + "@" + rest;
-}
-// proxyLoginRow: Settings' login fields for other proxy rows (#3382)
-function proxyLoginRow(addr, setURL, changed) {
-  const fields = {};
-  const auth = el("div", "proxy-auth proxy-login");
-  const username = input("", t("Username (optional)"));
-  const password = input("", t("Password (optional)"), "password");
-  for (const f of [username, password]) {
-    f.className = "proxy-credential";
-    f.setAttribute("aria-label", f.placeholder);
-  }
-  auth.append(username, password);
-  const join = () => {
-    let v = addr.value;
-    try {
-      v = proxyAddress(addr.value.trim(), fields, username.value, password.value);
-    } catch {} // a half-typed address is kept as it was typed
-    setURL(v);
-  };
-  const split = (quiet) => {
-    const parsed = proxyFields(addr.value.trim());
-    if (parsed.username || parsed.password) {
-      Object.assign(fields, { username: parsed.username, password: parsed.password, eu: parsed.eu, ep: parsed.ep });
-      username.value = parsed.username;
-      password.value = parsed.password;
-      addr.value = parsed.address;
-    }
-    if (!quiet) { join(); if (changed) changed(); }
-  };
-  username.oninput = password.oninput = join;
-  addr.oninput = () => split();
-  split(true);
-  return auth;
-}
-function proxyDisplay(value) {
-  return (value || "").replace(/^(\w+:\/\/)?[^/?#]*@/, "$1");
-}
 function renderProxy(s, keep) {
-  const cur = !s.proxy ? "auto" : s.proxy === "direct" ? "off" : s.proxy.startsWith("@") ? "saved" : "custom";
-  const sub = $("#proxySub");
-  sub.textContent = {
-    settings: t("Requests to vendors without a proxy of their own, and update checks, go through {proxy}", { proxy: proxyDisplay(s.proxyNow) }),
-    system: t("Following the system proxy, {proxy}", { proxy: proxyDisplay(s.proxyNow) }),
-    environment: t("Following HTTPS_PROXY, {proxy}", { proxy: proxyDisplay(s.proxyNow) }),
-    off: t("Off: requests to vendors without a proxy of their own, and update checks, go direct"),
-    down: t("Nothing answers at the proxy found, {proxy}; requests go direct until it runs again", { proxy: proxyDisplay(s.proxyNow) }),
-    none: t("No system proxy found; requests to vendors without a proxy of their own, and update checks, go direct"),
-  }[s.proxySource] || "";
-  const row = proxyRow(s, keep, {
-    key: "proxy", box: $("#proxySegs"), cur, state: proxyState,
-    modes: withSavedMode([["auto", t("Auto")], ["off", t("Off")], ["custom", t("Custom")]], cur === "saved"),
-    again: () => renderProxy(s, keep),
-  });
-  // its Test and what it found, drawn by proxies.js
-  modDraw("renderProxyCheck", () => import("./proxies.js"), () => renderProxyCheck(s, row));
-  // the plugin downloads' and updates' rows, drawn by pluginproxy.js
-  modDraw("renderPluginProxy", () => import("./pluginproxy.js"), () => renderPluginProxy(s, keep));
-}
-const proxyState = { custom: false };
-// proxyRow: o.key's modes, and Custom's address and login; o.state.custom is Custom not saved yet.
-function proxyRow(s, keep, o) {
-  const mode = o.state.custom ? "custom" : o.cur;
-  const box = o.box;
-  box.replaceChildren();
-  const row = el("div", "proxy-controls");
-  box.append(row);
-  let picking = false;
-  let saveOnLeave = null;
-  const pick = (id) => {
-    o.state.custom = id === "custom";
-    if (id === "auto") savePrefs({ ...keep, [o.key]: "" });
-    else if (id === "off") savePrefs({ ...keep, [o.key]: "direct" });
-    else if (id === "saved") savePrefs({ ...keep, [o.key]: firstSavedRef() });
-    else o.again();
-  };
-  if (mode === "custom") {
-    // Custom again: the last saved, s[o.key + "Custom"] (Zane on Discord)
-    let fields = proxyFields(o.cur === "custom" ? s[o.key] : s[o.key + "Custom"] || "");
-    const i = input(fields.address, "http://127.0.0.1:7890");
-    i.className = "proxy";
-    i.setAttribute("aria-label", t("Proxy address"));
-    const auth = el("div", "proxy-auth");
-    const username = input(fields.username, t("Username (optional)"));
-    const password = input(fields.password, t("Password (optional)"), "password");
-    for (const field of [username, password]) {
-      field.className = "proxy-credential";
-      field.setAttribute("aria-label", field.placeholder);
-    }
-    i.oninput = () => {
-      const parsed = proxyFields(i.value);
-      if (parsed.username || parsed.password) {
-        fields = parsed;
-        i.value = parsed.address;
-        username.value = parsed.username; password.value = parsed.password;
-      }
-    };
-    let saving = false;
-    const save = () => {
-      if (!i.value.trim() || saving) return;
-      let v;
-      try { v = proxyAddress(i.value, fields, username.value, password.value); } catch { return; }
-      if (v === s[o.key]) return;
-      saving = true;
-      o.state.custom = false;
-      savePrefs({ ...keep, [o.key]: v });
-    };
-    // no save between fields, nor of the draft on a mode click
-    saveOnLeave = (e) => {
-      if (box.contains(e.relatedTarget)) return;
-      queueMicrotask(() => { if (i.isConnected && !picking) save(); });
-    };
-    for (const field of [i, username, password]) {
-      field.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") save(); else if (e.key === "Escape") { o.state.custom = false; o.again(); } };
-      field.onfocus = () => { picking = false; };
-      field.onblur = saveOnLeave;
-    }
-    const apply = el("button", "text", t("Save"));
-    apply.onclick = save;
-    apply.onblur = saveOnLeave;
-    auth.append(username, password, apply);
-    row.append(i);
-    box.append(auth);
-    if (o.state.custom) queueMicrotask(() => i.focus());
-  }
-  if (mode === "saved") row.append(savedProxyButton(s[o.key], (v) => savePrefs({ ...keep, [o.key]: v })));
-  const modes = segs(o.modes, mode, pick);
-  o.said && segsSay(modes, o.modes.map(([id]) => o.said[id]));
-  // WebKit doesn't focus clicked buttons
-  modes.onpointerdown = () => { picking = true; };
-  for (const button of modes.querySelectorAll("button")) button.onblur = saveOnLeave;
-  row.append(modes);
-  return row;
+  const modes = [["", t("Follow system")], ["direct", t("Direct")]];
+  $("#proxySegs").replaceChildren(segs(modes, s.proxy || "", (proxy) => savePrefs({ ...keep, proxy })));
+  $("#proxySub").textContent = s.proxy === "direct" ? "" : s.proxyNow
+    ? t("Following the system proxy, {proxy}", { proxy: s.proxyNow })
+    : t("No system proxy configured");
 }
 
 // warmTimes is a daily warm-up's times of day as settings keep them: the
@@ -18026,38 +17502,8 @@ function sideEffortChip(val, levels, saved, now, cls, dflt, save) {
   val.append(b);
 }
 
-// a reply's model (replyModel): the row, its picker drawn by replymodel.js
-function replyModelRow(s, keep) {
-  const r = el("div", "row pref"), who = el("div", "who"), val = el("div", "val");
-  r.id = "replyModelRow";
-  who.append(el("div", "name", t("Model name in replies")), el("div", "sub", t("What a reply's model says when the request went out under another name than the agent asked for. The X-Magpie-Model header names the member to an agent on this computer, not to a caller with a gateway key or on another computer, and a request's X-Magpie-Response-Model (asked, member or vendor) picks for itself")));
-  modDraw("replyModelPick", () => import("./replymodel.js"), () => val.replaceChildren(replyModelPick(s, keep)));
-  r.append(who, val);
-  return r;
-}
-// renderReplies: a reply's model name, and how replies are kept going
-function renderReplies(s, keep) {
-  const box = $("#replyList");
-  box.replaceChildren();
+function renderClaudeRun(s, keep) {
   const onOff = [["off", t("Off")], ["on", t("On")]];
-  const r = replyModelRow(s, keep);
-  // #1359
-  const l = segRow("loopGuardRow", t("Stop looping replies"),
-    t("A reply whose reasoning or text goes round the same few lines is ended with an error the agent can retry, not left to run to its output limit"),
-    onOff, s.noLoopGuard ? "off" : "on", (v) => savePrefs({ ...keep, noLoopGuard: v === "off" }));
-  // #248
-  const counts = [["0", t("Never ask again")], ["1", "1"], ["2", "2"], ["3", "3"]];
-  const n = s.refusalRetries == null || s.refusalRetries < 0 ? "" : String(s.refusalRetries);
-  if (n && !counts.some(([id]) => id === n)) counts.push([n, n]); // set by hand in settings.json
-  const f = segRow("refusalRetriesRow", t("Ask again after a refusal"),
-    t("When a vendor's safety filter refuses a request before anything is said, how many more accounts or routing group members are asked. Never ask again hands the refusal straight back: Claude Code then switches to its own fallback model, as it does on Anthropic's API"),
-    [...counts, ["", t("All")]], n, (v) => savePrefs({ ...keep, refusalRetries: v === "" ? null : Number(v) }));
-  // #5371
-  const ra = s.retryAfterCap > 0 ? String(s.retryAfterCap) : "", waits = [60, 300, 900].map((n) => [String(n), t("{n} min", { n: n / 60 })]);
-  if (ra && !waits.some(([id]) => id === ra)) waits.push([ra, t("{n} s", { n: ra })]);
-  const a = segRow("retryAfterCapRow", t("Longest wait an agent is told"),
-    t("When a limit has every account resting, an agent is told when to ask again, which can be hours away. A shorter wait lets an agent with its own fallback models move on sooner. The accounts rest as long either way"),
-    [...waits, ["", t("No limit")]], ra, (v) => savePrefs({ ...keep, retryAfterCap: v === "" ? null : Number(v) }));
   // the agent's instructions as a Claude run's system prompt (off unless on)
   const c = segRow("claudeLeanRow", t("Short Claude system prompt"),
     t("A Claude subscription answers with the agent's own instructions as its system prompt, in place of Claude Code's, about 1K fewer tokens each request. Still the real Claude Code, but its requests look less like Claude Code's own, which can put the account more at risk"),
@@ -18068,7 +17514,6 @@ function renderReplies(s, keep) {
   const x = segRow("claudeExtraRow", t("Spend extra usage"),
     t("Once a Claude account has used up its plan, Anthropic bills further requests as extra usage. Off, MegaPie sends the account nothing until its plan renews, and your other accounts take the requests"),
     onOff, s.claudeNoExtraUsage ? "off" : "on", (v) => savePrefs({ ...keep, claudeNoExtraUsage: v === "off" }));
-  box.append(r, l);
   // a Claude run's, in its provider's editor (PROV_PREFS); then its way
   // out, the hold and the ways out allowed (egress.js)
   const cr = $("#claudeRunList"), ew = () => egressRows(cr, s, keep);
@@ -18077,19 +17522,16 @@ function renderReplies(s, keep) {
   cr.replaceChildren(c, x, reads);
   window.egressRows ? ew() : import("./egress.js").then(ew, () => {});
   $("#claudeRunList").classList.toggle("gw", gatewayMode);
-  const rl = $("#routeList");
-  rl.replaceChildren(f, a, $("#busyLoadRow"), $("#contextCapRow"));
-  modDraw("keepHeldRow", () => import("./keepheld.js"), () => keepHeldRow($("#modelsMoreList"), s, keep));
 }
 
 // prefsKeep is what the settings page sends of s, all of it each time.
 function prefsKeep(s) {
-  return { theme: s.theme, colorblind: !!s.colorblind, reduceMotion: !!s.reduceMotion, noBird: !!s.noBird, lang: s.lang, tray: s.tray, keepAwake: !!s.keepAwake, keepAwakeDisplay: !!s.keepAwakeDisplay, quitNoAsk: !!s.quitNoAsk, proxy: s.proxy || "", pluginProxy: s.pluginProxy || "",
+  return { theme: s.theme, colorblind: !!s.colorblind, reduceMotion: !!s.reduceMotion, noBird: !!s.noBird, lang: s.lang, tray: s.tray, quitNoAsk: !!s.quitNoAsk, proxy: s.proxy || "",
     uiFont: s.uiFont || null, codeFont: s.codeFont || null,
     trayUsages: s.trayUsages || [],
     claudeWarmup: s.claudeWarmup || "", claudeWarmAt: s.claudeWarmAt || "",
     claudeWarmAts: warmTimes(s.claudeWarmAts, s.claudeWarmAt), signInLinkOnly: !!s.signInLinkOnly, skillCheckOff: !!s.skillCheckOff, directContext: !!s.directContext,
-    replyModel: s.replyModel || "", noLoopGuard: !!s.noLoopGuard, claudeLeanPrompt: !!s.claudeLeanPrompt, claudeNoExtraUsage: !!s.claudeNoExtraUsage, claudeRegionHold: !!s.claudeRegionHold, claudeWaysOut: s.claudeWaysOut || [], claudePrintMode: !!s.claudePrintMode, refusalRetries: s.refusalRetries ?? null, retryAfterCap: s.retryAfterCap ?? null, keepHeldAfter: s.keepHeldAfter ?? null, retryCount: s.retryCount ?? null, retryCodes: s.retryCodes || "", passCodes: s.passCodes || "",
+    claudeLeanPrompt: !!s.claudeLeanPrompt, claudeNoExtraUsage: !!s.claudeNoExtraUsage, claudeRegionHold: !!s.claudeRegionHold, claudeWaysOut: s.claudeWaysOut || [], claudePrintMode: !!s.claudePrintMode,
     trayUsage: s.trayUsage || "", trayNoLogos: !!s.trayNoLogos, trayNoBird: !!s.trayNoBird, trayNoNumber: !!s.trayNoNumber, trayNoActivity: !!s.trayNoActivity, trayNoCost: !!s.trayNoCost, trayWindows: s.trayWindows || {}, currency: s.currency || "usd",
     chineseUnits: !!s.chineseUnits, cardHide: s.cardHide || [], cardColumns: s.cardColumns || 0 };
 }

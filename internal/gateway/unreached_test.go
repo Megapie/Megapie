@@ -22,13 +22,7 @@ import (
 // "https://chatgpt.com/backend-api/codex/responses": EOF`, the usage
 // reads timing out on the same network. One conversation went from
 // account to account, each one rested in turn for the network's doing.
-// Now an account's request that got no reply is asked again of the same
-// account, nobody rests, and the subscription's other accounts, which go
-// the same way, aren't sent it.
 func TestUnreachedAccountRestsNotNorHops(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	fresh(t)
 	home := os.Getenv("HOME")
 	claims := func(m map[string]any) string {
@@ -54,8 +48,6 @@ func TestUnreachedAccountRestsNotNorHops(t *testing.T) {
 	var mu sync.Mutex
 	var posts []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// a fresh connection each time: one kept alive and closed is
-		// sent again by the transport itself (replayable), unseen here
 		w.Header().Set("Connection", "close")
 		if strings.HasSuffix(r.URL.Path, "/models") {
 			w.Write(mustJSON(map[string]any{"models": []map[string]any{{"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra",
@@ -120,18 +112,18 @@ func TestUnreachedAccountRestsNotNorHops(t *testing.T) {
 	t.Run("no reply once", func(t *testing.T) {
 		drop.Store(1)
 		code, out, got := turn()
-		if code != 200 || !strings.Contains(out, "pong") {
+		if code != http.StatusBadGateway || !strings.Contains(out, "EOF") {
 			t.Fatalf("%d after posts %v: %.300s", code, got, out)
 		}
-		if len(got) != 2 || got[0] != first || got[1] != first {
-			t.Fatalf("posts %v; want %s asked again, no other account", got, first)
+		if len(got) != 1 || got[0] != first {
+			t.Fatalf("posts %v, want %s once", got, first)
 		}
 		if r := resting(); len(r) != 0 {
 			t.Fatalf("resting %v", r)
 		}
 		tries := lastRoute(s).Tries
-		if tries[0].Fail != failUnreached || tries[0].Rest != nil && tries[0].Rest.Until.After(time.Now()) {
-			t.Fatalf("the first try %+v", tries[0])
+		if len(tries) != 1 || tries[0].Fail != failUnreached || tries[0].Rest != nil && tries[0].Rest.Until.After(time.Now()) {
+			t.Fatalf("the first try %+v", tries)
 		}
 	})
 
@@ -142,8 +134,8 @@ func TestUnreachedAccountRestsNotNorHops(t *testing.T) {
 			if code != http.StatusBadGateway || !strings.Contains(out, "EOF") {
 				t.Fatalf("round %d: %d after posts %v: %.300s", round, code, got, out)
 			}
-			if len(got) != 1+lastRetries {
-				t.Fatalf("round %d: posts %v; want %s asked %d times", round, got, first, 1+lastRetries)
+			if len(got) != 1 {
+				t.Fatalf("round %d: posts %v; want %s asked %d times", round, got, first, 1)
 			}
 			for _, a := range got {
 				if a != first {
@@ -233,43 +225,5 @@ func TestUnreachedIsAnAccounts(t *testing.T) {
 	if f := proxyError.failureOf(&acct, 502); f != failProxy {
 		t.Fatalf("a proxy down read as %q", f)
 	}
-	s := New()
-	s.network.heardNet()
-	if r := s.restAfterMarked(acct, 502, http.Header{}, closed, false); r.By != "off" || r.Until.After(time.Now()) || r.Why != failUnreached {
-		t.Fatalf("an account rests for no reply: %+v", r)
-	}
-	if r := s.restAfterMarked(key, 502, http.Header{}, relayText, false); r.Why == failUnreached || !r.Until.After(time.Now()) {
-		t.Fatalf("a key's provider doesn't rest for its host taking no connection: %+v", r)
-	}
-}
 
-// The accounts left out after no reply are the ones that go the same way:
-// the same provider through the same proxy. An account with its own proxy,
-// another provider's account and a key are still asked.
-func TestOffRoute(t *testing.T) {
-	fresh(t)
-	acct := func(id, user string, own map[string]string) candidate {
-		return candidate{p: provider.Provider{ID: id, Account: &provider.Account{User: user}, AccountProxies: own}, model: "m"}
-	}
-	proxies := map[string]string{"c@example.com": "socks5://127.0.0.1:1080"}
-	a := acct("codex", "a@example.com", proxies)
-	left := []candidate{
-		acct("codex", "b@example.com", proxies),
-		acct("codex", "c@example.com", proxies),
-		acct("claude", "a@example.com", nil),
-		{p: provider.Provider{ID: "codex", Key: "k"}, model: "m"},
-	}
-	var got []string
-	walk := routeWalk{choices: left, small: left, smallW: []Weighed{{ID: "b"}, {ID: "c"}, {ID: "a"}, {ID: "k"}}}
-	route := wayOf(&a)
-	walk.dropBackend(func(c *candidate) bool { return c.usesWay(route) })
-	for _, c := range walk.left() {
-		got = append(got, c.p.ID+":"+c.who())
-	}
-	if len(got) != 3 || strings.Contains(strings.Join(got, ","), "b@example.com") {
-		t.Fatalf("left %v; want all but b", got)
-	}
-	if len(walk.small) != 3 || len(walk.smallW) != 3 || walk.smallW[0].ID != "c" || walk.small[0].p.Account == nil || walk.small[0].p.Account.User != "c@example.com" {
-		t.Fatalf("weighed: %v, %v", walk.small, walk.smallW)
-	}
 }

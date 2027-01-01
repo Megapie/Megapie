@@ -103,7 +103,14 @@ func codeAssistInner(r *Request, sent, agent string, asGiven bool, level string)
 				}
 			case Image, File:
 				if p.Data != "" {
-					parts = append(parts, geminiInline(p.MediaType, p.Data))
+					part := geminiInline(p.MediaType, p.Data)
+					if role == "model" && !claude {
+						// Gemini 3's flash image model answers 400 to a
+						// picture of its own that comes back unsigned
+						// (docs.cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures)
+						part.signature = skipSignature
+					}
+					parts = append(parts, part)
 				} else if p.URL != "" {
 					parts = append(parts, geminiPart{kind: gemFile, name: p.MediaType, text: p.URL})
 				}
@@ -129,23 +136,17 @@ func codeAssistInner(r *Request, sent, agent string, asGiven bool, level string)
 					key = "error"
 				}
 				parts = append(parts, geminiPart{kind: gemResponse, name: name, id: p.CallID, key: key, text: p.Text})
-				// the images a tool returned follow its response, as Gemini
-				// CLI sends a file it read
-				for _, im := range p.Images {
-					if im.Data != "" {
-						part := geminiInline(im.MediaType, im.Data)
-						part.ofTool = true
-						parts = append(parts, part)
-					} else if im.URL != "" {
-						parts = append(parts, geminiPart{kind: gemFile, name: im.MediaType, text: im.URL, ofTool: true})
-					}
-				}
-				// the recordings it returned follow as its images do
-				for _, a := range p.Audio {
-					if a.Data != "" {
-						part := geminiInline(a.MediaType, a.Data)
-						part.ofTool = true
-						parts = append(parts, part)
+				// the images and files a tool returned follow its response,
+				// as Gemini CLI sends a file it read
+				for _, held := range [2][]Part{p.Images, p.Files} {
+					for _, f := range held {
+						if f.Data != "" {
+							part := geminiInline(f.MediaType, f.Data)
+							part.ofTool = true
+							parts = append(parts, part)
+						} else if f.URL != "" {
+							parts = append(parts, geminiPart{kind: gemFile, name: f.MediaType, text: f.URL, ofTool: true})
+						}
 					}
 				}
 			}
@@ -614,25 +615,26 @@ type codeAssistDecoder struct {
 	searched bool
 	usage    *Usage
 	prompt   promptCount
-	// held is text that may be the start of a call the model wrote out as
-	// text (see textCall), kept back until it is one or isn't
-	held string
+	google   googleRan
 }
 
 func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 	var ch struct {
-		Response *geminiChunk `json:"response"`
+		Response json.RawMessage `json:"response"`
 		Error    *struct {
 			Message string `json:"message"`
 		} `json:"error"`
-		geminiChunk
 	}
-	if err := json.Unmarshal([]byte(data), &ch); err != nil {
+	b := []byte(data)
+	if err := decodeReply(b, &ch); err != nil {
 		// an error in a shape of its own is still the reply's end (#1933)
 		if e, ok := carriedError(data); ok {
 			emit(e)
+			return nil
 		}
-		return nil
+		if err != errLeftOut {
+			return nil
+		}
 	}
 	if ch.Error != nil {
 		// at the status it names, Google's code: a 400 INVALID_ARGUMENT
@@ -641,17 +643,22 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		emit(Event{Kind: KError, Text: cmp.Or(ch.Error.Message, streamErrorText(data)), Status: cmp.Or(namedStatus([]byte(data)), eventStatus(data))})
 		return nil
 	}
-	c := ch.geminiChunk
-	if ch.Response != nil {
-		c = *ch.Response
+	var c geminiChunk
+	chunk := b
+	if carries(ch.Response) {
+		chunk = ch.Response
 	}
+	if err := decodeReply(chunk, &c); err != nil && err != errLeftOut {
+		return nil
+	}
+	d.google.see(b)
 	if c.UsageMetadata != nil {
 		u := c.UsageMetadata
 		tier := tierWord(u.ServiceTier)
 		if tier == "" && d.usage != nil {
 			tier = d.usage.Tier
 		}
-		fit := d.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts, Tier: tier}, u.Prompt)
+		fit := d.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts, Tier: tier}, u.Prompt+d.google.input(u.ToolUse))
 		d.usage = &fit
 	}
 	if !d.started {
@@ -669,12 +676,10 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 		for _, p := range cand.Content.Parts {
 			switch {
 			case p.FunctionCall != nil:
-				d.flush(emit)
 				if err := d.functionCall(p, emit); err != nil {
 					return err
 				}
 			case p.Thought:
-				d.flush(emit)
 				if p.Text != "" {
 					emit(Event{Kind: KThink, Text: p.Text})
 				}
@@ -685,18 +690,19 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 				// a picture an image model drew (gemini-*-image): its
 				// thought images, drafts on the way, stay with the
 				// reasoning above (#620)
-				d.flush(emit)
 				emit(Event{Kind: KImage, Name: p.InlineData.MimeType, Text: p.InlineData.Data})
 			case p.ExecutableCode != nil || p.CodeExecutionResult != nil:
 				// what Google's codeExecution ran and gave back, as text
 				// in the answer: no other API has a part for code Google
 				// ran, and left out the answer read as if it had none
-				d.text(ranCode(p), emit)
-			case p.Text != "" || p.Signature != "":
-				d.text(p.Text, emit)
+				if text := ranCode(p); text != "" {
+					emit(Event{Kind: KText, Text: text})
+				}
+			default:
+				if p.Text != "" {
+					emit(Event{Kind: KText, Text: p.Text})
+				}
 				if p.Signature != "" {
-					// Gemini's signature on its text, after it (#1445)
-					d.flush(emit)
 					emit(Event{Kind: KTextSig, Text: p.Signature})
 				}
 			}
@@ -711,26 +717,15 @@ func (d *codeAssistDecoder) decode(data string, emit func(Event)) error {
 				}
 			}
 			if len(hits) > 0 || len(g.WebSearchQueries) > 0 {
-				d.flush(emit)
 				d.searched = true
 				emit(Event{Kind: KSearch, Text: strings.Join(g.WebSearchQueries, "; "), Hits: hits})
 			}
 		}
 		if cand.FinishReason != "" && !d.stopped {
-			d.flush(emit)
-			if !d.tools && (cand.FinishReason == "MALFORMED_FUNCTION_CALL" || cand.FinishReason == "UNEXPECTED_TOOL_CALL") {
-				// the model made a call and Google would not take it as one
-				// ("Malformed function call: call:default_api:Name{…}"): the
-				// call is in the message, whole, and the client can run it.
-				// Left alone the reply read as empty, though it had cost
-				// tokens, and was asked again for nothing (fwxkogaia on X)
-				if i := strings.Index(cand.FinishMessage, callMarker); i >= 0 {
-					if name, args, n := textCall(cand.FinishMessage[i:]); n > 0 {
-						d.tools = true
-						emit(Event{Kind: KToolStart, ID: "call_" + newID(), Name: toolOfCall(name)})
-						emit(Event{Kind: KToolArgs, Text: string(args)})
-					}
-				}
+			if cand.FinishReason == "MALFORMED_FUNCTION_CALL" || cand.FinishReason == "UNEXPECTED_TOOL_CALL" {
+				d.stopped = true
+				emit(Event{Kind: KError, Text: cmp.Or(cand.FinishMessage, cand.FinishReason)})
+				continue
 			}
 			stop := stopFromGemini(cand.FinishReason)
 			if d.partial != nil && stop == "stop" {
@@ -767,16 +762,6 @@ func ranCode(p gPart) string {
 	}
 	return b.String()
 }
-
-// Gemini's own tools live in a namespace, default_api, and a model now and
-// then names one of the client's with it: as a call's name
-// (default_api:bash), or, on Antigravity, as a whole call written out in
-// its reply's text — "Let's look.call:default_api:bash{command:ls}" — with
-// no call made (#636). Either way the client is left with nothing it can
-// run, so the decoder takes the namespace off a call's name and makes a
-// call written out in text the call it meant. Text that only looks like
-// the start of one is held back until it is one or isn't.
-const callMarker = "call:" + geminiNamespace + ":"
 
 const geminiNamespace = "default_api"
 
@@ -825,210 +810,6 @@ func toolOfCall(name string) string {
 	return strings.TrimPrefix(name, nameLead)
 }
 
-// maxHeld bounds a call written out as text: one that goes on longer is
-// taken for text after all.
-const maxHeld = 256 << 10
-
-// text passes a text part on, making any call written out in it a call.
-func (d *codeAssistDecoder) text(s string, emit func(Event)) {
-	s = d.held + s
-	d.held = ""
-	say := func(t string) {
-		if t != "" {
-			emit(Event{Kind: KText, Text: t})
-		}
-	}
-	for s != "" {
-		i := strings.Index(s, callMarker)
-		if i < 0 {
-			// a tail that may be the start of the marker waits for the
-			// next part
-			k := len(callMarker) - 1
-			for ; k > 0 && !strings.HasSuffix(s, callMarker[:k]); k-- {
-			}
-			say(s[:len(s)-k])
-			d.held = s[len(s)-k:]
-			return
-		}
-		say(s[:i])
-		s = s[i:]
-		name, args, n := textCall(s)
-		switch {
-		case n == 0 && len(s) < maxHeld: // not all here yet
-			d.held = s
-			return
-		case n <= 0: // not a call
-			say(s[:len(callMarker)])
-			s = s[len(callMarker):]
-		default:
-			d.tools = true
-			emit(Event{Kind: KToolStart, ID: "call_" + newID(), Name: name})
-			emit(Event{Kind: KToolArgs, Text: string(args)})
-			s = s[n:]
-		}
-	}
-}
-
-// flush passes held text on as text: what comes next isn't more of it.
-func (d *codeAssistDecoder) flush(emit func(Event)) {
-	if d.held != "" {
-		emit(Event{Kind: KText, Text: d.held})
-		d.held = ""
-	}
-}
-
-// ctrl46 quotes a string in the calls Gemini writes out as text.
-const ctrl46 = "<ctrl46>"
-
-// textCall reads a call written out as text at the start of s,
-// call:default_api:<tool>{<args>}: its tool, its arguments as JSON and its
-// length; a length of 0 where s may yet be one and isn't all here, -1
-// where it isn't one.
-func textCall(s string) (string, json.RawMessage, int) {
-	j := len(callMarker)
-	for j < len(s) && isIdent(s[j]) {
-		j++
-	}
-	if j == len(s) {
-		return "", nil, 0
-	}
-	name := s[len(callMarker):j]
-	if name == "" || s[j] != '{' {
-		return "", nil, -1
-	}
-	end := closeBrace(s, j)
-	if end < 0 {
-		return "", nil, 0
-	}
-	args, ok := textArgs(s[j+1 : end])
-	if !ok {
-		return "", nil, -1
-	}
-	return name, args, end + 1
-}
-
-func isIdent(c byte) bool {
-	return c == '_' || c == '-' || c == '.' || '0' <= c && c <= '9' || 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
-}
-
-// closeBrace is where the brace open at s[i] closes, with braces inside
-// <ctrl46> quotes left out; -1 where it doesn't in s.
-func closeBrace(s string, i int) int {
-	depth := 0
-	for i < len(s) {
-		if strings.HasPrefix(s[i:], ctrl46) {
-			k := strings.Index(s[i+len(ctrl46):], ctrl46)
-			if k < 0 {
-				return -1
-			}
-			i += 2*len(ctrl46) + k
-			continue
-		}
-		switch s[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-		i++
-	}
-	return -1
-}
-
-// textArgs makes a written-out call's arguments a JSON object. They come
-// as JSON's own members or as key:value pairs, the value quoted with
-// <ctrl46>, JSON, or bare text running to the next ",key:" or the end.
-func textArgs(body string) (json.RawMessage, bool) {
-	body = strings.TrimSpace(body)
-	if body == "" {
-		return json.RawMessage("{}"), true
-	}
-	if obj := "{" + body + "}"; json.Valid([]byte(obj)) {
-		return json.RawMessage(obj), true
-	}
-	var b strings.Builder
-	b.WriteByte('{')
-	for first := true; body != ""; first = false {
-		k := 0
-		for k < len(body) && isIdent(body[k]) {
-			k++
-		}
-		if k == 0 || k == len(body) || body[k] != ':' {
-			return nil, false
-		}
-		key, _ := json.Marshal(body[:k])
-		body = body[k+1:]
-		var val []byte
-		if rest, ok := strings.CutPrefix(body, ctrl46); ok {
-			e := strings.Index(rest, ctrl46)
-			if e < 0 {
-				return nil, false
-			}
-			val, _ = json.Marshal(rest[:e])
-			body = strings.TrimLeft(rest[e+len(ctrl46):], " ")
-			if body != "" {
-				if body[0] != ',' {
-					return nil, false
-				}
-				body = strings.TrimLeft(body[1:], " ")
-			}
-		} else {
-			e := nextKey(body)
-			v := strings.TrimSpace(body[:e])
-			if json.Valid([]byte(v)) {
-				val = []byte(v)
-			} else {
-				val, _ = json.Marshal(v)
-			}
-			body = body[e:]
-			if body != "" {
-				body = strings.TrimLeft(body[1:], " ")
-			}
-		}
-		if !first {
-			b.WriteByte(',')
-		}
-		b.Write(key)
-		b.WriteByte(':')
-		b.Write(val)
-	}
-	b.WriteByte('}')
-	return json.RawMessage(b.String()), true
-}
-
-// nextKey is where a bare value ends: at the "," of the next ",key:" outside
-// brackets, or the end.
-func nextKey(s string) int {
-	depth := 0
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
-		case ',':
-			if depth != 0 {
-				continue
-			}
-			k := i + 1
-			for k < len(s) && s[k] == ' ' {
-				k++
-			}
-			start := k
-			for k < len(s) && isIdent(s[k]) {
-				k++
-			}
-			if k > start && k < len(s) && s[k] == ':' {
-				return i
-			}
-		}
-	}
-	return len(s)
-}
-
 type geminiChunk struct {
 	Candidates []struct {
 		Content struct {
@@ -1048,6 +829,7 @@ type geminiChunk struct {
 	} `json:"candidates"`
 	UsageMetadata *struct {
 		Prompt      int    `json:"promptTokenCount"`
+		ToolUse     int    `json:"toolUsePromptTokenCount"`
 		Candidates  int    `json:"candidatesTokenCount"`
 		Thoughts    int    `json:"thoughtsTokenCount"`
 		Cached      int    `json:"cachedContentTokenCount"`
@@ -1062,8 +844,6 @@ func stopFromGemini(s string) string {
 	case "MAX_TOKENS":
 		return "length"
 	case "STOP", "FINISH_REASON_UNSPECIFIED", "OTHER":
-		return "stop"
-	case "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
 		return "stop"
 	}
 	// SAFETY, RECITATION, BLOCKLIST, PROHIBITED_CONTENT, SPII, ...

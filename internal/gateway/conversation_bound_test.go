@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"cmp"
-	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/ast"
@@ -31,12 +29,6 @@ func boundFresh(t *testing.T) {
 		sticks.Lock()
 		sticks.bound, sticks.forksBound = mapBound{}, mapBound{}
 		sticks.Unlock()
-		refusedSeals.Lock()
-		refusedSeals.bound = mapBound{}
-		refusedSeals.Unlock()
-		overflowLearned.Lock()
-		overflowLearned.bound = mapBound{}
-		overflowLearned.Unlock()
 		turnsHeld.Lock()
 		turnsHeld.m, turnsHeld.mark = map[string]askingTurn{}, 0
 		turnsHeld.Unlock()
@@ -51,8 +43,6 @@ func turnOver(key string) {
 	defer turnsHeld.Unlock()
 	delete(turnsHeld.m, key)
 }
-
-var boundSeal = sha256.Sum256([]byte("enc-foreign"))
 
 // boundMap is one of the maps trimMap bounds, for a test of all of them:
 // put remembers a conversation by its number, last used at t, without a
@@ -77,8 +67,6 @@ func boundMaps() []boundMap {
 		f()
 	}
 	inSticks := func(f func()) { locked(&sticks, sticks.Unlock, f) }
-	inSeals := func(f func()) { locked(&refusedSeals, refusedSeals.Unlock, f) }
-	inOverflow := func(f func()) { locked(&overflowLearned, overflowLearned.Unlock, f) }
 	forkAt := func(i int) string { return fmt.Sprintf("cc/m|magpie-history-%06d", i) }
 	return []boundMap{
 		{
@@ -118,28 +106,6 @@ func boundMaps() []boundMap {
 			},
 			size:  func() (n int) { inSticks(func() { n = len(sticks.forks) }); return },
 			bound: func() *mapBound { return &sticks.forksBound },
-		},
-		{
-			name: "refusedSeals", key: stickAt,
-			put: func(i int, at time.Time) {
-				inSeals(func() {
-					refusedSeals.m[stickAt(i)+"|acct"] = sealsRefused{at: at, conv: stickAt(i), seals: map[[sha256.Size]byte]bool{boundSeal: true}}
-				})
-			},
-			add:   func(i int) { noteRefused(stickAt(i), "acct", [][sha256.Size]byte{boundSeal}) },
-			has:   func(i int) (ok bool) { inSeals(func() { _, ok = refusedSeals.m[stickAt(i)+"|acct"] }); return },
-			size:  func() (n int) { inSeals(func() { n = len(refusedSeals.m) }); return },
-			bound: func() *mapBound { return &refusedSeals.bound },
-		},
-		{
-			name: "overflowLearned", key: stickAt,
-			put: func(i int, at time.Time) {
-				inOverflow(func() { overflowLearned.m[stickAt(i)] = map[string]refusedLong{"a\x00m": {at: at, bytes: 1000}} })
-			},
-			add:   func(i int) { noteOverflow(stickAt(i), &c, 1000) },
-			has:   func(i int) (ok bool) { inOverflow(func() { _, ok = overflowLearned.m[stickAt(i)] }); return },
-			size:  func() (n int) { inOverflow(func() { n = len(overflowLearned.m) }); return },
-			bound: func() *mapBound { return &overflowLearned.bound },
 		},
 	}
 }
@@ -252,42 +218,6 @@ func TestTrimCostStaysFlat(t *testing.T) {
 			turnsHeld.Unlock()
 			if left != 0 {
 				t.Errorf("%d turns still held", left)
-			}
-		})
-	}
-}
-
-// What a conversation was refused is let go by when it was last gone by,
-// not by when it was refused: a long one reads it again on every request,
-// and would be refused again, over and over, were it gone.
-func TestTrimGoesByLastUse(t *testing.T) {
-	maps := boundMaps()
-	seals, overflow := maps[2], maps[3]
-	for _, x := range []struct {
-		m   boundMap
-		how string
-		use func()
-	}{
-		{seals, "withoutRefused", func() { withoutRefused(seals.key(0), "acct", []byte(`{}`)) }},
-		{seals, "withoutRefusedCarry", func() {
-			ctx := context.WithValue(t.Context(), sealScopeKey{}, sealScope{id: "a", key: seals.key(0), who: "acct"})
-			withoutRefusedCarry(ctx, provider.Provider{ID: "a"}, &Request{})
-		}},
-		{overflow, "behindOverflow", func() {
-			cs := []candidate{{p: provider.Provider{ID: "a"}, model: "m"}, {p: provider.Provider{ID: "b"}, model: "m"}}
-			behindOverflow(overflow.key(0), cs, planned{order: []Weighed{{ID: "a"}, {ID: "b"}}}, 10)
-		}},
-	} {
-		t.Run(x.how, func(t *testing.T) {
-			boundFresh(t)
-			base := time.Now().Add(-20 * time.Minute)
-			for i := range sticksMost {
-				x.m.put(i, base.Add(time.Duration(i)*time.Millisecond))
-			}
-			x.use()
-			x.m.add(sticksMost)
-			if !x.m.has(0) || x.m.has(1) {
-				t.Fatalf("kept the one just used %v, the one after it %v", x.m.has(0), x.m.has(1))
 			}
 		})
 	}
@@ -454,8 +384,9 @@ func flood() {
 // were answered meanwhile; one whose turn ended is let go, as the oldest.
 func TestTurnKeepsItsAccountPastATrim(t *testing.T) {
 	boundFresh(t)
-	v := &toolUp{fail: map[string]int{"ka": 429}, stop: "tool_calls"}
+	v := &toolUp{stop: "tool_calls"}
 	serveOn(t, "a", "ka", []string{"m"}, v, "kb")
+	setPrimaryKeyOn(t, false)
 	s := New()
 	ask := func(session, stop string, rounds int) (string, *Affinity) {
 		t.Helper()
@@ -469,10 +400,7 @@ func TestTurnKeepsItsAccountPastATrim(t *testing.T) {
 			t.Fatalf("%s: first answer %s", session, out)
 		}
 	}
-	restingUntil.Lock()
-	restingUntil.m = map[string]time.Time{}
-	restingUntil.Unlock()
-	v.fail = nil
+	setPrimaryKeyOn(t, true)
 	flood()
 	if out, a := ask("goes on", "tool_calls", 1); !strings.Contains(out, "from kb") || a == nil || !a.Kept {
 		t.Fatalf("the turn's next round left the account that has its cache: %s %+v", out, a)
@@ -541,10 +469,8 @@ func TestTurnHeldThroughSubagentsAndCompactions(t *testing.T) {
 // without end (ggbdpq, #10395).
 func TestConversationMapsHaveOneWriter(t *testing.T) {
 	writers := map[string][]string{
-		"sticks.m":          {"keepStick", "stickOf"}, // a file's, trimmed once all of them are in
-		"sticks.forks":      {"keepFork"},
-		"refusedSeals.m":    {"keepRefused"},
-		"overflowLearned.m": {"keepOverflow"},
+		"sticks.m":     {"keepStick", "stickOf"}, // a file's, trimmed once all of them are in
+		"sticks.forks": {"keepFork"},
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

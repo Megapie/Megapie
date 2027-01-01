@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -98,7 +97,8 @@ func TestPluginSOCKSProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	fetch := func(proxy, url string) (int, string, error) {
-		res, err := Fetch(netproxy.With(ctx, proxy), FetchRequest{Provider: "fakeco", Model: "fake-1", NPM: "@ai-sdk/openai-compatible",
+		setPluginSystemProxy(t, proxy)
+		res, err := Fetch(ctx, FetchRequest{Provider: "fakeco", Model: "fake-1", NPM: "@ai-sdk/openai-compatible",
 			URL: url, Method: "POST", Body: []byte(`{}`)})
 		if err != nil {
 			return 0, "", err

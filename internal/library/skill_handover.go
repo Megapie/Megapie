@@ -266,8 +266,8 @@ func HandBackSkill(name string) (*Result, error) {
 			if !ours(p, name) {
 				return fmt.Errorf("%s has a %s of its own", sharedSkillsDir(), name)
 			}
-			// magpie's own link there (for Goose, Kimi Code or Cindy)
-			if err := unlink(p); err != nil {
+			// magpie's own entry there (for Goose, Kimi Code or Cindy)
+			if err := dropEntry("agents", p, name); err != nil {
 				return err
 			}
 		} else if !errors.Is(err, fs.ErrNotExist) {

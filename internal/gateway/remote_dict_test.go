@@ -136,7 +136,7 @@ func TestDictSavingOnALongConversation(t *testing.T) {
 			}
 			sum := heldDicts.put("s", body)
 			res := &http.Response{StatusCode: 200, Header: http.Header{KeptBodyHeader: {sfBinary(sum)}}, Body: http.NoBody}
-			d.after(req, res, nil, nil)
+			d.heard(res, nil)
 			plain += len(body)
 			zst += len(zstdEncode(body))
 			dcz += sent
@@ -304,10 +304,7 @@ func TestRemoteMagpieBodyGoesAgainstTheOneBefore(t *testing.T) {
 	}
 }
 
-// The other magpie restarted, and holds no body: the "dcz" turn is
-// answered with DictMissHeader before any vendor is asked, and goes again
-// whole; the agent never sees it.
-func TestRemoteMagpieLostDictionaryResendsWhole(t *testing.T) {
+func TestRemoteMagpieLostDictionaryReturnsError(t *testing.T) {
 	h, vendor, hop := twoMagpies(t)
 	c := newAgentChat(t, 8)
 	if rec := askMessages(t, h, c.turn(0)); rec.Code != 200 {
@@ -315,19 +312,23 @@ func TestRemoteMagpieLostDictionaryResendsWhole(t *testing.T) {
 	}
 	heldDicts = newKeptBodies() // a restart
 	body := c.turn(1)
-	if rec := askMessages(t, h, body); rec.Code != 200 || !strings.Contains(rec.Body.String(), "answer") {
-		t.Fatalf("turn 1: %d %s", rec.Code, rec.Body.String())
+	rec := askMessages(t, h, body)
+	checkReply(t, rec.Code, rec.Body.String(), 400, "doesn't hold the dictionary")
+	if hop.n() != 2 || vendor.n() != 1 || hop.header(1).Get("Content-Encoding") != "dcz" {
+		t.Fatalf("dictionary miss: %d hops, %d vendor sends", hop.n(), vendor.n())
 	}
-	if hop.n() != 3 || vendor.n() != 2 {
-		t.Fatalf("the other MegaPie asked %d times, the vendor %d", hop.n(), vendor.n())
-	}
-	if hop.header(1).Get("Content-Encoding") != "dcz" || hop.header(2).Get("Content-Encoding") != "" || !json.Valid(hop.wire(2)) {
-		t.Fatalf("turn 1 went %q then %q, %d bytes", hop.header(1).Get("Content-Encoding"), hop.header(2).Get("Content-Encoding"), len(hop.wire(2)))
+	rec = askMessages(t, h, body)
+	checkReply(t, rec.Code, rec.Body.String(), 200, "answer")
+	if hop.n() != 3 || vendor.n() != 2 || hop.header(2).Get("Content-Encoding") != "zstd" || hop.header(2).Get(availableDictHeader) != "" || !json.Valid(wireDecoded(hop.header(2), hop.wire(2))) {
+		t.Fatalf("client retry: %d hops, %d vendor sends", hop.n(), vendor.n())
 	}
 	sameMessages(t, []byte(vendor.raw(1)), body)
 	// kept again from the whole one: the next turn is a delta again
 	if rec := askMessages(t, h, c.turn(2)); rec.Code != 200 {
 		t.Fatalf("turn 2: %d", rec.Code)
+	}
+	if hop.n() != 4 || vendor.n() != 3 {
+		t.Fatalf("next: %d hops, %d vendor sends", hop.n(), vendor.n())
 	}
 	if hop.header(3).Get("Content-Encoding") != "dcz" {
 		t.Fatalf("turn 2 went %q", hop.header(3).Get("Content-Encoding"))

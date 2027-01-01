@@ -24,8 +24,8 @@ type providerSum struct {
 
 // ProviderUse is what the calls magpie sent a provider from a start on
 // cost and used: USD at the Usage page's prices (a call with no known
-// price adding none), how many calls, and their tokens as the records
-// have them, Input being the uncached input.
+// price adding none), how many calls, and their tokens as a cap counts
+// them (Record.WithEstimates), Input being the uncached input.
 type ProviderUse struct {
 	USD                                  float64
 	Calls                                int
@@ -50,6 +50,7 @@ func (u *ProviderUse) add(r Record, c float64) {
 	if !r.HandedOn {
 		u.Calls++
 	}
+	r = r.WithEstimates()
 	u.Input += int64(r.Input)
 	u.Output += int64(r.Output)
 	u.CacheRead += int64(r.CacheRead)

@@ -82,18 +82,7 @@ func errorEvent(typ, msg string) func(http.ResponseWriter) {
 	}
 }
 
-// #5067: Codex on a plugin provider whose Responses endpoint is a relay
-// of a ChatGPT account: the summary ask went out with its developer
-// messages as system ones (forVendor, #2955) and the backend behind the
-// relay refused every one, 400 "System messages are not allowed", three
-// of the failures holding the conversation (compactFails) — while the
-// turns around it, developer as they came, are taken. The summary is
-// asked again with the roles as the client sent them, and the backend
-// takes it the way it takes the turns: the model's summary of the
-// conversation's items, not of it as text. Each wording a relay passes
-// the refusal on in, and an error event after a 200, which had skipped
-// every retry and counted toward the guard.
-func TestCodexCompactSystemRefusedAsksAgainDeveloper(t *testing.T) {
+func TestCodexCompactSystemRefusedDoesNotRewriteRole(t *testing.T) {
 	for name, refusal := range map[string]func(http.ResponseWriter){
 		"passed through":              refuseWith(400, chatgptSystem400),
 		"sub2api":                     refuseWith(400, sub2apiSystem400),
@@ -104,32 +93,22 @@ func TestCodexCompactSystemRefusedAsksAgainDeveloper(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got := codexRelay(t, refusal)
 			code, body := codexPost(t, systemCompaction)
-			if code != 200 || !strings.Contains(body, `"compaction"`) {
-				t.Fatalf("%d %s\nupstream got %q", code, body, *got)
+			want := 400
+			if strings.Contains(name, "stream") {
+				want = 502
 			}
-			if sum := compactedText(t, body); sum != "SUMMARY" {
-				t.Errorf("summary %q", sum)
+			msg := "System messages are not allowed"
+			if strings.HasPrefix(name, "older sub2api") {
+				msg = "Upstream request failed"
 			}
-			// serve asks again itself after an "Upstream request failed"
-			// in a stream, as after any reply broken off: the last ask is
-			// the one taken
-			if len(*got) < 2 || !strings.Contains(name, "older sub2api in") && len(*got) != 2 {
-				t.Fatalf("asks: %d %q", len(*got), *got)
-			}
-			last := (*got)[len(*got)-1]
-			if strings.Contains(last, `"role":"system"`) || !strings.Contains(last, `"role":"developer"`) ||
-				strings.Contains(last, "This is the conversation so far") {
-				t.Errorf("asked again with: %s", last)
+			if code != want || !strings.Contains(body, msg) || len(*got) != 1 || !strings.Contains((*got)[0], `"role":"system"`) {
+				t.Errorf("%d %s, requests %q", code, body, *got)
 			}
 		})
 	}
 }
 
-// Refused as sent too, the summary is asked as text, and made by magpie
-// when that is refused as well: compaction after compaction goes on, and
-// the conversation is never held (compactFails). An error event after a
-// 200 the same.
-func TestCodexCompactSystemRefusedEverywhereNeverHolds(t *testing.T) {
+func TestCodexCompactSystemRefusalLeavesNextClientRequestAlone(t *testing.T) {
 	for name, refusal := range map[string]func(http.ResponseWriter){
 		"status":    refuseWith(400, sub2apiSystem400),
 		"in stream": errorEvent("upstream_error", "Upstream request failed"),
@@ -150,23 +129,22 @@ func TestCodexCompactSystemRefusedEverywhereNeverHolds(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := New()
-			for i := range compactFailsMost + 1 {
+			for i := range 4 {
 				mu.Lock()
 				calls = 0
 				mu.Unlock()
 				rec := codexPostTo(s, systemCompaction)
-				if rec.Code != 200 {
+				want := 400
+				if name == "in stream" {
+					want = 502
+				}
+				if rec.Code != want || (want == 400 && rec.Body.String() != sub2apiSystem400) || (want == 502 && !strings.Contains(rec.Body.String(), "Upstream request failed")) {
 					t.Fatalf("compaction %d: %d %s", i+1, rec.Code, rec.Body)
 				}
-				if sum := compactedText(t, rec.Body.String()); !strings.Contains(sum, "fix the login bug") {
-					t.Errorf("compaction %d: local summary %s", i+1, sum)
-				}
-				// as it came (system), as sent (developer), as text; serve
-				// asks each again itself after a stream broken off
 				mu.Lock()
 				n := calls
 				mu.Unlock()
-				if name == "status" && n != 3 || n < 3 {
+				if n != 1 {
 					t.Errorf("compaction %d: asks %d", i+1, n)
 				}
 			}

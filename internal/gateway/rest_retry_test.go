@@ -4,11 +4,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -115,16 +114,16 @@ func TestRetryAfterALimitIsAsked(t *testing.T) {
 			o := &onceRefused{status: tc.status, header: tc.header, body: tc.body}
 			srv := onceChain(t, o, tc.keys...)
 			// a rate limit is asked again within the request, and answered
-			if rec := postAgg(t, srv); rec.Code != tc.status && rec.Code != http.StatusOK {
+			if rec := postAgg(t, srv); rec.Code != tc.status || rec.Body.String() != tc.body || rec.Header().Get("Retry-After") != tc.header.Get("Retry-After") {
 				t.Fatalf("first: %d %s", rec.Code, rec.Body)
 			}
-			if got := o.took(); len(got) < len(tc.keys) {
+			if got := o.took(); len(got) != 1 || got[0] != tc.keys[0] {
 				t.Fatalf("first request asked %v", got)
 			}
 			for i := 0; i < 2; i++ {
 				rec := postAgg(t, srv)
 				got := o.took()
-				if rec.Code != http.StatusOK || len(got) == 0 {
+				if rec.Code != http.StatusOK || len(got) != 1 || got[0] != tc.keys[0] {
 					t.Fatalf("request %d after the refusal: %d %s, upstream asked %v", i+2, rec.Code, rec.Body, got)
 				}
 			}
@@ -132,13 +131,7 @@ func TestRetryAfterALimitIsAsked(t *testing.T) {
 	}
 }
 
-// Refused twice in a row, every key is held as #1772 wants, not asked
-// on every request; but a rest whose length magpie guessed (the half
-// hour out of credit, the quarter out of quota with no word of when) is
-// asked again once a minute, and its Retry-After says so, so an agent
-// that waits as told is answered within the minute the upstream is back.
-// A time the vendor named still holds it to then.
-func TestHeldLimitAskedAgainInAMinute(t *testing.T) {
+func TestDirectLimitLeavesEveryNewRequestToTheClient(t *testing.T) {
 	d, srv := deadChain(t, "dead-a")
 	for i := 0; i < 2; i++ {
 		if rec := postDead(t, srv); rec.Code != 429 {
@@ -148,28 +141,11 @@ func TestHeldLimitAskedAgainInAMinute(t *testing.T) {
 	if got := d.took(); len(got) != 2 {
 		t.Fatalf("two refusals asked %v", got)
 	}
-	rec := postDead(t, srv)
-	if got := d.took(); rec.Code != 429 || len(got) != 0 {
-		t.Fatalf("held: %d, asked %v", rec.Code, got)
-	}
-	ra, err := strconv.Atoi(rec.Header().Get("Retry-After"))
-	if err != nil || ra < 50 || ra > 61 {
-		t.Errorf("held: Retry-After %q, want about a minute", rec.Header().Get("Retry-After"))
-	}
-	// a minute on: one more ask
-	restingUntil.Lock()
-	for k, r := range restingUntil.note {
-		r.askAt = time.Now().Add(-time.Second)
-		restingUntil.note[k] = r
-	}
-	restingUntil.Unlock()
-	if rec := postDead(t, srv); rec.Code != 429 {
-		t.Fatalf("a minute on: %d %s", rec.Code, rec.Body)
-	}
-	if got := d.took(); len(got) != 1 {
-		t.Fatalf("a minute on asked %v, want once", got)
-	}
-	if rec := postDead(t, srv); rec.Code != 429 || len(d.took()) != 0 {
-		t.Fatalf("refused again a minute on: held no more")
+	for i := 3; i <= 6; i++ {
+		rec := postDead(t, srv)
+		got := d.took()
+		if rec.Code != 429 || strings.Join(got, ",") != "dead-a" || rec.Header().Get("Retry-After") != "" || !strings.Contains(rec.Body.String(), "weekly usage limit") {
+			t.Fatalf("client request %d: %d %s, headers %v asked %v", i, rec.Code, rec.Body, rec.Header(), got)
+		}
 	}
 }

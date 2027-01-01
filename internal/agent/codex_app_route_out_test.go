@@ -3,6 +3,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,7 +17,7 @@ import (
 // disconnect. A look that can't be out builds nothing: every 3s, the
 // agent's build was a quarter of an idle magpie's allocations.
 func TestCodexAppRouteOutAsTheAgentSays(t *testing.T) {
-	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-a\"\n")
+	home, read := codexWithTwoAccounts(t, "gpt-a")
 	if err := provider.Save(provider.Provider{ID: "codex", Fallback: []string{"fake/m1"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -33,6 +34,9 @@ func TestCodexAppRouteOutAsTheAgentSays(t *testing.T) {
 		}
 		if got := codex(home).AppOut(); got != want || out != got {
 			t.Fatalf("%s: route's out %v, agent's AppOut %v, want %v:\n%s", when, out, got, want, read())
+		}
+		if want && !strings.Contains(read(), `model = "codex/gpt-a"`) {
+			t.Fatalf("%s: expected same model on other account, got %s", when, read())
 		}
 	}
 	small := func(when string) {

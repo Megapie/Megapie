@@ -175,10 +175,6 @@ func TestClaudeSilentTurnFails(t *testing.T) {
 	}
 }
 
-// Let either keepalive path (bridge keepBridgeHeard or held-stream keepAlive)
-// open the stream for a quiet run before the run fails. A client that only sees
-// the event's text needs the reason and the same retry signal the HTTP 502
-// would have carried (#7849).
 func TestClaudeSilentTurnFailsAfterKeepalive(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Anthropic, provider.Responses, provider.Chat} {
 		t.Run(string(proto)+"/bridge", func(t *testing.T) {
@@ -217,17 +213,17 @@ func TestClaudeSilentTurnFailsAfterKeepalive(t *testing.T) {
 				const why = "Claude Code did not take the message"
 				rec := httptest.NewRecorder()
 				r := httptest.NewRequest(http.MethodPost, "/", nil)
-				hw := newHoldWriter(rec, true)
+				hw := newHoldWriter(rec)
 				hw.ctx = r.Context()
 				hw.streams = true
-				hw.alive = &keptAlive{proto: proto, model: "claude/claude-sonnet-5-5", told: time.Now()}
+				hw.proto = proto
 				stop := hw.watch()
 				events := make(chan Event)
 				go func() {
-					time.Sleep(keepHeldAfter + watchEvery)
+					time.Sleep(4 * watchEvery)
 					synctest.Wait()
-					if !rec.Flushed || rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), ": keepalive") {
-						t.Error("the held stream did not send a keepalive while Claude Code was quiet")
+					if rec.Flushed || rec.Body.Len() != 0 {
+						t.Error("the gateway sent a reply before Claude Code answered")
 					}
 					events <- Event{Kind: KError, Text: why, Status: http.StatusBadGateway}
 					close(events)
@@ -244,7 +240,9 @@ func TestClaudeSilentTurnFailsAfterKeepalive(t *testing.T) {
 				if code != http.StatusBadGateway || msg != why || !aborted {
 					t.Fatalf("relay returned %d, %q (aborted=%v)", code, msg, aborted)
 				}
-				assertSilentTurnStreamError(t, rec.Body.String(), why)
+				if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), why) || strings.Contains(rec.Body.String(), ": keepalive") {
+					t.Fatalf("pre-stream error: %d %q", rec.Code, rec.Body)
+				}
 			})
 		})
 	}
@@ -257,11 +255,11 @@ func assertSilentTurnStreamError(t *testing.T, body, why string) {
 	}
 	for frame := range strings.SplitSeq(body, "\n\n") {
 		kind, _, msg := streamEvent([]byte(frame))
-		if kind == eventError && strings.Contains(msg, why) && strings.Contains(msg, "you can retry") {
+		if kind == eventError && strings.Contains(msg, why) && !strings.Contains(msg, "you can retry") {
 			return
 		}
 	}
-	t.Fatalf("no retryable stream error saying %q:\n%s", why, body)
+	t.Fatalf("no direct stream error saying %q:\n%s", why, body)
 }
 
 // A reply whose events end with neither its stop nor an error — a run

@@ -98,9 +98,7 @@ func TestEveryVendorsOverflow(t *testing.T) {
 		if !tooLong(tc.status, tc.msg) {
 			t.Errorf("%q isn't taken for a conversation too long", tc.msg)
 		}
-		if retryable(tc.status, []byte(tc.msg)) {
-			t.Errorf("%q is asked of another account", tc.msg)
-		}
+		checkErrorOutput(t, tc.status, []byte(tc.msg))
 		if f := failure(tc.status, []byte(tc.msg)); f != failOther {
 			t.Errorf("%q is a %s failure", tc.msg, f)
 		}
@@ -135,9 +133,7 @@ func TestChineseNotTooLong(t *testing.T) {
 		}
 	}
 	// the pace limit said with size still goes to the next account
-	if !retryable(400, []byte("内容太长，已达到速率限制")) {
-		t.Error("a pace limit worded with size isn't asked of the next account")
-	}
+	checkErrorOutput(t, 400, []byte("内容太长，已达到速率限制"))
 	for _, msg := range []string{"请求过于频繁", "已达到速率限制"} {
 		if f := failure(429, []byte(msg)); f != failRate {
 			t.Errorf("429 %q is a %s failure", msg, f)
@@ -164,19 +160,13 @@ func TestOutOfBudgetIsntRetriedInPlace(t *testing.T) {
 		{429, `{"error":{"type":"GoUsageLimitError","message":"Monthly usage limit reached"}}`},
 		{429, `{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}`},
 	} {
-		if !retryable(tc.status, []byte(tc.msg)) {
-			t.Errorf("%d %q isn't asked of the next account", tc.status, tc.msg)
-		}
+		checkErrorOutput(t, tc.status, []byte(tc.msg))
 		if f := failure(tc.status, []byte(tc.msg)); f != failQuota {
 			t.Errorf("%d %q is a %s failure", tc.status, tc.msg, f)
 		}
-		if _, again := readError([]byte(tc.msg)).passing(tc.status, nil, 0); again {
-			t.Errorf("%d %q is asked again in place", tc.status, tc.msg)
-		}
+		checkErrorOutput(t, tc.status, []byte(tc.msg))
 	}
-	if _, again := readError([]byte("Rate limit reached for requests")).passing(429, nil, 0); !again {
-		t.Error("a rate limit isn't asked again")
-	}
+	checkErrorOutput(t, 429, []byte("Rate limit reached for requests"))
 	// the relay's own per-minute limit names no budget, and stays a rate
 	if f := failure(429, []byte("LiteLLM: Rate limit exceeded")); f != failRate {
 		t.Errorf(`"LiteLLM: Rate limit exceeded" is a %s failure`, f)

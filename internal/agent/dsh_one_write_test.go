@@ -155,8 +155,8 @@ func TestDshDisconnectsFromAModelGone(t *testing.T) {
 	if err := a.Connect(); err != nil {
 		t.Fatal(err)
 	}
-	if was := a.wasOn(); !a.Wired() || was["model"] != "megapie/deepseek-v4-pro" {
-		t.Fatalf("connected %v, from %v", a.Wired(), was)
+	if v := dshGet(dir, "web"); !a.Wired() || v != "megapie/deepseek-v4-pro" {
+		t.Fatalf("connected %v, on %q", a.Wired(), v)
 	}
 	if off := writeOrder(t, a.Disconnect, "cordis.patch.yml"); len(off) != 2 {
 		t.Errorf("disconnect wrote the two lists %d times", len(off))

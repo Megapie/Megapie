@@ -38,8 +38,8 @@ func TestUnchangedSettingsParsedOnce(t *testing.T) {
 	if got := Parses() - n; got != 0 {
 		t.Fatalf("an unchanged settings.json was parsed %d more times in 300 reads", got)
 	}
-	writeRaw(t, `{"proxy":"http://127.0.0.1:7890"}`)
-	if Load().Proxy != "http://127.0.0.1:7890" || Shared().Proxy != "http://127.0.0.1:7890" {
+	writeRaw(t, `{"proxy":""}`)
+	if Load().Proxy != "" || Shared().Proxy != "" {
 		t.Fatalf("a change is not read: %q %q", Load().Proxy, Shared().Proxy)
 	}
 	if Shared().ModelImages != nil {
@@ -51,18 +51,18 @@ func TestUnchangedSettingsParsedOnce(t *testing.T) {
 // slices reaches neither the next Load nor Shared.
 func TestLoadIsTheCallersOwn(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	writeRaw(t, `{"modelImages":{"a/m":true},"pickedModels":{"codex":["a/m"]},"agentOrder":["x"],"refusalRetries":2,"modelIDs":{"k":"v"}}`)
+	writeRaw(t, `{"modelImages":{"a/m":true},"pickedModels":{"codex":["a/m"]},"agentOrder":["x"],"providerUngroupedAt":2,"modelIDs":{"k":"v"}}`)
 	s := Load()
 	s.ModelImages["a/m"] = false
 	s.ModelImages["b/m"] = true
 	s.PickedModels["codex"][0] = "changed"
 	s.AgentOrder[0] = "changed"
-	*s.RefusalRetries = 9
+	*s.ProviderUngroupedAt = 9
 	s.ModelIDs["k"] = "changed"
 	for name, got := range map[string]Settings{"Load": Load(), "Shared": Shared()} {
 		if !got.ModelImages["a/m"] || len(got.ModelImages) != 1 || got.PickedModels["codex"][0] != "a/m" ||
-			got.AgentOrder[0] != "x" || *got.RefusalRetries != 2 || got.ModelIDs["k"] != "v" {
-			t.Errorf("%s after a caller changed Load's: %+v %+v %v %d %v", name, got.ModelImages, got.PickedModels, got.AgentOrder, *got.RefusalRetries, got.ModelIDs)
+			got.AgentOrder[0] != "x" || *got.ProviderUngroupedAt != 2 || got.ModelIDs["k"] != "v" {
+			t.Errorf("%s after a caller changed Load's: %+v %+v %v %d %v", name, got.ModelImages, got.PickedModels, got.AgentOrder, *got.ProviderUngroupedAt, got.ModelIDs)
 		}
 	}
 }

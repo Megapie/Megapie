@@ -243,12 +243,7 @@ func TestNativeCompactionCopilot(t *testing.T) {
 	}
 }
 
-// #2271 (JasonBuildAI): a native compaction its provider couldn't answer,
-// sealed by the fallback it went to, whose own native compaction is off,
-// is that fallback's to read: it is recorded as the writer, the next turn
-// carrying it goes there as it is, and a provider that can't read it is
-// never sent it, nor asked without it, but answered why.
-func TestNativeCompactionFallbackSealStaysWithItsWriter(t *testing.T) {
+func TestNativeCompactionCannotUseLegacyFallback(t *testing.T) {
 	noRests()
 	t.Cleanup(noRests)
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -282,6 +277,14 @@ func TestNativeCompactionFallbackSealStaysWithItsWriter(t *testing.T) {
 	nativeOn(t, "fa") // fb and other are not
 
 	code, body := nativeAsk(t, "fa/m1", compactTurn)
+	if code != 500 || body != fa.sent || fa.calls != 1 || fb.calls != 0 || other.calls != 0 {
+		t.Fatalf("compact: got %d %s, calls %d/%d/%d", code, body, fa.calls, fb.calls, other.calls)
+	}
+	nativeOn(t, "fb")
+	code, body = nativeAsk(t, "fb/m1", compactTurn)
+	if err := providertest.SetNativeCompaction("fb", false); err != nil {
+		t.Fatal(err)
+	}
 	if code != 200 || !strings.Contains(body, "gAAAAB-sealed-by-fb") || !strings.Contains(string(fb.got), "compaction_trigger") {
 		t.Fatalf("compact: %d %s\nfb got %s", code, body, fb.got)
 	}
@@ -303,6 +306,10 @@ func TestNativeCompactionFallbackSealStaysWithItsWriter(t *testing.T) {
 	fb.reply = done
 	fa.got, fb.got = nil, nil
 	code, body = nativeAsk(t, "fa/m1", next)
+	if code != 400 || !strings.Contains(body, "compacted natively by FB (") || fa.calls != 1 || fb.calls != 1 {
+		t.Fatalf("fa saw fb's seal: %d %s, calls %d/%d", code, body, fa.calls, fb.calls)
+	}
+	code, body = nativeAsk(t, "fb/m1", next)
 	if code != 200 || !strings.Contains(string(fb.got), `"encrypted_content":"gAAAAB-sealed-by-fb"`) {
 		t.Errorf("the writer: %d %s\nfb got %s", code, body, fb.got)
 	}
@@ -311,12 +318,6 @@ func TestNativeCompactionFallbackSealStaysWithItsWriter(t *testing.T) {
 	}
 }
 
-// #2517, #7384: a conversation compacted natively by an account held at
-// its usage cap goes on on another account of the same ChatGPT
-// subscription, with room, its compaction sent as it is: routing has
-// somewhere to move it. (Before, it went only to the writer and was
-// refused at the writer's cap.) What is said when every account is held,
-// or the other can't read it: TestNativeCompactionPoolRefusedSaysWhy.
 func TestNativeCompactionWriterAtItsCap(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	b := newResetBackend(t)
@@ -335,7 +336,7 @@ func TestNativeCompactionWriterAtItsCap(t *testing.T) {
 	req.Header.Set("chatgpt-account-id", "acct-1")
 	srv.Handler().ServeHTTP(rec, req)
 	code, body := rec.Code, rec.Body.String()
-	if tried, _ := b.seen(); code != 200 || tried != "acct-2" || !strings.Contains(body, "pong") {
+	if tried, _ := b.seen(); code != 429 || tried != "" || !strings.Contains(body, "usage limit reached") {
 		t.Fatalf("%d tried %q: %s", code, tried, body)
 	}
 }
@@ -400,13 +401,12 @@ func TestNativeCompactionWriterThroughAGroupWhoseListLacksTheModel(t *testing.T)
 		t.Fatal(err)
 	}
 	nativeOn(t, "codex")
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"codex/gpt-5.5"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5")
 	wroteCheckpoint("gAAAAB-pool-me", &candidate{p: provider.Provider{ID: "codex", Account: &provider.Account{User: "me@example.com"}}})
 	srv := New()
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"group/g","stream":true,"input":[{"type":"compaction","encrypted_content":"gAAAAB-pool-me"},{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}]}`))
+	req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"auto/gpt-5.5","stream":true,"input":[{"type":"compaction","encrypted_content":"gAAAAB-pool-me"},{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}]}`))
 	req.Header.Set("Authorization", "Bearer chatgpt-token")
 	req.Header.Set("chatgpt-account-id", "acct-1")
 	srv.Handler().ServeHTTP(rec, req)
@@ -498,8 +498,6 @@ func TestCodexOwnModelCompactionHonoursTheToggle(t *testing.T) {
 // #2642: a conversation whose native compaction's account can't be asked
 // is told why, as magpie's settings say, and what lets it go on — not
 // "switched off, removed, or no longer serves" of an account that is on.
-// The subscription's other accounts are asked first (#7384); here none
-// can read it, and the message says so too.
 func TestNativeCompactionWriterGoneSaysWhy(t *testing.T) {
 	ask := func(t *testing.T, enc string) (int, string) {
 		t.Helper()
@@ -549,10 +547,10 @@ func TestNativeCompactionWriterGoneSaysWhy(t *testing.T) {
 			enc := "gAAAAB-pool-" + strings.ReplaceAll(c.name, " ", "-")
 			wroteCheckpoint(enc, ptrTo(account(c.writer)))
 			code, body := ask(t, enc)
-			if tried, carried := b.took(); code != 400 || tried == "" || !carried {
+			if tried, carried := b.took(); code != 400 || tried != "" {
 				t.Fatalf("%d tried %q carried %v: %s", code, tried, carried, body)
 			}
-			for _, want := range append(c.want, "of the same subscription, was asked in its place and couldn't read the compaction", "compacted natively by "+provider.RestShown("codex@"+c.writer), c.writer, "sealed (encrypted) to that account", "start a new conversation", "Native compaction is off for codex now") {
+			for _, want := range append(c.want, "compacted natively by "+provider.RestShown("codex@"+c.writer), c.writer, "sealed (encrypted) to that account", "start a new conversation", "Native compaction is off for codex now") {
 				if !strings.Contains(body, want) {
 					t.Errorf("no %q in %s", want, body)
 				}
@@ -646,9 +644,7 @@ func TestNativeCompactionRouteNamesItsWriter(t *testing.T) {
 		return Route{}
 	}
 	r := ask("sealed-1", `{"model":"codex/gpt-5.5","stream":true,"input":[{"type":"compaction","encrypted_content":"gAAAAB-sealed-by-biz"},{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}]}`)
-	// the writer first; the other account of the subscription after it,
-	// as it may read it too (#7384)
-	if strings.Join(tried, ",") != "acct-biz" || r.Compaction != "codex@biz@example.com" || len(r.Order) != 2 || r.Order[0].Who != "biz@example.com" {
+	if strings.Join(tried, ",") != "acct-biz" || r.Compaction != "codex@biz@example.com" || len(r.Order) != 1 || r.Order[0].Who != "biz@example.com" {
 		t.Fatalf("sealed: tried %v, compaction %q, order %+v", tried, r.Compaction, r.Order)
 	}
 	r = ask("plain-1", `{"model":"codex/gpt-5.5","stream":true,"input":"ping"}`)
@@ -1074,29 +1070,14 @@ func TestForeignCompactionLeftOutOfAutoReview(t *testing.T) {
 		}
 		kept(t, openai[0])
 	})
-	t.Run("the auto-review on a model of another provider's", func(t *testing.T) {
-		g.got = nil
-		code, body := ask("/responses", "other/m1", "guardian")
-		if code != 200 || g.calls == 0 {
-			t.Fatalf("%d %s", code, body)
-		}
-		kept(t, string(g.got))
-	})
-	t.Run("a subagent on a model of another provider's", func(t *testing.T) {
-		g.got = nil
-		code, body := ask("/responses", "other/m1", "collab_spawn")
-		if code != 200 {
-			t.Fatalf("%d %s", code, body)
-		}
-		kept(t, string(g.got))
-	})
-	t.Run("a thread's title on a model of another provider's", func(t *testing.T) {
-		g.got = nil
-		code, body := ask("/responses", "other/m1", "thread_title")
-		if code != 200 || strings.Contains(string(g.got), seal) {
-			t.Fatalf("%d %s\nother got %s", code, body, g.got)
-		}
-	})
+	for _, kind := range []string{"guardian", "collab_spawn", "thread_title"} {
+		t.Run("another provider cannot receive the seal for "+kind, func(t *testing.T) {
+			code, body := ask("/responses", "other/m1", kind)
+			if code != 400 || !strings.Contains(body, "compacted natively") || strings.Contains(body, seal) || g.calls != 0 {
+				t.Fatalf("%d %s, other provider saw %d calls", code, body, g.calls)
+			}
+		})
+	}
 	t.Run("a turn on one of Codex's own models is refused saying why", func(t *testing.T) {
 		mu.Lock()
 		openai = nil

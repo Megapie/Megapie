@@ -11,13 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// The longest context (settings.ContextCap) is told to every agent that is
-// written a context window (ul3140773077392 on X, #6259: dsh followed it,
-// another harness kept 200K). Each agent is connected to a provider whose
-// model has a 987654-token window under a cap of 99999; no file the agent
-// reads may hold the longer one.
-func TestEveryAgentFollowsContextCap(t *testing.T) {
-	const long, capAt = "987654", 99999
+func TestAgentsIgnoreRetiredGlobalContextCap(t *testing.T) {
 	home, _ := codexHome(t, "", "")
 	managed := claudeManaged
 	claudeManaged = func() string { return filepath.Join(home, "managed-settings.json") }
@@ -35,7 +29,10 @@ func TestEveryAgentFollowsContextCap(t *testing.T) {
 	if err := catalog.SaveLive("v", "https://example.test/v1", []catalog.Model{{ID: "big", Context: 987654}, {ID: "plain-model-of-no-window"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := settings.Save(settings.Settings{ContextCap: 99999}); err != nil {
+	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.Path(), []byte(`{"contextCap":99999,"contextCapAll":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	catalog.Touched()
@@ -52,13 +49,8 @@ func TestEveryAgentFollowsContextCap(t *testing.T) {
 			}
 			SyncCatalog()
 			for p, b := range agentFiles(t, home) {
-				for _, d := range []string{"128000", "128_000", "200000", "250000", "262144", "256000", "131072"} {
-					if strings.Contains(b, d) {
-						t.Errorf("%s holds the default window %s past the cap %d", p, d, capAt)
-					}
-				}
-				if strings.Contains(b, long) {
-					t.Errorf("%s holds the window %s past the cap %d", p, long, capAt)
+				if strings.Contains(b, "99999") {
+					t.Errorf("%s still writes the retired window", p)
 				}
 			}
 		})

@@ -995,17 +995,11 @@ func (c claudeCLI) env(env []string, configDir string) []string {
 	return inClaudeDir(env, configDir)
 }
 
-// proxied is env told the proxy a run for ctx goes through (claudeProxy),
-// a SOCKS one bridged: Claude Code is built with Bun, which takes only
-// http:// and https:// proxies (#2651).
-// A run the user's region hold keeps back (egress.Hold) gets its error,
-// and no Claude Code starts: a warm-up, a usage read or a turn alike.
 func (c claudeCLI) proxied(ctx context.Context, env []string) ([]string, error) {
-	choice := claudeProxy(ctx)
-	if err := egress.Hold(ctx, choice); err != nil {
+	if err := egress.Hold(ctx); err != nil {
 		return nil, err
 	}
-	return netproxy.EnvForBunWith(choice, env)
+	return netproxy.ClaudeEnv(env)
 }
 
 func callbackBaseURL() string {
@@ -5378,15 +5372,6 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 	// unstreamedQuiet, as when Claude Code goes on to call the client's
 	// tools and waits on them
 	unstreamed, unstreamedStop, blocks := "", "", 0
-	// The reply's tool calls written as text (textCalls), held back from
-	// the client. A reply that ends with them and calls none of the
-	// client's tools goes on: once its turn's result is in, the run is
-	// told to make them (textCallsAsk), and the reply goes on in its next
-	// message, as after Claude Code's own call. Only once a reply: told
-	// again, the words go to the client as written.
-	var calls textCalls
-	// The reply's words after it called the client's tools by their bare
-	// names, held back the same way, and the ones this message called so.
 	var bare bareCalls
 	var bareNow []string
 	// A turn whose result came with no message begun since the last one:
@@ -5409,7 +5394,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			r.emit(Event{Kind: KText, Text: s})
 		}
 	}
-	said := func(s string) { text(bare.push(calls.push(s))) }
+	said := func(s string) { text(bare.push(s)) }
 	// what each message's end does, once its stop is known
 	end := func(why string) {
 		if why == "tool_use" && len(bareNow) > 0 {
@@ -5431,37 +5416,18 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			inside = true // the answer is the next message's, or the result's
 		} else if why == "refusal" && !theirs {
 			// the attempt Claude Code retracts: its held words go with it
-			inside, refused, calls = true, true, textCalls{}
+			inside, refused = true, true
 			bare.begin(true)
 		} else if why != "" {
-			held, seen := calls.end()
 			if bare.holding && !theirs && why == "end_turn" && !retold {
 				retell, retold, inside = true, true, true
 				retellAsk = bareCallsAsk(r.takeBare())
-				if seen {
-					retellAsk += " " + textCallsAsk
-				}
-				log.Printf("claude: a reply ended after calling tools by their bare names (%d bytes held back); its run is told the names it has them under", len(bare.held)+len(held))
+				log.Printf("claude: a reply ended after calling tools by their bare names (%d bytes held back); its run is told the names it has them under", len(bare.held))
 				return
 			}
 			text(bare.release())
 			if !theirs {
 				r.takeBare() // no result of the client's to tell them with
-			}
-			switch {
-			case seen && !theirs && why == "end_turn" && !retold && r.stdin != nil:
-				retell, retold, inside = true, true, true
-				retellAsk = textCallsAsk
-				log.Printf("claude: a reply wrote its tool calls as text (%d bytes held back); its run is told to make them", len(held))
-				return
-			case seen && theirs:
-				// it called the client's tools too: those are the reply's
-				log.Printf("claude: a reply wrote tool calls as text beside real ones; the text (%d bytes) is left out", len(held))
-			case seen:
-				log.Printf("claude: a reply wrote its tool calls as text again; the client is told the words as written")
-				text(held)
-			default:
-				text(held)
 			}
 			r.emit(Event{Kind: KStop, Stop: stopFromAnthropic(why)})
 		}
@@ -5572,7 +5538,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 		if lateFrom != "" {
 			lateSpent, lateFrom = lateFrom, ""
 		}
-		calls, bare, retold = textCalls{}, bareCalls{}, false
+		bare, retold = bareCalls{}, false
 		r.mu.Lock()
 		r.asked = nil
 		r.mu.Unlock()
@@ -5876,7 +5842,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			// by bare names, is over: the run is told to make them, and
 			// the reply goes on in its answer
 			retell = false
-			calls, bare = textCalls{}, bareCalls{}
+			bare = bareCalls{}
 			ask, _ := json.Marshal(map[string]any{"type": "user", "uuid": newUUID(), "message": map[string]any{"role": "user",
 				"content": []map[string]any{{"type": "text", "text": retellAsk}}}})
 			if err := r.tell(ask); err != nil {
@@ -5978,8 +5944,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 				r.emit(Event{Kind: KError, Text: "Claude Code ended the turn with no answer fitting the schema", RequestID: reqID})
 				r.endSegment()
 			case goingOn:
-				held, _ := calls.end()
-				text(bare.release() + held)
+				text(bare.release())
 				r.takeBare()
 				r.emit(Event{Kind: KStop, Stop: stopFromAnthropic("end_turn")})
 				r.endSegment()
@@ -6458,6 +6423,11 @@ func (u Usage) plus(v Usage, only bool) Usage {
 	return u
 }
 
+// pastCallsNote ends a prompt that tells past calls as text: the lines
+// record them, and writing one calls nothing.
+const pastCallsNote = "(The \"[tool call …]\" and \"[tool result …]\" lines above record calls made earlier. " +
+	"Writing such a line calls nothing: call a tool only with the tool itself.)"
+
 func (u cliUsage) gateway() Usage {
 	out := Usage{Input: u.Input, Output: u.Output, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Reasoning: u.OutputDetails.Thinking}
 	if c := u.CacheCreation; c != nil {
@@ -6471,7 +6441,6 @@ func (u cliUsage) gateway() Usage {
 	}
 	return out
 }
-
 func renderClaudePrompt(req *Request) ([]map[string]any, error) {
 	return renderClaudePromptAt(req, historyEnd(req.Messages))
 }
@@ -9062,7 +9031,7 @@ func limitHeaders(w http.ResponseWriter, owner string) {
 	}
 	set := func(k, v string) {
 		if hw, ok := w.(*holdWriter); ok {
-			hw.note(k, v) // keepAlive may send the headers before the reply has them
+			hw.note(k, v)
 		} else {
 			w.Header().Set(k, v)
 		}
@@ -9194,7 +9163,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	}
 	req.Model, req.redone, req.begun = model, redo != "", again.begun
 	if req.clientCache != nil {
-		req.clientCache.report = func() { cacheReportReady(w, req) }
+		req.clientCache.report = func() { cacheDropped(w, req) }
 	}
 	// a client that places its own cache marks keeps Claude Code's prompt:
 	// its system marks are placed in the run's first message (#1717). A
@@ -10135,9 +10104,6 @@ func relayFailing(w http.ResponseWriter, r *http.Request, from provider.Protocol
 					noteSaidStatus(w, http.StatusBadRequest)
 				}
 				failed = ev.Text
-				// A keepalive may already have sent the 200. Carry the
-				// retryable status in the error's text as streamError does.
-				ev.Text = saysPassing(ev.Status, ev.Text)
 			case KStart, KUsage:
 				usage.add(ev.Usage)
 				usage.add(Usage{Served: ev.Model, RequestID: ev.RequestID})

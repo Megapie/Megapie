@@ -15,7 +15,6 @@ type chatItem struct {
 	parts     []itemPart // a user's content where it is more than one text
 	calls     []itemCall // an assistant's
 	reasoning string     // an assistant's reasoning_content, "" for none
-	prefill   string     // chatPrefill's field of a reply to go on from, "" for none
 	callID    string     // the call a tool message answers
 	silent    bool       // an assistant's calls with no text: no content
 	failed    bool       // a tool message's is_error
@@ -53,9 +52,6 @@ func (m *chatItem) size() (int, bool) {
 	}
 	if m.failed {
 		n += len(`"is_error":true,`)
-	}
-	if m.prefill != "" {
-		n += len(`"":true,`) + len(m.prefill)
 	}
 	if m.reasoning != "" {
 		n += len(`"reasoning_content":,`) + jsonStringSize(m.reasoning)
@@ -97,9 +93,6 @@ func (m *chatItem) appendTo(dst []byte) (_ []byte, err error) {
 	}
 	if m.failed {
 		dst = append(dst, `"is_error":true,`...)
-	}
-	if m.prefill != "" { // partial, prefix: both between is_error and reasoning_content
-		dst = append(append(append(dst, '"'), m.prefill...), `":true,`...)
 	}
 	if m.reasoning != "" {
 		dst = append(appendJSONString(append(dst, `"reasoning_content":`...), m.reasoning), ',')
@@ -159,9 +152,6 @@ func (m *chatItem) asMap() map[string]any {
 	}
 	if m.failed {
 		out["is_error"] = true
-	}
-	if m.prefill != "" {
-		out[m.prefill] = true
 	}
 	if m.reasoning != "" {
 		out["reasoning_content"] = m.reasoning
@@ -273,7 +263,7 @@ func textIn(parts []Part) string {
 }
 
 // chatSlab makes a conversation's messages and their calls, and says of its
-// results whether one holds an image.
+// results whether one holds an image or a file.
 type chatSlab struct {
 	msgs  slab[chatItem]
 	calls slab[itemCall]
@@ -304,7 +294,7 @@ func newChatSlab(ms []Message) (*chatSlab, []any) {
 				continue
 			}
 			s.msgs.left++
-			s.shown = s.shown || len(p.Images) > 0
+			s.shown = s.shown || len(p.Images)+len(p.Files) > 0
 		}
 		s.msgs.left += said
 	}

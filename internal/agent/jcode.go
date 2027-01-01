@@ -104,7 +104,7 @@ func jcodeWant(was []jcodeModel) []jcodeModel {
 	for _, m := range sharedModels("jcode") {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = unknownWindow(jcodeContext)
+			ctx = jcodeContext
 		}
 		e := jcodeModel{ID: m.ID, ContextWindow: ctx, Input: []string{"text"}}
 		if m.Images {

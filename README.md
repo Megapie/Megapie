@@ -13,10 +13,10 @@ MegaPie 是跑在自己电脑上的模型管理器：API 密钥、订阅账号�
 | | Magpie | MegaPie |
 | --- | --- | --- |
 | 定位 | Agent 的一体化工作台 | 模型管理器，代码、图片、视频、语音模型都管 |
-| 路由 | 多种策略和规则，组内可以混用不同模型 | 一个组只放同一个模型，只有额度优先、按顺序、轮流三种策略 |
+| 路由 | 多种策略和规则，组内可以混用不同模型 | 一个组只用同一模型，按额度优先、按顺序或轮流选择账号 |
 | 模型选择 | 可以用规则或判断模型自动选择 | 按客户端请求的模型和推理强度执行 |
 | 请求内容 | 可以打码，也提供跨对话记忆 | 协议转换以外尽量保留原文 |
-| 出错时 | 可以在内部自动换成别的模型继续 | 只在提供同一模型的账号和供应商之间自动切换，都不可用时返回错误，由用户决定是否在客户端里换模型 |
+| 出错时 | 可以在内部自动换成别的模型继续 | 只有明确的账号额度耗尽才会触发组内换号。其他错误返回客户端 |
 | 数据 | 云同步，正式版默认每天匿名上报一次使用情况，可关闭 | 只有本地备份，没有使用情况上报 |
 
 ## 架构
@@ -47,7 +47,7 @@ flowchart TB
 ```
 
 - **Core**：网关和后台任务，每个进程只启动一次，不受页面和面板影响。`megapie serve` 可单独运行。
-- **Tray**：菜单栏或系统托盘图标，带原生快捷面板，看路由、额度和用量。
+- 点击菜单栏或系统托盘里的 MegaPie 图标，默认打开路由页。你可以在面板里查看路由、额度和用量。
 - **Web**：完整管理界面，在默认浏览器里打开。`megapie web` 不需要托盘，可用于服务器。
 - **兼容层**：`internal/legacy` 迁移 Magpie 的旧配置，`internal/plugin/compat` 统一插件的限额和报错。
 
@@ -59,6 +59,7 @@ flowchart TB
 | --- | --- |
 | 请求处理 | 提示词和图片打码、跨对话记忆、插件中间件、由网关代做的搜索和抓取 |
 | 路由 | 组规则与分类器、速度优先和周期探测、混合模型组、全局备用模型、路由组的 AI 起草与分享 |
+| 系统与访问 | 防止电脑休眠、浏览器通行密钥登录、订阅账号发现开关、自定义代理和代理库 |
 | 同步与上报 | 云同步、资源库跨设备同步、OpenTelemetry 导出、使用情况上报、应用自更新 |
 | 界面 | 内嵌的 WebView 窗口（页面改在浏览器里打开）、终端界面、内置浏览器和聊天页、语音助手 Skydive、配置档案、提醒推送、自定义快捷键和背景图；界面语言只保留简体中文和英文 |
 | 资源库 | 记忆、Hooks、环境变量、子代理、命令、规则、RTK、Bili、上下文模式、Pi 包、omp 插件，以及按项目管理 MCP |
@@ -67,13 +68,20 @@ flowchart TB
 
 **重构**
 
-- 供应商解释上游为什么拒绝，路由决定排队、重试还是换账号，发送层只收发一次。
-- 候选规划、账号切换和重试判断各自独立。
+- 分组策略决定请求先发给哪个账号。只有上游明确报告账号额度耗尽，网关才会在同组、同供应商、同模型下换一次账号。新账号必须有独立额度，也必须在调用者的授权范围内。
+- 普通限流、鉴权失败和服务端错误直接返回客户端。已绑定账号的请求和已经开始输出的流都不会换号。网关不会为了等待上游而提前发送 HTTP 200。
 - 模型列表和模型调用共用一套密钥授权规则。
 - 图片、视频、语音、检索与聊天共用席位和每分钟限额。
 - 费用按发出时的模型、账号和时间记录，以后改模型映射不影响旧账。
 - 每个网关实例有自己的配置和服务，互不串用。
 - 资源库各分区首次打开时才加载，关闭的分区不运行。
+
+## 网络和浏览器访问
+
+- 在设置里选择「跟随系统」或「直连」。供应商请求、账号登录、插件下载和备份共用这个选择。要使用代理，请先在操作系统或服务的运行环境里配置。升级后不再使用以前在 MegaPie 中保存的代理地址和凭据。
+- 添加订阅账号时，直接在供应商页面登录。
+- 在桌面版的「共享此页面」中，选「关闭」仍可从菜单栏或托盘进入管理页。选「本机」会启用仅绑定本机回环地址的共享链接，适合通过隧道访问。选「局域网」会在所有网络接口上监听。
+- 从浏览器访问服务器时，使用带登录密钥的链接。持有链接的人可以管理这个实例，请妥善保管。
 
 ## 下载
 
@@ -81,7 +89,7 @@ flowchart TB
 
 | 系统 | 文件 |
 | --- | --- |
-| macOS 13 及以上 | `megapie-mac-arm64-*.zip`（Apple 芯片）或 `megapie-mac-amd64-*.zip`（Intel） |
+| macOS 13 及以上（Apple 芯片） | `megapie-mac-arm64-*.zip` |
 | Windows | `megapie-windows-amd64.exe` 或 `megapie-windows-arm64.exe` |
 | Linux | `megapie-linux-amd64-*.tar.gz` 或 `megapie-linux-arm64-*.tar.gz`。托盘需要 [GTK 4.14 及以上版本](https://github.com/egoist/mygo/blob/v1.0.0-beta.19/internal/linux/ffi.go#L1043-L1056) |
 
@@ -119,10 +127,10 @@ MegaPie is a model manager that runs on your own computer. API keys, subscriptio
 | | Magpie | MegaPie |
 | --- | --- | --- |
 | Purpose | An all-in-one workspace for agents | A model manager for code, image, video and speech models |
-| Routing | Many strategies and rules; a group can mix models | One model per group, with three strategies: quota first, in order, round robin |
+| Routing | Groups can mix models and use multiple strategies and rules | One model per group, with Quota first, In order or In turn for account selection |
 | Model choice | Rules or a judging model can choose automatically | The model and effort the client asked for |
 | Request content | Can mask it, and offers memory across conversations | Kept as sent wherever protocol conversion allows |
-| When a provider fails | Can switch to a different model by itself and continue | Switches by itself only between accounts and providers of the same model, then returns the error; changing the model in the client is up to you |
+| When a provider fails | Can switch to a different model automatically | Only confirmed account quota exhaustion can trigger an account switch within a group. Other errors go back to the client. |
 | Data | Cloud sync; official builds send an anonymous daily usage report unless turned off | Local backups only, no usage reporting |
 
 ### Architecture
@@ -153,7 +161,7 @@ flowchart TB
 ```
 
 - **Core**: the gateway and its background work. It starts once per process and doesn't depend on a page or panel being open. `megapie serve` runs it alone.
-- **Tray**: the menu bar or system tray icon, with a native quick panel for routing, allowances and usage.
+- Click the MegaPie icon in the menu bar or system tray to open the routing panel by default. The panel shows routes, quotas and usage.
 - **Web**: the full management interface, opened in your default browser. `megapie web` needs no tray, so it also works on a server.
 - **Compatibility layer**: `internal/legacy` migrates old Magpie settings, and `internal/plugin/compat` brings plugin limits and errors into common terms.
 
@@ -165,6 +173,7 @@ flowchart TB
 | --- | --- |
 | Requests | Prompt and image masking, memory across conversations, plugin middleware, web search and fetch done by the gateway |
 | Routing | Group rules and classifiers, speed first and periodic probes, groups of mixed models, the global fallback model, AI drafting and sharing of groups |
+| System and access | Prevent Sleep, browser passkey sign-in, the subscription discovery switch, custom proxies and the saved proxy list |
 | Sync and reporting | Cloud sync, Library sync between devices, OpenTelemetry export, usage reporting, self-updates |
 | Interface | The embedded webview window (pages open in your browser instead), the terminal UI, the built-in browser and chat page, the Skydive voice assistant, profiles, alerts, custom shortcuts and background images; the interface is in English and Simplified Chinese only |
 | Library | Memory, hooks, environment variables, subagents, commands, rules, RTK, Bili, context mode, Pi packages, omp plugins, and MCP servers per project |
@@ -173,13 +182,20 @@ flowchart TB
 
 **Restructured**
 
-- Providers explain why an upstream refused, routing decides whether to wait, retry or change accounts, and the transport sends once.
-- Candidate planning, account switching and retry decisions are separate.
+- The group strategy picks the initial account. If the provider confirms that the account has exhausted its quota, the gateway can switch once to another authorized account in the same group, with the same provider and model and an independent quota.
+- Clients receive ordinary rate limits, authentication failures and server errors directly. Requests bound to an account and streams that have started sending output stay on that account. The gateway waits for the upstream response before sending HTTP 200.
 - Listing models and calling them use the same key rules.
 - Image, video, speech and search requests share the seats and per-minute limits of chat.
 - Costs are recorded with the model, account and time of sending, so changing a model mapping leaves past costs alone.
 - Each gateway instance has its own configuration and services.
 - Library sections load when first opened, and one that is off doesn't run.
+
+### Network and browser access
+
+- Choose **Follow system** or **Direct** in Settings. Provider requests, sign-in, plugin downloads and backups share that choice. Configure the proxy in the operating system or service environment. MegaPie no longer uses proxy addresses or credentials previously saved in the app. MegaPie no longer uses proxy addresses or credentials saved in earlier versions.
+- Add a subscription by signing in on the Providers page.
+- On the desktop, **Share this page** controls access through a shared link. **Off** keeps access through the menu bar or tray. **This computer** enables a link on the loopback interface for local use or a tunnel. **Local network** listens on all network interfaces.
+- To manage a server from a browser, open the link containing the sign-in key. Anyone with that link can manage the instance. Keep it private.
 
 ### Download
 
@@ -187,7 +203,7 @@ flowchart TB
 
 | System | File |
 | --- | --- |
-| macOS 13 or later | `megapie-mac-arm64-*.zip` (Apple silicon) or `megapie-mac-amd64-*.zip` (Intel) |
+| macOS 13 or later (Apple silicon) | `megapie-mac-arm64-*.zip` |
 | Windows | `megapie-windows-amd64.exe` or `megapie-windows-arm64.exe` |
 | Linux | `megapie-linux-amd64-*.tar.gz` or `megapie-linux-arm64-*.tar.gz`. The tray needs [GTK 4.14 or later](https://github.com/egoist/mygo/blob/v1.0.0-beta.19/internal/linux/ffi.go#L1043-L1056) |
 

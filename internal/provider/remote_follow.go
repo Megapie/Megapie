@@ -142,7 +142,7 @@ func followedMagpies() []Provider {
 // followKey tells a follower to start again when what it asks with is
 // another: its address, key, headers or proxy.
 func followKey(p Provider) string {
-	return fmt.Sprint(p.ID, "\x00", p.Anthropic, "\x00", p.Key, "\x00", p.Proxy, "\x00", p.Headers)
+	return fmt.Sprint(p.ID, "\x00", p.Anthropic, "\x00", p.Key, "\x00", p.Headers)
 }
 
 // followed counts, for the tests, the lists a follower fetched again.

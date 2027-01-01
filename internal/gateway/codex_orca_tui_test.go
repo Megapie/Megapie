@@ -141,10 +141,6 @@ func TestOrcaCodexGoesAsTUIWhenAsked(t *testing.T) {
 	}
 }
 
-// A turn of Orca's Codex that magpie's other ChatGPT accounts take (its
-// own answers 529) is signed by magpie: off, as Codex CLI, as before; on,
-// as the Codex TUI on every try, the name kept the way a real TUI turn's
-// is (provider.keepCodexClient).
 func TestOrcaCodexAsTUIOnPooledAccounts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -212,27 +208,30 @@ func TestOrcaCodexAsTUIOnPooledAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	turn := func() []string {
+	turn := func(user string, want int) []string {
 		t.Helper()
-		restingUntil.Lock()
-		restingUntil.m = map[string]time.Time{}
-		restingUntil.Unlock()
 		mu.Lock()
 		tries = nil
 		mu.Unlock()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"input":"ping","prompt_cache_key":"thread-1"}`))
+		if user != "" {
+			req.Header.Set(AccountHeader, user)
+		}
 		req.Header.Set("Authorization", "Bearer chatgpt-token")
 		req.Header.Set("chatgpt-account-id", "acct-a")
 		req.Header.Set("originator", "orca_desktop")
 		req.Header.Set("User-Agent", orcaCodexUA)
 		req.Header.Set("version", "0.172.0")
 		s.Handler().ServeHTTP(rec, req)
-		if !strings.Contains(rec.Body.String(), "pong") {
+		if rec.Code != want || want == 200 && !strings.Contains(rec.Body.String(), "pong") || want == 529 && !strings.Contains(rec.Body.String(), "server_is_overloaded") {
 			t.Fatalf("Orca's turn: %d %s", rec.Code, rec.Body)
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if len(tries) != 1 {
+			t.Fatalf("wanted a single request, got %v", tries)
+		}
 		return tries
 	}
 	pooled := func(got []string) []string {
@@ -248,7 +247,10 @@ func TestOrcaCodexAsTUIOnPooledAccounts(t *testing.T) {
 		return out
 	}
 
-	for _, g := range pooled(turn()) {
+	if got := turn("a@example.com", 529); !strings.HasPrefix(got[0], "acct-a | ") {
+		t.Fatalf("wrong account: %v", got)
+	}
+	for _, g := range pooled(turn("b@example.com", 200)) {
 		if f := strings.Split(g, " | "); f[1] != "codex_cli_rs" || !strings.HasPrefix(f[2], "codex_cli_rs/") {
 			t.Errorf("off, a pooled try went as %q", g)
 		}
@@ -256,7 +258,7 @@ func TestOrcaCodexAsTUIOnPooledAccounts(t *testing.T) {
 	if err := provider.SetOrcaCodexAsTUI(true); err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range turn() {
+	for _, g := range pooled(turn("b@example.com", 200)) {
 		if f := strings.Split(g, " | "); f[1] != "codex-tui" || !strings.HasPrefix(f[2], "codex-tui/") ||
 			!strings.HasSuffix(f[2], " (Mac OS 26.2.0; arm64) ghostty (codex-tui; 0.172.0)") || strings.Contains(f[2], "orca") {
 			t.Errorf("on, a try went as %q", g)

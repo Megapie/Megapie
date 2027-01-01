@@ -63,6 +63,8 @@ type usageSniffer struct {
 	// prompt: the reply's prompt as one count, on a wire that counts it
 	// on more than one chunk (promptCount)
 	prompt promptCount
+	// google: the tools of Google's own a Gemini reply ran
+	google googleRan
 }
 
 // respTail is what a Responses stream said of its response before it
@@ -368,6 +370,9 @@ func (s *usageSniffer) parse(b []byte) {
 	}
 	if st := upstreamStopIn(b, &s.stop); st != "" {
 		s.u.Stop = st
+		if st == "error" && s.proto == provider.Chat && s.failed == "" {
+			s.ended, s.failed = true, finishFailed
+		}
 	}
 	if t := upstreamTier(b); t != "" {
 		s.u.Tier = t
@@ -388,8 +393,9 @@ func (s *usageSniffer) parse(b []byte) {
 		if ok {
 			s.saw(v.ModelVersion)
 			s.u.add(Usage{ResponseID: kept(s.u.ResponseID, v.ResponseID)})
+			s.google.see(b)
 			if u := v.UsageMetadata; u != nil {
-				s.u.add(s.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}, u.Prompt))
+				s.u.add(s.prompt.fit(Usage{CacheRead: u.Cached, Output: u.Candidates + u.Thoughts, Reasoning: u.Thoughts}, u.Prompt+s.google.input(u.ToolUse)))
 			}
 		}
 	case provider.Chat:
@@ -511,6 +517,7 @@ type sniffGemini struct {
 
 type sniffGeminiUsage struct {
 	Prompt     int `json:"promptTokenCount"`
+	ToolUse    int `json:"toolUsePromptTokenCount"`
 	Candidates int `json:"candidatesTokenCount"`
 	Thoughts   int `json:"thoughtsTokenCount"`
 	Cached     int `json:"cachedContentTokenCount"`
@@ -665,14 +672,14 @@ func (o *sniffOnce) decode(proto provider.Protocol, b []byte, un *sniffUnion) bo
 	return true
 }
 
-// sniffSlow is json.Unmarshal of b into a new T: the two decodes of an
-// event sniffOnce couldn't read whole. Its own value, so the value parse
-// holds isn't moved to the heap for every event by an address taken only
-// on this path.
+// sniffSlow is b read by value into a new T (decodeReply): the two decodes
+// of an event sniffOnce couldn't read whole. Its own value, so the value
+// parse holds isn't moved to the heap for every event by an address taken
+// only on this path.
 func sniffSlow[T any](b []byte) (T, bool) {
 	var v T
-	err := json.Unmarshal(b, &v)
-	return v, err == nil
+	err := decodeReply(b, &v)
+	return v, err == nil || err == errLeftOut
 }
 
 // replyReasoning is a Responses reply's reasoning object.

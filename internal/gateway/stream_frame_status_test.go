@@ -34,15 +34,15 @@ func TestRelayStreamErrorFrameSaysItsStatus(t *testing.T) {
 	for _, c := range []struct {
 		name               string
 		reply              string
-		wantStatus         int    // the try's failure, and the rest's
-		wantFail, wantText string // what the rest says of it
+		wantStatus         int
+		wantFail, wantText string
 	}{
 		{"mid-reply", sse(
 			`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial text"}}]}`,
-			`data: `+frame), 504, failOther, "Gateway Timeout"},
+			`data: `+frame), 504, failOther, "the upstream timed out"},
 		{"terse 429", sse(
 			`data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial text"}}]}`,
-			`data: {"error":{"message":"busy","type":"upstream_error","code":"rate_limit","status":429}}`), 429, failRate, "Too Many Requests"},
+			`data: {"error":{"message":"busy","type":"upstream_error","code":"rate_limit","status":429}}`), 429, failRate, "busy"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := New()
@@ -54,20 +54,13 @@ func TestRelayStreamErrorFrameSaysItsStatus(t *testing.T) {
 			if len(state.Routes) != 1 {
 				t.Fatalf("routes %d", len(state.Routes))
 			}
-			var try *Try
-			for i := range state.Routes[0].Tries {
-				if state.Routes[0].Tries[i].Rest != nil {
-					try = &state.Routes[0].Tries[i]
-				}
+			route := state.Routes[0]
+			if len(route.Tries) != 1 || route.Status != c.wantStatus {
+				t.Fatalf("route %+v", route)
 			}
-			if try == nil {
-				t.Fatalf("the turn rested nobody: %+v", state.Routes[0].Tries)
-			}
-			if try.Fail != c.wantFail || try.Rest.Status != c.wantStatus {
-				t.Fatalf("failed as %s at %d, want %s at %d", try.Fail, try.Rest.Status, c.wantFail, c.wantStatus)
-			}
-			if !strings.Contains(try.Rest.Error, c.wantText) {
-				t.Fatalf("the rest says %q, want it to name %q", try.Rest.Error, c.wantText)
+			try := route.Tries[0]
+			if try.Fail != c.wantFail || try.Status != c.wantStatus || try.Error != c.wantText || try.Rest != nil {
+				t.Fatalf("try %+v, want %s at %d with %q and no rest", try, c.wantFail, c.wantStatus, c.wantText)
 			}
 			restingUntil.Lock()
 			var rest *Rest
@@ -75,8 +68,8 @@ func TestRelayStreamErrorFrameSaysItsStatus(t *testing.T) {
 				rest = &r
 			}
 			restingUntil.Unlock()
-			if rest == nil || rest.Status != c.wantStatus || rest.Why != c.wantFail {
-				t.Fatalf("rested %+v, want %s at %d", rest, c.wantFail, c.wantStatus)
+			if rest != nil {
+				t.Fatalf("unexpected rest %+v", rest)
 			}
 		})
 	}
@@ -102,8 +95,6 @@ func TestRelayStreamErrorFrameSaysItsStatus(t *testing.T) {
 	})
 }
 
-// An error frame that names no status reads as before: the words guess,
-// and a reply whose words name nothing is a 502.
 func TestRelayStreamErrorFrameWithoutStatusAsBefore(t *testing.T) {
 	s := New()
 	w := relayAsks(t, s, sse(
@@ -113,21 +104,18 @@ func TestRelayStreamErrorFrameWithoutStatusAsBefore(t *testing.T) {
 		t.Fatalf("stream: %d %s", w.Code, w.Body)
 	}
 	state := s.Trace(context.Background(), 0, 0)
-	var try *Try
-	for i := range state.Routes[0].Tries {
-		if state.Routes[0].Tries[i].Rest != nil {
-			try = &state.Routes[0].Tries[i]
-		}
+	if len(state.Routes) != 1 || len(state.Routes[0].Tries) != 1 {
+		t.Fatalf("routes %+v", state.Routes)
 	}
-	if try == nil || try.Fail != failOther || try.Rest.Status != 200 {
-		t.Fatalf("a frame that named no status failed as %+v, want other at 200 as before", try)
+	try := state.Routes[0].Tries[0]
+	if try.Fail != failOther || try.Rest != nil || try.Status != 200 || state.Routes[0].Status != 200 || try.Error != "synthetic stream failure" {
+		t.Fatalf("server_error failed as %+v, want HTTP 200 with an error", try)
 	}
 }
 
 // mycf_711's wps-lingxi rows (#4855): the plugin, its 200 sent, puts its
 // upstream's status only in the frame's words, "（HTTP 503）", under a
-// string code. Main booked the call at 200, its rest "OK: …"; the status
-// the words name is the one it fails, rests and is booked at. A 4xx the
+// string code. Read the 503 for the trace. A 4xx the
 // words quote is not read so, and neither is magpie's own loop guard said
 // by a magpie this one relays to: no upstream failed for it.
 func TestRelayStreamErrorFrameNamesItsStatusInWords(t *testing.T) {
@@ -139,13 +127,11 @@ func TestRelayStreamErrorFrameNamesItsStatusInWords(t *testing.T) {
 		if len(state.Routes) != 1 {
 			t.Fatalf("routes %d", len(state.Routes))
 		}
-		var try *Try
-		for i := range state.Routes[0].Tries {
-			if state.Routes[0].Tries[i].Rest != nil {
-				try = &state.Routes[0].Tries[i]
-			}
+		route := state.Routes[0]
+		if len(route.Tries) != 1 || route.Tries[0].Rest != nil {
+			t.Fatalf("unexpected tries %+v", route.Tries)
 		}
-		return state.Routes[0], try
+		return route, &route.Tries[0]
 	}
 	t.Run("mid-reply", func(t *testing.T) {
 		s := New()
@@ -154,8 +140,8 @@ func TestRelayStreamErrorFrameNamesItsStatusInWords(t *testing.T) {
 			t.Fatalf("the frame was not relayed: %d %s", w.Code, w.Body)
 		}
 		route, try := routeOf(t, s)
-		if try == nil || try.Rest.Status != 503 || strings.HasPrefix(try.Rest.Error, "OK") {
-			t.Fatalf("rested %+v, want at 503", try)
+		if try.Status != 503 || !strings.Contains(try.Error, "（HTTP 503）") {
+			t.Fatalf("recorded %+v, want at 503", try)
 		}
 		if route.Status != 503 {
 			t.Fatalf("route booked at %d, want 503", route.Status)
@@ -177,7 +163,7 @@ func TestRelayStreamErrorFrameNamesItsStatusInWords(t *testing.T) {
 		s := New()
 		relayAsks(t, s, sse(began, `data: {"error":{"message":"the image link answered (HTTP 404)","type":"upstream_error"}}`))
 		route, try := routeOf(t, s)
-		if route.Status != 200 || try == nil || try.Rest.Status != 200 {
+		if route.Status != 200 || try.Status != 200 {
 			t.Fatalf("a quoted 404 was read as the reply's: route %d, try %+v", route.Status, try)
 		}
 	})
@@ -185,32 +171,24 @@ func TestRelayStreamErrorFrameNamesItsStatusInWords(t *testing.T) {
 		s := New()
 		relayAsks(t, s, sse(began, `data: {"error":{"message":"MegaPie ended this reply: the model's text was stuck in a loop, its last 400 characters the same over and over without a break (\"ab\"), and would have run on to its output limit (HTTP 502)","type":"api_error","code":502}}`))
 		route, try := routeOf(t, s)
-		if try != nil || route.Status != 200 {
+		if try.Rest != nil || try.Status != 200 || route.Status != 200 {
 			t.Fatalf("MegaPie's own loop guard rested %+v, route at %d", try, route.Status)
 		}
 	})
 }
 
-// A frame that names no status, relayed after the reply began, is booked
-// at the status its code stands for, as the same frame held or
-// translated is (#9464); one saying the request is too long names none,
-// as before (#4855). Only a rate limit or a server's failure is read so:
-// a server_error whose words read as a 4xx ("invalid") stays 200, and
-// its account still rests. Words magpie wrote name none, though a peer's
-// loop guard quotes looped text that says "rate limit".
 func TestRelayStreamErrorFrameReadByItsCode(t *testing.T) {
 	const began = `data: {"id":"c1","choices":[{"index":0,"delta":{"content":"partial text"}}]}`
 	for _, c := range []struct {
 		name  string
 		frame string
-		want  int  // the route's, and the usage row's
-		rests bool // checked when true: the last try rests its account
+		want  int // the route's, and the usage row's
 	}{
-		{"overloaded", `data: {"error":{"code":"server_is_overloaded","message":"Waiting for an available slot."}}`, 529, false},
-		{"rate limit", `data: {"error":{"code":"rate_limit_exceeded","message":"Slow down."}}`, 429, false},
-		{"too long", `data: {"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 128000 tokens."}}`, 200, false},
-		{"invalid words", `data: {"error":{"type":"server_error","message":"Invalid response from the model backend"}}`, 200, true},
-		{"peer loop guard", `data: {"error":{"message":"MegaPie ended this reply: the model's text was stuck in a loop, its last 400 characters the same over and over without a break (\"rate limit\"), and would have run on to its output limit","type":"api_error"}}`, 200, false},
+		{"overloaded", `data: {"error":{"code":"server_is_overloaded","message":"Waiting for an available slot."}}`, 529},
+		{"rate limit", `data: {"error":{"code":"rate_limit_exceeded","message":"Slow down."}}`, 429},
+		{"too long", `data: {"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 128000 tokens."}}`, 200},
+		{"invalid words", `data: {"error":{"type":"server_error","message":"Invalid response from the model backend"}}`, 200},
+		{"peer loop guard", `data: {"error":{"message":"MegaPie ended this reply: the model's text was stuck in a loop, its last 400 characters the same over and over without a break (\"rate limit\"), and would have run on to its output limit","type":"api_error"}}`, 200},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := New()
@@ -219,7 +197,7 @@ func TestRelayStreamErrorFrameReadByItsCode(t *testing.T) {
 				t.Fatalf("the frame was not relayed: %d %s", w.Code, w.Body)
 			}
 			state := s.Trace(context.Background(), 0, 0)
-			if len(state.Routes) != 1 || len(state.Routes[0].Tries) == 0 {
+			if len(state.Routes) != 1 || len(state.Routes[0].Tries) != 1 {
 				t.Fatalf("routes %+v", state.Routes)
 			}
 			route := state.Routes[0]
@@ -227,8 +205,8 @@ func TestRelayStreamErrorFrameReadByItsCode(t *testing.T) {
 			if route.Status != c.want || last.Status != c.want {
 				t.Fatalf("route booked %d, its try %d %q, want %d", route.Status, last.Status, last.Fail, c.want)
 			}
-			if c.rests && last.Rest == nil {
-				t.Fatalf("the last try, %d %q, rested nobody", last.Status, last.Fail)
+			if last.Rest != nil {
+				t.Fatalf("stream error put the account to rest: %+v", last)
 			}
 			rows := usage.Load(time.Time{})
 			if len(rows) != 1 || rows[0].Status != c.want {
@@ -251,8 +229,8 @@ func TestNamedStatusOf(t *testing.T) {
 		`{"message":"input exceeds the context window","status":500}`: 0,
 		`"灵犀上游返回 AIError：AI服务异常（HTTP 503）"`:                           503,
 		`{"message":"` + emptyReply + ` (HTTP 502)","status":502}`:    0,
-		`{"message":"` + loopGuardSaid + `: the model's text was stuck in a loop, its last 400 characters the same over and over without a break (HTTP 502)","status":502}`: 0,
-		`{"message":"` + loopGuardSaid + `: … (HTTP 502)","status":502}`:                                                                                                    502,
+		`{"message":"This reply was stopped: the model's text was stuck in a loop, its last 400 characters the same over and over without a break (HTTP 502)","status":502}`: 0,
+		`{"message":"This reply was stopped: … (HTTP 502)","status":502}`:                                                                                                    502,
 	} {
 		if got := namedStatusOf([]byte(raw)); got != want {
 			t.Errorf("namedStatusOf(%s) = %d, want %d", raw, got, want)

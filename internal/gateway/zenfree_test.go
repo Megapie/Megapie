@@ -245,16 +245,19 @@ func TestZenFreeZeroCostModels(t *testing.T) {
 // reply comes back with the client's names and without a stub's call.
 func TestZenFreeSearchRounds(t *testing.T) {
 	z := zenFreeTools(&Request{Tools: []Tool{{Name: "Read"}}})
-	ask := zenRound(z, func(ctx context.Context, req *Request) (<-chan Event, int, string) {
+	ask := zenRound(z, func(ctx context.Context, req *Request) (<-chan Event, *upstreamRefusal) {
 		ch := make(chan Event, 8)
 		for _, ev := range []Event{{Kind: KText, Text: "hi"}, {Kind: KToolStart, ID: "a", Name: "read"}, {Kind: KToolArgs, Text: "{}"},
 			{Kind: KToolStart, ID: "b", Name: "shell"}, {Kind: KToolArgs, Text: "{}"}, {Kind: KStop, Stop: "tool"}} {
 			ch <- ev
 		}
 		close(ch)
-		return ch, 200, ""
+		return ch, nil
 	})
-	in, _, _ := ask(context.Background(), &Request{})
+	in, failure := ask(context.Background(), &Request{})
+	if failure != nil {
+		t.Fatalf("unexpected failure: %+v", failure)
+	}
 	var got []string
 	for ev := range in {
 		got = append(got, ev.Name+ev.Text+ev.Stop)

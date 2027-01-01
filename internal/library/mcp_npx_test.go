@@ -180,7 +180,7 @@ func TestTestsLeaveTheMachineAlone(t *testing.T) {
 }
 
 // The npm install of an npx server's package takes the registry in use
-// and plugin downloads' proxy, as magpie's plugin installs do (moooyo's
+// and global proxy, as magpie's plugin installs do (moooyo's
 // #8233: a network that blocks registry.npmjs.org, with a registry set on
 // the Plugins page): it ran in magpie's environment alone, so npm asked
 // registry.npmjs.org, and went direct past magpie's proxy. The server's
@@ -196,9 +196,9 @@ func TestNpxInstallTakesTheRegistryInUse(t *testing.T) {
 	if _, err := plugin.SetRegistry("https://npm.corp.example/"); err != nil {
 		t.Fatal(err)
 	}
-	set := func(proxy, pluginProxy string) {
+	set := func(proxy string) {
 		s := settings.Load()
-		s.Proxy, s.PluginProxy = proxy, pluginProxy
+		s.Proxy = proxy
 		if err := settings.Save(s); err != nil {
 			t.Fatal(err)
 		}
@@ -218,15 +218,16 @@ func TestNpxInstallTakesTheRegistryInUse(t *testing.T) {
 		}
 	}
 	dir := t.TempDir()
-	set("http://127.0.0.1:8899", "")
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:8899")
+	set("")
 	cmd := installCmd(context.Background(), "@acme/mcp@1.0.0", "npx", dir, nil)
 	if a := cmd.Args; a[len(a)-1] != "@acme/mcp@1.0.0" || !slices.Contains(a, "--prefix") || cmd.Dir != dir {
 		t.Fatalf("npm runs %q in %s", a, cmd.Dir)
 	}
 	want(cmd.Env, "npm_config_registry", "https://npm.corp.example/")
-	want(cmd.Env, "HTTPS_PROXY", "http://127.0.0.1:8899", "http://127.0.0.1:8899")
-	set("http://127.0.0.1:8899", "http://127.0.0.1:7788")
-	want(installCmd(context.Background(), "a", "npx", dir, nil).Env, "HTTPS_PROXY", "http://127.0.0.1:7788", "http://127.0.0.1:7788")
+	want(cmd.Env, "HTTPS_PROXY", "http://127.0.0.1:8899")
+	set("direct")
+	want(installCmd(context.Background(), "a", "npx", dir, nil).Env, "HTTPS_PROXY")
 
 	srv := &Server{Transport: "stdio", Command: "npx", Args: []string{"-y", "a"}, Env: map[string]string{"NPM_CONFIG_REGISTRY": "https://own.example/", "API_KEY": "secret"}}
 	cmd = installCmd(context.Background(), "a", "npx", dir, npmVars(srv))

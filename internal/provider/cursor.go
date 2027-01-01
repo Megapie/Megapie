@@ -33,7 +33,6 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // CursorExecutable finds the cursor-agent CLI; a var so tests can fake it.
@@ -109,9 +108,6 @@ func cursorSignInMark() string {
 
 // cursorIdentity is who Cursor's CLI says is signed in; see cliIdentity.
 func cursorIdentity() (user, plan string, ok bool) {
-	if settings.AccountDiscoveryOff() {
-		return "", "", false
-	}
 	return cursorStatus.get()
 }
 
@@ -128,9 +124,6 @@ func forgetCursorStatus() {
 // runs out of time (it asks Cursor's servers) or prints something other
 // than its JSON couldn't tell, and the account stays as it was (#154).
 func askCursorStatus() (user, plan string, ok bool, err error) {
-	if settings.AccountDiscoveryOff() {
-		return "", "", false, nil
-	}
 	path := CursorExecutable()
 	if path == "" {
 		return "", "", false, nil
@@ -178,7 +171,7 @@ var cursorSignedOut = func() bool { return readCursorToken() == "" && !cursorSto
 // only where it is, and isn't signed out until it says so (plugins#2598).
 // About says who is signed in.
 func cursorStoredInOS() bool {
-	b, err := readAccountFile(cursorAuthFile())
+	b, err := os.ReadFile(cursorAuthFile())
 	if err != nil {
 		return false
 	}
@@ -286,9 +279,6 @@ const cursorTokenTTL = 10 * time.Second
 // cursorKeychainToken is cursor-agent's token in the Keychain, "" for none;
 // fresh reads it whatever was read last.
 func cursorKeychainToken(fresh bool) string {
-	if settings.AccountDiscoveryOff() {
-		return ""
-	}
 	cursorTok.Lock()
 	defer cursorTok.Unlock()
 	ttl := cursorTokenTTL
@@ -325,15 +315,12 @@ func readCursorToken() string { return cursorTokenOf(false) }
 
 // cursorTokenOf is readCursorToken, fresh from the Keychain when asked.
 func cursorTokenOf(fresh bool) string {
-	if settings.AccountDiscoveryOff() {
-		return ""
-	}
 	if runtime.GOOS == "darwin" {
 		if t := cursorKeychainToken(fresh); t != "" {
 			return t
 		}
 	}
-	b, err := readAccountFile(cursorAuthFile())
+	b, err := os.ReadFile(cursorAuthFile())
 	if err != nil {
 		return ""
 	}

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -55,25 +56,27 @@ func onlyReasoningEffortOn(t *testing.T, needs bool) *onlyReasoningEffort {
 
 const highInReasoning = `{"model":"fx/m1","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"high"}}`
 
-// IcyLiqu1d on X: a Chat client asking high in reasoning.effort, as
-// OpenRouter takes it, was read as asking for no level. A model that needs
-// one, on an upstream reading reasoning_effort alone, was asked again at
-// its lowest, so high went out as low; and the request log said no level.
-// Asked again, it goes at the client's own level, and the log says high.
-func TestChatReasoningEffortObjectWinsOverLow(t *testing.T) {
+func TestChatReasoningEffortObjectRefusalKeepsHigh(t *testing.T) {
 	fresh(t)
 	up := onlyReasoningEffortOn(t, true)
 	s := New()
-	rt := postFrom(t, s, "amp", "/v1/chat/completions", highInReasoning)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(highInReasoning))
+	req.Header.Set("Authorization", "Bearer "+TokenFor("amp"))
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 400 || rec.Body.String() != effortRequiredBody {
+		t.Fatalf("reply %d %s", rec.Code, rec.Body)
+	}
+	rt := lastRoute(s)
 	got := up.bodies()
-	if len(got) != 2 {
+	if len(got) != 1 || len(rt.Tries) != 1 || rt.Status != 400 {
 		t.Fatalf("asked %d times: %v", len(got), got)
 	}
-	if e := got[1]["reasoning_effort"]; e != "high" {
-		t.Errorf("asked again at %v; the client asked high", e)
+	if e, ok := got[0]["reasoning_effort"]; ok {
+		t.Errorf("unexpected reasoning_effort %v", e)
 	}
-	if r, _ := got[1]["reasoning"].(map[string]any); r["effort"] != "high" {
-		t.Errorf("the client's reasoning went as %v", got[1]["reasoning"])
+	if r, _ := got[0]["reasoning"].(map[string]any); r["effort"] != "high" {
+		t.Errorf("the client's reasoning went as %v", got[0]["reasoning"])
 	}
 	if rt.Effort != "high" {
 		t.Errorf("logged at %q; the client asked high", rt.Effort)

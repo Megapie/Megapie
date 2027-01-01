@@ -800,8 +800,7 @@ func noteCodexUsedUp(known, now bool) {
 
 // KeepOnAnAccountWithRoom runs SwitchWhenSpent for Codex and Claude Code a
 // minute after it starts and every loginSwitchEvery after that (Codex's
-// codexLookEvery), until ctx ends, and keeps Claude Code's proxy that of
-// its account (SyncClaudeProxyEnv). Between those looks Claude's sign-in is
+// codexLookEvery), until ctx ends. Between those looks Claude's sign-in is
 // looked at every claudeLookEvery when claudeLookDue: Claude Code asks
 // Anthropic itself, and an account burnt fast was out minutes before the
 // next look (#4443).
@@ -851,9 +850,6 @@ func KeepOnAnAccountWithRoom(ctx context.Context) {
 			}
 			lookAtSignIn(ctx, agent)
 		}
-		// a sign-in made in Claude Code itself, or a proxy picked since,
-		// takes its account's proxy too (#1807)
-		syncClaudeProxyEnvNow()
 		if readCodex {
 			c, cancel := context.WithTimeout(ctx, time.Minute)
 			noteCodexUsedUp(known, CodexUsedUp(c))

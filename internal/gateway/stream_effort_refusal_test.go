@@ -14,9 +14,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A refusal of none inside an HTTP 200 stream gets the same lowest-effort
-// retry as an HTTP 400, before any reply reaches the client (#4311).
-func TestStreamEffortRefusalRetriesBeforeContent(t *testing.T) {
+func TestStreamEffortRefusalNeverChangesEffort(t *testing.T) {
 	for _, up := range []provider.Protocol{provider.Chat, provider.Responses} {
 		for _, client := range []struct {
 			from               provider.Protocol
@@ -96,7 +94,8 @@ func TestStreamEffortRefusalRetriesBeforeContent(t *testing.T) {
 					t.Fatal(err)
 				}
 				s := New()
-				for turn, want := range [][]string{{client.effort, "low"}, {"low"}} {
+				for turn := range 2 {
+					want := []string{client.effort}
 					mu.Lock()
 					efforts = nil
 					mu.Unlock()
@@ -116,12 +115,12 @@ func TestStreamEffortRefusalRetriesBeforeContent(t *testing.T) {
 					mu.Lock()
 					got := slices.Clone(efforts)
 					mu.Unlock()
-					if res.Code != 200 || text.String() != "hi" || !slices.Equal(got, want) {
+					if res.Code != 200 || text.String() != "" || !strings.Contains(res.Body.String(), "Unsupported value:") || !slices.Equal(got, want) {
 						t.Fatalf("turn %d: status %d, text %q, efforts %v, want %v; %s", turn+1, res.Code, text.String(), got, want, res.Body.String())
 					}
 					route := lastRoute(s)
-					if len(route.Tries) != len(want) || route.Tries[len(route.Tries)-1].Effort != "low" {
-						t.Fatalf("turn %d: tries %+v, want %d tries ending at low", turn+1, route.Tries, len(want))
+					if len(route.Tries) != len(want) || route.Tries[len(route.Tries)-1].Effort != client.effort {
+						t.Fatalf("turn %d: tries %+v, want %d tries at the requested effort", turn+1, route.Tries, len(want))
 					}
 					for _, attempt := range route.Tries {
 						if attempt.Rest != nil {
@@ -150,9 +149,7 @@ func TestStreamEffortRefusalRetriesBeforeContent(t *testing.T) {
 	}
 }
 
-// An effort retry must not duplicate text or a call the client already
-// has, rewrite another error, override errors=pass, or repeat at low.
-func TestStreamEffortRefusalRetryBoundaries(t *testing.T) {
+func TestStreamEffortRefusalKeepsEarlierEvents(t *testing.T) {
 	const failure = `data: {"error":{"message":"Unsupported reasoning effort. Supported values are: 'low', 'medium', 'high'.","type":"invalid_request_error","code":400}}` + "\n\n"
 	for _, c := range []struct {
 		name, effort, reply, text string
@@ -164,7 +161,7 @@ func TestStreamEffortRefusalRetryBoundaries(t *testing.T) {
 		{"no levels named", "none", `data: {"error":{"message":"invalid max_tokens","type":"invalid_request_error","code":400}}` + "\n\n", "", false, 1},
 		{"higher effort", "high", failure, "", false, 1},
 		{"errors pass", "none", failure, "", true, 1},
-		{"low is refused too", "none", failure, "", false, 2},
+		{"supported values named", "none", failure, "", false, 1},
 	} {
 		for _, path := range []string{"/v1/chat/completions", "/v1/responses"} {
 			t.Run(c.name+path, func(t *testing.T) {
@@ -185,14 +182,11 @@ func TestStreamEffortRefusalRetryBoundaries(t *testing.T) {
 				s := New()
 				res := httptest.NewRecorder()
 				s.Handler().ServeHTTP(res, httptest.NewRequest("POST", path, strings.NewReader(body)))
-				if f.calls != c.calls || !strings.Contains(res.Body.String(), c.text) {
+				if f.calls != c.calls || !strings.Contains(res.Body.String(), c.text) || !strings.Contains(res.Body.String(), "error") {
 					t.Fatalf("asked %d times, want %d, response %d %s", f.calls, c.calls, res.Code, res.Body.String())
 				}
-				if c.calls == 1 && bodyEffort(provider.Chat, f.got) != c.effort {
+				if bodyEffort(provider.Chat, f.got) != c.effort {
 					t.Fatalf("changed the effort on a request that must not retry: %s", f.got)
-				}
-				if c.calls == 2 && bodyEffort(provider.Chat, f.got) != "low" {
-					t.Fatalf("the second refusal was not at low: %s", f.got)
 				}
 			})
 		}

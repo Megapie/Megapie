@@ -110,17 +110,18 @@ func TestChatFilePart(t *testing.T) {
 	}
 }
 
-// A held Gemini stream is kept alive with nothing: agy fails on an SSE
-// comment ("invalid stream chunk: : keepalive", #934), as Google's SDK
-// does (geminiEncoder.keepalive). The other protocols still get theirs.
-func TestHeldGeminiStreamSendsNoComment(t *testing.T) {
+// Gemini clients reject SSE comments (#934).
+func TestOpenGeminiStreamSendsNoComment(t *testing.T) {
 	for _, c := range []struct {
 		proto provider.Protocol
 		want  bool
 	}{{provider.Gemini, false}, {provider.Anthropic, true}, {provider.Chat, true}} {
 		rec := httptest.NewRecorder()
-		h := newHoldWriter(rec, true)
-		h.alive = &keptAlive{proto: c.proto, at: time.Now().Add(-time.Hour)}
+		h := newHoldWriter(rec)
+		h.proto = c.proto
+		h.Header().Set("Content-Type", "text/event-stream")
+		h.WriteHeader(200)
+		h.wrote = time.Now().Add(-time.Hour)
 		h.keepAlive()
 		if got := strings.Contains(rec.Body.String(), ": keepalive"); got != c.want {
 			t.Fatalf("%s: %q", c.proto, rec.Body.String())

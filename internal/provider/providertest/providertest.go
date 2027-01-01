@@ -27,8 +27,6 @@ func SetModelKind(ref, kind string) error { return pref(ref, provider.ModelPref{
 
 func SetModelNote(ref, text string) error { return pref(ref, provider.ModelPref{Note: &text}) }
 
-func SetModelProxy(ref, v string) error { return pref(ref, provider.ModelPref{Proxy: &v}) }
-
 func SetModelSystemPrompt(ref, text string) error {
 	return pref(ref, provider.ModelPref{System: &text})
 }

@@ -82,3 +82,23 @@ func TestProjectSkillsStayInTheProject(t *testing.T) {
 		t.Errorf("%s has %v", out, es)
 	}
 }
+
+// A file of Magpie's that is a link out of the project by now is left as it
+// is when the project is removed, with a server in it or empty.
+func TestRemoveProjectStaysInTheProject(t *testing.T) {
+	for _, c := range []struct{ records, text, about string }{
+		{itsOwn, notes, "project:mcp:notes"},
+		{`"madeFiles": [".mcp.json"]`, "{}", "project:.mcp.json"},
+	} {
+		proj, at := magpieProject(t, c.records, map[string]string{"shared.json": c.text})
+		symlinkAt(t, at("shared.json"), at("PROJ/.mcp.json"))
+		r, err := RemoveProject(proj, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !problemAbout(r, c.about) || projectShown(t, proj) == nil {
+			t.Errorf("%s: problems %+v, still a project %v", c.about, r.Problems, projectShown(t, proj) != nil)
+		}
+		reads(t, "removed", proj, at, map[string]string{"shared.json": c.text})
+	}
+}

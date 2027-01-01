@@ -11,13 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// Custom proxy remembered (Zane on Discord): a proxy of the user's own,
-// login and all, is kept as proxyCustom when Off ("direct") or Auto ("")
-// is chosen after it, so Settings' Custom can bring it back, and the page
-// is told it. Only the proxy sets it: a proxyCustom the page sends is not
-// taken, and neither Off nor Auto changes what the gateway's requests go
-// through.
-func TestProxyCustomRemembered(t *testing.T) {
+func TestProxyOnlySystemAndDirect(t *testing.T) {
 	h := t.TempDir()
 	t.Setenv("HOME", h)
 	t.Setenv("USERPROFILE", h)
@@ -39,19 +33,30 @@ func TestProxyCustomRemembered(t *testing.T) {
 		}
 		return out
 	}
-	own := "socks5://n%40me:p%40ss@127.0.0.1:1080"
-	if out := post(`{"theme":"dark","lang":"en","proxy":"` + own + `"}`); out["proxyCustom"] != own {
-		t.Fatalf("custom saved, page told %v", out["proxyCustom"])
-	}
-	for _, other := range []string{"direct", ""} {
-		out := post(`{"theme":"dark","lang":"en","proxy":"` + other + `","proxyCustom":"http://page.example:1"}`)
-		if s := settings.Load(); s.Proxy != other || s.ProxyCustom != own || out["proxyCustom"] != own {
-			t.Fatalf("proxy %q: saved %q, remembered %q, page told %v", other, s.Proxy, s.ProxyCustom, out["proxyCustom"])
+	for _, mode := range []string{"direct", ""} {
+		out := post(`{"theme":"dark","lang":"en","proxy":"` + mode + `","proxyCustom":"http://legacy.invalid","pluginProxy":"direct","proxies":[{"id":"old"}]}`)
+		if s := settings.Load(); s.Proxy != mode {
+			t.Fatalf("proxy %q, want %q", s.Proxy, mode)
+		}
+		for _, key := range []string{"proxyCustom", "pluginProxy", "proxies"} {
+			if _, ok := out[key]; ok {
+				t.Errorf("exposed old field %s", key)
+			}
 		}
 	}
-	next := "http://127.0.0.1:7890"
-	post(`{"theme":"dark","lang":"en","proxy":"` + next + `"}`)
-	if s := settings.Load(); s.Proxy != next || s.ProxyCustom != next {
-		t.Fatalf("a new custom proxy: saved %q, remembered %q", s.Proxy, s.ProxyCustom)
+	post(`{"proxy":"direct"}`)
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/api/settings", strings.NewReader(`{"proxy":"http://u:proxy-secret@127.0.0.1:8080"}`))
+	r.RemoteAddr = "127.0.0.1:50000"
+	srv.ServeHTTP(rec, r)
+	if rec.Code != http.StatusBadRequest || strings.Contains(rec.Body.String(), "proxy-secret") || settings.Load().Proxy != "direct" {
+		t.Fatalf("invalid proxy: %d %s", rec.Code, rec.Body)
+	}
+	for _, path := range []string{"/api/proxies/save", "/api/proxies/test"} {
+		out := httptest.NewRecorder()
+		srv.ServeHTTP(out, httptest.NewRequest("POST", path, strings.NewReader("{}")))
+		if out.Code != http.StatusNotFound && out.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s still answered with %d", path, out.Code)
+		}
 	}
 }

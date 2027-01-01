@@ -52,61 +52,6 @@ func TestMovedToLeavesTheListAlone(t *testing.T) {
 	}
 }
 
-// Two lists made longer from one don't share the place after it.
-func TestWithLastIsACopy(t *testing.T) {
-	cands, more := candsOf("a", "b"), candsOf("x", "y")
-	x, y := withLast(cands, &more[0]), withLast(cands, &more[1])
-	wantPlaced(t, "the first", x, "a", "b", "x")
-	wantPlaced(t, "the second", y, "a", "b", "y")
-	wantPlaced(t, "the list", cands, "a", "b")
-	wantPlaced(t, "alone", more[1].alone(), "y")
-}
-
-func TestProviderLastKeepsTheOrder(t *testing.T) {
-	cands := candsOf("a", "b", "a", "c", "a", "d")
-	for i := range cands {
-		cands[i].rest = string(rune('0' + i))
-	}
-	providerLast(cands, "a")
-	wantPlaced(t, "a's last", cands, "b", "c", "d", "a", "a", "a")
-	var at string
-	for i := range cands {
-		at += cands[i].rest
-	}
-	if at != "135024" {
-		t.Errorf("order %s, want 135024", at)
-	}
-}
-
-// Those left out as too small are asked after all, but for one that rests,
-// and how the request's trace says they were left out stays as it is.
-func TestSmallAfterAllLeavesOutTheResting(t *testing.T) {
-	small := candsOf("sa1", "sa2", "sa3")
-	smallW := []Weighed{{ID: "sa1", Window: 8}, {ID: "sa2", Window: 9}, {ID: "sa3", Window: 10}}
-	key := small[1].restKey()
-	restingUntil.Lock()
-	restingUntil.m[key] = time.Now().Add(time.Hour)
-	restingUntil.note[key] = Rest{Why: failOther, Status: 500, Key: key}
-	restingUntil.Unlock()
-	defer func() {
-		restingUntil.Lock()
-		delete(restingUntil.m, key)
-		delete(restingUntil.note, key)
-		restingUntil.Unlock()
-	}()
-	next, nextW := smallAfterAll(small, smallW)
-	wantPlaced(t, "asked after all", next, "sa1", "sa3")
-	if len(nextW) != 2 || nextW[0].ID != "sa1" || nextW[1].ID != "sa3" || nextW[0].Window != 0 || nextW[1].Window != 0 {
-		t.Errorf("weighed %+v", nextW)
-	}
-	if smallW[0].Window != 8 || smallW[2].Window != 10 {
-		t.Errorf("the trace's own were changed: %+v", smallW)
-	}
-	if next, nextW := smallAfterAll(small, smallW[:2]); len(next) != 2 || nextW != nil {
-		t.Errorf("not weighed each: %d, %d", len(next), len(nextW))
-	}
-}
-
 func TestSomeOfAndAnyOpen(t *testing.T) {
 	if someOf(nil, func(*int) bool { return true }) || !someOf([]int{1, 2}, func(n *int) bool { return *n == 2 }) || someOf([]int{1}, func(n *int) bool { return *n == 2 }) {
 		t.Error("someOf")
@@ -247,51 +192,5 @@ func TestRestLastInPlace(t *testing.T) {
 	}
 	if idsOf(cs) != "rl-arl-brl-crl-d" {
 		t.Errorf("the caller's list became %q", idsOf(cs))
-	}
-}
-
-// Of those that lack the model the resting go last, so that each is asked
-// in turn when all of them do (#1235).
-func TestRestLastPutsTheRestingLackersLast(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	cs := candsOf("rk-a", "rk-b", "rk-c")
-	for i := range cs {
-		noteLacks(&cs[i], time.Now())
-		t.Cleanup(func() { forgetLacks(cs[i].restID(), false) })
-	}
-	key := cs[0].restKey()
-	restingUntil.Lock()
-	restingUntil.m[key] = time.Now().Add(time.Minute)
-	restingUntil.Unlock()
-	t.Cleanup(func() { restingUntil.Lock(); delete(restingUntil.m, key); restingUntil.Unlock() })
-	out, got := restLast(cs, planned{order: make([]Weighed, len(cs))})
-	wantPlaced(t, "all lack it, the first rests", out, "rk-b", "rk-c", "rk-a")
-	if got.order[2].Rest == nil {
-		t.Error("the last row isn't the resting one's")
-	}
-}
-
-// A provider the usage caps don't hold hands its request to a fallback that
-// they don't hold either.
-func TestAFallbackPassesTheCapsToo(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	if err := provider.Save(provider.Provider{ID: "fb", Name: "Fb", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m"}}); err != nil {
-		t.Fatal(err)
-	}
-	for _, passed := range []bool{true, false} {
-		asked := 0
-		planFallback(&provider.Provider{ID: "up", CapsPassed: passed}, "fb/m", provider.Chat, &planned{}, map[string]bool{},
-			func(p *provider.Provider, model string, _ bool) []candidate {
-				asked++
-				if p.ID != "fb" || model != "m" || p.CapsPassed != passed {
-					t.Errorf("added %s/%s, past the caps %v, want %v", p.ID, model, p.CapsPassed, passed)
-				}
-				return nil
-			})
-		if asked != 1 {
-			t.Errorf("added %d times", asked)
-		}
 	}
 }

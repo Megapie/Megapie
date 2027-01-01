@@ -180,6 +180,12 @@ func fjCompare(t *testing.T, data []byte) {
 		if verr := decodeJSONView(data, view); (verr == nil) != (werr == nil) || !reflect.DeepEqual(view, want) {
 			t.Fatalf("%T %q:\n decodeJSONView %#v %v\n json.Unmarshal %#v %v", view, data, view, verr, want, werr)
 		}
+		// a reply with nothing odd in it reads the same, and what isn't
+		// JSON isn't one with something left out
+		reply := mk()
+		if rerr := decodeReply(data, reply); werr == nil && (rerr != nil || !reflect.DeepEqual(reply, want)) || !json.Valid(data) && (rerr == nil || rerr == errLeftOut) {
+			t.Fatalf("%T %q:\n decodeReply %#v %v\n json.Unmarshal %#v %v", reply, data, reply, rerr, want, werr)
+		}
 	}
 }
 

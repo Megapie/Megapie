@@ -70,7 +70,7 @@ func newResetBackend(t *testing.T, accounts ...string) *resetBackend {
 			}
 			if refused {
 				w.WriteHeader(429)
-				io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":7200}}`)
+				io.WriteString(w, backendOut)
 				return
 			}
 			io.WriteString(w, sse(
@@ -144,9 +144,27 @@ func resetsTraced(srv *Server) []string {
 	return out
 }
 
-// Codex's one account, its week used up, with the user's leave to spend
-// its resets by itself: one is spent and the turn goes through (StringKe
-// on Discord: resets gifted to the account, used once the week is out).
+func (b *resetBackend) checkDirectLimit(t *testing.T, srv *Server, n int) {
+	t.Helper()
+	code, body := resetPost(t, srv)
+	tried, spent := b.seen()
+	want := strings.TrimSuffix(strings.Repeat("acct-1,", n), ",")
+	if code != 429 || body != backendOut || tried != want || spent != "" {
+		t.Fatalf("%d %s tried %q want %q spent %q", code, body, tried, want, spent)
+	}
+	if got := resetsTraced(srv); len(got) > 0 {
+		t.Fatalf("automatic reset: %v", got)
+	}
+	if cs := srv.Recent(); len(cs) != n || cs[0].Status != 429 || cs[0].Fallback != "" {
+		t.Fatalf("calls: %+v", cs)
+	}
+	for _, tr := range triesOf(srv) {
+		if tr.Credits || tr.Rest != nil || tr.Status != 429 {
+			t.Errorf("unexpected direct attempt: %+v", tr)
+		}
+	}
+}
+
 func TestCodexAutoResetOneAccount(t *testing.T) {
 	codexSignedIn(t)
 	b := newResetBackend(t, "acct-1")
@@ -154,44 +172,18 @@ func TestCodexAutoResetOneAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := New()
-	code, body := resetPost(t, srv)
-	tried, spent := b.seen()
-	if code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-1" || spent != "acct-1" {
-		t.Fatalf("%d %s tried %s spent %s", code, body, tried, spent)
-	}
-	if got := resetsTraced(srv); len(got) != 1 || got[0] != "me@example.com: 2 windows started again" {
-		t.Fatalf("traced %v", got)
-	}
-	if calls := srv.Recent(); len(calls) == 0 || !strings.Contains(calls[0].Fallback, "used one of its resets") {
-		t.Fatalf("request log %+v", calls)
-	}
-	// out again in the same week: no second reset spent
-	b.mu.Lock()
-	b.out["acct-1"], b.week["acct-1"], b.held["acct-1"] = true, 100, 1
-	b.mu.Unlock()
-	code, _ = resetPost(t, srv)
-	if _, spent := b.seen(); code != 429 || spent != "acct-1" {
-		t.Fatalf("second time in the week %d, spent %s", code, spent)
-	}
+	b.checkDirectLimit(t, srv, 1)
+	b.checkDirectLimit(t, srv, 2)
 }
 
-// Two accounts out, the one Codex is signed in to spending its resets by
-// itself: tried both, it spends one and answers.
-func TestCodexAutoResetAfterEveryAccount(t *testing.T) {
+func TestCodexAutoResetDoesNotChangeAccounts(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	b := newResetBackend(t, "acct-1", "acct-2")
 	if err := provider.SetCodexAutoReset("me@example.com", true); err != nil {
 		t.Fatal(err)
 	}
 	srv := New()
-	code, body := resetPost(t, srv)
-	tried, spent := b.seen()
-	if code != 200 || !strings.Contains(body, "pong") || spent != "acct-1" || !strings.HasSuffix(tried, ",acct-1") || strings.Count(tried, ",") != 2 {
-		t.Fatalf("%d %s tried %s spent %s", code, body, tried, spent)
-	}
-	if got := resetsTraced(srv); len(got) != 1 || !strings.HasPrefix(got[0], "me@example.com: ") {
-		t.Fatalf("traced %v", got)
-	}
+	b.checkDirectLimit(t, srv, 1)
 }
 
 // No reset is spent when the user didn't say so, when they kept it to

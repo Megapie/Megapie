@@ -27,7 +27,6 @@ import (
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -678,7 +677,7 @@ func ownOptionsFrom(native func(p string) []catalog.Model, authFile string, cur 
 	if p, _, ok := strings.Cut(cur, "/"); ok && p != magpieID {
 		set[p] = true
 	}
-	if b, err := readOwnAuth(authFile); err == nil {
+	if b, err := os.ReadFile(authFile); err == nil {
 		var m map[string]json.RawMessage
 		if json.Unmarshal(b, &m) == nil {
 			for k := range m {
@@ -864,7 +863,7 @@ func magpieProviderJSONOn(shape, catalog, gw, api string) any {
 		for _, m := range models {
 			window := m.Context
 			if window == 0 {
-				window = unknownWindow(200000)
+				window = 200000
 			}
 			// without it Crush caps every reply at 16384 tokens, a model
 			// that can write more of them never asked for it; an output
@@ -2189,7 +2188,7 @@ func gooseIn(at place, cfg string) *Agent {
 		}
 	}
 	get := func(k string) (string, bool) { return edit.GetYAMLTop(path, k) }
-	set := func(kvs ...edit.KV) error { return edit.SetYAMLTop(path, kvs...) }
+	set := func(kvs ...edit.KV) error { return edit.SetYAMLTopPreserving(path, kvs...) }
 	provider := gooseProviderPath(path)
 	// the provider keys goose takes from its environment
 	keyEnv := os.Getenv
@@ -2251,6 +2250,7 @@ func gooseIn(at place, cfg string) *Agent {
 				}
 				return setGooseModel(path, v)
 			},
+			Back: func(v string) error { return backGooseModel(path, v) },
 			Options: func(cur map[string]string) []Option {
 				// only the native providers this goose is set up with (#987:
 				// every one of four was listed, OpenRouter's hundreds of
@@ -2268,6 +2268,7 @@ func gooseIn(at place, cfg string) *Agent {
 				}
 				return set(edit.KV{Path: "GOOSE_THINKING_EFFORT", Value: v})
 			},
+			Back: func(v string) error { return set(edit.KV{Path: "GOOSE_THINKING_EFFORT", Value: v}) },
 			Options: func(map[string]string) []Option {
 				return static("off", "low", "medium", "high", "max")
 			},
@@ -2664,12 +2665,3 @@ func crushAt(at place, path, data string) *Agent {
 var (
 	noticeGoose = newNotice("Goose loads its providers at start-up — quit and reopen Goose (and open goose sessions) to use MegaPie's models.")
 )
-
-// readOwnAuth is os.ReadFile for an agent's own sign-ins (OpenCode's
-// auth.json and its kin), left unread with account discovery off (#1535).
-func readOwnAuth(path string) ([]byte, error) {
-	if settings.AccountDiscoveryOff() {
-		return nil, os.ErrNotExist
-	}
-	return os.ReadFile(path)
-}

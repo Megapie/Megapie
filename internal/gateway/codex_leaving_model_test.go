@@ -6,25 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
-	"github.com/yetone/magpie/internal/codexsummary"
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// hiwise_aigc on X: Codex's allowance used up, an existing thread switched
-// to a magpie model failed every turn with ChatGPT's usage limit, "还会走
-// gpt模型", restarts or not; a new thread worked. Before a turn on a model
-// with a smaller window Codex compacts the thread on the model it was on
-// (reason model_downshift). Under magpie's provider, the one Codex has
-// while its sign-in is used up, that went to the used-up account, and
-// Codex asks the turn's own model instead only under its provider named
-// "OpenAI": the refusal was the turn's. Compacted locally, the thread goes
-// on on the model it was switched to. A compaction for the thread's own
-// model running out of room (context_limit) still says the refusal. On
-// CodexPath the old model's compaction is compacted locally too: Codex's
-// "OpenAI" provider asks the turn's model again only on some paths
-// (canlee886 on X).
-func TestCodexLeavingModelCompactsLocally(t *testing.T) {
+func TestCodexLeavingModelReturnsQuotaError(t *testing.T) {
 	codexSignedIn(t)
 	old := codexHeldKnown
 	codexHeldKnown = func() bool { return true }
@@ -59,21 +44,6 @@ func TestCodexLeavingModelCompactsLocally(t *testing.T) {
 		New().Handler().ServeHTTP(rec, req)
 		return rec.Code, rec.Body.String()
 	}
-	summary := func(sse string) string {
-		for _, l := range strings.Split(sse, "\n") {
-			d, ok := strings.CutPrefix(l, "data: ")
-			if !ok || gjson.Get(d, "type").Str != "response.output_item.done" {
-				continue
-			}
-			msg, ours := codexsummary.Message(gjson.Get(d, "item.encrypted_content").Str)
-			if !ours {
-				return ""
-			}
-			b, _ := json.Marshal(msg)
-			return string(b)
-		}
-		return ""
-	}
 
 	for _, c := range []struct {
 		reason string
@@ -81,21 +51,8 @@ func TestCodexLeavingModelCompactsLocally(t *testing.T) {
 	}{{"model_downshift", true}, {"comp_hash_changed", true}, {"model_downshift", false}} {
 		tried = nil
 		code, out := post("/v1/responses", c.reason, c.header)
-		if code != 200 {
-			t.Fatalf("%s (header %v): %d %s", c.reason, c.header, code, out)
-		}
-		// asked once; refused with the time it is back, it is held till
-		// then, and the next compactions are answered from that refusal
-		// without asking it again (holdsFor, hsjzg58958 on X)
-		want := "acct-1"
-		if c.reason != "model_downshift" || !c.header {
-			want = ""
-		}
-		if strings.Join(tried, ",") != want {
-			t.Fatalf("%s: the old model was asked of %v, want %q", c.reason, tried, want)
-		}
-		if s := summary(out); !strings.Contains(s, "build the parser") || !strings.Contains(s, "the parser is built") {
-			t.Fatalf("%s: no local summary of the thread: %q\n%s", c.reason, s, out)
+		if code != 429 || !strings.Contains(out, "usage limit") || strings.Join(tried, ",") != "acct-1" {
+			t.Fatalf("%s (header %v): %d %s, tried %q", c.reason, c.header, code, out, tried)
 		}
 	}
 
@@ -103,9 +60,7 @@ func TestCodexLeavingModelCompactsLocally(t *testing.T) {
 	if code, out := post("/v1/responses", "context_limit", true); code != 429 || !strings.Contains(out, "usage limit") {
 		t.Fatalf("context_limit: %d %s", code, out)
 	}
-	// on CodexPath too: Codex's own provider asking the turn's model
-	// again is no sure thing (canlee886 on X)
-	if code, out := post(CodexPath+"/responses", "model_downshift", true); code != 200 || !strings.Contains(summary(out), "build the parser") {
+	if code, out := post(CodexPath+"/responses", "model_downshift", true); code != 429 || !strings.Contains(out, "usage limit") {
 		t.Fatalf("CodexPath model_downshift: %d %s", code, out)
 	}
 	if code, out := post(CodexPath+"/responses", "context_limit", true); code != 429 || !strings.Contains(out, "usage limit") {

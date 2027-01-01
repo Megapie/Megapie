@@ -23,9 +23,7 @@ func TestClaudeTUIQuotedScreenKeepsLocalFailure(t *testing.T) {
 		if code := streamStatus(msg); code != http.StatusBadGateway {
 			t.Errorf("streamStatus = %d, want 502", code)
 		}
-		if retryable(http.StatusBadRequest, body) {
-			t.Error("local 400 refusal was retried on another account")
-		}
+		checkErrorOutput(t, http.StatusBadRequest, body)
 		for _, code := range []int{http.StatusBadRequest, http.StatusTooManyRequests, http.StatusBadGateway} {
 			if why := failure(code, body); why != failOther {
 				t.Errorf("failure(%d) = %q, want %q", code, why, failOther)
@@ -42,7 +40,8 @@ func TestClaudeTUIQuotedScreenKeepsLocalFailure(t *testing.T) {
 	if code := streamStatus(upstream); code != http.StatusTooManyRequests {
 		t.Errorf("upstream streamStatus = %d, want 429", code)
 	}
-	if !retryable(http.StatusTooManyRequests, []byte(upstream)) || failure(http.StatusTooManyRequests, []byte(upstream)) != failQuota {
+	checkErrorOutput(t, http.StatusTooManyRequests, []byte(upstream))
+	if failure(http.StatusTooManyRequests, []byte(upstream)) != failQuota {
 		t.Error("an upstream quota refusal no longer retries with the quota cooldown")
 	}
 	if code, _ := bridgeFailed("Claude Code", claudeTUIErr(upstream).Error(), http.StatusForbidden); code != http.StatusForbidden {

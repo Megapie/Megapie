@@ -83,7 +83,9 @@ func TestListedWindowRoutingAndCaps(t *testing.T) {
 			if h := srv.nearCapHeld(&turn, now); h == nil || h.cap != 80 {
 				t.Errorf("next turn crosses 80%%: %+v, want held", h)
 			}
-			if !ptrTo(cand("pooled", model)).pooled(now) {
+			pool := cand("pooled", model)
+			acc := pool.p.Account
+			if !allowances(acc.UsageAgent())[acc.User].Pooled(pool.windowsModel(), provider.SpentShareOf(pool.p.Routing), now) {
 				t.Error("spent scoped week with room in five hours was not pooled")
 			}
 			if got := spendsOn(&spent); got != "Week" {

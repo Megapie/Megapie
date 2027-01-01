@@ -42,12 +42,10 @@ func TestRequestRowsKeepByteCounts(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
-			code, body := postAs(t, s, "", fmt.Sprintf(`{"model":"group/g","stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stream))
-			if code != 200 || !strings.Contains(body, "hello") {
+			code, body := postAs(t, s, "", fmt.Sprintf(`{"model":"auto/m","stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stream))
+			if code != 500 || !strings.Contains(body, "overloaded") {
 				t.Fatalf("%d %s", code, body)
 			}
 			route := lastRoute(s).ID

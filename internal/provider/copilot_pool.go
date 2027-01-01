@@ -99,7 +99,7 @@ func copilotFetchSaved(ctx context.Context, first string) {
 			copilotSavedAsked.Unlock()
 			return
 		}
-		ms, err := copilotModels(ViaLogin(ctx, "copilot", d.c.User), d.c.app)
+		ms, err := copilotModels(ctx, d.c.app)
 		if err != nil {
 			continue
 		}

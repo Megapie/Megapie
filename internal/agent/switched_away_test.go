@@ -45,6 +45,12 @@ func switchedAwayCases() []switchedAway {
 	air := `{"agent_servers": {"Mine": {"command": "/opt/mine", "args": ["acp"]}}}`
 	airPick := map[string][]edit.KV{"acp.json": {{Path: "agent_servers.Mine.env.LOG", Value: "1"}}, magpieID + "-opencode.json": nil}
 	return []switchedAway{
+		{id: nextaiID, files: map[string]string{"config.json": nextaiUser}, picked: map[string][]edit.KV{
+			"config.json": {{Path: "provider", Value: "Ollama"}},
+		}},
+		{id: deeptutorID, files: map[string]string{"model_catalog.json": deeptutorUser, ".locks/model_catalog.json.lock": "\x00"}, picked: map[string][]edit.KV{
+			"model_catalog.json": {{Path: "services.llm.active_profile_id", Value: "llm-profile-ds"}, {Path: "services.llm.active_model_id", Value: "llm-model-ds-chat"}},
+		}},
 		{id: "opencode", files: map[string]string{"opencode.json": openCode}, picked: map[string][]edit.KV{"opencode.json": openCodePick}},
 		{id: "opencode", version: "2.4.4", files: map[string]string{
 			"opencode.json": `{"model": "anthropic/claude-opus-5-5", "providers": {"mine": {"package": "aisdk:@ai-sdk/openai-compatible", "settings": {"baseURL": "https://mine.example/v1"}}}}`,

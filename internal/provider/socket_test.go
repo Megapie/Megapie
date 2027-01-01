@@ -11,7 +11,7 @@ import (
 // own Responses URL, only with Socket set, and a nested provider without
 // it never takes the one around it.
 func TestSocketTurn(t *testing.T) {
-	turn := func(ctx context.Context, u string) (bool, bool) {
+	turn := func(ctx context.Context, u string) bool {
 		t.Helper()
 		req, err := http.NewRequestWithContext(ctx, "POST", u, nil)
 		if err != nil {
@@ -21,36 +21,36 @@ func TestSocketTurn(t *testing.T) {
 	}
 	relay := Provider{ID: "relay", Key: "k", Responses: "https://relay.example/v1/", Socket: SocketAuto}
 	ctx := relay.Via(context.Background())
-	if ok, shun := turn(ctx, "https://relay.example/v1/responses"); !ok || !shun {
-		t.Errorf("auto: %v %v, want a turn that shuns", ok, shun)
+	if ok := turn(ctx, "https://relay.example/v1/responses"); !ok {
+		t.Errorf("auto: %v", ok)
 	}
 	for _, u := range []string{"https://relay.example/v1/chat/completions", "https://relay.example/v1/responses/compact",
 		"https://other.example/v1/responses", "https://relay.example/v2/responses"} {
-		if ok, _ := turn(ctx, u); ok {
+		if ok := turn(ctx, u); ok {
 			t.Errorf("%s went over the socket", u)
 		}
 	}
 	on := relay
 	on.Socket = SocketOn
-	if ok, shun := turn(on.Via(context.Background()), "https://RELAY.example/v1/responses"); !ok || shun {
-		t.Errorf("on: %v %v, want a turn that never shuns", ok, shun)
+	if ok := turn(on.Via(context.Background()), "https://RELAY.example/v1/responses"); !ok {
+		t.Errorf("on: %v", ok)
 	}
 	off := relay
 	off.Socket = SocketOff
-	if ok, _ := turn(off.Via(context.Background()), "https://relay.example/v1/responses"); ok {
+	if ok := turn(off.Via(context.Background()), "https://relay.example/v1/responses"); ok {
 		t.Error("a provider set off went over the socket")
 	}
-	if ok, _ := turn(off.Via(ctx), "https://relay.example/v1/responses"); ok {
+	if ok := turn(off.Via(ctx), "https://relay.example/v1/responses"); ok {
 		t.Error("a provider set off took the one around it")
 	}
 	acct := relay
 	acct.Account = &Account{}
-	if ok, _ := turn(acct.Via(context.Background()), "https://relay.example/v1/responses"); ok {
+	if ok := turn(acct.Via(context.Background()), "https://relay.example/v1/responses"); ok {
 		t.Error("an account went over the socket")
 	}
-	// chatgpt.com's Codex backend always may, and shuns
-	if ok, shun := turn(context.Background(), CodexBase+"/responses"); !ok || !shun {
-		t.Errorf("chatgpt.com: %v %v", ok, shun)
+	// chatgpt.com's Codex backend always may
+	if ok := turn(context.Background(), CodexBase+"/responses"); !ok {
+		t.Errorf("chatgpt.com: %v", ok)
 	}
 }
 
@@ -68,7 +68,7 @@ func TestSocketKeptAsSet(t *testing.T) {
 // #10309), a signed-in account or plain http stays HTTP alone unless set.
 // A relay set auto is held to a relay's rules.
 func TestSocketByDefaultOnOpenAI(t *testing.T) {
-	turn := func(p Provider, u string) (bool, bool) {
+	turn := func(p Provider, u string) bool {
 		t.Helper()
 		req, err := http.NewRequestWithContext(p.Via(context.Background()), "POST", u, nil)
 		if err != nil {
@@ -80,18 +80,18 @@ func TestSocketByDefaultOnOpenAI(t *testing.T) {
 	if got := oai.SocketMode(); got != SocketAuto {
 		t.Errorf("unset on api.openai.com: %q, want auto", got)
 	}
-	if ok, shun := turn(oai, "https://api.openai.com/v1/responses"); !ok || !shun {
-		t.Errorf("unset on api.openai.com: %v %v, want a turn that shuns", ok, shun)
+	if ok := turn(oai, "https://api.openai.com/v1/responses"); !ok {
+		t.Errorf("unset on api.openai.com: %v", ok)
 	}
 	off := oai
 	off.Socket = SocketOff
-	if ok, _ := turn(off, "https://api.openai.com/v1/responses"); ok || off.SocketMode() != "" {
+	if ok := turn(off, "https://api.openai.com/v1/responses"); ok || off.SocketMode() != "" {
 		t.Error("set off, OpenAI's turns went over the socket")
 	}
 	on := oai
 	on.Socket = SocketOn
-	if ok, shun := turn(on, "https://api.openai.com/v1/responses"); !ok || shun {
-		t.Errorf("set on: %v %v", ok, shun)
+	if ok := turn(on, "https://api.openai.com/v1/responses"); !ok {
+		t.Errorf("set on: %v", ok)
 	}
 	for _, p := range []Provider{
 		{ID: "relay", Key: "k", Responses: "https://relay.example/v1", Socket: SocketAuto},
@@ -105,12 +105,12 @@ func TestSocketByDefaultOnOpenAI(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, shun := SocketTurn(req); !ok || !shun || !SocketRelay(req) {
-			t.Errorf("%s: %v %v relay %v, want a relay's turn that shuns", p.ID, ok, shun, SocketRelay(req))
+		if ok := SocketTurn(req); !ok || !SocketRelay(req) {
+			t.Errorf("%s: %v relay %v", p.ID, ok, SocketRelay(req))
 		}
 		p.Socket = SocketOn
-		if req, _ := http.NewRequestWithContext(p.Via(context.Background()), "POST", u, nil); SocketRelay(req) {
-			t.Errorf("%s set on: held to a relay's rules", p.ID)
+		if req, _ := http.NewRequestWithContext(p.Via(context.Background()), "POST", u, nil); !SocketRelay(req) {
+			t.Errorf("%s set on: relay validation missing", p.ID)
 		}
 	}
 	if req, _ := http.NewRequestWithContext(oai.Via(context.Background()), "POST", "https://api.openai.com/v1/responses", nil); SocketRelay(req) {
@@ -143,7 +143,7 @@ func TestRelaySocketUnsetGoesOverHTTP(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if ok, _ := SocketTurn(req); ok {
+		if ok := SocketTurn(req); ok {
 			t.Errorf("%s unset: its turn went to the socket", u)
 		}
 		for set, want := range map[string]string{SocketAuto: SocketAuto, SocketOn: SocketOn, SocketOff: ""} {

@@ -3,6 +3,7 @@ package library
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -27,7 +28,7 @@ func TestPluginCodexManifest(t *testing.T) {
 		t.Fatalf("probe: %v %+v", err, p)
 	}
 	c := p.Candidates[0]
-	if c.Name != "cx-kit" || c.Skills != 1 || c.MCP != 1 || len(c.Left) != 0 {
+	if c.Name != "cx-kit" || c.Skills != 1 || c.MCP != 1 || !slices.Equal(whats(c.Left), []string{"hooks"}) {
 		t.Fatalf("candidate: %+v", c)
 	}
 	ok(t)(InstallPlugins(src, nil, []string{"claude", "codex"}))
@@ -78,7 +79,7 @@ func TestPluginCodexNowledgeMem(t *testing.T) {
 	if err != nil || len(p.Candidates) != 1 {
 		t.Fatalf("probe: %v %+v", err, p)
 	}
-	if c := p.Candidates[0]; c.Name != "nowledge-mem" || c.MCP != 1 || len(c.Left) != 0 {
+	if c := p.Candidates[0]; c.Name != "nowledge-mem" || c.MCP != 1 || !slices.Equal(whats(c.Left), []string{"hooks"}) {
 		t.Fatalf("candidate: %+v", c)
 	}
 	ok(t)(InstallPlugins(src, nil, []string{"claude", "codex"}))

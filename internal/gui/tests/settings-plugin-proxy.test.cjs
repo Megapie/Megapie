@@ -1,9 +1,3 @@
-// Run with Node's test runner and Playwright on the module path; see README.md.
-// Plugin downloads' proxy (JonahFu on X: GitHub needs a proxy, the vendors
-// don't): Settings › Network has a row of its own under Proxy. Direct,
-// Custom with a login, and Same as above each save pluginProxy alone, the
-// global proxy as it was; Custom again brings back the last address, which
-// the server remembers as pluginProxyCustom.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -14,7 +8,7 @@ const assets = path.resolve(__dirname, "../assets");
 function server(lang, posts) {
   let cur = {
     theme: "light", lang, tray: "panel", currency: "usd", textSize: 100,
-    proxy: "direct", proxyNow: "", proxySource: "off", pluginProxy: "",
+    proxy: "direct", proxyNow: "", proxySource: "off", pluginProxy: "direct", proxies: [{ id: "old", name: "Old proxy" }],
     trayUsageEvery: 3, version: "test", dir: "/test", lanURLs: [],
     visionModels: [], imageGenModels: [],
     fx: { rate: 7.2, at: new Date().toISOString(), stale: false },
@@ -28,9 +22,7 @@ function server(lang, posts) {
       if (req.method() === "POST") {
         const body = req.postDataJSON();
         posts.push(body);
-        // as settings.Save: the custom copy is the server's, set from the value
-        const own = body.pluginProxy && body.pluginProxy !== "direct";
-        cur = { ...cur, ...body, pluginProxyCustom: own ? body.pluginProxy : cur.pluginProxyCustom };
+        cur = { ...cur, ...body };
       }
       return json(cur);
     }
@@ -44,16 +36,13 @@ function server(lang, posts) {
   };
 }
 
-const labels = {
-  en: { row: "Plugin downloads", same: "Same as above", direct: "Direct", custom: "Custom", user: "Username (optional)", pass: "Password (optional)", saved: "Saved" },
-  zh: { row: "插件下载", same: "同上", direct: "直连", custom: "自定义", user: "用户名（可选）", pass: "密码（可选）", saved: "已保存" },
-};
+const labels = { en: ["Follow system", "Direct"], zh: ["跟随系统", "直连"] };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of Object.keys(labels)) {
     const l = labels[lang];
     for (const width of [1100, 420]) {
-      test(`${engine} ${lang} ${width}px: plugin downloads take a proxy of their own`, async (t) => {
+      test(`${engine} ${lang} ${width}px: all downloads and requests share one proxy choice`, async (t) => {
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         t.after(() => browser.close());
         const context = await browser.newContext({ viewport: { width, height: 760 }, reducedMotion: "reduce" });
@@ -64,47 +53,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, posts));
         await page.goto("http://magpie.test/?view=settings&tab=network");
-        const row = page.locator("#pluginProxyRow");
-        await row.getByText(l.row, { exact: true }).waitFor();
-        const box = page.locator("#pluginProxySegs");
-        const mode = (name) => box.getByRole("button", { name, exact: true });
-        const saved = async (action, want) => {
-          const count = posts.length;
-          const response = page.waitForResponse((r) => r.url().endsWith("/api/settings") && r.request().method() === "POST");
-          await action();
-          await response;
-          await page.waitForFunction((word) => document.querySelector("#status")?.textContent.includes(word), l.saved);
-          assert.equal(posts.length, count + 1, "save once");
-          assert.equal(posts.at(-1).pluginProxy, want);
-          assert.equal(posts.at(-1).proxy, "direct", "the global proxy stays as it was");
-          assert(!("pluginProxyCustom" in posts.at(-1)), "the page sends the remembered proxy");
-        };
-        // its row starts on Same as above, Proxy's own on Off
-        assert.equal(await mode(l.same).getAttribute("aria-pressed"), "true");
-        assert.equal(await box.locator("input.proxy").count(), 0, "no address until Custom");
-
-        await mode(l.custom).click();
-        const address = box.locator("input.proxy");
-        await address.fill("http://127.0.0.1:7890");
-        await box.getByRole("textbox", { name: l.user, exact: true }).fill("me");
-        await box.getByLabel(l.pass, { exact: true }).fill("p@ss");
-        await saved(() => box.getByLabel(l.pass, { exact: true }).press("Enter"), "http://me:p%40ss@127.0.0.1:7890");
-        // the line under the name shows the address without the login
-        const sub = await page.locator("#pluginProxySub").textContent();
-        assert(sub.includes("127.0.0.1:7890") && !sub.includes("p%40ss"), sub);
-
-        await saved(() => mode(l.direct).click(), "direct");
-        await mode(l.custom).click();
-        assert.equal(await address.inputValue(), "http://127.0.0.1:7890", "Custom brings back the last address");
-        await address.press("Escape");
-        await saved(() => mode(l.same).click(), "");
-
-        // the global proxy row is drawn as before, its Test with it
-        assert.equal(await page.locator("#proxySegs button.proxy-test").count(), 1);
-        assert.equal(await page.locator("#pluginProxySegs button.proxy-test").count(), 0);
-        // nothing is wider than the page
-        const over = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
-        assert(over <= 0, `the page scrolls sideways by ${over}px`);
+        const modes = page.locator("#proxySegs .opt");
+        await modes.first().waitFor();
+        assert.deepEqual(await modes.allTextContents(), l);
+        assert.equal(await modes.last().getAttribute("aria-pressed"), "true");
+        assert.equal(await page.locator("#pluginProxyRow, #proxiesList, #proxySegs input, #passkeyList").count(), 0);
+        for (const [n, want] of [[0, ""], [1, "direct"]]) {
+          const saved = page.waitForResponse((r) => r.url().endsWith("/api/settings") && r.request().method() === "POST");
+          await modes.nth(n).click();
+          await saved;
+          assert.equal(posts.at(-1).proxy, want);
+          assert.deepEqual(Object.keys(posts.at(-1)).filter((k) => /prox(y|ies)/i.test(k)), ["proxy"]);
+          await page.waitForFunction((n) => document.querySelectorAll("#proxySegs .opt")[n]?.getAttribute("aria-pressed") === "true", n);
+        }
+        assert.equal(posts.length, 2);
+        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         assert.deepEqual(errors, []);
       });
     }

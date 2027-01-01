@@ -13,7 +13,7 @@ import (
 )
 
 // Both sign-ins start before the first account is saved. Trading the codes
-// in reverse order must keep both accounts, each with its own proxy.
+// in reverse order must keep both accounts.
 func TestParallelPluginSignIns(t *testing.T) {
 	bun := testenv.Bun(t)
 	claudeHome(t)
@@ -48,22 +48,21 @@ export const TestPlugin = async () => ({
 	if _, err := plugin.Providers(ctx); err != nil {
 		t.Fatal(err)
 	}
-	start := func(method int, name, proxy string) string {
+	start := func(method int, name string) string {
 		t.Helper()
-		s, err := StartPluginSignInWith("parallelco", method, map[string]string{"name": name}, SignInOptions{Proxy: &proxy})
+		s, err := StartPluginSignInWith("parallelco", method, map[string]string{"name": name}, SignInOptions{})
 		if err != nil || s.State != "waiting" || s.ID == "" {
 			t.Fatalf("start %s: %+v, %v", name, s, err)
 		}
 		t.Cleanup(func() { CancelSignIn(s.ID) })
 		return s.ID
 	}
-	const via = "http://127.0.0.1:9876"
-	a := start(1, "a", "direct")
-	b := start(1, "b", via)
+	a := start(1, "a")
+	b := start(1, "b")
 	if st, ok := SignInStatus(a); !ok || st.State != "waiting" || a == b {
 		t.Fatalf("second independent sign-in displaced the first: %+v, found=%v", st, ok)
 	}
-	c := start(1, "c", "direct")
+	c := start(1, "c")
 	CancelSignIn(c)
 	for {
 		if got, _ := os.ReadFile(marker); string(got) == "c" {
@@ -79,9 +78,7 @@ export const TestPlugin = async () => ({
 			t.Fatal(err)
 		}
 	}
-	// Complete another pair together. Neither account's proxy should be lost.
-	const east, west = "http://127.0.0.1:9877", "http://127.0.0.1:9878"
-	d, e := start(1, "d", east), start(1, "e", west)
+	d, e := start(1, "d"), start(1, "e")
 	done := make(chan error, 1)
 	go func() { done <- SubmitSignInCallback(d, "d") }()
 	err := SubmitSignInCallback(e, "e")
@@ -93,13 +90,13 @@ export const TestPlugin = async () => ({
 			t.Fatalf("finish %s: %+v", name, st)
 		}
 	}
-	for name, want := range map[string]string{"a": "direct", "b": via, "d": east, "e": west} {
-		if got := ProxyOfLogin("parallelco", name); got != want || PluginAccountKey("parallelco", name) == "" {
-			t.Errorf("account %s missing or wrong proxy: got %q, want %q", name, got, want)
+	for _, name := range []string{"a", "b", "d", "e"} {
+		if PluginAccountKey("parallelco", name) == "" {
+			t.Errorf("account %s missing", name)
 		}
 	}
-	old := start(0, "old", "direct")
-	start(0, "new", "direct")
+	old := start(0, "old")
+	start(0, "new")
 	if _, ok := SignInStatus(old); ok {
 		t.Fatal("shared sign-in survived its replacement")
 	}

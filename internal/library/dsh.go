@@ -47,6 +47,14 @@ var errDshName = errors.New("DeepSeek Harness takes a server name of at most 32 
 // dshJS is a value dsh works out when it loads (a !!js expression).
 type dshJS string
 
+const dshJSTag = "!!js"
+
+// MarshalJSON keeps it apart from a plain string in library.json, for
+// ownBack to read.
+func (j dshJS) MarshalJSON() ([]byte, error) {
+	return json.Marshal(map[string]string{dshJSTag: string(j)})
+}
+
 func hasJS(v any) bool {
 	switch x := v.(type) {
 	case dshJS:
@@ -246,13 +254,19 @@ func dshEntries(path string) (map[string]map[string]any, error) {
 // dshPut writes the server as magpie's insert, in place of magpie's one
 // by that name, or of the user's row, which leaves the user's insert.
 func dshPut(path, name string, o ordered) error {
+	return dshInsert(path, name, dshMark, "magpie-mcp-"+name, o)
+}
+
+// dshInsert writes the server as a row called id in an insert of its own,
+// which opens with the line insert.
+func dshInsert(path, name, insert, id string, o ordered) error {
 	p, err := dshRead(path)
 	if err != nil {
 		return err
 	}
 	lines := []string{
-		dshMark,
-		"    - id: magpie-mcp-" + name,
+		insert,
+		"    - id: " + id,
 		"      name: " + dshScalar(dshMCPPlugin),
 		"      config:",
 	}

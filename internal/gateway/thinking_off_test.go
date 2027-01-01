@@ -194,11 +194,6 @@ func (v *claudeFiveVendor) last() string {
 	return v.sent[len(v.sent)-1]
 }
 
-// Every route to an Anthropic endpoint that turns thinking off — the
-// classifier relayed as Claude Code sends it, count_tokens, and magpie's
-// own thinking-off (an effort of none fitted, a budget that doesn't fit),
-// all made before forwardOnce — reaches the 5.5 models as they take it, and a Sonnet 5.5 by a name magpie can't read is asked again with
-// between_tools, once.
 func TestClaudeFiveFiveThinkingOffOnTheWire(t *testing.T) {
 	fresh(t)
 	up := &claudeFiveVendor{}
@@ -211,29 +206,29 @@ func TestClaudeFiveFiveThinkingOffOnTheWire(t *testing.T) {
 	classifier := `{"model":"relay/%s","max_tokens":64,"temperature":0,"stop_sequences":["</block>"],"thinking":{"type":"disabled"},"system":[{"type":"text","text":"Answer <block>yes</block> or <block>no</block>."}],"messages":[{"role":"user","content":"<transcript>ls</transcript>"}]}`
 	for _, c := range []struct {
 		name, path, body string
-		calls            int
+		status           int
 		thinking         string
 	}{
-		{"classifier to Sonnet 5.5", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-sonnet-5-5"), 1, `{"type":"between_tools"}`},
-		{"classifier to Opus 5.5", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-opus-5-5"), 1, ""},
-		{"classifier to Sonnet 5 as it came", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-sonnet-5"), 1, `{"type":"disabled"}`},
+		{"classifier to Sonnet 5.5", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-sonnet-5-5"), 200, `{"type":"between_tools"}`},
+		{"classifier to Opus 5.5", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-opus-5-5"), 200, ""},
+		{"classifier to Sonnet 5 as it came", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-sonnet-5"), 200, `{"type":"disabled"}`},
 		{"count_tokens to Sonnet 5.5", "/v1/messages/count_tokens",
-			`{"model":"relay/claude-sonnet-5-5","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, 1, `{"type":"between_tools"}`},
-		{"a name MegaPie can't read is asked again", "/v1/messages", strings.ReplaceAll(classifier, "%s", "s55"), 2, `{"type":"between_tools"}`},
+			`{"model":"relay/claude-sonnet-5-5","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"hi"}]}`, 200, `{"type":"between_tools"}`},
+		{"unknown alias returns the refusal", "/v1/messages", strings.ReplaceAll(classifier, "%s", "s55"), 400, `{"type":"disabled"}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			up.mu.Lock()
 			before := len(up.sent)
 			up.mu.Unlock()
 			code, body := post(t, c.path, c.body)
-			if code != 200 {
+			if code != c.status || c.status == 400 && !strings.Contains(body, "between_tools") {
 				t.Fatalf("status %d: %s", code, body)
 			}
 			up.mu.Lock()
 			calls := len(up.sent) - before
 			up.mu.Unlock()
-			if calls != c.calls {
-				t.Errorf("%d calls upstream, want %d", calls, c.calls)
+			if calls != 1 {
+				t.Errorf("%d calls upstream, want one", calls)
 			}
 			got := up.last()
 			if th := gjson.Get(got, "thinking").Raw; th != c.thinking {
@@ -292,10 +287,6 @@ func TestSamplingAsTheModelTakesIt(t *testing.T) {
 	}
 }
 
-// Haiku 5.5 on the wire: the classifier relayed, magpie's own classifier
-// built from chat at temperature 0, and a Haiku 5.5 by a name magpie can't
-// read, asked again without sampling, once. Haiku 4.5 keeps its
-// temperature.
 func TestHaikuFiveFiveSamplingOnTheWire(t *testing.T) {
 	fresh(t)
 	up := &claudeFiveVendor{}
@@ -308,34 +299,34 @@ func TestHaikuFiveFiveSamplingOnTheWire(t *testing.T) {
 	classifier := `{"model":"relay/%s","max_tokens":64,"temperature":0,"stop_sequences":["</block>"],"thinking":{"type":"disabled"},"messages":[{"role":"user","content":"<transcript>ls</transcript>"}]}`
 	for _, c := range []struct {
 		name, path, body string
-		calls            int
+		status           int
 		temperature      string // as sent, "" for none
 	}{
-		{"classifier to Haiku 5.5", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-haiku-5-5"), 1, ""},
+		{"classifier to Haiku 5.5", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-haiku-5-5"), 200, ""},
 		{"top_p and top_k to Haiku 5.5", "/v1/messages",
-			`{"model":"relay/claude-haiku-5-5","max_tokens":64,"top_p":0.9,"top_k":40,"messages":[{"role":"user","content":"hi"}]}`, 1, ""},
+			`{"model":"relay/claude-haiku-5-5","max_tokens":64,"top_p":0.9,"top_k":40,"messages":[{"role":"user","content":"hi"}]}`, 200, ""},
 		{"MegaPie's own classifier from chat", "/v1/chat/completions",
-			`{"model":"relay/claude-haiku-5-5","stream":false,"temperature":0,"max_tokens":2048,"messages":[{"role":"user","content":"which kind?"}]}`, 1, ""},
-		{"Haiku 4.5 keeps its temperature", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-haiku-4-5"), 1, "0"},
-		{"a name MegaPie can't read is asked again", "/v1/messages", strings.ReplaceAll(classifier, "%s", "h55"), 2, ""},
+			`{"model":"relay/claude-haiku-5-5","stream":false,"temperature":0,"max_tokens":2048,"messages":[{"role":"user","content":"which kind?"}]}`, 200, ""},
+		{"Haiku 4.5 keeps its temperature", "/v1/messages", strings.ReplaceAll(classifier, "%s", "claude-haiku-4-5"), 200, "0"},
+		{"unknown alias rejects temperature", "/v1/messages", strings.ReplaceAll(classifier, "%s", "h55"), 400, "0"},
 		// the same request from a Chat client is translated, where the
 		// name can't be read to leave the sampling out up front either
-		{"a name MegaPie can't read is asked again from chat", "/v1/chat/completions",
-			`{"model":"relay/h55","stream":false,"temperature":0,"max_tokens":2048,"messages":[{"role":"user","content":"which kind?"}]}`, 2, ""},
+		{"unknown alias rejects temperature from chat", "/v1/chat/completions",
+			`{"model":"relay/h55","stream":false,"temperature":0,"max_tokens":2048,"messages":[{"role":"user","content":"which kind?"}]}`, 400, "0"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			up.mu.Lock()
 			before := len(up.sent)
 			up.mu.Unlock()
 			code, body := post(t, c.path, c.body)
-			if code != 200 {
+			if code != c.status || c.status == 400 && !strings.Contains(body, "temperature") {
 				t.Fatalf("status %d: %s", code, body)
 			}
 			up.mu.Lock()
 			calls := len(up.sent) - before
 			up.mu.Unlock()
-			if calls != c.calls {
-				t.Errorf("%d calls upstream, want %d", calls, c.calls)
+			if calls != 1 {
+				t.Errorf("%d calls upstream, want one", calls)
 			}
 			got := up.last()
 			if tp := gjson.Get(got, "temperature").Raw; tp != c.temperature {

@@ -152,7 +152,7 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 			}
 		}
 		if msg != "" {
-			return sideReply[answer]{status: http.StatusBadRequest, err: errors.New(msg), retry: true}
+			return sideReply[answer]{status: http.StatusBadRequest, err: errors.New(msg)}
 		}
 		var (
 			out   []byte
@@ -201,22 +201,15 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 			b, got, code, err = s.retrieveAs(ctx, c.p, provider.Chat, base+path, ctype, out)
 		}
 		err = mediaError(&c.p, err)
-		retry := false
 		if err == nil {
 			servedSideKey(c)
 
 			if audio {
 				provider.Unretire(c.p.ID, c.model)
 			}
-		} else if r.Context().Err() == nil {
-			if failure := c.sideFailure(code, b); failure != nil {
-				retry = failure.retryable
-				s.restSuspendedSide(c, code, err.Error())
-				if audio && retiredItself(code, b, own) {
-					retired = true
-					provider.Retire(c.p.ID, c.model)
-				}
-			}
+		} else if r.Context().Err() == nil && audio && retiredItself(code, b, own) {
+			retired = true
+			provider.Retire(c.p.ID, c.model)
 		}
 		var counted Usage
 		switch cr, custom := req.(countedRetrieval); {
@@ -240,7 +233,7 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 		}
 		return sideReply[answer]{
 			value:     answer{body: b, ctype: got, usage: counted, streamed: res != nil},
-			sentModel: own, status: code, err: err, retry: retry,
+			sentModel: own, status: code, err: err,
 		}
 	})
 	a := reply.value
@@ -256,6 +249,9 @@ func (s *Server) serveRetrieval(w http.ResponseWriter, r *http.Request, path, op
 	}
 	side.record(&c, cost)
 	if a.streamed {
+		if reply.err != nil && r.Context().Err() == nil {
+			breakOff()
+		}
 		return
 	}
 	side.heard.into(w.Header())
@@ -431,11 +427,7 @@ func (s *Server) retrieveOpenSigned(ctx context.Context, p provider.Provider, pr
 			return nil, nil, "", 502, err
 		}
 	}
-	send := func(r *http.Request) (*http.Response, error) { return s.sendSide(&p, r) }
-	res, err := send(req)
-	if err == nil && sign == nil && proto == provider.Gemini {
-		res, err = p.RetryProtocol(proto, req, res, send)
-	}
+	res, err := s.sendSide(&p, req)
 	heardReply(ctx, p, res)
 	if err != nil {
 		if ctx.Err() != nil {

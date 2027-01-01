@@ -60,11 +60,7 @@ func TestCodexCreditsLastAfterTheOthers(t *testing.T) {
 	again("acct-1")
 }
 
-// The credits come after a provider's fallback too: both accounts at 100%
-// on their credits and set to spend them last, an API key the provider
-// falls back to answers first; with the credits in their place, an
-// account answers on them as before.
-func TestCodexCreditsLastAfterTheFallback(t *testing.T) {
+func TestCodexCreditsLastIgnoresLegacyFallback(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	b := newResetBackend(t)
 	creditsUsage(t, map[string]float64{"me@example.com": 100, "spare@example.com": 100}, "me@example.com", "spare@example.com")
@@ -97,7 +93,7 @@ func TestCodexCreditsLastAfterTheFallback(t *testing.T) {
 	b.tried = nil
 	b.mu.Unlock()
 	code, body = post()
-	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "from kf") || tried != "" {
+	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" || len(fb.tried) != 0 {
 		t.Fatalf("last: %d %s, codex tried %q", code, body, tried)
 	}
 }

@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"net/http"
 	"slices"
 	"strings"
 
@@ -70,14 +69,6 @@ func goesBack(p provider.Provider, model string, named []string) bool {
 		return false
 	}
 	return slices.ContainsFunc(p.RemoteVia(model), func(v string) bool { return slices.Contains(named, v) })
-}
-
-// loopedBack reports whether c's failure, status, is a remote magpie
-// saying the request came back to it (cameBack there, or the hop count
-// of a magpie from before): the way is closed for this request, which
-// says nothing of c.
-func loopedBack(c *candidate, status int) bool {
-	return status == http.StatusLoopDetected && c.p.IsRemoteMagpie()
 }
 
 // notBack is cands and pl without the candidates that would take a

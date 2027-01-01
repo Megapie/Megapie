@@ -71,12 +71,6 @@ func TestReplyLeftOpenRouter(t *testing.T) {
 	}
 }
 
-// Codex names no max_output_tokens, magpie translates its Responses turn
-// to OpenRouter's chat API and fills in the model's own limit, which the
-// catalog gives as 943718 of a 1048576 window; OpenRouter counts it with
-// the prompt and refused every turn, and magpie did not read its words to
-// ask again. The first ask now stays within the window, and a refusal that
-// still comes is read.
 func TestOpenRouterReplyFitsTheWindow(t *testing.T) {
 	fresh(t)
 	o := &openrouterWindow{window: 1048576, text: 101187, tool: 5181}
@@ -91,14 +85,12 @@ func TestOpenRouterReplyFitsTheWindow(t *testing.T) {
 	t.Cleanup(catalog.Reset)
 	body := `{"model":"orx/deepseek/deepseek-v4-pro","stream":true,"input":"hi"}`
 
-	// a small real prompt, which the fake counts as 106368: the first ask
-	// is the model's own, refused, and asked again for what is left
 	code, reply := post(t, "/v1/responses", body)
-	if code != 200 {
+	if code != 400 || !strings.Contains(reply, "maximum context length is 1048576") {
 		t.Fatalf("HTTP %d: %s", code, reply)
 	}
-	if got := o.took(); got != "[943718 942208]" {
-		t.Fatalf("OpenRouter was asked max_tokens %s, want [943718 942208]", got)
+	if got := o.took(); got != "[943718]" {
+		t.Fatalf("OpenRouter was asked max_tokens %s, want [943718]", got)
 	}
 
 	// a real prompt of ~100K tokens: the first ask already leaves it room

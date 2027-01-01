@@ -47,9 +47,7 @@ func TestAddedKeyLeavesRunningConversations(t *testing.T) {
 	}
 }
 
-// Codex reasoning another ChatGPT account sealed is refused by this one;
-// the request is sent again without it rather than failing the agent.
-func TestForeignReasoningIsLeftOut(t *testing.T) {
+func TestForeignReasoningRefusalPreservesSealedInput(t *testing.T) {
 	fresh(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -91,10 +89,10 @@ func TestForeignReasoningIsLeftOut(t *testing.T) {
 		`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"sealed-elsewhere"},`+
 		`{"type":"function_call","call_id":"c1","name":"ls","arguments":"{}"},`+
 		`{"type":"function_call_output","call_id":"c1","output":"a.go"}]}`)
-	if code != 200 || !strings.Contains(body, "pong") {
+	if code != 400 || !strings.Contains(body, "The encrypted content for item rs_1 could not be verified.") {
 		t.Fatalf("status %d: %s", code, body)
 	}
-	if len(bodies) != 2 || strings.Contains(bodies[1], `"reasoning"`) || !strings.Contains(bodies[1], "function_call_output") {
+	if len(bodies) != 1 || !strings.Contains(bodies[0], `"sealed-elsewhere"`) || !strings.Contains(bodies[0], "function_call_output") {
 		t.Fatalf("sent %q", bodies)
 	}
 

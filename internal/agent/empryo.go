@@ -56,10 +56,7 @@ func empryoAt(at place) *Agent {
 		return ""
 	}
 	// on: magpie's — the model is one of magpie's provider
-	on := func() bool {
-		ref, ok := strings.CutPrefix(model(), magpieID+"/")
-		return ok && isMagpie(ref)
-	}
+	on := func() bool { return prefixed(model()) }
 	// providers sets the providers array to the user's ones plus, with
 	// add, magpie's; with neither left the key goes
 	providers := func(file string, add bool) error {

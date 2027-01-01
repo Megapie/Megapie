@@ -55,8 +55,8 @@ func TestRemoteUpstream(t *testing.T) {
 		}
 	}
 	a, b := candidate{p: remote, model: "first/m"}, candidate{p: remote, model: "second/m"}
-	if a.who() != b.who() || a.vendor() == b.vendor() {
-		t.Errorf("who %q %q, vendor %q %q: one key here, two vendors there", a.who(), b.who(), a.vendor(), b.vendor())
+	if a.who() != b.who() || remoteUpstream(a.p, a.model) == remoteUpstream(b.p, b.model) {
+		t.Error("expected one key with two distinct remote vendors")
 	}
 	if !a.sameVendor(b.who(), "first/x") || a.sameVendor(b.who(), "second/m") || !a.sameVendor(b.who(), "") {
 		t.Error("sameVendor")

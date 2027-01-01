@@ -1,13 +1,10 @@
 package library
 
 import (
-	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/mcpbridge"
@@ -59,14 +56,8 @@ func dialInProcess(run func(io.Reader, io.Writer, string) error, changed func())
 		}()
 		runErr = run(inR, outW, home())
 	}()
-	var wmu sync.Mutex
-	c := &streamConn{}
-	c.send = func(_ context.Context, b []byte) error {
-		wmu.Lock()
-		defer wmu.Unlock()
-		_, err := inW.Write(append(b, '\n'))
-		return err
-	}
+	in := newLineWriter(inW)
+	c := &streamConn{send: in.send, tell: in.tell}
 	c.stopped = func() {
 		// asked to end, as a program is: its input closed; what it still
 		// answers after a second goes nowhere
@@ -78,8 +69,7 @@ func dialInProcess(run func(io.Reader, io.Writer, string) error, changed func())
 		outR.CloseWithError(errors.New("stopped"))
 	}
 	go func() {
-		sc := bufio.NewScanner(outR)
-		sc.Buffer(make([]byte, 64*1024), 16<<20)
+		sc := serverLines(outR, maxReply)
 		for sc.Scan() {
 			c.read(sc.Bytes(), changed)
 		}

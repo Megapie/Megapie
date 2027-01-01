@@ -138,6 +138,11 @@ func (s *Server) interactions(w http.ResponseWriter, r *http.Request) {
 	iw.finish()
 }
 
+// noBackground is why a request for background work, Interactions' or
+// Responses', isn't served: its answer is asked for later by an id, and
+// magpie keeps none.
+const noBackground = "background is not supported: MegaPie answers while the request is open"
+
 // ixUnserved is why magpie won't serve req, "" when it will: what needs
 // an interaction kept on the server, or Google's own agents.
 func ixUnserved(req ixRequest) string {
@@ -149,7 +154,7 @@ func ixUnserved(req ixRequest) string {
 	case len(req.Agent) > 0 && string(req.Agent) != "null" && string(req.Agent) != `""`:
 		return "agent is not supported: MegaPie serves models, not Google's agents"
 	case req.Background:
-		return "background is not supported: MegaPie answers while the request is open"
+		return noBackground
 	}
 	return ""
 }
@@ -170,7 +175,7 @@ func ixGeminiBody(req ixRequest) ([]byte, error) {
 	var tools []map[string]any
 	for i, raw := range req.Tools {
 		var t map[string]any
-		if err := json.Unmarshal(raw, &t); err != nil {
+		if err := ixRead(raw, &t); err != nil {
 			return nil, fmt.Errorf("tools[%d]: %v", i, err)
 		}
 		typ, _ := t["type"].(string)
@@ -437,6 +442,14 @@ func ixSystem(raw json.RawMessage) (string, error) {
 	return strings.Join(texts, "\n\n"), nil
 }
 
+// ixRead decodes one JSON value of the caller's, its numbers as written: an
+// id longer than a float64 holds would reach the model as another.
+func ixRead(raw []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	return dec.Decode(v)
+}
+
 // ixContents is an Interactions input as Gemini contents: a string, one
 // turn's content, or the conversation as steps (user_input, model_output,
 // thought, function_call, function_result) or as turns with a role.
@@ -453,11 +466,11 @@ func ixContents(raw json.RawMessage) ([]map[string]any, error) {
 	var items []map[string]any
 	if raw[0] == '{' {
 		var one map[string]any
-		if err := json.Unmarshal(raw, &one); err != nil {
+		if err := ixRead(raw, &one); err != nil {
 			return nil, fmt.Errorf("input: %v", err)
 		}
 		items = []map[string]any{one}
-	} else if err := json.Unmarshal(raw, &items); err != nil {
+	} else if err := ixRead(raw, &items); err != nil {
 		return nil, fmt.Errorf("input: %v", err)
 	}
 	var out []map[string]any
@@ -630,9 +643,9 @@ func ixBlock(where string, b map[string]any) (map[string]any, string, error) {
 			fc["args"] = map[string]any{}
 		case string:
 			// arguments as JSON text, as a streamed call gives them
-			var m map[string]any
+			var m map[string]json.RawMessage
 			if strings.TrimSpace(a) == "" {
-				m = map[string]any{}
+				m = map[string]json.RawMessage{}
 			} else if err := json.Unmarshal([]byte(a), &m); err != nil {
 				return nil, "", fmt.Errorf("%s: arguments: %v", where, err)
 			}
@@ -754,7 +767,7 @@ func (x *ixWriter) WriteHeader(code int) {
 	// what says why it waits or failed (Retry-After, magpie's own marks)
 	// reaches the client as it would on the Gemini route
 	for k, vs := range x.header {
-		if k == "Retry-After" || strings.HasPrefix(k, "X-") {
+		if strings.HasPrefix(k, "X-") || k == "Retry-After" || code >= 400 && clientErrorHeader(strings.ToLower(k)) {
 			x.w.Header()[k] = vs
 		}
 	}
@@ -1000,9 +1013,9 @@ func (x *ixWriter) delta(d map[string]any) {
 	case "thought_signature":
 		s["signature"] = d["signature"]
 	case "arguments_delta":
-		var args map[string]any
+		var args map[string]json.RawMessage
 		if json.Unmarshal([]byte(d["arguments"].(string)), &args) != nil || args == nil {
-			args = map[string]any{}
+			args = map[string]json.RawMessage{}
 		}
 		s["arguments"] = args
 	}

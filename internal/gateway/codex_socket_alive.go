@@ -105,12 +105,17 @@ func (w *codexWire) stalled(d time.Duration) bool {
 // codexWireTrip hands the socket's handshake on to next and the
 // connection it upgrades to, as wire, to the socket.
 type codexWireTrip struct {
-	next http.RoundTripper
-	wire *codexWire
+	next    http.RoundTripper
+	wire    *codexWire
+	refusal io.ReadCloser
 }
 
-func (t codexWireTrip) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *codexWireTrip) RoundTrip(req *http.Request) (*http.Response, error) {
 	res, err := t.next.RoundTrip(req)
+	// websocket.Dial keeps only 1024 bytes of a failed handshake (github.com/coder/websocket.Dial).
+	if err == nil && res.StatusCode >= 400 {
+		t.refusal, res.Body = res.Body, http.NoBody
+	}
 	if err == nil && res.StatusCode == http.StatusSwitchingProtocols {
 		if rwc, ok := res.Body.(io.ReadWriteCloser); ok {
 			t.wire.rwc = rwc

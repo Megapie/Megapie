@@ -93,6 +93,19 @@ var sentAsOpenAI = []string{`"ctc_18da5b9a10256a3e00000012"`, `"ctc_openai"`,
 var sentToChatGPT = []string{`"tsc_18da5b9a10256a3e00000011"`, `"ctc_18da5b9a10256a3e00000012"`, `"ctc_openai"`,
 	`"call_id":"s1"`, `"call_id":"p1"`, `"call_id":"p2"`, "fix it"}
 
+func callIDGroup(t *testing.T, model, first string) {
+	t.Helper()
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected dispatch to a second provider")
+		w.WriteHeader(503)
+	}))
+	t.Cleanup(other.Close)
+	if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Key: "unused", Models: []string{model}, Responses: other.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	orderedTestGroup(t, model, first, "other/"+model)
+}
+
 // The same conversation going on through a magpie model or a routing group
 // to OpenAI's API on a key (Lullaby on Discord: "Invalid 'input[155].id':
 // 'fc_18da5b9a10256a3e00000011'. Expected an ID that begins with 'tsc'",
@@ -105,17 +118,18 @@ func TestMagpieModelOpenAICallIDs(t *testing.T) {
 		t.Setenv(k, "")
 	}
 	var got []string
-	// OpenAI, reached through the provider's proxy so the provider's host
+	// OpenAI, reached through the system proxy so the provider's host
 	// is OpenAI's own
 	openai := httptest.NewServer(openaiIDs(&got))
 	t.Cleanup(openai.Close)
+	t.Setenv("ALL_PROXY", openai.URL)
 	if err := provider.Save(provider.Provider{ID: "openai", Name: "OpenAI", Key: "k", Models: []string{"gpt-5.5"},
-		Responses: "http://api.openai.com/v1", Proxy: openai.URL}); err != nil {
+		Responses: "http://api.openai.com/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	refusalGroup(t, "openai/gpt-5.5")
+	callIDGroup(t, "gpt-5.5", "openai/gpt-5.5")
 	s := New()
-	for _, model := range []string{"openai/gpt-5.5", "group/g"} {
+	for _, model := range []string{"openai/gpt-5.5", "auto/gpt-5.5"} {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"`+model+`","stream":true,"store":false,"input":`+otherVendorsCalls+`}`))
 		req.Header.Set("Authorization", "Bearer chatgpt-token")
@@ -142,9 +156,9 @@ func TestResponsesRelayCallIDs(t *testing.T) {
 		Responses: relay.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	refusalGroup(t, "relay/m1")
+	callIDGroup(t, "m1", "relay/m1")
 	s := New()
-	for _, model := range []string{"relay/m1", "group/g"} {
+	for _, model := range []string{"relay/m1", "auto/m1"} {
 		for _, tc := range []struct {
 			name    string
 			path    string

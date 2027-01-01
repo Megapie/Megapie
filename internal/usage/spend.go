@@ -66,7 +66,8 @@ func spendCounts(r Record) bool {
 
 // KeySpent is what the calls magpie sent on the API key keyID (its
 // provider.KeyID) from start on cost, in USD at the Usage page's prices,
-// under whichever provider sent them. A call with no known price counts
+// under whichever provider sent them, the tokens a vendor didn't say as the
+// gateway estimated them (lateCoster). A call with no known price counts
 // nothing. reset is when a cap's next period begins, zero for a sum that
 // has none.
 //
@@ -147,7 +148,7 @@ func KeySpentShared(keyID string, start time.Time) (float64, bool) {
 			return v.usd, ok && v.seen == days && isFresh(v.at)
 		},
 		read: func() (float64, error) {
-			cost := NewCoster()
+			cost := lateCoster()
 			var spent float64
 			for _, s := range srcs {
 				d, ok := readSharedDay(s.path)
@@ -195,7 +196,8 @@ type sharedSpendSum struct {
 // readSharedDay is readShared; a var for a test to count the reads
 var readSharedDay = readShared
 
-// lateCoster is NewCoster made at the first call priced: an answer kept
+// lateCoster is what a cap counts a call's cost as (WithEstimates), at
+// NewCoster's prices. That is made at the first call priced: an answer kept
 // needs none, nor a read that finds no call to price.
 func lateCoster() func(Record) (float64, bool) {
 	var cost func(Record) (float64, bool)
@@ -203,7 +205,7 @@ func lateCoster() func(Record) (float64, bool) {
 		if cost == nil {
 			cost = NewCoster()
 		}
-		return cost(r)
+		return cost(r.WithEstimates())
 	}
 }
 
@@ -226,6 +228,7 @@ func spentNew(r Record) {
 	defer appended()
 	// and in its provider's and its model's, for budgets and pauses
 	providerSpentNew(r)
+	callMeanNew(r)
 	if !spendCounts(r) {
 		return
 	}

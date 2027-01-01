@@ -9,13 +9,6 @@ import (
 	"github.com/yetone/magpie/internal/provider/providertest"
 )
 
-// OoopsHh on X: an OpenAI key's GPT-6 Astra had Fast and no Ultrafast. OpenAI's
-// API serves service_tier "ultrafast" on its Responses for the models its
-// Ultrafast mode names, so a pick sent Ultrafast is asked for it there,
-// from its Responses or Claude's API; Chat Completions turns the tier away,
-// so it goes as Fast there. A model it doesn't serve so (GPT-6 Sol) can't be picked
-// Ultrafast, and another vendor's (Claude on an Anthropic key) keeps its own
-// fast mode, with no service_tier.
 func TestOpenAIKeyUltrafast(t *testing.T) {
 	s, up := fasted(t)
 	oa := provider.Provider{ID: "ok", Name: "OpenAI", Preset: "openai", Key: "ko", Chat: "https://api.openai.com/v1", Responses: "https://api.openai.com/v1", Models: []string{"gpt-6-astra", "gpt-6-sol"}}
@@ -79,14 +72,12 @@ func TestOpenAIKeyUltrafast(t *testing.T) {
 			t.Errorf("%s: another agent's request: %v", a.name, body)
 		}
 	}
-	// Chat Completions turns Ultrafast away, so an agent speaking it is
-	// sent Fast there, its own ask for Ultrafast too
 	for _, body := range []string{
 		`{"model":"ok/gpt-6-astra","messages":[{"role":"user","content":"hi"}]}`,
 		`{"model":"ok/gpt-6-astra","messages":[{"role":"user","content":"hi"}],"service_tier":"ultrafast"}`,
 	} {
 		postFrom(t, s, "codex", "/v1/chat/completions", body)
-		if host, path, _, sent := up.last(t); host != "api.openai.com" || path != "/v1/chat/completions" || sent["service_tier"] != "priority" {
+		if host, path, _, sent := up.last(t); host != "api.openai.com" || path != "/v1/chat/completions" || sent["service_tier"] != "ultrafast" {
 			t.Errorf("chat %s: sent to %s%s %v", body, host, path, sent)
 		}
 	}

@@ -1,9 +1,7 @@
 // Package settingsmcp is the tools of magpie's settings MCP server
 // (gateway.SettingsMCPPath, `magpie mcp settings`): how magpie is set up,
-// read with no key, token or sign-in in it, and the changes the Agents
-// page's model pickers and Settings › Models make, through the same saves
-// (agent.Pick, settingsapi.Apply), as `magpie <agent> <model>` and
-// `magpie settings set` make them.
+// read with no key, token or sign-in in it, and the model and effort
+// picks made through agent.Pick, as on the Agents page.
 //
 // What it never does: read or write a key, token, cookie or proxy
 // password; add, remove, sign in or out of a provider or account; move a
@@ -36,26 +34,11 @@ const (
 	getConfigTool     = "get_config"
 	listModelsTool    = "list_models"
 	listSettingsTool  = "list_settings"
-	setSettingTool    = "set_setting"
 	setAgentModelTool = "set_agent_model"
 )
 
 // Proxy addresses may contain credentials.
-var Hidden = []string{"proxy", "pluginProxy"}
-
-// Writable are the settings set_setting changes, each with what it is:
-// Settings › Models' choices, which the gateway reads on each request and
-// which need nothing of the window's (its Dock, fonts, tray menu, alerts
-// and update checks follow the others). Every other setting of
-// settingsapi.Keys is read only here.
-var Writable = map[string]string{
-	"replyModel":    "how a reply names the model that wrote it",
-	"retryAfterCap": "the most seconds a Retry-After passed on to an agent says, unset to pass it as it is",
-	"keepHeldAfter": "seconds a held stream waits before its agent is sent the stream's 200 and kept alive, -1 never, unset for 3",
-	"retryCount":    "how many times a failed request is asked again in place, 0 to 10, unset for MegaPie's own",
-	"retryCodes":    "the HTTP statuses a failed request is asked again at, as \"429, 500-599\", empty for MegaPie's own",
-	"passCodes":     "the HTTP statuses handed to the agent at once, never asked again, as \"400-403\"",
-}
+var Hidden = []string{"proxy"}
 
 type tools struct{}
 
@@ -83,22 +66,11 @@ func (tools) Tools() []any {
 		map[string]any{
 			"name":        listSettingsTool,
 			"title":       "Settings",
-			"description": "Every setting: its key, type, value now, default, choices, and whether set_setting can change it. A setting that can hold a password or the user's private words shows (hidden).",
+			"description": "Read the current values, defaults, types and choices for settings. A setting that can hold a password or the user's private words shows (hidden).",
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
 				"query": map[string]any{"type": "string", "description": "Only settings whose key has these letters"},
 			}},
 			"annotations": read,
-		},
-		map[string]any{
-			"name":  setSettingTool,
-			"title": "Change a setting",
-			"description": "Sets one of the model and routing settings list_settings marks writable, checked and saved as the Settings page saves it. Only when the user asks for the change. " +
-				"value is the setting's JSON (a string, number, true/false or list); null puts it back to its default.",
-			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"key":   map[string]any{"type": "string", "description": "The setting's key, as list_settings gives it"},
-				"value": map[string]any{"description": "The value, or null for the default"},
-			}, "required": []string{"key", "value"}},
-			"annotations": write,
 		},
 		map[string]any{
 			"name":  setAgentModelTool,
@@ -143,15 +115,6 @@ func (tools) Call(ctx context.Context, name string, args json.RawMessage) (strin
 			return "", err
 		}
 		return asJSON(rows)
-	case setSettingTool:
-		var in struct {
-			Key   string          `json:"key"`
-			Value json.RawMessage `json:"value"`
-		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return "", fmt.Errorf("the arguments don't read: %v", err)
-		}
-		return setSetting(strings.TrimSpace(in.Key), in.Value)
 	case setAgentModelTool:
 		var in struct{ Agent, Field, Value string }
 		if err := json.Unmarshal(args, &in); err != nil {
@@ -213,16 +176,16 @@ type AgentField struct {
 // Provider is a provider or subscription, with no key, token, header or
 // account name of it.
 type Provider struct {
-	ID       string   `json:"id"`
-	Name     string   `json:"name"`
-	Kind     string   `json:"kind"` // subscription, preset or custom
-	Host     string   `json:"host,omitempty"`
-	Off      bool     `json:"off,omitempty"`
-	Accounts int      `json:"accounts"`
-	Models   int      `json:"models"`
-	Fallback []string `json:"fallback,omitempty"`
-	Routing  string   `json:"routing,omitempty"`
-	Problem  string   `json:"problem,omitempty"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"` // subscription, preset or custom
+	Host     string `json:"host,omitempty"`
+	Off      bool   `json:"off,omitempty"`
+	Accounts int    `json:"accounts"`
+	Models   int    `json:"models"`
+
+	Routing string `json:"routing,omitempty"`
+	Problem string `json:"problem,omitempty"`
 }
 
 // Group is a routing group.
@@ -266,7 +229,7 @@ func config() Config {
 		}
 		c.Providers = append(c.Providers, Provider{
 			ID: p.ID, Name: p.Name, Kind: kind, Host: bareHost(p.Host()), Off: p.Off,
-			Accounts: accounts, Models: len(p.Exposed()), Fallback: p.Fallback, Routing: p.Routing, Problem: p.ListError(),
+			Accounts: accounts, Models: len(p.Exposed()), Routing: p.Routing, Problem: p.ListError(),
 		})
 	}
 	for _, g := range provider.Groups() {
@@ -369,7 +332,6 @@ type Setting struct {
 	Default  any      `json:"default,omitempty"`
 	Choices  []string `json:"choices,omitempty"`
 	Writable bool     `json:"writable"`
-	What     string   `json:"what,omitempty"`
 }
 
 const hiddenValue = "(hidden)"
@@ -387,8 +349,7 @@ func settingRows(query string) ([]Setting, error) {
 			continue
 		}
 		f, _ := settingsapi.Field(k)
-		row := Setting{Key: k, Type: typeWord(f.Type), Choices: settingsapi.Choices[k], What: Writable[k]}
-		_, row.Writable = Writable[k]
+		row := Setting{Key: k, Type: typeWord(f.Type), Choices: settingsapi.Choices[k]}
 		if slices.Contains(Hidden, k) {
 			row.Value = hiddenValue
 		} else {
@@ -417,94 +378,6 @@ func typeWord(t reflect.Type) string {
 		}
 	}
 	return "JSON"
-}
-
-// setSetting saves key as value says, or as its default for null, as
-// `magpie settings set` and `reset` save it (settingsapi.Apply): every
-// other setting stays as it is, and a value that doesn't check out
-// writes nothing.
-func setSetting(key string, value json.RawMessage) (string, error) {
-	if _, ok := Writable[key]; !ok {
-		if settingsapi.Known(key) {
-			return "", fmt.Errorf("%s is changed in MegaPie's Settings, not here: nothing was changed", key)
-		}
-		return "", fmt.Errorf("no setting %q (list_settings names them): nothing was changed", key)
-	}
-	f, _ := settingsapi.Field(key)
-	cur, err := settings.LoadChecked()
-	if err != nil {
-		return "", fmt.Errorf("MegaPie's settings can't be read (%v): nothing was changed", err)
-	}
-	was, _ := settingsapi.Value(cur, key)
-	value = json.RawMessage(strings.TrimSpace(string(value)))
-	if len(value) == 0 || string(value) == "null" {
-		d, _ := settingsapi.Value(settings.Defaults(), key)
-		b, err := json.Marshal(d)
-		if err != nil {
-			return "", err
-		}
-		if string(b) == "null" && f.Type.Kind() == reflect.Slice {
-			b = []byte("[]")
-		}
-		value = b
-	} else {
-		v, err := typed(key, f.Type, value)
-		if err != nil {
-			return "", fmt.Errorf("%w: nothing was changed", err)
-		}
-		value = v
-	}
-	body, err := settingsapi.Body(cur, key, value)
-	if err != nil {
-		return "", err
-	}
-	if _, _, err := settingsapi.Apply(body, false); err != nil {
-		return "", fmt.Errorf("%w: nothing was changed", err)
-	}
-	now, _ := settingsapi.Value(settings.Load(), key)
-	return asJSON(map[string]any{"key": key, "was": was, "now": now})
-}
-
-// typed is value as the JSON a setting of type t is saved as: a switch
-// given as "on" or "off" and a number given as a string read as such,
-// anything else as it is, held to t.
-func typed(key string, t reflect.Type, value json.RawMessage) (json.RawMessage, error) {
-	base := t
-	if base.Kind() == reflect.Pointer {
-		base = base.Elem()
-	}
-	var s string
-	if base.Kind() != reflect.String && json.Unmarshal(value, &s) == nil {
-		s = strings.TrimSpace(s)
-		switch base.Kind() {
-		case reflect.Bool:
-			switch strings.ToLower(s) {
-			case "on", "true", "yes":
-				value = json.RawMessage("true")
-			case "off", "false", "no":
-				value = json.RawMessage("false")
-			}
-		case reflect.Int, reflect.Int64, reflect.Int32, reflect.Float64, reflect.Float32:
-			if _, err := strconv.ParseFloat(s, 64); err == nil {
-				value = json.RawMessage(s)
-			}
-		case reflect.Slice:
-			list := []string{}
-			for v := range strings.SplitSeq(s, ",") {
-				if v = strings.TrimSpace(v); v != "" {
-					list = append(list, v)
-				}
-			}
-			value, _ = json.Marshal(list)
-		}
-	}
-	v := reflect.New(t)
-	dec := json.NewDecoder(strings.NewReader(string(value)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v.Interface()); err != nil || dec.More() {
-		return nil, fmt.Errorf("%s is a %s, not %s", key, typeWord(t), value)
-	}
-	return json.Marshal(v.Elem().Interface())
 }
 
 // setAgentModel sets an agent's model or effort field as the Agents

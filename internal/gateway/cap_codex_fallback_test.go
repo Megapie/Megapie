@@ -9,13 +9,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// not_4O4 on X: the Codex app, signed in to its one ChatGPT account,
-// should stop spending the subscription at a share of its windows and go
-// to another vendor's model. That is the account's usage cap with a
-// fallback set on the Codex subscription: past the cap, Codex's own model
-// (asked bare, on Codex's sign-in) is served by the fallback, and nothing
-// reaches ChatGPT; under it, the account answers as ever.
-func TestCappedLoneCodexAccountGoesToItsFallback(t *testing.T) {
+func TestCappedLoneCodexAccountStopsAtTheCap(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			codexSignedIn(t)
@@ -40,7 +34,7 @@ func TestCappedLoneCodexAccountGoesToItsFallback(t *testing.T) {
 			}
 			capUsage(t, map[string]float64{"me@example.com": 85})
 			rec := post()
-			if tried, _ := b.seen(); rec.Code != 200 || tried != "" || a.n != 1 {
+			if tried, _ := b.seen(); rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage cap reached") || tried != "" || a.n != 0 {
 				t.Fatalf("past the cap: %d %s (codex %q, fallback %d)", rec.Code, rec.Body.String(), tried, a.n)
 			}
 			capUsage(t, map[string]float64{"me@example.com": 50})
@@ -48,7 +42,7 @@ func TestCappedLoneCodexAccountGoesToItsFallback(t *testing.T) {
 			sticks.m = map[string]stick{}
 			sticks.Unlock()
 			rec = post()
-			if tried, _ := b.seen(); rec.Code != 200 || tried != "acct-1" || a.n != 1 {
+			if tried, _ := b.seen(); rec.Code != 200 || tried != "acct-1" || a.n != 0 {
 				t.Fatalf("under the cap: %d %s (codex %q, fallback %d)", rec.Code, rec.Body.String(), tried, a.n)
 			}
 		})

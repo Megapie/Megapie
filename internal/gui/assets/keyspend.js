@@ -34,8 +34,8 @@ function keySpendPill(p, k) {
   const schedule = sc?.monthly ? "\n" + t("Renews on day {day} at {time} ({zone}). Next reset: {next}", {
     day: sc.monthly.day, time: spendClock(sc.monthly), zone: sc.monthly.zone || t("the MegaPie time zone"), next: spendNext(sc) || "…",
   }) : "";
-  pill.title = sc ? t("Stops at {cap} {period}, counted at the prices the Usage page shows for the calls MegaPie sends on this key. Past it, MegaPie goes on to the provider's other keys and its fallbacks. Requests under way still finish, so it can go a little past the cap, and a model with no known price counts nothing. Click to change", { cap: v.cap, period: t(SPEND_PERIODS[sc.period] || "a day") }) + schedule
-    : t("No spend cap: MegaPie sends this key requests whatever they cost. Click to set how much it may spend, a day, a month or in all; past it, MegaPie goes on to the provider's other keys and its fallbacks");
+  pill.title = sc ? t("Stops at {cap} {period}. MegaPie uses the prices on the Usage page and skips this key once it reaches the cap. Requests already in progress can take the total over the cap. Models without a known price count as zero. Click to change.", { cap: v.cap, period: t(SPEND_PERIODS[sc.period] || "a day") }) + schedule
+    : t("No spend cap. Click to set a daily, monthly or total cap. MegaPie skips this key once it reaches the cap.");
   pill.setAttribute("aria-haspopup", "menu");
   pill.setAttribute("aria-expanded", "false");
   // a bare number is in the currency the button beside the field shows: the
@@ -214,7 +214,7 @@ function keySpendLine(k) {
   const s = el("span", "key-rest" + (sc.held ? "" : " key-spend-next"),
     sc.unknown ? t("Held until MegaPie's usage can be read") : sc.held ? (sc.reset ? t("At its spend cap · back {in}", { in: untilText(new Date(sc.reset)) }) : t("At its spend cap · until it is raised"))
       : t("Next reset {when} ({zone})", { when: next, zone }));
-  s.title = (sc.unknown ? t("MegaPie's usage can't be read right now, so the key is held rather than spend past its cap") : sc.held ? t("This key has spent its cap, so the gateway passes it over and tries the next key or a fallback. With none, requests are refused with a spend-cap error") : "")
+  s.title = (sc.unknown ? t("MegaPie's usage can't be read right now, so the key is held rather than spend past its cap") : sc.held ? t("This key has reached its spend cap. If no other key is available, the gateway returns a spend cap error.") : "")
     + (sc.unreadFile ? "\n" + logUnreadTip(sc.unreadFile) : "")
     + (sc.monthly ? "\n" + t("Renews on day {day} at {time} ({zone}). Next reset: {next}", { day: sc.monthly.day, time: spendClock(sc.monthly), zone, next: next || "…" }) : "")
     + (sc.reset ? "\n" + resetTip(new Date(sc.reset)) : "");
@@ -362,7 +362,7 @@ window.keySpendFill = function (row, p, k) {
       const n = h.pace ? capHeldNote({ pace: 1, name: winWord(h.window), used: h.used, cap: h.cap, back, all: !h.free?.length, some: [t("Paid models")] }, h.cap, p.keyList?.filter((x) => x.on).length > 1, "")
         : h.free?.length ? el("span", "using acap-held", back ? t("Paid models at its cap · back {in}", { in: untilText(back) }) : t("Paid models at its cap"))
         : capHeldNote({ used: h.used, cap: h.cap, back, all: true, some: [] }, h.cap, p.keyList?.filter((x) => x.on).length > 1, "");
-      if (h.free?.length && !h.pace) n.title = t("A usage window is at {n}%, past this key's {cap}% cap, so MegaPie sends its paid models' requests to the next key or a fallback until it renews. Its free models still use this key: {models}", { n: Math.round(h.used), cap: h.cap, models: h.free.join(", ") });
+      if (h.free?.length && !h.pace) n.title = t("This key has used {n}% of its allowance and reached its {cap}% cap. Until the window resets, it can only serve these free models — {models}", { n: Math.round(h.used), cap: h.cap, models: h.free.join(", ") });
       const cl = el("div", "key-rest-line key-cap-line");
       cl.append(n);
       const at = afterMain();
@@ -381,7 +381,7 @@ window.keySpendFill = function (row, p, k) {
   const rs = (k.rests || []).filter(restShown);
   if (!rs.length) return;
   const lines = rs.map((r) => {
-    const l = restLineOf(r, r.model, t("Until then {model} goes to the next key or a fallback; this key's other models are used as before", { model: r.model }), r.model + " · " + keyShown(k), () => { k.rests = k.rests.filter((x) => x !== r); });
+    const l = restLineOf(r, r.model, t("Until then, this key can serve its other models but cannot serve {model}.", { model: r.model }), r.model + " · " + keyShown(k), () => { k.rests = k.rests.filter((x) => x !== r); });
     l.classList.add("key-model-rest");
     return l;
   });

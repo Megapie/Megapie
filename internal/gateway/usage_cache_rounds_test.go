@@ -4,9 +4,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/yetone/magpie/internal/usage"
 )
 
 // anthCacheStart reports the writes billed for one Anthropic round.
@@ -28,23 +25,22 @@ func TestStreamCutZeroCacheSplitKeepsWrites(t *testing.T) {
 		},
 	}
 	body := continuationChatServer(t, "m", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
+	checkCutChat(t, f.calls(), body, "hel", "")
+	if rows := usageRows(t, "", 1); len(rows) != 1 || rows[0].CacheWrite != 30 {
+		t.Fatalf("first request: %+v", rows)
 	}
-	if prefill, ok := f.lastAssistantText(t, 1); !ok || prefill != "hel" {
-		t.Fatalf("second try did not continue the cut reply: %q, %v", prefill, ok)
+	body = chatClientRequest(t, "m")
+	if f.calls() != 2 || chatTextOf(body) != "lo" {
+		t.Fatalf("client follow-up: %d requests: %s", f.calls(), body)
 	}
-	if got := chatTextOf(body); got != "hello" {
-		t.Fatalf("client's text = %q, want hello", got)
-	}
+
 	u := chatUsageOf(body)
 	details, _ := u["prompt_tokens_details"].(map[string]any)
-	// told the continuation's writes, billed both tries'
 	if got := details["cache_write_tokens"]; got != 20.0 {
-		t.Fatalf("zero delta after cut try reduced client cache writes: got %v, want the last try's 20; usage %v", got, u)
+		t.Fatalf("zero delta reduced client cache writes: %v, want 20; usage %v", got, u)
 	}
-	if r := usage.Load(time.Time{}); len(r) != 1 || r[0].CacheWrite != 50 {
-		t.Fatalf("ledger %+v, want both tries' writes billed: 50", r)
+	if r := usageRows(t, "", 2); len(r) != 2 || r[0].CacheWrite != 30 || r[1].CacheWrite != 20 || r[0].RouteID == r[1].RouteID {
+		t.Fatalf("ledger %+v, want separate requests with 30 and 20 writes", r)
 	}
 }
 

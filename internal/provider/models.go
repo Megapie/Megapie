@@ -2999,6 +2999,7 @@ func userPrice(s *settings.Settings, p *Provider, model string) (catalog.Price, 
 	if len(s.ModelPrices) == 0 {
 		return catalog.Price{}, false
 	}
+	said := saidOf(p, s.ModelPrices, model)
 	// the keys made on the stack and looked up without a copy: made as
 	// strings, for every model of every provider on each Providers ask,
 	// they were most of what pricing a model allocated
@@ -3007,7 +3008,7 @@ func userPrice(s *settings.Settings, p *Provider, model string) (catalog.Price, 
 		k := buf[:0]
 		switch i {
 		case 0:
-			k = append(append(append(k, p.ID...), '/'), model...)
+			k = append(append(append(k, p.ID...), '/'), said...)
 		case 1:
 			k = append(append(k, p.ID...), "/*"...)
 		default:
@@ -3321,7 +3322,7 @@ func (p *Provider) listPriceIn(c priceCats, model string) (catalog.Price, bool, 
 func (p *Provider) listPriceSaid(s *settings.Settings, c priceCats, model string) (catalog.Price, bool, int) {
 	pr, ok, from := p.listPriceIn(c, model)
 	if ok && from == pricedDated {
-		if _, said := SamePriceIn(s, p.ID, model); said {
+		if _, said := p.SamePrice(s, model); said {
 			return catalog.Price{}, false, pricedOwn
 		}
 	}
@@ -4046,9 +4047,9 @@ func KimiCodeSessionPrice(s settings.Settings, model string) (catalog.Price, boo
 		switch {
 		case !p.kimiCodeMember():
 		case p.ID == pid:
-			members = append(members, p)
+			members = append(members, p.AsSent(id, ""))
 		default:
-			rest = append(rest, p)
+			rest = append(rest, p.AsSent(id, ""))
 		}
 	}
 	members = append(members, rest...)
@@ -4255,6 +4256,41 @@ func SamePriceIn(s *settings.Settings, providerID, model string) (catalog.Price,
 	return MakerPrice(same)
 }
 
+// SamePrice is SamePriceIn of p's model, a past call's too (AsSent).
+func (p *Provider) SamePrice(s *settings.Settings, model string) (catalog.Price, bool) {
+	return SamePriceIn(s, p.ID, saidOf(p, s.ModelSameAs, model))
+}
+
+// MakerPrice is MakerPrice of p's model by the provider's own id of it, then
+// by the id it is listed by, as listPriceIn looks for p's own price of it.
+func (p *Provider) MakerPrice(model string) (catalog.Price, bool) {
+	own := p.OwnModelID(model)
+	if pr, ok := byEither(own, model, makerPriceListed); ok {
+		return pr, true
+	}
+	return byEither(own, model, datedPrice)
+}
+
+// SaidBeforeDated is SaidBeforeDated of p's model, by the ids MakerPrice
+// looks for it by.
+func (p *Provider) SaidBeforeDated(s *settings.Settings, model string) (catalog.Price, bool) {
+	own := p.OwnModelID(model)
+	if _, ok := byEither(own, model, datedPrice); !ok {
+		return catalog.Price{}, false
+	}
+	if _, ok := byEither(own, model, makerPriceListed); ok {
+		return catalog.Price{}, false
+	}
+	return p.SamePrice(s, model)
+}
+
+func byEither[P any](own, model string, price func(string) (P, bool)) (P, bool) {
+	if pr, ok := price(own); ok || own == model {
+		return pr, ok
+	}
+	return price(model)
+}
+
 // SameAsIn is the model whose maker's price providerID's model is costed
 // at when no list prices it (SamePriceIn): the one the user said it is the
 // same as at that provider, else the one they said it is priced like from
@@ -4346,19 +4382,27 @@ func BasePriceIn(s *settings.Settings, providerID, model string) (catalog.Price,
 // on X), else the provider's. An empty keyID, or one the provider doesn't
 // rate apart, is BasePriceIn.
 func BaseKeyPriceIn(s *settings.Settings, providerID, keyID, model string) (catalog.Price, bool, []RateWindow) {
-	return BaseCallPriceIn(s, PriceQuery{ProviderID: providerID, KeyID: keyID, Model: model})
+	p, known := byIDOrWas(providerID)
+	if !known {
+		p = Provider{ID: providerID}
+	}
+	p = p.atCallRate(keyID, "")
+	pr, ok := priceOf(s, p, known, model, time.Time{})
+	return pr, ok, p.pricedWindows(s, model)
 }
 
-// PriceQuery identifies a completed call. Served may be another name for
-// Model. Swapped means the provider actually ran a different model (#5340).
+// PriceQuery identifies a completed call. Wire is the id it went out under
+// when that wasn't Model. Served may be another name for Model. Swapped means
+// the provider actually ran a different model (#5340).
 type PriceQuery struct {
-	ProviderID, KeyID string
-	Endpoint          Protocol
-	Model, Served     string
-	Swapped           bool
+	ProviderID, KeyID   string
+	Endpoint            Protocol
+	Model, Wire, Served string
+	Swapped             bool
 }
 
-// BaseCallPriceIn returns the tariff and rate windows for the same model.
+// BaseCallPriceIn returns the tariff and rate windows for the same model, as
+// it went out: a model listed by another id since keeps its price (AsSent).
 // An explicit price on the requested model (even zero) takes precedence
 // over a swap. Otherwise prefer the model that ran when it has a price.
 func BaseCallPriceIn(s *settings.Settings, call PriceQuery) (catalog.Price, bool, []RateWindow) {
@@ -4367,18 +4411,19 @@ func BaseCallPriceIn(s *settings.Settings, call PriceQuery) (catalog.Price, bool
 		p = Provider{ID: call.ProviderID}
 	}
 	p = p.atCallRate(call.KeyID, call.Endpoint)
-	model, other := call.Model, call.Served
+	model, at := call.Model, p.AsSent(call.Model, call.Wire)
+	other, otherAt := call.Served, p.AsSent(call.Served, "")
 	if call.Swapped {
-		if _, set := userPrice(s, &p, model); !set {
-			model, other = other, model
+		if _, set := userPrice(s, &at, model); !set {
+			model, at, other, otherAt = other, otherAt, model, at
 		}
 	}
-	pr, ok := priceOf(s, p, known, model, time.Time{})
+	pr, ok := priceOf(s, at, known, model, time.Time{})
 	if !ok && other != "" && other != model {
-		model = other
-		pr, ok = priceOf(s, p, known, model, time.Time{})
+		model, at = other, otherAt
+		pr, ok = priceOf(s, at, known, model, time.Time{})
 	}
-	return pr, ok, p.pricedWindows(s, model)
+	return pr, ok, at.pricedWindows(s, model)
 }
 
 // UserBasePriceIn is BasePriceIn without the catalogs' word: the price the
@@ -4496,8 +4541,8 @@ func tariffOf(s *settings.Settings, p Provider, known bool, model string) (catal
 		if p.codexReviewFree(model) { // signed out since: still a ChatGPT sign-in's
 			return catalog.Price{}, true
 		}
-		pr, ok := MakerPrice(model)
-		if _, said := SaidBeforeDated(s, id, model); said {
+		pr, ok := p.MakerPrice(model)
+		if _, said := p.SaidBeforeDated(s, model); said {
 			ok = false // at the model they said it is, below
 		}
 		if ok && p.servedByAntigravity() {
@@ -4518,7 +4563,7 @@ func tariffOf(s *settings.Settings, p Provider, known bool, model string) (catal
 				pr.Peak = k
 			}
 		} else {
-			pr, ok = SamePriceIn(s, id, model)
+			pr, ok = p.SamePrice(s, model)
 		}
 		// a call Copilot served before it was signed out is billed as
 		// Copilot bills it still
@@ -4544,7 +4589,7 @@ func tariffOf(s *settings.Settings, p Provider, known bool, model string) (catal
 		}
 	}
 	if !ok {
-		pr, ok = SamePriceIn(s, id, model)
+		pr, ok = p.SamePrice(s, model)
 	} else if k := p.PeakOf(model); k != "" {
 		// billed by the hour it is made at (PeakOf), as a price the user
 		// set above is, never the one of the model they said it is
@@ -5530,7 +5575,7 @@ func EntriesOf(p Provider, ms []catalog.Model) []Entry {
 // sharedEntry is entryFor that keeps p itself in the entry, so every model of
 // one provider shares one Provider (1.3KB each) instead of a copy a model.
 func sharedEntry(p *Provider, m catalog.Model, s *settings.Settings) Entry {
-	ctx := p.windowIn(m, s)
+	ctx := p.WindowOf(m)
 	output := p.replyLimit(m, s)
 	images, imageInput := imagesIn(p, m, s)
 	// a model its vendor lists with no name is called by its id: unnamed,
@@ -5946,42 +5991,30 @@ func ListedWindow(m catalog.Model) int {
 // is the user's word on it, larger or not. The catalog's entries and the
 // Providers page's model lists both read it, so the page shows the window
 // agents are told.
-func (p *Provider) WindowOf(m catalog.Model) int { return p.windowIn(m, heldSettings()) }
-
-// WindowIn is WindowOf with the settings s already read.
-func (p *Provider) WindowIn(m catalog.Model, s *settings.Settings) int { return p.windowIn(m, s) }
-
-// windowIn is WindowOf under settings s: a window the user typed, for the
-// model or for all the provider's (which is no larger than the model's own
-// where it says), is theirs as it is, or held to the longest context too
-// when the user chose that (settings.ContextCapAll); any other is held to
-// the longest context the user set for every model (settings.ContextCap).
-func (p *Provider) windowIn(m catalog.Model, s *settings.Settings) int {
-	return p.windowListed(m, s, -1)
+func (p *Provider) WindowOf(m catalog.Model) int {
+	return p.windowListed(m, -1)
 }
 
-// WindowsIn is WindowIn under s and ListedWindow, the catalog asked once
-// for both: the Providers page shows the pair for each model.
-func (p *Provider) WindowsIn(m catalog.Model, s *settings.Settings) (window, listed int) {
+// Windows returns the effective and listed windows with a single catalog lookup.
+func (p *Provider) Windows(m catalog.Model) (window, listed int) {
 	listed = ListedWindow(m)
-	return p.windowListed(m, s, listed), listed
+	return p.windowListed(m, listed), listed
 }
 
-// windowListed is windowIn with ListedWindow(m) given, or -1 to ask.
-func (p *Provider) windowListed(m catalog.Model, s *settings.Settings, listed int) int {
+func (p *Provider) windowListed(m catalog.Model, listed int) int {
 	if n := p.Contexts[m.ID]; n > 0 {
-		return s.CappedOwn(n)
+		return n
 	}
 	if n := p.Contexts["*"]; n > 0 {
 		if most := max(catalog.Window(m.Context), m.MaxContext); most > 0 && most < n {
-			return s.CappedOwn(most)
+			return most
 		}
-		return s.CappedOwn(n)
+		return n
 	}
 	if listed < 0 {
 		listed = ListedWindow(m)
 	}
-	return s.Capped(listed)
+	return listed
 }
 
 // ContextOf is the context the user set for the provider's model: its own,
@@ -6061,6 +6094,11 @@ func OutputWithin(window, output int) int {
 // PublishedOutput is e's reply limit as it is handed out beside its window
 // (OutputWithin).
 func (e Entry) PublishedOutput() int { return OutputWithin(e.Context, e.Output) }
+
+// UnknownOutput is what a reply may hold, in tokens, when neither its
+// request nor its model says: what a request that names no limit is sent
+// on Anthropic's API, which needs one, for a model whose own isn't known.
+const UnknownOutput = 16384
 
 func outputOf(s *settings.Settings, providerID, model string) int {
 	if n := s.ModelOutputs[providerID+"/"+model]; n > 0 {

@@ -69,7 +69,7 @@ func TestAdminAPIKeepsWhereSavedKeysGo(t *testing.T) {
 		t.Errorf("the saved key was sent to the caller's host: %v", told)
 	}
 	mu.Unlock()
-	if p, _ := provider.Find("relay"); p == nil || p.Chat != chat || len(p.Headers) > 0 || p.Proxy != "" || len(p.Resolve) > 0 || p.Responses != "" || p.Decisions != "" {
+	if p, _ := provider.Find("relay"); p == nil || p.Chat != chat || len(p.Headers) > 0 || len(p.Resolve) > 0 || p.Responses != "" || p.Decisions != "" {
 		t.Errorf("the saved provider was changed: %+v", p)
 	}
 	if p, _ := provider.Find("copy"); p != nil {

@@ -35,23 +35,9 @@ func noneRested(t *testing.T, id string) {
 		}
 	}
 	restingUntil.Unlock()
-	routed.Lock()
-	for k, n := range routed.failures {
-		if strings.HasPrefix(k, id) && n > 0 {
-			t.Errorf("%s has %d failures counted", k, n)
-		}
-	}
-	routed.Unlock()
+
 }
 
-// A Zero Data Retention refusal from Command Code (plugin 0.1.14's switch)
-// is about that request's setting, not the model or the account: nothing
-// rests, so the model answers again as soon as the switch is off; in a
-// group the next member, at another vendor, is asked; the account's mates
-// at the same model, sent the same header, aren't; and alone, the agent
-// has Command Code's own words. Before, the 422's "…a different
-// model.","type":"invalid_request_error" read as the model unserved
-// (unservedWords) and rested it on the account.
 func TestCommandCodeZDRRefusalRestsNothing(t *testing.T) {
 	for _, x := range []struct {
 		name, body string
@@ -94,10 +80,12 @@ func TestCommandCodeZDRRefusalRestsNothing(t *testing.T) {
 				t.Fatalf("Find = %+v, %v", p, err)
 			}
 			b := &scripted{replies: []reply{{200, "", chatOK}, {200, "text/event-stream", chatStreamOK}}}
-			scriptedOn(t, "b", provider.Chat, b)
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"commandcode-plan/fake-1", "b/m"}, Routing: provider.Ordered}); err != nil {
+			up := httptest.NewServer(b)
+			t.Cleanup(up.Close)
+			if err := provider.Save(provider.Provider{ID: "b", Name: "B", Key: "kb", Chat: up.URL + "/v1", Models: []string{"fake-1"}}); err != nil {
 				t.Fatal(err)
 			}
+			orderedTestGroup(t, "fake-1", "commandcode-plan/fake-1", "b/fake-1")
 			s := New()
 			reset := func() {
 				mu.Lock()
@@ -117,14 +105,13 @@ func TestCommandCodeZDRRefusalRestsNothing(t *testing.T) {
 			}
 			noneRested(t, "commandcode-plan")
 
-			// in a group: the next member answers, and nothing rests
 			reset()
-			code, body = postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-			if code != 200 || !strings.Contains(body, "hello") || n() != 1 || b.n != 1 {
+			code, body = postAs(t, s, "", `{"model":"auto/fake-1","messages":[{"role":"user","content":"hi"}]}`)
+			if code != x.status || !strings.Contains(body, "no zero-data-retention upstream") || n() != 1 || b.n != 0 {
 				t.Fatalf("group: %d %s (commandcode %d, b %d)", code, body, n(), b.n)
 			}
 			r := s.trace.routes[len(s.trace.routes)-1]
-			if len(r.Tries) != 2 || r.Tries[0].Status != x.status || r.Tries[0].Rest != nil {
+			if len(r.Tries) != 1 || r.Tries[0].Status != x.status || r.Tries[0].Rest != nil {
 				t.Fatalf("tries %+v", r.Tries)
 			}
 			noneRested(t, "commandcode-plan")
@@ -134,8 +121,8 @@ func TestCommandCodeZDRRefusalRestsNothing(t *testing.T) {
 			reset()
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages",
-				strings.NewReader(`{"model":"group/g","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)))
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from b") || n() != 1 || b.n != 2 {
+				strings.NewReader(`{"model":"auto/fake-1","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)))
+			if rec.Code != x.status || !strings.Contains(rec.Body.String(), "no zero-data-retention upstream") || n() != 1 || b.n != 0 {
 				t.Fatalf("messages: %d %s (commandcode %d, b %d)", rec.Code, rec.Body, n(), b.n)
 			}
 			rec = httptest.NewRecorder()
@@ -151,8 +138,8 @@ func TestCommandCodeZDRRefusalRestsNothing(t *testing.T) {
 			zdr = false
 			mu.Unlock()
 			reset()
-			code, body = postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-			if code != 200 || !strings.Contains(body, "from commandcode") || n() != 1 || b.n != 2 {
+			code, body = postAs(t, s, "", `{"model":"auto/fake-1","messages":[{"role":"user","content":"hi"}]}`)
+			if code != 200 || !strings.Contains(body, "from commandcode") || n() != 1 || b.n != 0 {
 				t.Fatalf("switch off: %d %s (commandcode %d, b %d)", code, body, n(), b.n)
 			}
 		})
@@ -186,40 +173,5 @@ func TestZDRRefusalIsCommandCodesCodeOnly(t *testing.T) {
 		if got := modelRefused(x.status, []byte(x.body)); got != x.rest {
 			t.Errorf("modelRefused(%d, %s) = %v", x.status, x.body, got)
 		}
-	}
-}
-
-// Wherever a try's failure is rested — a strict conversation's own
-// account, a System One decision, a count — a Zero Data Retention refusal
-// rests nothing: read from the vendor's own body, or from magpie's note
-// beside the error the agent was given in Anthropic's shape, which keeps
-// no code. Another vendor's model refusal in the same words still rests
-// the model.
-func TestZDRRefusalNeverRests(t *testing.T) {
-	fresh(t)
-	s := New()
-	c := candidate{p: provider.Provider{ID: "commandcode-plan", Name: "Command Code Plan", Key: "k"}, model: "m", rest: "commandcode-plan"}
-	noted := http.Header{}
-	readError([]byte(zdrGo400)).keepRetry(noted, http.Header{})
-	anthropicShaped := []byte(`{"error":{"message":"Command Code Plan: This model has no zero-data-retention upstream. Disable CMD_ZDR or pick a different model.","type":"invalid_request_error"},"type":"error"}`)
-	for _, x := range []struct {
-		status int
-		header http.Header
-		body   []byte
-	}{
-		{422, http.Header{}, []byte(zdrProvider422)},
-		{400, http.Header{}, []byte(zdrGo400)},
-		{400, noted, anthropicShaped},
-	} {
-		s.restAfter(&c, x.status, x.header, x.body)
-		if r, ok := restingOf(c); ok {
-			t.Fatalf("%d %s rests: %+v", x.status, x.body, r)
-		}
-	}
-	noneRested(t, "commandcode-plan")
-	// without the note, the same words rest the model, as any vendor's do
-	s.restAfter(&c, 400, http.Header{}, anthropicShaped)
-	if _, ok := restingOf(c); !ok {
-		t.Fatal("a model refusal without Command Code's code rests nothing")
 	}
 }

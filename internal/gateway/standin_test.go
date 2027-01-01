@@ -203,8 +203,8 @@ func TestModelResolutionClaudeTier(t *testing.T) {
 			t.Errorf("unknown model, %q: %d %s, upstream %s", ua, rec.Code, rec.Body, f.got)
 		}
 		rec = ask("/v1/messages/count_tokens", "claude-sonnet-4-6", ua, Token)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"input_tokens"`) || f.path != "" {
-			t.Errorf("local estimate, %q: %d %s, upstream %s", ua, rec.Code, rec.Body, f.got)
+		if rec.Code != 404 || strings.Contains(rec.Body.String(), `"input_tokens"`) || f.path != "" {
+			t.Errorf("unknown model while counting, %q: %d %s, upstream %s", ua, rec.Code, rec.Body, f.got)
 		}
 	}
 	if rec := ask("/v1/messages", "claude-sonnet-4-6", "Python-urllib/3.12", TokenFor("codex")); rec.Code != 404 || f.path != "" {

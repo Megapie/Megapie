@@ -49,9 +49,7 @@ func TestSessionRoute(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "R", Members: []string{"ra/m", "rb/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "ra/m", "rb/m")
 	s := New()
 	h := lanGuard(s.Handler())
 	get := func(from, target string, hdr ...string) (int, map[string]any) {
@@ -69,37 +67,59 @@ func TestSessionRoute(t *testing.T) {
 	}
 	const here = "127.0.0.1:5000"
 
-	done := make(chan int, 1)
-	go func() {
-		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"group/r","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`))
+	postTurn := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"group/auto-m","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`))
 		r.RemoteAddr = here
 		r.Header.Set(SessionHeader, "pi-1")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
-		done <- w.Code
-	}()
+		return w
+	}
+	firstResponse := make(chan *httptest.ResponseRecorder, 1)
+	go func() { firstResponse <- postTurn() }()
+	select {
+	case <-asked:
+		t.Fatal("the 429 reached rb")
+	case w := <-firstResponse:
+		if w.Code != 429 || w.Body.String() != `{"error":{"message":"rate limited"}}` {
+			t.Fatalf("first response: %d %q", w.Code, w.Body.String())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the 429 never arrived")
+	}
+	_, before := get(here, "/v1/magpie/route", SessionHeader, "pi-1")
+	firstRoute, _ := before["route"].(map[string]any)
+	firstTries, _ := firstRoute["tries"].([]any)
+	if firstRoute["status"] != float64(429) || firstRoute["done"] != true || len(firstTries) != 1 {
+		t.Fatalf("first route %v", firstRoute)
+	}
+	first := firstTries[0].(map[string]any)
+	if first["model"] != "ra/m" || first["status"] != float64(429) || first["fail"] != failRate {
+		t.Fatalf("first try: %v", first)
+	}
+	orderedTestGroup(t, "m", "rb/m", "ra/m")
+	done := make(chan int, 1)
+	go func() { done <- postTurn().Code }()
 	select {
 	case <-asked:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the second member was never asked")
 	}
 
-	// under way: the first member failed over to the second, which has
-	// not answered yet
 	code, out := get(here, "/v1/magpie/route", SessionHeader, "pi-1")
 	if code != 200 || out["session"] != "pi-1" {
 		t.Fatalf("in flight: %d %v", code, out)
 	}
 	rt, _ := out["route"].(map[string]any)
-	if rt == nil || rt["done"] != false || rt["asked"] != "group/r" || rt["group"] != "r" || rt["model"] != "rb/m" || rt["effort"] != "high" {
+	if rt == nil || rt["done"] != false || rt["asked"] != "group/auto-m" || rt["group"] != "auto-m" || rt["model"] != "rb/m" || rt["effort"] != "high" {
 		t.Fatalf("in flight route: %v", out)
 	}
 	tries, _ := rt["tries"].([]any)
-	if len(tries) != 2 {
+	if len(tries) != 1 {
 		t.Fatalf("tries: %v", rt["tries"])
 	}
-	first, second := tries[0].(map[string]any), tries[1].(map[string]any)
-	if first["model"] != "ra/m" || first["status"] != float64(429) || first["fail"] == nil || second["model"] != "rb/m" || second["done"] != false {
+	second := tries[0].(map[string]any)
+	if second["model"] != "rb/m" || second["done"] != false {
 		t.Fatalf("tries: %v", tries)
 	}
 	seq := int64(out["seq"].(float64))

@@ -162,34 +162,19 @@ func TestMaxImagesCountsToolResults(t *testing.T) {
 	}
 }
 
-// 100milionseek's and Coarena's refusals, in the reporter's words, teach
-// the cap of that provider's model with no MaxImages set: the refused
-// turn is asked again with the oldest images left out, the next is fitted
-// before it is sent, and the provider's other model is not.
-func TestImageCapLearnedFromRelayWords(t *testing.T) {
+func TestImageCapRefusalDoesNotChangeFollowingTurns(t *testing.T) {
 	for _, refusal := range []string{milionseekImageCap, coarenaImageCap} {
 		t.Run(strings.SplitN(refusal, ":", 2)[0], func(t *testing.T) {
 			sent, refused := imageCapFake(t, "relay", provider.Chat, nil, 8, refusal)
 			s := New()
-			if rec := postCapChat(t, s, imageChat("relay/m1", 11, 1)); rec.Code != 200 {
-				t.Fatalf("the turn failed: %d %s", rec.Code, rec.Body.String())
-			}
-			if len(*sent) != 2 || refused.Load() != 1 {
-				t.Fatalf("asked %d times, refused %d; want 2 and 1", len(*sent), refused.Load())
-			}
-			if n := capImages((*sent)[1]); n != 8 {
-				t.Errorf("asked again with %d images, not 8", n)
-			}
-			if rec := postCapChat(t, s, imageChat("relay/m1", 11, 1)); rec.Code != 200 || len(*sent) != 3 || refused.Load() != 1 {
-				t.Fatalf("the next turn: %d, %d asked, %d refused", rec.Code, len(*sent), refused.Load())
-			}
-			if n := capImages((*sent)[2]); n != 8 {
-				t.Errorf("the next turn sent %d images, not 8", n)
-			}
-			// the cap is m1's: m2's first turn goes whole
-			postCapChat(t, s, imageChat("relay/m2", 11, 1))
-			if n := capImages((*sent)[3]); n != 12 {
-				t.Errorf("m2's first request carried %d images, not its 12", n)
+			for i, model := range []string{"relay/m1", "relay/m1", "relay/m2"} {
+				rec := postCapChat(t, s, imageChat(model, 11, 1))
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), refusal) || len(*sent) != i+1 || int(refused.Load()) != i+1 {
+					t.Fatalf("%s: %d %s, %d sent %d refused", model, rec.Code, rec.Body, len(*sent), refused.Load())
+				}
+				if n := capImages((*sent)[i]); n != 12 {
+					t.Errorf("%s: %d images, want 12", model, n)
+				}
 			}
 		})
 	}
@@ -199,16 +184,14 @@ func TestImageCapLearnedFromRelayWords(t *testing.T) {
 // slice it came as: nothing parsed, nothing copied.
 func TestImageCapNoneIsTheSameBytes(t *testing.T) {
 	fresh(t)
-	s := New()
+
 	body := []byte(imageChat("m1", 11, 1))
 	for _, p := range []provider.Provider{
 		{ID: "none"},
 		{ID: "within", MaxImages: map[string]int{"*": 12}},
 		{ID: "other-model", MaxImages: map[string]int{"m2": 2}},
 	} {
-		// another provider's learned cap is not this one's
-		s.imageCaps.learn("elsewhere\x00m1", 2)
-		got := s.withinImageCap(p, provider.Chat, "/v1/chat/completions", modelOf(body), body)
+		got := withinImageCap(p, provider.Chat, "/v1/chat/completions", modelOf(body), body)
 		if &got[0] != &body[0] || len(got) != len(body) {
 			t.Errorf("%s: the body was rewritten", p.ID)
 		}

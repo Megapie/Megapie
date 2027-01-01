@@ -6,23 +6,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tidwall/gjson"
-	"github.com/yetone/magpie/internal/codexsummary"
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// canlee886 on X: Codex App on a ChatGPT Plus account, with a cap set in
-// magpie and credits off, so the account was held though ChatGPT still
-// had allowance. The thread was switched to Grok, then to Azure, and
-// every turn stopped at once on "Compaction interrupted" and "You've hit
-// your usage limit", with no request on the Routing page. Codex compacts
-// a thread on the model it is leaving before the first turn on the new
-// one (model_downshift), on CodexPath too, and that went to the held
-// account: refused, every turn, as the old model stays Codex's previous
-// one until a compaction gets through. It is compacted locally now, and
-// the refusal magpie gave the old model's compaction has its row on the
-// Routing page, not only in the usage log.
-func TestCodexPathCappedLeavingModelCompactsLocally(t *testing.T) {
+func TestCodexPathCappedLeavingModelReturnsCap(t *testing.T) {
 	codexSignedIn(t)
 	b := newResetBackend(t)
 	if err := provider.SetAccountCap("codex", "me@example.com", 80); err != nil {
@@ -45,22 +32,8 @@ func TestCodexPathCappedLeavingModelCompactsLocally(t *testing.T) {
 		req.Header.Set("chatgpt-account-id", "acct-1")
 		req.Header.Set(turnMetadataHeader, meta)
 		h.ServeHTTP(rec, req)
-		if rec.Code != 200 {
-			t.Fatalf("try %d: %d %s", i, rec.Code, rec.Body.String())
-		}
-		summary := ""
-		for _, l := range strings.Split(rec.Body.String(), "\n") {
-			d, ok := strings.CutPrefix(l, "data: ")
-			if !ok || gjson.Get(d, "type").Str != "response.output_item.done" {
-				continue
-			}
-			if msg, ours := codexsummary.Message(gjson.Get(d, "item.encrypted_content").Str); ours {
-				j, _ := json.Marshal(msg)
-				summary = string(j)
-			}
-		}
-		if !strings.Contains(summary, "build the parser") || !strings.Contains(summary, "the parser is built") {
-			t.Fatalf("try %d: no local summary of the thread: %q\n%s", i, summary, rec.Body.String())
+		if rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage cap reached") || strings.Contains(rec.Body.String(), "encrypted_content") {
+			t.Fatalf("try %d: %d %s", i, rec.Code, rec.Body)
 		}
 	}
 	if tried, _ := b.seen(); tried != "" {

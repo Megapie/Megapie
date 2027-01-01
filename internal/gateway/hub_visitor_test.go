@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 func TestHubKeepsThisComputersOwnServersHere(t *testing.T) {
@@ -404,5 +405,84 @@ func TestHubRemoteExplicitTools(t *testing.T) {
 	}
 	if w := hubPostAt(h, HubMCPAll, here, toolsCall("private__run", "{}"), auth...); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ran private run") {
 		t.Errorf("local call after clearing: %d %.200s", w.Code, w.Body)
+	}
+}
+
+// A gateway key held to a budget, models or accounts is refused MegaPie's
+// settings server at its own address (TestSettingsMCPRefusesAHeldKey), and
+// the router, which reaches that server with MegaPie's own key, holds it to
+// the same: the server isn't listed for it nor run by a call, through
+// call_tool or by a script, and the key is told why. The other servers here
+// are its as before.
+func TestHubKeepsSettingsFromAHeldKey(t *testing.T) {
+	fresh(t)
+	t.Setenv("MAGPIE_ADDR", "")
+	t.Setenv("MAGPIE_PUBLIC_URL", "")
+	t.Setenv("MAGPIE_TRUST_PROXY", "")
+	servers := []HubServer{{Name: "conf", HereOnly: true, Program: true, Settings: true}, {Name: "shell", Program: true}}
+	var tools []HubTool
+	for _, s := range servers {
+		tools = append(tools, HubTool{Server: s.Name, Tool: "do", Spec: hubSpec("do")})
+	}
+	f := &fakeHub{on: true, tools: map[string][]HubTool{"": tools}, servers: map[string][]HubServer{"": servers}}
+	h := lanGuard(withHub(f).Handler())
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "sk-A", Chat: "http://127.0.0.1:9", Models: []string{"m"}}); err != nil {
+		t.Fatal(err)
+	}
+	keys, secrets := newCaller(t, "Full", "Models", "Budget", "Accounts")
+	for i, c := range []struct {
+		what string
+		to   access.Change
+	}{
+		1: {"models-key", access.Change{Models: []string{"some/model"}}},
+		2: {"limit-key", access.Change{Limit: &access.Limit{Period: "day", Tokens: 1000}}},
+		3: {"accounts-key", access.Change{Accounts: []string{"relay/" + provider.KeyID("sk-A")}}},
+	} {
+		if c.what == "" {
+			continue
+		}
+		c.to.Key = keys[i].ID
+		if _, err := access.Update(c.what, c.to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := []string{
+		toolsCall("conf"+hubSep+"do", "{}"),
+		toolsCall(hubCallTool, `{"name":"conf__do","arguments":{}}`),
+		toolsCall(hubCodeTool, `{"code":"return await tools.conf__do({})"}`),
+	}
+	const init = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`
+	for i, k := range keys {
+		auth := []string{"Authorization", "Bearer " + secrets[i]}
+		var got []string
+		for _, x := range readMCP(t, hubPostAt(h, HubMCPAll, here, toolsList, auth...)).Result.Tools {
+			if x.Name != hubCodeTool {
+				got = append(got, x.Name)
+			}
+		}
+		want := []string{"shell__do"}
+		if k.Name == "Full" {
+			want = []string{"conf__do", "shell__do"}
+		}
+		if slices.Sort(got); !slices.Equal(got, want) {
+			t.Errorf("%s is given %v, want %v", k.Name, got, want)
+		}
+		before := len(f.ran())
+		for _, body := range calls {
+			m := readMCP(t, hubPostAt(h, HubMCPAll, here, body, auth...))
+			if refused := m.Error != nil || m.Result.IsError; refused == (k.Name == "Full") {
+				t.Errorf("%s: %s: %+v", k.Name, body, m)
+			}
+		}
+		if n := len(f.ran()) - before; n != 0 && k.Name != "Full" {
+			t.Errorf("%s ran the settings server %d times", k.Name, n)
+		}
+		say := hubPostAt(h, HubMCPAll, here, init, auth...).Body.String()
+		if told := strings.Contains(say, "Not given to this caller: conf. This gateway key is held to a budget, models or accounts"); told == (k.Name == "Full") {
+			t.Errorf("%s is told: %s", k.Name, say)
+		}
+	}
+	if m := readMCP(t, hubPostAt(h, HubMCPAll, here, calls[0])); m.Error != nil || m.Result.IsError {
+		t.Errorf("an agent here with no key of its own: %+v", m)
 	}
 }

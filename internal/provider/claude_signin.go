@@ -106,13 +106,6 @@ func (c claudeCLI) probe(ctx context.Context, args ...string) *exec.Cmd {
 	return proc.ProbeContext(ctx, c.path, args...)
 }
 
-// proxied is env told the proxy choice names (netproxy.With), a SOCKS
-// one bridged: Claude Code is built with Bun, which takes only http:// and
-// https:// proxies (#2651).
-func (c claudeCLI) proxied(choice string, env []string) ([]string, error) {
-	return netproxy.EnvForBunWith(choice, env)
-}
-
 // startClaudeSignIn runs `claude auth login` and gives the window the page
 // to open: the one Claude Code would have opened, which comes back to it on
 // this machine, or, when it opened none, the one it prints, whose page
@@ -139,7 +132,7 @@ func startClaudeSignIn(s *signInFlow) error {
 	cmd := cli.command(ctx, "auth", "login", "--claudeai")
 	cmd.Dir = dir
 	// through the proxy the account's requests will go through (#1663)
-	env, err = cli.proxied(s.proxy, env)
+	env, err = netproxy.ClaudeEnv(env)
 	if err != nil {
 		cancel()
 		cleanup()
@@ -218,9 +211,9 @@ func startClaudeSignIn(s *signInFlow) error {
 		// in" (its listener sends it to the success page either way)
 		afterPage := claudeExchangeFailed(msg)
 		// a proxy that failed the token exchange says which, and what to do
-		msg = claudeProxySaid(msg, s.proxy)
+		msg = claudeProxySaid(msg)
 		if err == nil {
-			l, lerr := claudeSignedIn(cli, dir, s.proxy)
+			l, lerr := claudeSignedIn(cli, dir)
 			if lerr == nil {
 				var using bool
 				if lerr = s.keep(func() (err error) { using, err = addLogin(l); return err }); lerr == nil {
@@ -376,7 +369,7 @@ func isLoopback(host string) bool {
 // claudeSignedIn is the account `claude auth login` signed in to in config
 // directory dir, as magpie keeps it: the sign-in Claude Code kept, and who
 // it says that is, asked through the sign-in's proxy.
-func claudeSignedIn(cli claudeCLI, dir, proxy string) (savedLogin, error) {
+func claudeSignedIn(cli claudeCLI, dir string) (savedLogin, error) {
 	c, ok := readClaudeDir(dir)
 	if !ok {
 		return savedLogin{}, errors.New("Claude Code signed in, but kept no sign-in MegaPie can read")
@@ -385,7 +378,7 @@ func claudeSignedIn(cli claudeCLI, dir, proxy string) (savedLogin, error) {
 	defer cancel()
 	cmd := cli.probe(ctx, "auth", "status", "--json")
 	cmd.Dir = dir
-	env, err := cli.proxied(proxy, claudeSignInEnv(os.Environ(), dir))
+	env, err := netproxy.ClaudeEnv(claudeSignInEnv(os.Environ(), dir))
 	if err != nil {
 		return savedLogin{}, err
 	}

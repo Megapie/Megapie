@@ -113,7 +113,7 @@ func TestSealedTaskStillGoesToTheLeadsProviderAfterItsReplyBrokeOff(t *testing.T
 	relay.setOverload(false)
 	// a turn while xxxx rests for its overload is told the 529 without
 	// asking (holdsFor): the task's next turn comes after
-	overloadsOver(t, "xxxx")
+	checkNoAccountPenalty(t, "xxxx")
 	asked := relay.requests()
 	rec := codexSubTurn(s, "xxxx/gpt-6-astra", "lead-1", "", leadAsk+","+sealedReplyFernet)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "on it") {
@@ -247,15 +247,5 @@ func TestSealedTaskGoesToTheLeadsLoggedAccountFirst(t *testing.T) {
 	rec := ask(New(), "worker-1", "lead-1", "", sealedTaskFernet)
 	if rec.Code != 200 || grok.n != 0 || tried() != "acct-2" {
 		t.Fatalf("subagent: %d %s, grok asked %d times, accounts tried %q", rec.Code, rec.Body.String(), grok.n, tried())
-	}
-}
-
-// overloadsOver waits out the overload rests of provider id's accounts.
-func overloadsOver(t *testing.T, id string) {
-	t.Helper()
-	for _, r := range RestsUnder(id) {
-		if overloadRested(r) {
-			time.Sleep(time.Until(r.Until))
-		}
 	}
 }

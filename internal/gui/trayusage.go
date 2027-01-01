@@ -645,7 +645,7 @@ func TrayTotalPeriod(id string) (usage.Period, bool) {
 }
 
 // trayTotalSum is a period's sum as the Usage page's Requests tab and the
-// panel's Usage tab have it, the pages a click on it opens: the gateway's
+// panel's Usage tab have it: the gateway's
 // requests and the calls the agents' session files record beside them,
 // from the ledger's cached index; a var for tests. The Overview's summary,
 // summed before, left those calls out (NextCommit on Discord).
@@ -781,8 +781,8 @@ func trayEgressTip(lang string, r egress.Result) string {
 // trayEgress is the Claude accounts' way out as the tray tells it: Unknown
 // with no account.
 var trayEgress = func() egress.Result {
-	if cs := provider.ClaudeProxies(); len(cs) > 0 {
-		return egress.Worst(cs)
+	if provider.HasClaudeAccounts() {
+		return egress.Current()
 	}
 	return egress.Result{State: egress.Unknown}
 }
@@ -961,7 +961,6 @@ func trayName(q provider.SubscriptionQuota) string {
 // label's parts stacked, the shortest window over the longer ("42%" over
 // "18%"), in columns of two when it has more, or its balance alone.
 type TrayCell struct {
-	ID     string // stable provider/account identity, captured with the drawn cell
 	Icon   []byte // the logo as the Usage page has it (SVG or PNG); nil for none
 	Mono   bool   // a black glyph, drawn in the menu bar's text colour
 	Letter string // drawn in its place when there is no logo, or it can't be read
@@ -974,13 +973,13 @@ type TrayCell struct {
 func TrayPlain(cells []TrayCell) []TrayCell {
 	out := make([]TrayCell, len(cells))
 	for i, c := range cells {
-		out[i] = TrayCell{ID: c.ID, Plain: true, Rows: c.Rows}
+		out[i] = TrayCell{Plain: true, Rows: c.Rows}
 	}
 	return out
 }
 
 // TrayCardsView is what the tray shows for the cards: a cell for each
-// that has a label, with its stable identity for clicks; labels joined by
+// that has a label, labels joined by
 // " | " for a tray that shows text; and a tooltip spelling each out. A
 // card's rows are the windows its provider's kinds in pick name
 // (settings.TrayWindows), all when it names none.
@@ -995,7 +994,7 @@ func TrayCardsView(lang string, cards []provider.SubscriptionQuota, now time.Tim
 			continue
 		}
 		labels = append(labels, l)
-		c := TrayCell{ID: provider.QuotaCardID(q), Rows: strings.Split(l, " · ")}
+		c := TrayCell{Rows: strings.Split(l, " · ")}
 		for i, r := range c.Rows {
 			c.Rows[i] = trayRow(r)
 		}

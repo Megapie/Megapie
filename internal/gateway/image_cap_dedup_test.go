@@ -136,17 +136,24 @@ func TestImageCopiesUnderCapUntouched(t *testing.T) {
 	}
 }
 
-// Through Copilot: the refused turn is asked again with the copies left
-// out and nothing else, and every screen it showed reaches the model.
-func TestCopilotGeminiImageCopiesFirst(t *testing.T) {
+func TestCopilotGeminiImageCopiesSurviveRefusal(t *testing.T) {
 	var sent []string
 	var refused atomic.Int32
+	var last atomic.Value
 	copilotTurnFake(t, map[string]string{"gemini-4-carbon": `["/chat/completions"]`}, nil,
-		overTen(&refused), copilotImageCap, http.StatusBadRequest, &sent)
+		overTen(&refused, &last), copilotImageCap, http.StatusBadRequest, &sent)
 	s := New()
 	rec := postCapChat(t, s, shotsChat("copilot/gemini-4-carbon", []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 5, 5}, []int{90}))
-	if rec.Code != 200 || len(sent) != 1 || refused.Load() != 1 {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), copilotImageCap) || len(sent) != 0 || refused.Load() != 1 {
 		t.Fatalf("%d, %d answered, %d refused: %s", rec.Code, len(sent), refused.Load(), rec.Body.String())
 	}
-	shotsLeft(t, sent[0], []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 90}, nil, 2, 0)
+	got := last.Load().(string)
+	if capImages(got) != 12 || strings.Count(got, shot(5)) != 3 || strings.Contains(got, imageOverCap) {
+		t.Fatalf("changed screenshots: %s", got)
+	}
+	for _, n := range []int{0, 1, 2, 3, 4, 6, 7, 8, 90} {
+		if strings.Count(got, shot(n)) != 1 {
+			t.Fatalf("lost %s", shot(n))
+		}
+	}
 }

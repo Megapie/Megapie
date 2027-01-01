@@ -161,11 +161,11 @@ func TestGatewayKeyModelsHoldAKey(t *testing.T) {
 	// plan out of quota: its fallback is a model the key may not use
 	plan.code, plan.reply = 429, `{"error":{"message":"slow down"}}`
 	spareCalls := spare.calls
-	if w := chat(secrets[0], "plan/m1"); w.Code == 200 || spare.calls != spareCalls {
+	if w := chat(secrets[0], "plan/m1"); w.Code != 429 || w.Body.String() != plan.reply || spare.calls != spareCalls {
 		t.Fatal("a held key fell back to a model it may not use", w.Code, w.Body.String())
 	}
-	if w := chat(secrets[1], "plan/m1"); w.Code != 200 || !strings.Contains(w.Body.String(), "from-spare") {
-		t.Fatal("a free key's fallback", w.Code, w.Body.String())
+	if w := chat(secrets[1], "plan/m1"); w.Code != 429 || w.Body.String() != plan.reply || spare.calls != spareCalls {
+		t.Fatal("an unrestricted key must still receive the original 429", w.Code, w.Body.String())
 	}
 	// "all" takes it off
 	if _, err := access.Update("models-key", access.Change{Key: keys[0].ID}); err != nil {
@@ -273,14 +273,14 @@ func TestGatewayKeyModelsNameAGroup(t *testing.T) {
 			t.Fatalf("key %d asking %s: %d %s", c.key, c.model, w.Code, w.Body.String())
 		}
 	}
-	// the group's first member out of quota: the next member, through it
+	before := spare.calls
 	plan.code, plan.reply = 429, `{"error":{"message":"slow down"}}`
-	if w := chat(secrets[0], "group/both"); w.Code != 200 || !strings.Contains(w.Body.String(), "from-spare") {
-		t.Fatal("a named group's next member", w.Code, w.Body.String())
+	if w := chat(secrets[0], "group/both"); w.Code != 429 || w.Body.String() != plan.reply || spare.calls != before {
+		t.Fatal("a plain rate limit must not change members", w.Code, w.Body.String())
 	}
 	// but plan's own fallback, spare/m2, isn't Solo's
 	spareCalls := spare.calls
-	if w := chat(secrets[1], "group/solo"); w.Code == 200 || spare.calls != spareCalls {
+	if w := chat(secrets[1], "group/solo"); w.Code != 429 || w.Body.String() != plan.reply || spare.calls != spareCalls {
 		t.Fatal("a named group fell back outside itself", w.Code, w.Body.String())
 	}
 }

@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -56,26 +55,21 @@ func TestRemoteMessagesGatherCut(t *testing.T) {
 	}
 }
 
-// A proxy in front of a remote magpie (a Cloudflare Tunnel) answers 524
-// when no response headers come within its read timeout. The vendor says
-// nothing until the proxy has read a heartbeat from the remote gateway,
-// and a reply asked whole has none to send, so before gatherMessages the
-// proxy timed out; the local client now gets one JSON Message. The vendor
-// answers either way, as a real one does, so the old code fails on the
-// timeout alone.
 func TestRemoteMessagesWholeAcrossQuietProxy(t *testing.T) {
 	fresh(t)
 	quietFast(t)
-	heard := make(chan struct{})
-	var once sync.Once
+	var asked atomic.Int32
 	const message = `{"id":"msg_quiet","type":"message","role":"assistant","model":"m1","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":2}}`
 	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
-		select {
-		case <-heard:
-		case <-r.Context().Done():
-			return
-		case <-time.After(5 * time.Second):
+		if asked.Add(1) == 1 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(5 * time.Second):
+				t.Error("remote request outlived the proxy timeout")
+				return
+			}
 		}
 		if !streamOf(body) {
 			w.Header().Set("Content-Type", "application/json")
@@ -96,31 +90,11 @@ func TestRemoteMessagesWholeAcrossQuietProxy(t *testing.T) {
 	t.Cleanup(remote.Close)
 	addr, _ := url.Parse(remote.URL)
 	proxy := httputil.NewSingleHostReverseProxy(addr)
-	// the tunnel's read timeout: far under the vendor's 5s of silence,
-	// far over quietFast's 40ms to the first heartbeat
 	tunnel := &http.Transport{ResponseHeaderTimeout: time.Second}
 	t.Cleanup(tunnel.CloseIdleConnections)
 	proxy.Transport = tunnel
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		http.Error(w, "error code: 524", 524)
-	}
-	proxy.ModifyResponse = func(res *http.Response) error {
-		if !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
-			return nil
-		}
-		br := bufio.NewReader(res.Body)
-		line, err := br.ReadString('\n')
-		if err != nil {
-			return err
-		}
-		if strings.HasPrefix(line, ":") {
-			once.Do(func() { close(heard) })
-		}
-		res.Body = struct {
-			io.Reader
-			io.Closer
-		}{io.MultiReader(strings.NewReader(line), br), res.Body}
-		return nil
 	}
 	edge := httptest.NewServer(proxy)
 	t.Cleanup(edge.Close)
@@ -131,12 +105,21 @@ func TestRemoteMessagesWholeAcrossQuietProxy(t *testing.T) {
 	if _, err := office.Fetch(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"office/fixture/m1","stream":false,"max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`))
-	req.RemoteAddr = "127.0.0.1:51000"
-	req.Header.Set("User-Agent", "claude-cli/2.1.333")
-	rec := httptest.NewRecorder()
-	New().Handler().ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") || !json.Valid(rec.Body.Bytes()) {
+	gateway := New().Handler()
+	ask := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"office/fixture/m1","stream":false,"max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`))
+		req.RemoteAddr = "127.0.0.1:51000"
+		req.Header.Set("User-Agent", "claude-cli/2.1.333")
+		rec := httptest.NewRecorder()
+		gateway.ServeHTTP(rec, req)
+		return rec
+	}
+	first := ask()
+	if first.Code != 524 || !strings.Contains(first.Body.String(), "error code: 524") || asked.Load() != 1 {
+		t.Fatalf("proxy timeout: %d %q, upstream requests %d", first.Code, first.Body, asked.Load())
+	}
+	rec := ask()
+	if asked.Load() != 2 || rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") || !json.Valid(rec.Body.Bytes()) {
 		t.Fatalf("non-streaming client received %d %s %s", rec.Code, rec.Header(), rec.Body)
 	}
 	b := rec.Body.Bytes()

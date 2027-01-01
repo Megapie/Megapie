@@ -28,9 +28,9 @@ func probeTranslated(ctx context.Context, p provider.Provider, proto provider.Pr
 	if geminiGeneration(strings.ToLower(model)) >= 3 {
 		req.Effort = "low"
 	}
-	events, code, msg := probeServer().askTranslated(p, proto, model, http.Header{}, http.Header{})(ctx, req)
-	if events == nil {
-		return code, errors.New(msg)
+	events, failure := probeServer().askTranslated(p, proto, model, http.Header{})(ctx, req)
+	if failure != nil {
+		return failure.explain(p)
 	}
 	for ev := range events {
 		switch ev.Kind {

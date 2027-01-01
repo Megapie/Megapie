@@ -1,12 +1,16 @@
 package settings
 
 import (
+	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/steady"
 )
@@ -115,5 +119,53 @@ func testSaveConcurrent(t *testing.T, linked bool) {
 		if err != nil || !os.SameFile(a, b) {
 			t.Fatalf("saving split the hard link: %v", err)
 		}
+	}
+}
+
+// Two commands at once each change a setting, and both say it is saved:
+// both changes are in the file.
+func TestEditsByTwoProcessesAreBothKept(t *testing.T) {
+	if os.Getenv("MAGPIE_TEST_OTHER_EDIT") != "" {
+		fmt.Println("editing")
+		if err := Edit(func(s *Settings) error { s.CardColumns = 3; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	other := exec.Command(os.Args[0], "-test.run=^TestEditsByTwoProcessesAreBothKept$")
+	other.Env = append(os.Environ(), "MAGPIE_TEST_OTHER_EDIT=1")
+	out, err := other.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan error, 1)
+	if err := Edit(func(s *Settings) error {
+		if err := other.Start(); err != nil {
+			return err
+		}
+		said := bufio.NewReader(out)
+		if _, err := said.ReadString('\n'); err != nil {
+			return err
+		}
+		go func() {
+			_, _ = said.WriteTo(os.Stderr)
+			ended <- other.Wait()
+		}()
+		select { // the other one saves meanwhile, if it can
+		case err := <-ended:
+			ended <- err
+		case <-time.After(300 * time.Millisecond):
+		}
+		s.NoBird = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-ended; err != nil {
+		t.Fatal(err)
+	}
+	if s := Load(); !s.NoBird || s.CardColumns != 3 {
+		t.Errorf("noBird %v, cardColumns %d: want true and 3", s.NoBird, s.CardColumns)
 	}
 }

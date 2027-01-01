@@ -90,10 +90,6 @@ func TestPluginCapacityReturns503AndNeverCoolsDownProvider(t *testing.T) {
 	if r, resting := restingOf(c); resting {
 		t.Fatalf("provider rested after local capacity refusal: %+v", r)
 	}
-	if holdsFor([]candidate{c}).overload {
-		t.Fatal("provider marked overloaded after local capacity refusal")
-	}
-
 	// Next request immediately succeeds — no cooldown.
 	w2 := httptest.NewRecorder()
 	h.ServeHTTP(w2, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(reqBody)))
@@ -136,33 +132,15 @@ func TestPluginCapacityGatheredNonStreamResponses(t *testing.T) {
 		t.Fatalf("vendorOverloaded matched local capacity refusal: %s", body)
 	}
 	c := candidate{p: p, model: "m1", rest: p.ID}
-	if overloadedFailure(&c, status, rec.Header(), readError(body)) {
-		t.Fatalf("overloadedFailure matched local capacity refusal: %s", body)
-	}
 	if got := failure(status, body); got != failLocalCapacity {
 		t.Fatalf("failure() = %q, want %q", got, failLocalCapacity)
 	}
-	if got := toldFail(&Try{Status: status, Error: msg}); got != failLocalCapacity {
-		t.Fatalf("toldFail() = %q, want %q", got, failLocalCapacity)
-	}
-	rest := s.restAfter(&c, status, rec.Header(), body)
-	if rest.By != "off" {
-		t.Fatalf("restAfter = %+v, want By=off", rest)
+	label := readError([]byte(msg))
+	if got := label.failureLabel(&c, status, ""); got != failLocalCapacity {
+		t.Fatalf("failureLabel() = %q, want %q", got, failLocalCapacity)
 	}
 	if r, resting := restingOf(c); resting {
 		t.Fatalf("candidate rested despite By=off: %+v", r)
-	}
-}
-
-// nonPluginCandidates filters out other plugin candidates when the shared
-// local plugin host is saturated, while preserving non-plugin fallbacks.
-func TestPluginCapacitySkipsOtherPluginsKeepsDirect(t *testing.T) {
-	p1 := candidate{p: provider.PluginForTest("plug-a", "plug-a"), model: "m1"}
-	p2 := candidate{p: provider.PluginForTest("plug-b", "plug-b"), model: "m1"}
-	direct := candidate{p: provider.Provider{ID: "direct", Name: "Direct", Responses: "https://direct.example/v1"}, model: "m1"}
-	got := nonPluginCandidates([]candidate{p1, p2, direct})
-	if len(got) != 1 || got[0].p.ID != "direct" {
-		t.Fatalf("nonPluginCandidates = %+v, want only direct", got)
 	}
 }
 

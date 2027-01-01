@@ -37,6 +37,9 @@ var (
 )
 
 func (s *Server) drawModelScope(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
+	if err := d.layerRefusal(model); err != nil {
+		return drawn{}, http.StatusBadRequest, err
+	}
 	base := strings.TrimRight(p.Base(provider.Chat), "/")
 	req := map[string]any{"model": provider.UpstreamName(p, model), "prompt": d.Prompt}
 	if d.Size != "" && d.Size != "auto" {

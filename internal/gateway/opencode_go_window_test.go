@@ -84,74 +84,47 @@ func askGo(s *Server, model string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// Winnie7572 on X, tkhs101's #7496: with an OpenCode Go key's weekly
-// window used up, Go refuses its paid models and still serves its free
-// ones. The refusal of glm-5.3 rested the whole key, and hy4-flash-free
-// was answered the kept 429 in ~10ms without reaching Go. The rest is
-// glm-5.3's alone now, and hy4-flash-free reaches Go and is served —
-// free by models.dev's price alone, as in #7496, and by Go's own word.
 func TestOpenCodeGoPaidRefusalLeavesFreeModels(t *testing.T) {
 	for _, goWord := range []bool{false, true} {
 		t.Run(fmt.Sprint("Go's word ", goWord), func(t *testing.T) {
 			s, _, reached := goWindowServer(t, goWord, nil)
 			keyWindows(t, nil) // the key's windows not read: the refusal alone
-			if rec := askGo(s, "glm-5.3"); rec.Code != 429 {
+			if rec := askGo(s, "glm-5.3"); rec.Code != 429 || rec.Body.String() != goWeekly {
 				t.Fatalf("glm-5.3 answered %d %s", rec.Code, rec.Body)
 			}
-			restingUntil.Lock()
-			var rests []string
-			for id, r := range restingUntil.note {
-				rests = append(rests, fmt.Sprintf("%s (%s)", id, r.Why))
-				if id != "go/glm-5.3" {
-					defer t.Errorf("rests more than the paid model: %s by %s (%s)", id, r.By, r.Why)
-				}
-			}
-			restingUntil.Unlock()
-			if len(rests) == 0 {
-				t.Fatal("glm-5.3's refusal rested nothing")
-			}
+			restsNobody(t, "go")
 			for i := 0; i < 2; i++ {
 				if rec := askGo(s, "hy4-flash-free"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "from go") {
-					t.Fatalf("hy4-flash-free answered %d %s; rests %v", rec.Code, rec.Body, rests)
+					t.Fatalf("hy4-flash-free answered %d %s", rec.Code, rec.Body)
 				}
 			}
-			// glm-5.3 waits out its own rest, unasked
-			if rec := askGo(s, "glm-5.3"); rec.Code != 429 {
+			if rec := askGo(s, "glm-5.3"); rec.Code != 429 || rec.Body.String() != goWeekly {
 				t.Fatalf("glm-5.3 answered %d %s", rec.Code, rec.Body)
 			}
-			if got := reached(); strings.Join(got, " ") != "glm-5.3 hy4-flash-free hy4-flash-free" {
+			if got := reached(); strings.Join(got, " ") != "glm-5.3 hy4-flash-free hy4-flash-free glm-5.3" {
 				t.Fatalf("Go reached for %v", got)
 			}
 		})
 	}
 }
 
-// A free model Go refuses all the same (its docs say it doesn't) rests on
-// its own: the refusal says nothing of the paid ones (ggbdpq).
-func TestOpenCodeGoFreeRefusalRestsItself(t *testing.T) {
+func TestOpenCodeGoFreeModelRefusalDoesNotRestKey(t *testing.T) {
 	_, p, _ := goWindowServer(t, true, nil)
 	if !p.FreeBesidePaid("hy4-flash-free") {
 		t.Fatal("hy4-flash-free not free beside paid")
 	}
+	n := 0
 	s := New()
 	s.client = &http.Client{Transport: countTransport(func(r *http.Request) (*http.Response, error) {
+		n++
 		return &http.Response{StatusCode: 429, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(goWeekly))}, nil
 	})}
 	keyWindows(t, nil)
-	if rec := askGo(s, "hy4-flash-free"); rec.Code != 429 {
+	if rec := askGo(s, "hy4-flash-free"); rec.Code != 429 || rec.Body.String() != goWeekly || n != 1 {
 		t.Fatalf("hy4-flash-free answered %d %s", rec.Code, rec.Body)
 	}
-	restingUntil.Lock()
-	defer restingUntil.Unlock()
-	if len(restingUntil.note) == 0 {
-		t.Fatal("rested nothing")
-	}
-	for id := range restingUntil.note {
-		if id != "go/hy4-flash-free" {
-			t.Errorf("rests %s, want go/hy4-flash-free alone", id)
-		}
-	}
+	restsNobody(t, "go")
 }
 
 // The key's 5 hours read 100% from Go's /usage, and the user capped the
@@ -215,23 +188,17 @@ func TestOpenCodeGoKeyCapLeavesFreeModels(t *testing.T) {
 	}
 }
 
-// xzhih on X: a 429 on a free model beside paid ones is about that free
-// model alone. A rate limit on hy4-flash-free rested the whole Go key, so glm-5.3, which the key's
-// windows still had room for, was held for the rate limit's time, and its
-// row said the key was out. The rest and its notice are hy4-flash-free's
-// alone now, and glm-5.3 reaches Go and is served.
 func TestOpenCodeGoFreeRateLimitLeavesPaid(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		hdr    http.Header
-		body   string
-		rested bool // magpie rests on it (a time named), rather than trying again
+		name string
+		hdr  http.Header
+		body string
 	}{
 		{"named, with Retry-After", http.Header{"Content-Type": {"application/json"}, "Retry-After": {"600"}},
-			`{"error":{"message":"Rate limit exceeded. Please try again later.","type":"rate_limit_error"}}`, true},
+			`{"error":{"message":"Rate limit exceeded. Please try again later.","type":"rate_limit_error"}}`},
 		{"named, no time", http.Header{"Content-Type": {"application/json"}},
-			`{"error":{"message":"Rate limit exceeded. Please try again later.","type":"rate_limit_error"}}`, false},
-		{"bare", http.Header{}, "", false},
+			`{"error":{"message":"Rate limit exceeded. Please try again later.","type":"rate_limit_error"}}`},
+		{"bare", http.Header{}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			_, p, _ := goWindowServer(t, true, nil)
@@ -255,39 +222,23 @@ func TestOpenCodeGoFreeRateLimitLeavesPaid(t *testing.T) {
 				return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
 					Body: io.NopCloser(strings.NewReader(streamFor(r.URL.Path, "from go")))}, nil
 			})}
-			if rec := askGo(s, "hy4-flash-free"); rec.Code != 429 {
-				t.Fatalf("hy4-flash-free answered %d %s", rec.Code, rec.Body)
+			rec := askGo(s, "hy4-flash-free")
+			if rec.Code != 429 || rec.Body.String() != c.body || rec.Header().Get("Retry-After") != c.hdr.Get("Retry-After") {
+				t.Fatalf("got %d %s %s", rec.Code, rec.Header(), rec.Body)
 			}
-			restingUntil.Lock()
-			var rests []string
-			for id, r := range restingUntil.note {
-				rests = append(rests, id)
-				if id != "go/hy4-flash-free" {
-					t.Errorf("the free model's 429 rests %s by %s (%s), want go/hy4-flash-free alone", id, r.By, r.Why)
-				}
-			}
-			restingUntil.Unlock()
-			if c.rested && len(rests) == 0 {
-				t.Fatal("hy4-flash-free's 429 rested nothing")
-			}
+			restsNobody(t, "go")
 			if n, ok := noticeOf(t, "go"); ok {
 				t.Errorf("the Go key has a whole-key notice: %+v", n)
 			}
-			sunk.Lock()
-			_, sank := sunk.m["go"]
-			sunk.Unlock()
-			if sank {
-				t.Error("the Go key sank behind the others for the free model's 429")
-			}
 			for i := 0; i < 2; i++ {
 				if rec := askGo(s, "glm-5.3"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "from go") {
-					t.Fatalf("glm-5.3 answered %d %s; rests %v", rec.Code, rec.Body, rests)
+					t.Fatalf("glm-5.3 answered %d %s", rec.Code, rec.Body)
 				}
 			}
 			mu.Lock()
 			got := strings.Join(reached, " ")
 			mu.Unlock()
-			if !strings.HasPrefix(got, "hy4-flash-free") || !strings.HasSuffix(got, " glm-5.3 glm-5.3") {
+			if got != "hy4-flash-free glm-5.3 glm-5.3" {
 				t.Fatalf("Go reached for %s", got)
 			}
 		})

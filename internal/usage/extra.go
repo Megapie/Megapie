@@ -92,22 +92,8 @@ func AppendWith(r Record, x Extra) {
 	mu.Lock()
 	defer mu.Unlock()
 	path := Path()
-	f, before := openLog(path)
-	if f == nil {
-		return
-	}
-	if !holdLog {
-		defer f.Close()
-	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
-		if holdLog {
-			f.Close()
-			heldLog.f = nil
-		}
-		return
-	}
-	after, _ := statLogHandle(f)
-	noteLogAppend(path, before, after)
+	_, _, err = writeLog(path, append(b, '\n'))
+	tellLogWrite(path, err)
 }
 
 // viaMap is an immutable snapshot of the log's ViaID entries, read lock-free

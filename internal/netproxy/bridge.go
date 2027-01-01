@@ -320,15 +320,14 @@ func EnvForBun(env []string) []string {
 	return out
 }
 
-// EnvForBunWith is EnvWith's env (the proxy choice names, see With) for a
-// Bun-built CLI magpie runs on a provider's behalf — Claude Code, for its
+// ClaudeEnv applies the global proxy to the Bun-based Claude Code CLI for its
 // subscription's requests, warm-ups, usage and sign-ins — with a SOCKS5
 // proxy bridged as EnvForBun bridges it. Given socks5:// as it was, Claude
 // Code failed every request as UnsupportedProxyProtocol, after minutes of
 // its own retries (#2651). A SOCKS proxy whose bridge can't start is an
 // error, at once: the CLI would fail with it every time.
-func EnvForBunWith(choice string, env []string) ([]string, error) {
-	env = EnvWith(choice, env)
+func ClaudeEnv(env []string) ([]string, error) {
+	env = Env(env)
 	out := make([]string, 0, len(env))
 	for _, e := range env {
 		k, v, _ := strings.Cut(e, "=")

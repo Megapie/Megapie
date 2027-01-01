@@ -170,7 +170,6 @@ func TestPluginProvider(t *testing.T) {
 		t.Fatalf("the mark stayed after a request went through: %q", l)
 	}
 
-	// a second account: the first rate limited, a request goes on the second
 	if _, err := provider.PluginAPIKey(ctx, "fakeco", 0, nil, "k2"); err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +178,7 @@ func TestPluginProvider(t *testing.T) {
 	}
 	mu.Lock()
 	limited = "Bearer k1"
+	before := len(got)
 	mu.Unlock()
 	var staled []string
 	staleAllowance = func(agent, user string) {
@@ -191,17 +191,16 @@ func TestPluginProvider(t *testing.T) {
 	code, body := postAs(t, s, "", `{"model":"fakeco/fake-1","messages":[{"role":"user","content":"hello"}]}`)
 	mu.Lock()
 	last := got[len(got)-1]
+	calls := len(got) - before
 	mu.Unlock()
-	if code != 200 || !strings.Contains(body, "hi from chat") || last.auth != "Bearer k2" {
+	if code != 429 || body != `{"error":{"message":"rate limited"}}` || last.auth != "Bearer k1" || calls != 1 {
 		t.Fatalf("with the first account limited: %d %s, upstream saw %+v", code, body, last)
 	}
-	// the limited account's allowance is asked again as its usage is kept,
-	// and it rests as that account
 	mu.Lock()
 	asked := slices.Clone(staled)
 	mu.Unlock()
-	if !slices.Contains(asked, "plugin:fakeco") {
-		t.Fatalf("the limited account's allowance went stale as %q, not plugin:fakeco", asked)
+	if len(asked) != 0 {
+		t.Fatalf("a plain rate limit expired allowances %v", asked)
 	}
 	restingUntil.Lock()
 	var rests []string
@@ -209,8 +208,8 @@ func TestPluginProvider(t *testing.T) {
 		rests = append(rests, r.agent)
 	}
 	restingUntil.Unlock()
-	if !slices.Contains(rests, "plugin:fakeco") {
-		t.Fatalf("the limited account rests as %q, not plugin:fakeco", rests)
+	if len(rests) != 0 {
+		t.Fatalf("a plain rate limit rested %v", rests)
 	}
 
 	if err := plugin.SignOut(ctx, "fakeco", ""); err != nil {

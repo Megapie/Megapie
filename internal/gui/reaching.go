@@ -6,9 +6,8 @@ import (
 )
 
 // The loops that reach other computers by themselves, Remote magpies on
-// the local network among them: the remotes' updates, the Library's
-// linked sets (which follow a Remote magpie's picks and borrow its
-// skills), and the reads of every allowance and sign-in for the alerts.
+// the local network among them: the remotes' updates, and the reads of
+// every allowance and sign-in for the alerts.
 // They stop while a restart hands the gateway to the new version
 // (beginHandover): on a Mac this one runs from the copy the update moved
 // aside (update.retiredPath) by then, and macOS asked again to let magpie

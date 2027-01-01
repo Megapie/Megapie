@@ -7,23 +7,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// TestCodexOwnSignInAskedAgainAfterEOF: a turn of one of Codex's own
-// models, which goes to ChatGPT on Codex's own sign-in, met a connection
-// closed with nothing of a reply — a fresh one, which Go's transport
-// doesn't send again by itself (aetrox333 on Discord: "OpenAI can't be
-// reached (Post …: EOF)" after 43ms, every time, through a fake-IP
-// proxy). It is asked again on a new connection, as the accounts loop asks
-// its last account again after the same 502, and Codex has the reply.
-func TestCodexOwnSignInAskedAgainAfterEOF(t *testing.T) {
+func TestCodexOwnSignInDoesNotReplayAfterEOF(t *testing.T) {
 	codexSignedIn(t)
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	var posts atomic.Int64
 	h := func(w http.ResponseWriter, r *http.Request) {
 		io.ReadAll(r.Body)
@@ -64,23 +53,17 @@ func TestCodexOwnSignInAskedAgainAfterEOF(t *testing.T) {
 		req.Header.Set("chatgpt-account-id", "acct-1")
 		req.Header.Set("Accept", "text/event-stream")
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
-			t.Fatalf("%s: status %d after a dropped connection, want the reply asked again for: %.300s", m, rec.Code, rec.Body.String())
+		if rec.Code != 502 || !strings.Contains(rec.Body.String(), "EOF") {
+			t.Fatalf("%s: expected original connection failure, got %d: %.300s", m, rec.Code, rec.Body.String())
 		}
-		if n := posts.Load(); n != 2 {
-			t.Fatalf("%s: ChatGPT was asked %d times, want 2 (the dropped try and one more)", m, n)
+		if n := posts.Load(); n != 1 {
+			t.Fatalf("%s: ChatGPT was asked %d times, want 1", m, n)
 		}
 	}
 }
 
-// TestCodexOwnSignInEOFTold: a connection dropped on every try is asked
-// again only as many times as an overload is, and Codex is then told
-// OpenAI couldn't be reached, as before.
 func TestCodexOwnSignInEOFTold(t *testing.T) {
 	codexSignedIn(t)
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	var posts atomic.Int64
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.ReadAll(r.Body)
@@ -104,7 +87,7 @@ func TestCodexOwnSignInEOFTold(t *testing.T) {
 	if rec.Code != 502 || !strings.Contains(rec.Body.String(), "OpenAI can't be reached") {
 		t.Fatalf("status %d, want 502 saying OpenAI can't be reached: %.300s", rec.Code, rec.Body.String())
 	}
-	if n := posts.Load(); n != int64(lastRetries)+1 {
-		t.Fatalf("ChatGPT was asked %d times, want %d", n, lastRetries+1)
+	if n := posts.Load(); n != 1 {
+		t.Fatalf("ChatGPT was asked %d times, want %d", n, 1)
 	}
 }

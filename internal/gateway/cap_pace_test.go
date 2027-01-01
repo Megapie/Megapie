@@ -265,9 +265,13 @@ func TestPaceRefusalSaysWhatEndsIt(t *testing.T) {
 		{"both", []Weighed{share, pace}, "renews, or " + caught + "; ", "", ""},
 	} {
 		msg, _ := cappedError("gpt-5.5", c.ws, now)
-		sealed, _ := checkpointCappedError(t.Context(), "gpt-5.5", checkpointWriter{}, c.ws, now)
+		sealed, _ := checkpointCappedError(t.Context(), "gpt-5.5", checkpointWriter{Who: "codex@a@example.com"}, c.ws, now)
 		for what, s := range map[string]string{"refusal": msg, "compacted": sealed} {
-			if !strings.Contains(s, c.has) || c.hasnt != "" && strings.Contains(s, c.hasnt) || !strings.Contains(s, c.advice) {
+			want := c.has
+			if what == "compacted" {
+				want = strings.TrimSuffix(want, "; ") + ". To go on now, "
+			}
+			if !strings.Contains(s, want) || c.hasnt != "" && strings.Contains(s, c.hasnt) || !strings.Contains(s, c.advice) {
 				t.Errorf("%s, %s: %s", c.name, what, s)
 			}
 		}

@@ -24,14 +24,14 @@ func dockHome(t *testing.T) {
 
 func TestRetiredWindowOptions(t *testing.T) {
 	dockHome(t)
-	if err := os.WriteFile(Path(), []byte(`{"theme":"dark","dock":true,"dockWindow":true,"dockNever":true,"dockSettled":true,"onTop":true,"window":[960,720],"windowAt":[-1440,120],"windowMaximised":true,"lightweight":true,"gpuRendering":false,"keepAwake":true}`), 0600); err != nil {
+	if err := os.WriteFile(Path(), []byte(`{"theme":"dark","dock":true,"dockWindow":true,"dockNever":true,"dockSettled":true,"onTop":true,"window":[960,720],"windowAt":[-1440,120],"windowMaximised":true,"lightweight":true,"gpuRendering":false,"reduceMotion":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := Save(Load()); err != nil {
 		t.Fatal(err)
 	}
 	b, err := os.ReadFile(Path())
-	if s := Load(); err != nil || s.Theme != "dark" || !s.KeepAwake {
+	if s := Load(); err != nil || s.Theme != "dark" || !s.ReduceMotion {
 		t.Fatalf("saved window settings: %s %v", b, err)
 	}
 	for _, prefix := range []string{`"dock`, `"onTop"`, `"window"`, `"windowAt"`, `"windowMaximised"`, `"lightweight"`, `"gpuRendering"`} {

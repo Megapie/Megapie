@@ -21,7 +21,7 @@ const (
 // the body (bodyItem), its keys in order as json.Marshal writes a map's.
 type geminiPart struct {
 	kind      gemKind
-	ofTool    bool            // an image or a recording a tool returned; not written
+	ofTool    bool            // an image or a file a tool returned; not written
 	asGiven   bool            // args keep the order the client gave their keys in
 	text      string          // what a text or a response says, media's base64, a file's URI
 	name      string          // a function's name; of media or a file, its type

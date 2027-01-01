@@ -121,9 +121,6 @@ func readCareful(ctx context.Context, ps []provider.Provider, models []string) {
 	wg.Wait()
 }
 
-// carefulOf is the providers a request for model on p may go to, with the
-// model each is asked: p, then its fallbacks, as plan takes them; a
-// group's members.
 func carefulOf(p provider.Provider, model string, ms []provider.Member) ([]provider.Provider, []string) {
 	var ps []provider.Provider
 	var models []string
@@ -133,11 +130,7 @@ func carefulOf(p provider.Provider, model string, ms []provider.Member) ([]provi
 		}
 		return ps, models
 	}
-	ps, models = append(ps, p), append(models, model)
-	for _, m := range provider.FallbackModels(p) {
-		ps, models = append(ps, m.Provider), append(models, m.Model)
-	}
-	return ps, models
+	return []provider.Provider{p}, []string{model}
 }
 
 // anyCareful says whether any of ps is careful, so a request to none of

@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -31,15 +30,6 @@ func TestOpenCodeGoOldWholeKeyRestsLetGo(t *testing.T) {
 	limitNotices.m["go/glm-5.3"] = LimitNotice{Key: "go/glm-5.3", Why: failQuota, Status: 429, Model: "glm-5.3", At: now.Add(-time.Minute), Until: now.Add(14 * time.Hour)}
 	limitNotices.Unlock()
 	saveNotices()
-	restingUntil.Lock()
-	for _, k := range []string{"go", "openai"} {
-		r := Rest{Why: failCredit, Status: http.StatusPaymentRequired, By: "credit", Failures: 3, Key: k, Until: now.Add(8 * time.Hour)}
-		restingUntil.m[k], restingUntil.note[k] = r.Until, r
-	}
-	restingUntil.Unlock()
-	saveRests()
-
-	restartRests()
 	restartNotices()
 
 	if n, ok := noticeOf(t, "go"); ok {
@@ -54,9 +44,7 @@ func TestOpenCodeGoOldWholeKeyRestsLetGo(t *testing.T) {
 	if _, ok := noticeOf(t, "openai"); !ok {
 		t.Error("OpenAI's whole-key notice was let go")
 	}
-	if _, ok := restOf("openai"); !ok {
-		t.Error("OpenAI's whole-key ladder rest was let go")
-	}
+	checkNoAccountPenalty(t, "openai")
 	// the file is written without it, so no other reader shows it
 	b, err := os.ReadFile(noticesPath())
 	if err != nil {

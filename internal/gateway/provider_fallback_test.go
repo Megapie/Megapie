@@ -35,74 +35,37 @@ func setOwnFallback(t *testing.T, id string, fallback ...string) {
 	}
 }
 
-func TestFallbackIsScopedToTheProvider(t *testing.T) {
-	plan, a, b := fallbackProviders(t)
-	plan.fail = map[string]int{"kp": 429}
-	setOwnFallback(t, "plan", "a/x")
-	code, body := postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from ka") || len(plan.tried) != 1 || len(a.tried) != 1 || len(b.tried) != 0 {
-		t.Fatalf("plan/m out of quota, a/x: %d %s (plan %v, a %v, b %v)", code, body, plan.tried, a.tried, b.tried)
-	}
-	// With no fallback, an in-place retry still goes to plan/m.
-	fastPauses(t)
-	retryRulesSet(t, 1, "", "")
-	plan.tried, a.tried = nil, nil
-	noRests()
-	setOwnFallback(t, "plan")
-	if code, _ := postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`); code != 429 || strings.Join(plan.tried, ",") != "kp,kp" || len(a.tried)+len(b.tried) != 0 {
-		t.Fatalf("no fallback set: %d, plan %v, a %v, b %v", code, plan.tried, a.tried, b.tried)
-	}
-}
-
-func TestProviderFallbackOrder(t *testing.T) {
-	plan, a, b := fallbackProviders(t)
-	plan.fail = map[string]int{"kp": 429}
-	setOwnFallback(t, "plan", "b/x", "a/x")
-	code, body := postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from kb") || len(a.tried) != 0 {
-		t.Fatalf("own b/x, then a/x: %d %s (a %v, b %v)", code, body, a.tried, b.tried)
-	}
-	b.fail = map[string]int{"kb": 429}
-	code, body = postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from ka") || len(a.tried) != 1 {
-		t.Fatalf("own b/x out too: %d %s (a %v, b %v)", code, body, a.tried, b.tried)
-	}
-	noRests()
-	plan.tried, a.tried, b.tried = nil, nil, nil
-	b.fail = nil
-	setOwnFallback(t, "plan", "a/x", "b/x")
-	a.fail = map[string]int{"ka": 500}
-	code, body = postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from kb") || len(a.tried) != 1 || len(b.tried) != 1 {
-		t.Fatalf("own a/x, b/x: %d %s (a %v, b %v)", code, body, a.tried, b.tried)
-	}
-}
-
-func TestProviderFallbacksAreNotRecursive(t *testing.T) {
-	plan, a, b := fallbackProviders(t)
-	a.fail = map[string]int{"ka": 500}
-	b.fail = map[string]int{"kb": 500}
-	plan.fail = map[string]int{"kp": 500}
-	setOwnFallback(t, "a", "plan/m")
-	setOwnFallback(t, "plan", "b/x")
-	if code, _ := postAs(t, New(), "", `{"model":"a/x","messages":[{"role":"user","content":"hi"}]}`); code == 200 {
-		t.Fatal("every one failing answered 200")
-	}
-	if len(a.tried) == 0 || len(plan.tried) != len(a.tried) || len(b.tried) != 0 {
-		t.Fatalf("a/x should try only its own plan/m: a %v, plan %v, b %v", a.tried, plan.tried, b.tried)
-	}
-}
-
-func TestGroupAsProviderFallback(t *testing.T) {
-	plan, a, b := fallbackProviders(t)
-	plan.fail = map[string]int{"kp": 429}
-	if err := provider.SaveGroup(provider.Group{ID: "backup", Name: "Backup", Members: []string{"b/x", "a/x"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	setOwnFallback(t, "plan", "group/backup")
-	code, body := postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from kb") || len(a.tried) != 0 {
-		t.Fatalf("group/backup: %d %s (a %v, b %v)", code, body, a.tried, b.tried)
+func TestLegacyFallbackNeverAddsAnAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		fallback []string
+	}{
+		{"none", 429, nil},
+		{"provider", 429, []string{"a/x"}},
+		{"ordered", 429, []string{"b/x", "a/x"}},
+		{"reversed", 429, []string{"a/x", "b/x"}},
+		{"group", 429, []string{"auto/x"}},
+		{"cycle", 500, []string{"a/x", "plan/m"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, a, b := fallbackProviders(t)
+			orderedTestGroup(t, "x", "b/x", "a/x")
+			setOwnFallback(t, "plan", tc.fallback...)
+			setOwnFallback(t, "a", "plan/m", "b/x")
+			plan.fail = map[string]int{"kp": tc.status}
+			s := New()
+			for n := 1; n <= 2; n++ {
+				code, body := postAs(t, s, "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
+				if code != tc.status || body != `{"error":{"message":"slow down"}}` || len(plan.tried) != n || plan.tried[n-1] != "kp" || len(a.tried) != 0 || len(b.tried) != 0 {
+					t.Fatalf("turn %d: %d %s (plan %v, a %v, b %v)", n, code, body, plan.tried, a.tried, b.tried)
+				}
+				r := lastRoute(s)
+				if r.Status != tc.status || len(r.Tries) != 1 || r.Tries[0].ID != "plan" || r.Tries[0].Rest != nil {
+					t.Fatalf("route: %+v", r)
+				}
+			}
+		})
 	}
 }
 
@@ -116,7 +79,7 @@ func TestAloneStaysOnProvider(t *testing.T) {
 	}
 	s := New()
 	with := s.candidates(*p, "m", provider.Chat)
-	if len(with) != 2 || with[0].p.ID != "plan" || with[1].p.ID != "a" {
+	if len(with) != 1 || with[0].p.ID != "plan" {
 		t.Fatalf("plan/m's candidates with a/x: %v", candidateIDs(with))
 	}
 	if alone := s.candidates(p.Alone(), "m", provider.Chat); len(alone) != 1 || alone[0].p.ID != "plan" {
@@ -163,12 +126,12 @@ func TestCountTokensSkipsProviderFallback(t *testing.T) {
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages/count_tokens", strings.NewReader(
 		`{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)))
-	if !strings.Contains(strings.Join(asked, ","), "kp") || strings.Contains(strings.Join(asked, ","), "ko") {
+	if rec.Code != 429 || rec.Body.String() != `{"error":{"message":"limited"}}` || strings.Join(asked, ",") != "kp" {
 		t.Fatalf("count asked %v (%d %s): the fallback counted", asked, rec.Code, rec.Body.String())
 	}
 }
 
-func TestCappedCodexUsesConfiguredGroup(t *testing.T) {
+func TestCappedDirectCodexNeverUsesAnotherGroup(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run(fmt.Sprint(stream), func(t *testing.T) {
 			codexSignedIn(t)
@@ -179,18 +142,18 @@ func TestCappedCodexUsesConfiguredGroup(t *testing.T) {
 			}
 			a := &scripted{replies: []reply{{200, "", chatSSEReply("OK")}}}
 			c := &scripted{replies: []reply{{200, "", chatSSEReply("OK")}}}
-			scriptedOn(t, "a", provider.Chat, a)
-			scriptedOn(t, "c", provider.Chat, c)
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"codex/gpt-5.5", "a/m"}}); err != nil {
-				t.Fatal(err)
-			}
+			serveOn(t, "a", "ka", []string{"gpt-5.5"}, a)
+			serveOn(t, "c", "kc", []string{"gpt-5.5"}, c)
+			typeCodexModels(t, "gpt-5.5")
+			orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5", "a/gpt-5.5")
 			rec := httptest.NewRecorder()
-			req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(fmt.Sprintf(`{"model":"gpt-5.5","stream":%v,"input":"hi"}`, stream)))
+			req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(fmt.Sprintf(`{"model":"codex/gpt-5.5","stream":%v,"input":"hi"}`, stream)))
+
 			req.Header.Set("Authorization", "Bearer chatgpt-token")
 			req.Header.Set("chatgpt-account-id", "acct-1")
 			New().Handler().ServeHTTP(rec, req)
 			tried, _ := b.seen()
-			if rec.Code != 200 || tried != "" || a.n != 1 || c.n != 0 {
+			if rec.Code != 429 || !strings.Contains(rec.Body.String(), "70% cap") || tried != "" || a.n != 0 || c.n != 0 {
 				t.Fatalf("%d %s (codex %q, group's a %d, unrelated c %d)", rec.Code, rec.Body.String(), tried, a.n, c.n)
 			}
 		})

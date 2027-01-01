@@ -44,6 +44,14 @@ func drawingRelay(t *testing.T, id string, imageIDs ...string) *easel {
 
 func drawingMainTurn(t *testing.T, s *Server, model, session, turn, kind, token string) {
 	t.Helper()
+	w := drawingTurnResponse(t, s, model, session, turn, kind, token)
+	if w.Code != 200 {
+		t.Fatalf("main turn: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func drawingTurnResponse(t *testing.T, s *Server, model, session, turn, kind, token string) *httptest.ResponseRecorder {
+	t.Helper()
 	metadata, _ := json.Marshal(map[string]string{"turn_id": turn, "thread_source": "user"})
 	body, _ := json.Marshal(map[string]any{"model": model, "input": "hi", "client_metadata": map[string]string{"x-codex-turn-metadata": string(metadata)}})
 	r := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(string(body)))
@@ -58,9 +66,7 @@ func drawingMainTurn(t *testing.T, s *Server, model, session, turn, kind, token 
 	}
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
-	if w.Code != 200 {
-		t.Fatalf("main turn: %d %s", w.Code, w.Body.String())
-	}
+	return w
 }
 
 func drawingToolCall(t *testing.T, s *Server, path, model, session, turn, token string) (int, imagesAnswer, string) {
@@ -237,9 +243,17 @@ func TestCodexDrawingFollowsActualGroupMember(t *testing.T) {
 	second := drawingRelay(t, "second", "gpt-image-2")
 	orderedTestGroup(t, "text", "first/text", "second/text")
 	server := New()
+	w := drawingTurnResponse(t, server, "group/auto-text", "session", "failed-turn", "", "magpie-codex")
+	if w.Code != 429 || w.Body.String() != `{"error":{"message":"busy"}}` {
+		t.Fatalf("main turn: %d %s", w.Code, w.Body)
+	}
+	if tried := lastRoute(server).Tries; len(tried) != 1 || tried[0].ID != "first" || tried[0].Status != 429 || tried[0].Rest != nil {
+		t.Fatalf("refusal: %+v", tried)
+	}
+	orderedTestGroup(t, "text", "second/text", "first/text")
 	drawingMainTurn(t, server, "group/auto-text", "session", "turn", "", "magpie-codex")
 	tries := lastRoute(server).Tries
-	if len(tries) != 2 || tries[0].ID != "first" || tries[0].Status != 429 || tries[1].ID != "second" || tries[1].Status != 200 {
+	if len(tries) != 1 || tries[0].ID != "second" || tries[0].Status != 200 {
 		t.Fatalf("main turn attempts: %+v", tries)
 	}
 	code, answer, raw := drawingToolCall(t, server, "/v1/images/generations", "gpt-image-2", "", "turn", "magpie-codex")

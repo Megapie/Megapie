@@ -2,10 +2,7 @@ package gateway
 
 // The service tier a request asked for, what went out on each try and
 // what the vendor said it ran at, for the usage log, its CSV and the
-// route (#1784). Fast's and Ultrafast's priority processing bills at
-// more than the default, and the tier a request went at could change on
-// the way: a fast pick asks for priority, and an account whose plan
-// doesn't offer Ultrafast is asked for priority in its place.
+// route (#1784).
 
 import (
 	"cmp"

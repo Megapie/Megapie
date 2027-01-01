@@ -169,7 +169,7 @@ func TestCopilotTakesClaudeCodesOverlongCallID(t *testing.T) {
 	}
 }
 
-func TestTranslatedResponsesLearnsCallIDLimit(t *testing.T) {
+func TestTranslatedResponsesPreserveCallIDOnRefusal(t *testing.T) {
 	chat := `{"model":"relay/gpt-6.1","stream":true,"messages":[
 		{"role":"user","content":"list the files"},
 		{"role":"assistant","content":null,"tool_calls":[{"id":"` + cursorCallID + `","type":"function","function":{"name":"shell","arguments":"{\"cmd\":\"ls\"}"}}]},
@@ -194,21 +194,18 @@ func TestTranslatedResponsesLearnsCallIDLimit(t *testing.T) {
 				recorder := httptest.NewRecorder()
 				body := strings.Replace(client.body, "relay/gpt-6.1", model, 1)
 				gateway.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, client.path, strings.NewReader(body)))
-				if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), "DONE") {
+				if recorder.Code != 400 || !strings.Contains(recorder.Body.String(), "input[0].call_id") || !strings.Contains(recorder.Body.String(), "string too long") {
 					t.Fatalf("%d %s", recorder.Code, recorder.Body.String())
 				}
 			}
 			asked := upstream.sent()
-			if len(asked) != 8 {
-				t.Fatalf("asked the relay %d times, want 5 turns and one retry per provider/model", len(asked))
+			if len(asked) != 5 {
+				t.Fatalf("asked the relay %d times, want one ask per turn", len(asked))
 			}
-			for _, index := range []int{0, 3, 5} {
+			for index := range asked {
 				if len(asked[index]) != 2 || asked[index][0] != cursorCallID || asked[index][1] != cursorCallID {
-					t.Fatalf("request %d changed the opaque call IDs before this provider/model refused them: %v", index, asked[index])
+					t.Fatalf("request %d changed the opaque call IDs: %v", index, asked[index])
 				}
-			}
-			for _, index := range []int{1, 2, 4, 6, 7} {
-				checkPairBound(t, asked[index])
 			}
 		})
 	}
@@ -226,9 +223,10 @@ func TestTranslatedResponsesKnownCallIDLimits(t *testing.T) {
 				upstream.ServeHTTP(writer, request)
 			}))
 			t.Cleanup(proxy.Close)
-			config := provider.Provider{ID: vendor, Name: vendor, Key: "k", Models: []string{"gpt-5.5"}, Responses: "http://api.openai.com/v1", Proxy: proxy.URL}
+			config := provider.Provider{ID: vendor, Name: vendor, Key: "k", Models: []string{"gpt-5.5"}, Responses: "http://api.openai.com/v1"}
+			t.Setenv("ALL_PROXY", proxy.URL)
 			if vendor == "azure" {
-				config.Preset, config.Proxy = provider.AzurePreset, ""
+				config.Preset = provider.AzurePreset
 				config.Responses = proxy.URL + "/openai/v1"
 			}
 			if err := provider.Save(config); err != nil {
@@ -257,12 +255,11 @@ func TestTranslatedResponsesCallIDRefusalBoundaries(t *testing.T) {
 	for _, scenario := range []struct {
 		name, errorBody string
 		passErrors      bool
-		requests        int
 	}{
-		{"rejected again", lengthError, false, 3},
-		{"errors pass", lengthError, true, 2},
-		{"missing signature", `{"error":{"message":"Function call is missing a thought_signature in functionCall parts."}}`, false, 2},
-		{"other field", `{"error":{"message":"Invalid 'input[1].content': string too long. Expected a string with maximum length 64."}}`, false, 2},
+		{"default", lengthError, false},
+		{"errors pass", lengthError, true},
+		{"missing signature", `{"error":{"message":"Function call is missing a thought_signature in functionCall parts."}}`, false},
+		{"other field", `{"error":{"message":"Invalid 'input[1].content': string too long. Expected a string with maximum length 64."}}`, false},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			fresh(t)
@@ -285,18 +282,16 @@ func TestTranslatedResponsesCallIDRefusalBoundaries(t *testing.T) {
 			for range 2 {
 				recorder := httptest.NewRecorder()
 				gateway.Handler().ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body)))
-				if recorder.Code != http.StatusBadRequest {
+				if recorder.Code != http.StatusBadRequest || recorder.Body.String() != scenario.errorBody {
 					t.Fatalf("%d %s", recorder.Code, recorder.Body.String())
 				}
 			}
 			asked := upstream.sent()
-			if len(asked) != scenario.requests {
-				t.Fatalf("upstream requests = %d, want %d", len(asked), scenario.requests)
+			if len(asked) != 2 {
+				t.Fatalf("upstream requests = %d, want %d", len(asked), 2)
 			}
 			for index, ids := range asked {
-				if scenario.requests == 3 && index > 0 {
-					checkPairBound(t, ids)
-				} else if len(ids) != 2 || ids[0] != cursorCallID || ids[1] != cursorCallID {
+				if len(ids) != 2 || ids[0] != cursorCallID || ids[1] != cursorCallID {
 					t.Fatalf("request %d changed call IDs: %v", index, ids)
 				}
 			}
@@ -331,12 +326,7 @@ func TestResponsesOverlongCallIDToChatBound(t *testing.T) {
 	checkPairBound(t, asked[0])
 }
 
-// A Responses client's own request relayed to an upstream magpie can't
-// tell checks call ids goes byte for byte, until the upstream refuses an
-// overlong call_id: asked once more with call ids bound, and from then on
-// asked that way at once. An upstream known to check them (Copilot) is
-// sent them bound from the first ask.
-func TestRelayRefusingOverlongCallIDAskedAgain(t *testing.T) {
+func TestRelayPassesOverlongCallIDRefusal(t *testing.T) {
 	ask := `{"model":"%s","stream":true,"store":false,"input":[
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"list the files"}]},
 		{"type":"function_call","call_id":"` + cursorCallID + `","name":"shell","arguments":"{\"cmd\":\"ls\"}"},
@@ -353,19 +343,19 @@ func TestRelayRefusingOverlongCallIDAskedAgain(t *testing.T) {
 		for turn := range 2 {
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(strings.Replace(ask, "%s", "relay/gpt-6.1", 1))))
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "DONE") {
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "input[0].call_id") || !strings.Contains(rec.Body.String(), "string too long") {
 				t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
 			}
 		}
 		asked := up.sent()
-		if len(asked) != 3 {
-			t.Fatalf("asked the relay %d times, want the refusal, the ask again and the next turn", len(asked))
+		if len(asked) != 2 {
+			t.Fatalf("asked the relay %d times, want one per turn", len(asked))
 		}
-		if asked[0][0] != cursorCallID {
-			t.Errorf("the first ask went as %q, not as the client sent it", asked[0][0])
+		for i, ids := range asked {
+			if len(ids) != 2 || ids[0] != cursorCallID || ids[1] != cursorCallID {
+				t.Errorf("turn %d changed call ids: %v", i+1, ids)
+			}
 		}
-		checkPairBound(t, asked[1])
-		checkPairBound(t, asked[2])
 	})
 	t.Run("copilot", func(t *testing.T) {
 		up := &callIDChecker{}

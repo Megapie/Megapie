@@ -193,16 +193,9 @@ func TestCodexGoneOnTheBackendsErrorIsTheError(t *testing.T) {
 	}
 }
 
-// And the agent's retry goes to the group's other member, as it does when the
-// agent stays on: the member whose reply broke off isn't kept for it.
-func TestRetryAfterTheStreamsErrorIsAnothers(t *testing.T) {
+func TestRetryAfterTheStreamsErrorKeepsGroupOrder(t *testing.T) {
 	const said = "The provider is overloaded"
 	setup(t, provider.Anthropic, &fake{t: t})
-	// the rest set long: the package's retryPause of 1ms makes it 24 to
-	// 36ms, over before the retry came on a slow runner (#11571)
-	jitter := overloadJitter
-	overloadJitter = func() float64 { return 2000 }
-	t.Cleanup(func() { overloadJitter = jitter })
 	asked := map[string]int{}
 	for _, id := range []string{"one", "two"} {
 		serveOn(t, id, "k", []string{"m1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -221,13 +214,14 @@ func TestRetryAfterTheStreamsErrorIsAnothers(t *testing.T) {
 	}
 	orderedTestGroup(t, "m1", "one/m1", "two/m1")
 	s := New()
-	for range 2 {
+	for i := range 2 {
 		ctx, cancel := context.WithCancel(context.Background())
 		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/chat/completions", strings.NewReader(`{"model":"auto/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
-		s.Handler().ServeHTTP(&goneOnWord{ResponseRecorder: httptest.NewRecorder(), cancel: cancel, word: said}, req)
+		w := &goneOnWord{ResponseRecorder: httptest.NewRecorder(), cancel: cancel, word: said}
+		s.Handler().ServeHTTP(w, req)
 		cancel()
-	}
-	if asked["one"] != 1 || asked["two"] != 1 {
-		t.Fatalf("one asked %d times, two %d: want the retry with two", asked["one"], asked["two"])
+		if route := lastRoute(s); len(route.Tries) != 1 || route.Tries[0].ID != "one" || route.Tries[0].Rest != nil || route.Canceled || !strings.Contains(w.Body.String(), said) || !strings.Contains(w.Body.String(), "hello there") || asked["one"] != i+1 || asked["two"] != 0 {
+			t.Fatalf("request %d: %s, asked %v, tries %+v", i+1, w.Body, asked, route.Tries)
+		}
 	}
 }

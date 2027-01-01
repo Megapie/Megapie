@@ -16,11 +16,11 @@ import (
 	"github.com/yetone/magpie/internal/usage"
 )
 
-// A request asked twice — its first member overloaded, the next answering
-// — goes to its ledger row with what its tries sent up to the vendor:
-// UpBytes the bytes that went on the wire, tries summed, PlainBytes the
-// last try's body before compression. Neither was in a row before (#4456),
-// so a session's upstream traffic and what a hand-on re-sent could only be
+// A request whose first member is overloaded goes to its ledger row with
+// what that try sent up to the vendor: UpBytes the bytes that went on the
+// wire, PlainBytes the body before compression. The next member is not
+// asked. A single try is stored with Tries 0. Neither byte count was in a
+// row before (#4456), so a session's upstream traffic could only be
 // guessed at from outside.
 func TestLedgerKeepsUpBytes(t *testing.T) {
 	fresh(t)
@@ -46,15 +46,13 @@ func TestLedgerKeepsUpBytes(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "b", Name: "B", Key: "k", Models: []string{"m"}, Chat: ok.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") {
+	code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 500 || !strings.Contains(body, "overloaded") {
 		t.Fatalf("%d %s", code, body)
 	}
-	if len(sizes) != 2 {
+	if len(sizes) != 1 {
 		t.Fatalf("the vendor saw %d asks (sizes %v)", len(sizes), sizes)
 	}
 	route := lastRoute(s).ID
@@ -76,14 +74,17 @@ func TestLedgerKeepsUpBytes(t *testing.T) {
 		t.Fatalf("the request's row: %d rows", len(rows))
 	}
 	row := rows[0]
-	if row.Tries != 2 || row.Status != 200 {
+	if n := len(lastRoute(s).Tries); n != 1 {
+		t.Fatalf("the request's tries: %d", n)
+	}
+	if row.Tries != 0 || row.Status != 500 {
 		t.Fatalf("the request's row: tries %d, status %d", row.Tries, row.Status)
 	}
-	if row.UpBytes != sizes[0]+sizes[1] {
+	if row.UpBytes != sizes[0] {
 		t.Fatalf("UpBytes %d, the tries' bodies %v", row.UpBytes, sizes)
 	}
-	if row.PlainBytes != sizes[1] {
-		t.Fatalf("PlainBytes %d, the last try's body %d", row.PlainBytes, sizes[1])
+	if row.PlainBytes != sizes[0] {
+		t.Fatalf("PlainBytes %d, the try's body %d", row.PlainBytes, sizes[0])
 	}
 }
 
@@ -137,11 +138,7 @@ func TestCodexOwnTurnKeepsUpBytes(t *testing.T) {
 	}
 }
 
-// A request asked again inside one try — Aloha's relay refusing both key
-// headers, asked again with x-api-key alone (RetryProtocol) — went up
-// twice, and its row counts both: the try's second request is on the
-// wire as much as its first.
-func TestLedgerCountsATrysSecondAsk(t *testing.T) {
+func TestLedgerCountsOneRejectedUpload(t *testing.T) {
 	fresh(t)
 	var sizes []int
 	up := &adaptiveVendor{}
@@ -161,10 +158,10 @@ func TestLedgerCountsATrysSecondAsk(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, body := post(t, "/v1/messages", `{"model":"relay/claude-sonnet-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 {
+	if code != 401 || !strings.Contains(body, "Authorization 不可以同时存在") {
 		t.Fatalf("status %d: %s", code, body)
 	}
-	if len(sizes) != 2 {
+	if len(sizes) != 1 {
 		t.Fatalf("the relay saw %d asks", len(sizes))
 	}
 	var rows []usage.Record
@@ -182,7 +179,7 @@ func TestLedgerCountsATrysSecondAsk(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("rows %+v", rows)
 	}
-	if rows[0].UpBytes != sizes[0]+sizes[1] || rows[0].PlainBytes != sizes[1] {
+	if rows[0].UpBytes != sizes[0] || rows[0].PlainBytes != sizes[0] || rows[0].Status != 401 || rows[0].Tries != 0 {
 		t.Fatalf("row says up %d plain %d; the relay got %v", rows[0].UpBytes, rows[0].PlainBytes, sizes)
 	}
 }
@@ -210,9 +207,10 @@ func rowOf(t *testing.T, of func(usage.Record) bool) usage.Record {
 }
 
 // A request's row says what came back down as well as what went up:
-// DownBytes the bytes of the vendors' replies magpie read, its tries
-// summed, the overloaded member's refusal too, whole or streamed
-// (faithleysath, matrix0487 on Discord). Before, a row had none.
+// DownBytes the bytes of the vendor's reply magpie read, the overloaded
+// member's refusal, whole or streamed (faithleysath, matrix0487 on
+// Discord). The next member is not asked. A single try is stored with
+// Tries 0. Before, a row had no DownBytes.
 func TestLedgerKeepsDownBytes(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(map[bool]string{false: "whole", true: "stream"}[stream], func(t *testing.T) {
@@ -251,12 +249,10 @@ func TestLedgerKeepsDownBytes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
-			code, body := postAs(t, s, "", fmt.Sprintf(`{"model":"group/g","stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stream))
-			if code != 200 || !strings.Contains(body, "hello") {
+			code, body := postAs(t, s, "", fmt.Sprintf(`{"model":"auto/m","stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stream))
+			if code != 500 || !strings.Contains(body, "overloaded") {
 				t.Fatalf("%d %s", code, body)
 			}
 			route := lastRoute(s).ID
@@ -264,7 +260,10 @@ func TestLedgerKeepsDownBytes(t *testing.T) {
 			mu.Lock()
 			want := served
 			mu.Unlock()
-			if row.Tries != 2 || row.DownBytes != want {
+			if n := len(lastRoute(s).Tries); n != 1 {
+				t.Fatalf("the request's tries: %d", n)
+			}
+			if row.Tries != 0 || row.DownBytes != want {
 				t.Fatalf("row: tries %d, down %d; the vendors answered %d bytes", row.Tries, row.DownBytes, want)
 			}
 		})

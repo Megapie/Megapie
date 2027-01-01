@@ -11,8 +11,7 @@ import (
 
 // JackyFill on X: a gateway key carries a service tier. Its requests go at
 // that tier whatever the client asked (and over Codex's own setting), a key
-// set to "follow" or another key goes as asked, standard drops the tier,
-// and Ultrafast on a model no account lists it on goes as priority.
+// set to "follow" or another key goes as asked, standard drops the tier.
 func TestGatewayKeyServiceTier(t *testing.T) {
 	tried := tierAccounts(t, nil, nil)
 	s := New()
@@ -88,11 +87,11 @@ func TestKeyTieredChat(t *testing.T) {
 		{"priority", `{"model":"gpt-5"}`, `{"service_tier":"priority","model":"gpt-5"}`},
 		{"priority", `{"model":"gpt-5","service_tier":"flex"}`, `{"service_tier":"priority","model":"gpt-5"}`},
 		{"default", `{"model":"gpt-5","service_tier":"priority"}`, `{"model":"gpt-5"}`},
-		{"ultrafast", `{"model":"gpt-5"}`, `{"service_tier":"priority","model":"gpt-5"}`},
+		{"ultrafast", `{"model":"gpt-5"}`, `{"service_tier":"ultrafast","model":"gpt-5"}`},
 	} {
 		r := httptest.NewRequest("POST", "/v1/chat/completions", nil)
 		r = r.WithContext(access.WithIdentity(r.Context(), access.Identity{KeyID: "k", ServiceTier: c.set}))
-		if got := string(keyTiered(r, []byte(c.body), "gpt-5")); got != c.want {
+		if got := string(keyTiered(r, []byte(c.body))); got != c.want {
 			t.Errorf("key %q on %s: %s, want %s", c.set, c.body, got, c.want)
 		}
 	}

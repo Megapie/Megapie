@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -80,9 +79,6 @@ func openCodeGoOf(t *testing.T, b http.RoundTripper) *Server {
 		Chat: "https://opencode.ai/zen/go/v1", Models: []string{"deepseek-v4.1-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	s := New()
 	s.client = &http.Client{Transport: b}
 	return s
@@ -98,39 +94,30 @@ func postChat(t *testing.T, s *Server) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
-// The gateway refusing a turn's first request while the backend it names
-// has nothing cached for it yet, then serving the same request (s-leeq's
-// timeline: four 400s over 13s, a 200 of the same prompt 28s in) is the
-// gateway's fault of a moment, not the request's: it is asked again, and
-// the answer reaches the client. Read as the 400 it came as, nothing
-// retries it: the caller's turn ended on it (#3740).
-func TestOpenCodeGoBare400AskedAgain(t *testing.T) {
+func TestOpenCodeGoBare400LeavesAnotherCallToClient(t *testing.T) {
 	b := &bareOpenCode{refusals: 1, replies: []bareReply{{200, openCodeServed}}}
-	code, out := postChat(t, openCodeGoOf(t, b))
+	s := openCodeGoOf(t, b)
+	code, out := postChat(t, s)
+	if code != 400 || out != openCodeBareBody || b.went() != 1 {
+		t.Fatalf("%d %q, asked %d times", code, out, b.went())
+	}
+	code, out = postChat(t, s)
 	if code != 200 || !strings.Contains(out, `"ok"`) || b.went() != 2 {
 		t.Fatalf("%d %q, asked %d times", code, out, b.went())
 	}
 }
 
-// A bare 400 the retries don't outlive is the gateway's refusal before
-// the model was asked, not the request's own fault — said as the 502 it
-// stands for, which a caller retries, not as a 400 that says the request
-// was at fault, which nothing retries (#3740).
-func TestOpenCodeGoBare400ToldAs502(t *testing.T) {
+func TestOpenCodeGoBare400Preserved(t *testing.T) {
 	b := &bareOpenCode{refusals: 99, replies: []bareReply{{200, openCodeServed}}}
 	code, out := postChat(t, openCodeGoOf(t, b))
-	if code != http.StatusBadGateway || !strings.Contains(out, "not an API reply") || strings.Contains(out, `"ok"`) {
+	if code != http.StatusBadRequest || out != openCodeBareBody {
 		t.Fatalf("%d %q", code, out)
 	}
-	if b.went() < 3 { // asked again: the passing retries, then patience
+	if b.went() != 1 {
 		t.Fatalf("asked %d times", b.went())
 	}
 }
 
-// The bare 400 is about the request (s-leeq: 30 of 214 requests with
-// ~246K tokens of tools, none of 420 with under 1K): in a group the next
-// member serves it, and the OpenCode key is set aside for nobody, so the
-// next request goes to it as before (#3740).
 func TestOpenCodeGoBare400RestsNobody(t *testing.T) {
 	b := &bareOpenCode{refusals: 1, replies: []bareReply{{200, openCodeServed}}}
 	s := openCodeGoOf(t, b)
@@ -148,22 +135,19 @@ func TestOpenCodeGoBare400RestsNobody(t *testing.T) {
 		Chat: "https://other.example/v1", Models: []string{"deepseek-v4.1-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "ds", Name: "DS", Routing: provider.Ordered,
-		Members: []string{"ocgo/deepseek-v4.1-flash", "oth/deepseek-v4.1-flash"}}); err != nil {
-		t.Fatal(err)
-	}
-	ask := func(say string) int {
+	orderedTestGroup(t, "deepseek-v4.1-flash", "ocgo/deepseek-v4.1-flash", "oth/deepseek-v4.1-flash")
+	ask := func(say string) (int, string) {
 		req := httptest.NewRequest("POST", "/v1/chat/completions",
-			strings.NewReader(`{"model":"ds","messages":[{"role":"user","content":"`+say+`"}]}`))
+			strings.NewReader(`{"model":"auto/deepseek-v4.1-flash","messages":[{"role":"user","content":"`+say+`"}]}`))
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)
-		return rec.Code
+		return rec.Code, rec.Body.String()
 	}
-	if code := ask("the big one"); code != 200 || b.went() != 1 || other != 1 {
-		t.Fatalf("first: %d, OpenCode asked %d, the other %d", code, b.went(), other)
+	if code, body := ask("the big one"); code != 400 || body != openCodeBareBody || b.went() != 1 || other != 0 {
+		t.Fatalf("first: %d %s, OpenCode asked %d, the other %d", code, body, b.went(), other)
 	}
-	if code := ask("a small one"); code != 200 || b.went() != 2 || other != 1 {
-		t.Fatalf("second: %d, OpenCode asked %d, the other %d: the key rested for a bare 400", code, b.went(), other)
+	if code, body := ask("a small one"); code != 200 || !strings.Contains(body, `"ok"`) || b.went() != 2 || other != 0 {
+		t.Fatalf("second: %d %s, OpenCode asked %d, the other %d", code, body, b.went(), other)
 	}
 }
 

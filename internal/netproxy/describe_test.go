@@ -4,13 +4,11 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // The settings status must not display credentials; requests still need them.
 func TestDescribeHidesProxyCredentials(t *testing.T) {
-	for _, source := range []string{"settings", "environment", "system"} {
+	for _, source := range []string{"environment", "system"} {
 		for _, tc := range []struct{ name, raw, want string }{
 			{"plain", "socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"},
 			{"authenticated", "socks5://alice:secret@127.0.0.1:1080", "socks5://127.0.0.1:1080"},
@@ -25,10 +23,6 @@ func TestDescribeHidesProxyCredentials(t *testing.T) {
 				sysCache.at, sysCache.p = farFuture, Proxy{}
 				t.Cleanup(func() { sysCache.at = zero })
 				switch source {
-				case "settings":
-					if err := settings.Save(settings.Settings{Proxy: tc.raw}); err != nil {
-						t.Fatal(err)
-					}
 				case "environment":
 					t.Setenv("ALL_PROXY", tc.raw)
 				case "system":

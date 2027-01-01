@@ -55,6 +55,7 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/ident"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/legacy"
 	"github.com/yetone/magpie/internal/provider"
@@ -318,24 +319,10 @@ func dshOn(at place, dir, list string, fresh, lead func() string) *Agent {
 		if was["model"] == "" {
 			return do(a)
 		}
-		in := *a
-		in.Fields = slices.Clone(a.Fields)
-		if usesMagpie(was["model"]) {
-			// magpie's route (dshStart), on a model magpie doesn't list:
-			// neither it nor its level is dsh's own to put back, and trying
-			// failed the Disconnect with "unknown model"
-			for i, f := range a.Fields[:2] {
-				in.Fields[i].Set = func(v string) error {
-					if v != "" {
-						return nil
-					}
-					return f.Set("")
-				}
-			}
-			return do(&in)
-		}
 		// the model it was on goes back, with its effort, in the write that
 		// takes magpie out, not in ones after it
+		in := *a
+		in.Fields = slices.Clone(a.Fields)
 		in.Fields[0].Set = func(v string) error {
 			if v != "" {
 				return a.Fields[0].Set(v)
@@ -1676,7 +1663,8 @@ func dshSetLocked(at place, dir, v, gw, lead string, back *string) error {
 // home layer, where its model is one magpie no longer gives dsh (Reseat,
 // with no other provider serving it): the user's start from before magpie
 // wrote its own back, else none, which is dsh's own default, and magpie's
-// web search entry, which asked that model, out. magpie's route stays, for the models dsh still lists through it; the catalog
+// web search (dshDropSearch), which asked that model, out. magpie's route
+// stays, for the models dsh still lists through it; the catalog
 // sync takes the gone one out of it. Setting dsh's own default (dshSet
 // with "") takes the route out too, and one provider removed took every
 // model of magpie's out of dsh's list (Howard on Discord). A dsh before
@@ -1700,9 +1688,7 @@ func dshUnstart(at place, dir, gw string) error {
 			} else {
 				items = append(items[:i], items[i+1:]...)
 			}
-			// its web search asked the start's model, as with dsh's own
-			// model picked here (dshPutModel)
-			return items, true, nil
+			return dshDropSearch(at, items, f), true, nil
 		}); err != nil {
 			return err
 		}
@@ -2178,6 +2164,7 @@ func dshPutModel(at place, path string, items []dshItem, v string, modern bool, 
 		if items, err = dshPutRoute(items, false, nil, gw, names); err != nil {
 			return nil, err
 		}
+		items = dshDropSearch(at, items, path)
 	case modern && viaGateway:
 		drop("llm-deepseek") // magpie's before it was a provider of its own
 		if items, err = dshPutRoute(items, true, models, gw, names); err != nil {
@@ -2199,6 +2186,7 @@ func dshPutModel(at place, path string, items []dshItem, v string, modern bool, 
 		if items, err = dshPutRoute(items, false, nil, gw, names); err != nil {
 			return nil, err
 		}
+		items = dshDropSearch(at, items, path)
 		if !contains(dshEfforts, effort) {
 			effort = ""
 		}
@@ -2214,6 +2202,25 @@ func dshPutModel(at place, path string, items []dshItem, v string, modern bool, 
 		put("agent-loop", dshLoopLines(v))
 	}
 	return items, nil
+}
+
+// dshDropSearch takes magpie's web search out of patch list f. Until
+// 2026-12-27 magpie pointed dsh's web-search-deepseek plugin at the gateway
+// while dsh started on one of its models, and had the web row name that
+// plugin (deepseek-official) for every search. dsh's settings page keeps the
+// mark on a web row the user picks another provider in: that one is theirs.
+func dshDropSearch(at place, items []dshItem, f string) []dshItem {
+	return slices.DeleteFunc(items, func(it dshItem) bool {
+		if !it.magpie || it.id != "web" {
+			return it.magpie && it.id == "web-search-deepseek"
+		}
+		c := dshConfig(it)
+		if len(c) != 2 || c["fetchProvider"] != "http" || c["searchProvider"] != "deepseek-official" {
+			return false
+		}
+		at.forget(dshStashKey(f, "web-pinned")) // noted with the row
+		return true
+	})
 }
 
 // dshPutRoute puts magpie's route, with the catalog as it is now, among the
@@ -2730,10 +2737,8 @@ type dshPiRoute struct {
 // event of a reply before it gives the turn up, in ms: the gateway's own
 // wait for a reply's headers (upstreamHeaderWait, 10 minutes). llm-pi-ai's
 // own is 5 minutes (DEFAULT_STREAM_IDLE_TIMEOUT_MS, 0.1.5 to 0.2.2), and
-// it counts pi-ai's events only: the ": keepalive" comments the gateway
-// sends while a request waits in a provider's queue (keepQueued) or on a
-// slow first byte (keepQuiet) aren't events, and pi-ai has none before the
-// reply's headers. So a turn queued behind dsh's own title request on a
+// it counts only pi-ai events. The queue and upstream header wait
+// produce none. A turn queued behind dsh's own title request on a
 // plugin that serves one at a time (magpie-gemini-web, maxConcurrency 1)
 // was cut at 5 minutes, recorded as 499, while magpie and the plugin were
 // still within their waits (tim on Discord). Codex's comment-blind limit
@@ -2829,20 +2834,17 @@ func isDshRoute(key string) bool {
 	return dshKindOf(key) != nil
 }
 
-// dshKindOf is magpie's route of this key, nil for a route of anyone else's.
+// dshKindOf is the kind of magpie's route of this key, one of a provider's
+// own too (ident.DshRoute), nil for a route of anyone else's.
 func dshKindOf(key string) *dshKind {
-	if c := dshCanon(key); c != key {
-		k := dshKindOf(c)
-		if k == nil {
-			return nil
-		}
-		at := *k
-		at.key = key
-		return &at
+	id, proto, ok := ident.DshRoute(key)
+	if !ok || id != magpieID {
+		return nil
 	}
-	for i := range dshKinds {
-		if dshKinds[i].key == key {
-			return &dshKinds[i]
+	for _, k := range dshKinds {
+		if k.key == dshRoute+proto {
+			k.key = key
+			return &k
 		}
 	}
 	return nil
@@ -3576,8 +3578,7 @@ func dshStartsOnMagpie(dir string, items []dshItem) bool {
 }
 
 // dshRouteAgain writes magpie's route again in one patch list where it is no
-// longer what magpie would write, and says whether it wrote; magpie's web
-// search entry in a profile goes to the gateway's address with it. It is the one
+// longer what magpie would write, and says whether it wrote. It is the one
 // thing that may be done again at any time: the route is magpie's list of
 // its own models, while the model a session starts on is the user's pick
 // (see dshCheck). A patch list without magpie's route is written back only
@@ -3595,10 +3596,8 @@ func dshRouteAgain(f string, models []catalog.Model, gw string) (bool, error) {
 }
 
 // dshRouteAgainSaid is dshRouteAgain saying what it wrote, for the log:
-// "route", or "search" when only magpie's web search entry moved to follow
-// the model the profile starts on now — what dsh's own save of a model
-// picked in it leaves for the next round, which is not magpie writing over
-// that pick (#5222); "" for nothing written.
+// "route", or "level" when only magpie's effort yielded to the route's own;
+// "" for nothing written.
 func dshRouteAgainSaid(at place, f string, models []catalog.Model, gw string) (what string, _ error) {
 	if len(models) == 0 {
 		return "", nil
@@ -4112,9 +4111,6 @@ func dshWiredWith(dir string, files []string, models []catalog.Model) string {
 		switch what {
 		case "route":
 			log.Printf("wrote dsh's route again in %s", f)
-		case "search":
-			// agent-default-model left as dsh saved it (#5222)
-			log.Printf("dsh's web search in %s follows the model it starts on now", f)
 		case "level":
 			log.Printf("dsh's start in %s goes by its route's own thinking level", f)
 		}
@@ -4594,7 +4590,6 @@ func dshSettingsEndpoint(path string) bool {
 var (
 	noticeDsh1 = newNotice("New dsh sessions start on this. A session made before keeps its model, open now or reopened later, until you pick another in it with /model or the model button by its message box. A dsh started with -p or in a terminal reads it at start-up.")
 	noticeDsh2 = newNotice("dsh reads its config at start-up — restart open dsh sessions to use this.")
-	noticeDsh3 = newNotice("dsh's web search goes through MegaPie, which has nothing to search with yet: set up a provider that searches by itself (DeepSeek, Claude, Codex, …) or a search API under Settings › Models › Web search.")
 	noticeDsh4 = newNotice("~/.dsh/settings.yaml sets its own DeepSeek endpoint or key, which dsh puts over MegaPie's; clear it in dsh's Models page to go through MegaPie.")
 	noticeDsh5 = newNotice("DeepSeek Harness Desktop hasn't been opened yet: it starts on this the first time it opens.")
 )

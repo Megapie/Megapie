@@ -9,9 +9,8 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/lazyre"
-	"github.com/yetone/magpie/internal/netproxy"
+
 	"github.com/yetone/magpie/internal/plugin"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // StartPluginSignIn begins signing in to a plugin's provider (OpenCode's
@@ -31,14 +30,9 @@ func StartPluginSignIn(id string, method int, inputs map[string]string) (SignInS
 // StartPluginSignInWith is StartPluginSignIn through the proxy o picks,
 // else the one the provider's requests go through (#1663).
 func StartPluginSignInWith(id string, method int, inputs map[string]string, o SignInOptions) (SignInState, error) {
-	if settings.AccountDiscoveryOff() {
-		return SignInState{}, errAccountDiscoveryOff
-	}
 	s := &signInFlow{done: make(chan struct{})}
-	if err := s.pickProxy(PluginID(id), o); err != nil {
-		return SignInState{}, err
-	}
-	s.st = SignInState{ID: randomToken(9), Agent: PluginID(id), State: "waiting", Proxy: s.proxy}
+	s.user = strings.TrimSpace(o.User)
+	s.st = SignInState{ID: randomToken(9), Agent: PluginID(id), State: "waiting"}
 	cli, install := pluginCLI(id)
 	var installing context.Context
 	if install {
@@ -288,14 +282,6 @@ func (s *signInFlow) pluginDone(saved plugin.Saved, err error) {
 // method does, beside the accounts signed in already; it gives the
 // provider's magpie id.
 func PluginAPIKey(ctx context.Context, id string, method int, inputs map[string]string, key string) (string, error) {
-	// with subscription accounts off, a key is refused as a browser
-	// sign-in is (StartPluginSignInWith), but for a public plugin's: one
-	// saved would be signed in and listed nowhere
-	if settings.AccountDiscoveryOff() {
-		if pp, ok := PluginOf(PluginID(id)); !ok || !publicPlugin(pp) {
-			return "", errAccountDiscoveryOff
-		}
-	}
 	if strings.TrimSpace(key) == "" {
 		pp, ok := PluginOf(PluginID(id))
 		if !ok || method < 0 || method >= len(pp.Methods) || pp.Methods[method].Type != "api" || !pp.Methods[method].NoKey() {
@@ -303,7 +289,7 @@ func PluginAPIKey(ctx context.Context, id string, method int, inputs map[string]
 		}
 	}
 	// through the proxy the provider's requests go through (#1663)
-	saved, err := plugin.APIKey(Via(ctx, PluginID(id)), id, method, inputs, strings.TrimSpace(key), plugin.NewAccount)
+	saved, err := plugin.APIKey(ctx, id, method, inputs, strings.TrimSpace(key), plugin.NewAccount)
 	if err != nil {
 		return "", err
 	}
@@ -323,30 +309,12 @@ func PluginImportable(id string) bool {
 // each with its vendor as a sign-in does, and keeps the ones it takes,
 // through the proxy the subscription's requests go through (#1663).
 func ImportPluginFiles(ctx context.Context, id string, texts []string) ([]ImportedAccount, error) {
-	return ImportPluginFilesWithProxy(ctx, id, texts, nil)
-}
-
-// ImportPluginFilesWithProxy overrides the subscription's proxy for this
-// import alone. As in ImportLoginsWith, nil leaves the default in effect
-// and an explicit empty string follows the global proxy.
-func ImportPluginFilesWithProxy(ctx context.Context, id string, texts []string, proxy *string) ([]ImportedAccount, error) {
-	if settings.AccountDiscoveryOff() {
-		return nil, errAccountDiscoveryOff
-	}
 	pp, ok := PluginOf(id)
 	if !ok || !pp.Importable {
 		return nil, errors.New("this subscription takes no accounts from a file")
 	}
 	if len(texts) > maxGoogleImport {
 		return nil, fmt.Errorf("%d files; at most %d at a time", len(texts), maxGoogleImport)
-	}
-	if proxy == nil {
-		ctx = Via(ctx, id)
-	} else {
-		if err := settings.CheckProxy(*proxy); err != nil {
-			return nil, err
-		}
-		ctx = netproxy.With(ctx, *proxy)
 	}
 	got, err := plugin.ImportFiles(ctx, pp.ID, texts)
 	if err != nil {

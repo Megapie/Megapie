@@ -53,9 +53,9 @@ func TestRenamedAccountShownByTheGateway(t *testing.T) {
 	if len(why) != 3 || !strings.HasPrefix(why[0], "Codex (work) ") || !strings.HasPrefix(why[1], "Codex (other@example.com) ") || !strings.HasPrefix(why[2], "Relay (team) ") {
 		t.Fatalf("reasons %q", why)
 	}
-	msg, _ := checkpointCappedError(t.Context(), "gpt-5", checkpointWriter{Who: "codex@dee@example.com"}, nil, time.Now())
+	msg, _ := checkpointCappedError(t.Context(), "gpt-5", checkpointWriter{Who: "codex@dee@example.com"}, []Weighed{{Name: "Codex", Provider: "codex", Kind: "account", Who: "dee@example.com", Used: 80, Capped: 70}}, time.Now())
 	// Codex's face is "ChatGPT"; the account reads by its note.
-	if !strings.Contains(msg, "compacted natively by ChatGPT (work),") {
+	if !strings.Contains(msg, "compacted natively by ChatGPT (work). The routing mode cannot move it to another account.") {
 		t.Fatalf("sealed by: %s", msg)
 	}
 }

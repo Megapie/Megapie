@@ -22,7 +22,7 @@ const toolsOnChatRefused = `{"error":{"message":"status_code=400, gpt-6.1-sol re
 type toolsRelay struct {
 	mu                  sync.Mutex
 	chatCalls, resCalls int
-	resBody             []byte
+	chatBody            []byte
 }
 
 func (f *toolsRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -32,6 +32,7 @@ func (f *toolsRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/v1/chat/completions":
 		f.chatCalls++
+		f.chatBody = b
 		var req struct {
 			Tools []any `json:"tools"`
 		}
@@ -49,7 +50,6 @@ func (f *toolsRelay) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			`data: [DONE]`))
 	case "/v1/responses":
 		f.resCalls++
-		f.resBody = b
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, sse(
 			`event: response.created`+"\n"+`data: {"type":"response.created","response":{"id":"r1","model":"gpt-6.1-sol"}}`,
@@ -68,12 +68,7 @@ const piChatTools = `{"model":"relay/gpt-6.1-sol","stream":true,"stream_options"
   "messages":[{"role":"developer","content":"You are Pi."},{"role":"user","content":"list the files"}],
   "tools":[{"type":"function","function":{"name":"ls","description":"List files","parameters":{"type":"object","properties":{"path":{"type":"string"}}},"strict":false}}]}`
 
-// A custom provider whose Chat and Responses URLs are the same relay
-// (#1308): Pi asks on Chat Completions with tools, the relay says the model
-// takes tools on Responses alone, and the request goes to the provider's
-// Responses URL instead of the relay's 400 reaching Pi — and later turns
-// go there at once.
-func TestToolsThatNeedResponsesGoThere(t *testing.T) {
+func TestToolsThatNeedResponsesStayOnChat(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	f := &toolsRelay{}
@@ -91,24 +86,22 @@ func TestToolsThatNeedResponsesGoThere(t *testing.T) {
 	for i, want := range []int{1, 2} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(piChatTools)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "responses ok") {
+		if rec.Code != 400 || rec.Body.String() != toolsOnChatRefused {
 			t.Fatalf("call %d: status %d: %s", i, rec.Code, rec.Body.String())
 		}
 		f.mu.Lock()
-		chat, res, body := f.chatCalls, f.resCalls, string(f.resBody)
+		chat, res, body := f.chatCalls, f.resCalls, string(f.chatBody)
 		f.mu.Unlock()
-		if chat != 1 || res != want {
+		if chat != want || res != 0 {
 			t.Fatalf("call %d: chat=%d responses=%d", i, chat, res)
 		}
 		if !strings.Contains(body, `"name":"ls"`) || !strings.Contains(body, `"model":"gpt-6.1-sol"`) {
-			t.Errorf("call %d: Responses request lost the tools or model: %s", i, body)
+			t.Errorf("call %d: Chat request lost the tools or model: %s", i, body)
 		}
 	}
 }
 
-// The sibling on a translated request: Claude Code's Messages turn with
-// tools, spoken to the relay as Chat Completions, goes on to Responses too.
-func TestTranslatedToolsThatNeedResponsesGoThere(t *testing.T) {
+func TestTranslatedToolsThatNeedResponsesReturnChatError(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	f := &toolsRelay{}
@@ -122,17 +115,17 @@ func TestTranslatedToolsThatNeedResponsesGoThere(t *testing.T) {
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"relay/gpt-6.1-sol","max_tokens":100,"stream":true,
 	  "messages":[{"role":"user","content":"list the files"}],
 	  "tools":[{"name":"ls","description":"List files","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}]}`)))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "responses ok") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "gpt-6.1-sol requires Responses for tool calls") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if f.chatCalls != 1 || f.resCalls != 1 || !strings.Contains(string(f.resBody), `"name":"ls"`) {
-		t.Fatalf("chat=%d responses=%d: %s", f.chatCalls, f.resCalls, f.resBody)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.chatCalls != 1 || f.resCalls != 0 || !strings.Contains(string(f.chatBody), `"name":"ls"`) {
+		t.Fatalf("chat=%d responses=%d: %s", f.chatCalls, f.resCalls, f.chatBody)
 	}
 }
 
-// The same relay with no Responses URL set: nothing else to ask, and the
-// error tells the user which URL to set rather than the relay's word alone.
-func TestToolsThatNeedResponsesNameTheMissingURL(t *testing.T) {
+func TestToolsThatNeedResponsesKeepVendorErrorWithNoURL(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	f := &toolsRelay{}
@@ -144,10 +137,12 @@ func TestToolsThatNeedResponsesNameTheMissingURL(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(piChatTools)))
-	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "gpt-6.1-sol is served on /v1/responses, which Relay has no URL for") {
+	if rec.Code != 400 || rec.Body.String() != toolsOnChatRefused {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if f.resCalls != 0 {
-		t.Errorf("Responses asked with no URL for it: %d", f.resCalls)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.resCalls != 0 || f.chatCalls != 1 {
+		t.Errorf("got %d Chat calls, %d Responses calls", f.chatCalls, f.resCalls)
 	}
 }

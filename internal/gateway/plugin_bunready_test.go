@@ -130,9 +130,6 @@ func TestPluginWhoseBunIsNotReadyFailsOver(t *testing.T) {
 		if r, resting := restingOf(c); resting {
 			t.Errorf("%s rests for a Bun still downloading: %+v", c.rest, r)
 		}
-		if holdsFor([]candidate{c}).overload {
-			t.Errorf("%s held as overloaded for a Bun still downloading", c.rest)
-		}
 	}
 	t.Setenv("MAGPIE_BUN", bun)
 	plugin.Restart()

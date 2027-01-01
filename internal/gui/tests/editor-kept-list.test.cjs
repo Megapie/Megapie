@@ -1,14 +1,6 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// xnny on Discord (v0.1.6708): each Codex account had a proxy of its own,
-// and after an update every account went through one. The list kept from
-// the last read (/api/providers?last=1, #1519) leaves out the proxies,
-// headers and extra body, and an editor opened before the fresh list was
-// in (a window opened on ?edit=, openProvider from another page) drew
-// from it: every account on "Provider's proxy", and a Save then cleared
-// each account's own, the provider's and its headers. Now the editor
-// opens on the fresh list only, whichever way it is opened, for a
-// subscription's accounts and a provider's keys alike, and Save posts
-// what is saved. In English and Chinese.
+// /api/providers?last=1 omits sensitive fields (#1519). The editor
+// must wait for the current list or Save can clear the provider's headers.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -19,7 +11,7 @@ const assets = path.resolve(__dirname, "../assets");
 const SLOW = 1500; // the fresh read of the list
 const codex = {
   id: "codex", name: "Codex", icon: "codex-color", chat: "", responses: "", anthropic: "", catalog: "",
-  models: [{ id: "gpt-6", name: "GPT-6", on: true }], agents: [], fallback: [], headers: {}, keyList: [],
+  models: [{ id: "gpt-6", name: "GPT-6", on: true }], agents: [], fallback: [], headers: {}, keyList: [], maxConcurrency: 7,
   account: {
     agent: "codex", agentName: "Codex", user: "me@example.com", plan: "PLUS",
     logins: [
@@ -28,19 +20,15 @@ const codex = {
       { user: "third@example.com", plan: "PLUS", on: true },
     ],
   },
-  proxy: "http://10.0.0.2:7890",
-  accountProxies: { "me@example.com": "socks5://10.0.0.5:1080", "spare@example.com": "direct" },
 };
 const relay = {
   id: "relay", name: "Relay", icon: "generic", chat: "https://relay.example.com/v1", responses: "", anthropic: "", catalog: "",
   models: [{ id: "big", name: "", on: true }], agents: [], fallback: [], headers: { "X-Team": "t1" },
-  key: { set: true, masked: "sk-…one" }, balanceToken: { takes: false, set: false }, proxy: "http://10.0.0.2:7890",
+  key: { set: true, masked: "sk-…one" }, balanceToken: { takes: false, set: false },
   keyList: [{ id: "aaaaaaaaaa", name: "Team", masked: "sk-…one", on: true, active: true }, { id: "bbbbbbbbbb", name: "Spare", masked: "sk-…two", on: true }],
-  accountProxies: { aaaaaaaaaa: "socks5://10.0.0.5:1080", bbbbbbbbbb: "direct" },
 };
 const list = (ps) => ({ providers: ps, presets: [], excluded: [], gateway: { running: true, window: true } });
-// as keptProvider (lastproviders.go) writes it: no headers, extra body or proxies
-const kept = (p) => ({ ...p, headers: undefined, extraBody: undefined, proxy: "", accountProxies: undefined });
+const kept = (p) => ({ ...p, maxConcurrency: 2, headers: undefined, extraBody: undefined });
 
 function serve(lang, posts, reads) {
   const state = { agents: [], profiles: [], settings: { lang, theme: "light" } };
@@ -68,8 +56,8 @@ function serve(lang, posts, reads) {
 }
 
 const words = {
-  en: { prov: "Provider's proxy", direct: "Direct", custom: "Custom", save: "Save" },
-  zh: { prov: "供应商代理", direct: "直连", custom: "自定义", save: "保存" },
+  en: { save: "Save" },
+  zh: { save: "保存" },
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -88,16 +76,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/" + url);
       return { page, errors, posts, reads };
     };
-    const line = (page, k) => page.locator(`.editor .acct-proxy[data-${/^[a-f0-9]{10}$/.test(k) ? "key" : "user"}="${k}"]`);
-    const mode = (page, k) => line(page, k).locator(".proxy-mode .opt.on").textContent();
-    const addr = (page, k) => line(page, k).locator(".proxy-url");
-    // the editor as it first draws, Advanced opened, and its Save
     const editor = async (page, reads) => {
       await page.locator(".editor").waitFor({ timeout: SLOW + 5000 });
       assert.equal(reads.done, 1, "the editor was drawn before the fresh list was in");
       const adv = page.locator(".editor .advanced");
       await adv.waitFor();
-      await page.locator(".editor .acct-proxy").first().waitFor();
+      assert.equal(await page.locator(".editor .acct-proxy, .editor .proxy-pick").count(), 0);
     };
     const save = async (page, posts) => {
       const n = posts.length;
@@ -107,25 +91,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       return posts.at(-1);
     };
     const codexSaved = async (page, posts) => {
-      assert.equal(await mode(page, "me@example.com"), w.custom);
-      assert.equal(await addr(page, "me@example.com").inputValue(), "socks5://10.0.0.5:1080");
-      assert.equal(await mode(page, "spare@example.com"), w.direct);
-      assert.equal(await mode(page, "third@example.com"), w.prov);
-      assert.equal(await page.locator(".editor .proxy-pick .proxy-url").inputValue(), "http://10.0.0.2:7890");
+      assert.equal(await page.locator('.editor .accts[data-provider="codex"] .acc[data-account-id]').count(), 3);
       const saved = await save(page, posts);
       assert.equal(saved.body.id, "codex");
-      assert.equal(saved.body.proxy, "http://10.0.0.2:7890");
-      assert.deepEqual(saved.body.accountProxies, codex.accountProxies);
+      assert.equal(saved.body.maxConcurrency, codex.maxConcurrency);
+      assert.ok(!Object.hasOwn(saved.body, "accountProxies") && !Object.hasOwn(saved.body, "proxy"));
     };
 
-    test(`${engine} ${lang}: a window opened on Codex's editor opens it on the fresh list, and Save keeps each account's proxy`, async (t) => {
+    test(`${engine} ${lang}: a window opened on Codex's editor opens it on the fresh list, and Save keeps the current concurrency limit`, async (t) => {
       const { page, errors, posts, reads } = await open(t, "?view=providers&edit=codex");
       await editor(page, reads);
       await codexSaved(page, posts);
       assert.deepEqual(errors, []);
     });
 
-    test(`${engine} ${lang}: Codex opened from another page before the list is in keeps each account's proxy`, async (t) => {
+    test(`${engine} ${lang}: Codex opened from another page before the list is in keeps the current concurrency limit`, async (t) => {
       const { page, errors, posts, reads } = await open(t, "?view=agents");
       await page.waitForFunction(() => typeof openProvider === "function");
       await page.evaluate(() => openProvider("codex", { advanced: true }));
@@ -134,16 +114,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(errors, []);
     });
 
-    test(`${engine} ${lang}: a provider's keys keep their proxies and its headers, opened before the list is in`, async (t) => {
+    test(`${engine} ${lang}: a provider with two keys keeps its headers, opened before the list is in`, async (t) => {
       const { page, errors, posts, reads } = await open(t, "?view=providers&edit=relay");
       await editor(page, reads);
-      assert.equal(await mode(page, "aaaaaaaaaa"), w.custom);
-      assert.equal(await addr(page, "aaaaaaaaaa").inputValue(), "socks5://10.0.0.5:1080");
-      assert.equal(await mode(page, "bbbbbbbbbb"), w.direct);
       const saved = await save(page, posts);
       assert.equal(saved.body.id, "relay");
-      assert.equal(saved.body.proxy, "http://10.0.0.2:7890");
-      assert.deepEqual(saved.body.accountProxies, relay.accountProxies);
+      assert.ok(!Object.hasOwn(saved.body, "accountProxies") && !Object.hasOwn(saved.body, "proxy"));
       assert.deepEqual(saved.body.headers, relay.headers);
       assert.deepEqual(errors, []);
     });

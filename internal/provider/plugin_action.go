@@ -43,18 +43,14 @@ var errNoCardAction = errors.New("this card has no such action")
 // plugin does it, and reads the card again. It is the user's click:
 // nothing in magpie calls it on its own.
 func RunPluginAction(ctx context.Context, provider, user, id string) (plugin.ActionResult, error) {
-	pp, key, login, ok := pluginCardAccount(provider, user)
+	pp, key, ok := pluginCardAccount(provider, user)
 	if !ok {
 		return plugin.ActionResult{}, errNoCardAction
 	}
 	if !pp.Actions {
 		return plugin.ActionResult{}, errNoCardAction
 	}
-	// through the account's own proxy, else its provider's, as its
-	// requests and its card's reading go (ViaLogin), never the global one
-	// past them: accounts given proxies of their own are kept off one
-	// address (chen on Discord)
-	actx, cancel := context.WithTimeout(ViaLogin(ctx, provider, login), 2*time.Minute)
+	actx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	r, err := pluginAccountAction(actx, pp.ID, key, id)
 	cancel()
 	// what it did shows on the card: read it again, whatever came of it
@@ -68,11 +64,7 @@ func RunPluginAction(ctx context.Context, provider, user, id string) (plugin.Act
 // it.
 var pluginAccountAction = plugin.AccountAction
 
-// pluginCardAccount is the plugin provider and sign-in key of the card
-// of provider for user, and the name the accounts list has for that
-// sign-in, which its proxy is kept by (AccountProxies): the card's user,
-// unless the plugin says the account differently on its card.
-func pluginCardAccount(provider, user string) (plugin.Provider, string, string, bool) {
+func pluginCardAccount(provider, user string) (plugin.Provider, string, bool) {
 	for _, pp := range plugin.Cached() {
 		if PluginID(pp.ID) != provider {
 			continue
@@ -80,7 +72,7 @@ func pluginCardAccount(provider, user string) (plugin.Provider, string, string, 
 		ls := pluginLogins(pp)
 		for _, l := range ls {
 			if strings.EqualFold(l.User, user) {
-				return pp, l.acct.Key, l.User, true
+				return pp, l.acct.Key, true
 			}
 		}
 		c := &pluginCardKeys
@@ -88,15 +80,8 @@ func pluginCardAccount(provider, user string) (plugin.Provider, string, string, 
 		key, ok := c.m[provider+"\x00"+strings.ToLower(user)]
 		c.Unlock()
 		if ok {
-			login := user
-			for _, l := range ls {
-				if l.acct.Key == key {
-					login = l.User
-					break
-				}
-			}
-			return pp, key, login, true
+			return pp, key, true
 		}
 	}
-	return plugin.Provider{}, "", "", false
+	return plugin.Provider{}, "", false
 }

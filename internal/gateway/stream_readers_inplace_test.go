@@ -6,55 +6,6 @@ import (
 	"testing"
 )
 
-// loopGuardFeedMade is loopGuard.feed as it was: every write copied into
-// pending before its events were read.
-func loopGuardFeedMade(g *loopGuard, b []byte) (loopTrip, bool) {
-	g.pending = append(g.pending, b...)
-	for {
-		end := eventEnd(g.pending)
-		if end < 0 {
-			break
-		}
-		ev := g.pending[:end]
-		think, text, args, raw := eventSays(ev)
-		g.pending = g.pending[end:]
-		if args != "" {
-			if g.args.add(args, !raw) {
-				return loopTrip{blank: true, window: g.args.n}, true
-			}
-			if g.argLoop == nil {
-				g.argLoop = &argRepeatRun{}
-			}
-			if t, ok := g.argLoop.add(args, !raw); ok {
-				return t, true
-			}
-		}
-		if think != "" {
-			if t, ok := g.think.add(think); ok {
-				t.reasoning = true
-				return t, true
-			}
-		}
-		if !g.spoke {
-			if text != "" {
-				g.spoke = true
-			} else {
-				content, said, reasoning, _ := timingKind(ev)
-				g.spoke = said || content && !reasoning
-			}
-		}
-		if text != "" {
-			if t, ok := g.text.add(text); ok {
-				return t, true
-			}
-		}
-	}
-	if len(g.pending) == 0 || len(g.pending) > pendingMost {
-		g.pending = nil
-	}
-	return loopTrip{}, false
-}
-
 // inPlaceStreams are replies of each protocol: ones that loop in their
 // text, their reasoning or a call's arguments, and ones that don't.
 func inPlaceStreams() map[string]string {
@@ -76,7 +27,7 @@ func inPlaceStreams() map[string]string {
 	}
 	fine.WriteString("data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	// an event that never ends, past what is held of one
-	unended := "data: {\"choices\":[{\"delta\":{\"content\":\"" + strings.Repeat("x", pendingMost+1000)
+	unended := "data: {\"choices\":[{\"delta\":{\"content\":\"" + strings.Repeat("x", firstMost+1000)
 	return map[string]string{"unended": unended, "anthropic": a.String(), "thinking": th.String(), "chat": chat.String(),
 		"responses": resp.String(), "blank": blank.String(), "fine": fine.String()}
 }
@@ -97,47 +48,6 @@ func writeFrom(s string, step int, w func([]byte) bool) {
 	}
 }
 
-// TestLoopGuardReadsWritesInPlace: the guard, reading each write where it
-// is, trips where it tripped when it copied every write, with the same
-// part of the stream left pending, at every cut of every stream, and the
-// write's bytes written over after it changes nothing.
-func TestLoopGuardReadsWritesInPlace(t *testing.T) {
-	trips := 0
-	for name, s := range inPlaceStreams() {
-		for _, step := range []int{1, 5, 64, 333, 4096, len(s)} {
-			if len(s) > pendingMost && step < 4096 {
-				continue // each write scanned whole: a minute's work
-			}
-			var g, was loopGuard
-			var got, want []string
-			writeFrom(s, step, func(b []byte) bool {
-				wt, wok := loopGuardFeedMade(&was, append([]byte(nil), b...))
-				gt, gok := g.feed(b)
-				want = append(want, fmt.Sprintf("%v %+v %d", wok, wt, len(was.pending)))
-				got = append(got, fmt.Sprintf("%v %+v %d", gok, gt, len(g.pending)))
-				return wok || gok
-			})
-			if strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("%s, %d bytes a write: read in place\n%s\nwant\n%s", name, step, tail(got), tail(want))
-			}
-			if name == "unended" && g.pending != nil {
-				t.Fatalf("%d bytes a write: %d bytes of an unended event held", step, len(g.pending))
-			}
-			if string(g.pending) != string(was.pending) {
-				t.Fatalf("%s, %d bytes a write: pending %q, want %q", name, step, g.pending, was.pending)
-			}
-			if strings.HasPrefix(want[len(want)-1], "true") {
-				trips++
-			}
-		}
-	}
-	if trips < 5*6 {
-		t.Fatalf("only %d of the cuts tripped: the streams test little", trips)
-	}
-}
-
-func tail(l []string) string { return strings.Join(l[max(len(l)-3, 0):], "\n") }
-
 // TestFirstTokenReadsWritesInPlace: what the first token's reader tells of
 // a reply read where each write is, the write written over after it, is
 // what it tells of the reply written whole.
@@ -150,7 +60,7 @@ func TestFirstTokenReadsWritesInPlace(t *testing.T) {
 		var whole firstToken
 		whole.see([]byte(s))
 		for _, step := range []int{1, 5, 64, 333, 4096} {
-			if len(s) > pendingMost && step < 4096 {
+			if len(s) > firstMost && step < 4096 {
 				continue
 			}
 			var f firstToken
@@ -166,17 +76,15 @@ func TestFirstTokenReadsWritesInPlace(t *testing.T) {
 }
 
 // TestStreamReadersCopyNoWholeEvent: a write of whole events is read with
-// no copy by the loop guard and the first token's reader.
+// no copy by the first token's reader.
 func TestStreamReadersCopyNoWholeEvent(t *testing.T) {
 	ev := []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello there\"}}\n\n")
-	var g loopGuard
 	var f firstToken
 	f.see(ev) // its first text, marked
 	i := 0
 	n := testing.AllocsPerRun(50, func() {
 		i++
 		ev[len(ev)-20] = byte('a' + i%26) // not one unit over and over
-		g.feed(ev)
 		f.see(ev)
 	})
 	if n != 0 && !raceOn {

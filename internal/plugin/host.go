@@ -552,8 +552,9 @@ type host struct {
 	// proxy is the proxy the host was started with (hostProxy), which
 	// host.js keeps for its life; proxyAt is when get last compared it
 	// with magpie's now (proxyMoved), zero for a host not started here.
-	proxy   string
-	proxyAt time.Time
+	proxy     string
+	proxyAt   time.Time
+	proxyMode string
 	// addr is the gateway's address the host was told (hostAddr), key
 	// the key (HostKey)
 	addr, key string
@@ -1636,6 +1637,7 @@ func startWith(ctx context.Context, bun string, search *crashSearch) (*host, boo
 		cancel:     hcancel,
 		proxy:      proxy,
 		proxyAt:    time.Now(),
+		proxyMode:  settings.Ref().Proxy,
 		started:    time.Now(),
 		addr:       addr,
 		key:        key,
@@ -2936,31 +2938,6 @@ type FetchRequest struct {
 	Headers  map[string]string `json:"headers"`
 	Body     []byte            `json:"-"`
 	Session  string            `json:"session,omitempty"`
-	// Proxy is the provider's or the account's own proxy (netproxy.With):
-	// "direct", or its URL; "" follows magpie's. Fetch takes it from ctx
-	// when it isn't set.
-	Proxy string `json:"proxy,omitempty"`
-}
-
-// proxyOf is the proxy ctx names for the host: "" when it names none,
-// "direct", or the proxy's URL (a SOCKS5 one bridged, as Bun can't use it).
-func proxyOf(ctx context.Context) string { return forHost(netproxy.Choice(ctx)) }
-
-// forHost is a proxy choice (netproxy.With's) as the host takes it.
-func forHost(choice string) string {
-	switch c := strings.TrimSpace(choice); c {
-	case "", "direct":
-		return c
-	default:
-		if u, err := netproxy.Parse(c); err == nil {
-			return netproxy.ForBun(u.String())
-		}
-		if settings.IsProxyRef(c) {
-			// a saved proxy that is gone: the request goes nowhere, not direct
-			return netproxy.DeadProxy
-		}
-		return c
-	}
 }
 
 // hostProxy is the proxy env gives a host: its *_PROXY, as netproxy.Env
@@ -3013,10 +2990,12 @@ func (h *host) proxyMoved() bool {
 	if !proxied(h.proxy) {
 		every = min(every, proxyLookNone)
 	}
-	if h.proxyAt.IsZero() || time.Since(h.proxyAt) < every {
+	mode := settings.Ref().Proxy
+	if h.proxyAt.IsZero() || (mode == h.proxyMode && time.Since(h.proxyAt) < every) {
 		return false
 	}
 	h.proxyAt = time.Now()
+	h.proxyMode = mode
 	e := env()
 	if p := hostProxy(e); p != h.proxy {
 		log.Printf("plugin: the proxy moved, from %s to %s; a new host takes over",
@@ -3159,9 +3138,6 @@ var helperExe = helperexe.Path
 func Fetch(ctx context.Context, r FetchRequest) (*http.Response, error) {
 	if err := netproxy.Held(ctx); err != nil {
 		return nil, err
-	}
-	if r.Proxy == "" {
-		r.Proxy = proxyOf(ctx)
 	}
 	var (
 		h  *host

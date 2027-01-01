@@ -106,19 +106,13 @@ func blindAsk(s *Server, path, body string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// A member magpie took for one that sees (its id's models.dev entry) and
-// that turns the user's image away with nothing to describe it, as CatPaw
-// does, is passed for the group's next member, which sees: the turn is not
-// ended at its 400 (aaron0x10 on X). It doesn't rest: the next turn
-// without an image is its own again. With the refusal known, a later
-// image goes to the member that sees without asking it.
-func TestGroupMemberThatRefusesAnImageGoesToTheNext(t *testing.T) {
+func TestGroupReturnsImageRefusalWithoutLearning(t *testing.T) {
 	s, tp, vp := textOnlyFirst(t, true)
 	rec := blindAsk(s, "/v1/responses", codexImage("auto/tm"))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from vp") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") || len(tp.sent()) != 1 || len(vp.sent()) != 0 {
 		t.Fatalf("an image the first member refused: %d %s (tp %d, vp %d)", rec.Code, rec.Body.String(), len(tp.sent()), len(vp.sent()))
 	}
-	if tries := lastRoute(s).Tries; len(tries) != 2 || tries[0].Rest != nil && tries[0].Rest.By != "off" {
+	if tries := lastRoute(s).Tries; len(tries) != 1 || tries[0].Rest != nil {
 		t.Fatalf("the member that refused the image rested: %+v", tries)
 	}
 	rec = blindAsk(s, "/v1/chat/completions", `{"model":"auto/tm","messages":[{"role":"user","content":"hi"}]}`)
@@ -127,27 +121,21 @@ func TestGroupMemberThatRefusesAnImageGoesToTheNext(t *testing.T) {
 	}
 	n := len(tp.sent())
 	rec = blindAsk(s, "/v1/responses", codexImage("auto/tm"))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from vp") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") || len(vp.sent()) != 0 {
 		t.Fatalf("a second image: %d %s", rec.Code, rec.Body.String())
 	}
-	if len(tp.sent()) != n {
-		t.Fatalf("the member known to refuse images was sent one again: %s", tp.sent()[n])
+	if len(tp.sent()) != n+1 {
+		t.Fatalf("expected one call per request: %d", len(tp.sent()))
 	}
 }
 
-// A Codex session's screenshots are its tool's, which a text-only member
-// is given omitted, as one whose list says so is (TestTextOnlyModelOmits
-// ToolImages). When a member turns the screenshot away, it is asked
-// again at once with it omitted, keeping its place in the
-// group; and from then on it is sent the turn without its images at once.
-// Before, the 400 ended every turn of the session (aaron0x10 on X).
-func TestTextOnlyMemberGivenScreenshotsOmitted(t *testing.T) {
+func TestTextOnlyRefusalDoesNotRemoveScreenshots(t *testing.T) {
 	for _, asked := range []string{"auto/tm", "tp/tm"} {
 		t.Run(asked, func(t *testing.T) {
 			s, tp, vp := textOnlyFirst(t, asked == "auto/tm")
 			for turn := range 2 {
 				rec := blindAsk(s, "/v1/responses", codexScreenshot(asked))
-				if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from tp") {
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") {
 					t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
 				}
 			}
@@ -155,24 +143,18 @@ func TestTextOnlyMemberGivenScreenshotsOmitted(t *testing.T) {
 				t.Fatalf("the member that sees was asked %d times", n)
 			}
 			got := tp.sent()
-			// the screenshot, refused; then omitted, on both turns
-			if len(got) != 3 {
-				t.Fatalf("the text-only member was asked %d times, want 3: %q", len(got), got)
+			if len(got) != 2 {
+				t.Fatalf("the text-only member was asked %d times, want 2: %q", len(got), got)
 			}
-			for _, b := range got[1:] {
-				if strings.Contains(b, "aGVsbG8=") || !strings.Contains(b, "Image omitted") {
-					t.Fatalf("sent with the screenshot: %s", b)
+			for _, b := range got {
+				if !strings.Contains(b, "aGVsbG8=") || strings.Contains(b, "Image omitted") {
+					t.Fatalf("missing screenshot: %s", b)
 				}
 			}
 		})
 	}
 }
 
-// When the only selected member refuses an image it advertised support
-// for, the turn ends with
-// the vendor's words and doesn't rest: the text turns after are its own.
-// It has said it can't see, so the next image is turned away by magpie,
-// with what to do, without asking it again.
 func TestLoneTextOnlyMemberRefusingAnImageDoesntRest(t *testing.T) {
 	s, tp, _ := textOnlyFirst(t, true)
 	orderedTestGroup(t, "tm", "tp/tm")
@@ -180,20 +162,15 @@ func TestLoneTextOnlyMemberRefusingAnImageDoesntRest(t *testing.T) {
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") || len(tp.sent()) != 1 {
 		t.Fatalf("the image: %d %s (tp %d)", rec.Code, rec.Body.String(), len(tp.sent()))
 	}
-	if tries := lastRoute(s).Tries; len(tries) != 1 || tries[0].Rest != nil && tries[0].Rest.By != "off" {
+	if tries := lastRoute(s).Tries; len(tries) != 1 || tries[0].Rest != nil {
 		t.Fatalf("the member that refused the image rested: %+v", tries)
 	}
 	rec = blindAsk(s, "/v1/responses", codexImage("auto/tm"))
-	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "does not support image input") || len(tp.sent()) != 1 {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") || len(tp.sent()) != 2 {
 		t.Fatalf("a second image: %d %s (tp asked %d times)", rec.Code, rec.Body.String(), len(tp.sent()))
 	}
 }
 
-// aaron0x10's case through a plugin, as CatPaw's: its model gives no
-// modalities, so magpie knows nothing of it from the plugin, and
-// models.dev says a model of its id sees. A user's image it turns away is
-// sent to the group's member that sees; a screenshot in a tool's output is
-// then sent to it omitted.
 func TestPluginMemberThatCantSeeImages(t *testing.T) {
 	tp := &blindUp{name: "plugin"}
 	pid := besideFake(t, "catpawish", tp)
@@ -216,16 +193,17 @@ func TestPluginMemberThatCantSeeImages(t *testing.T) {
 	}
 	orderedTestGroup(t, "fake-1", pid+"/fake-1", "vp/fake-1")
 	s := New()
-	if in := provider.MembersImageInput([]provider.Member{{Provider: mustFind(t, pid), Model: "fake-1"}}); in == nil || !*in || s.blindTo(pid, "fake-1", in) {
-		t.Fatalf("the plugin's model is not one MegaPie takes to see: said %v, blind %v", in, s.blindTo(pid, "fake-1", in))
+	member := mustFind(t, pid)
+	input := provider.MembersImageInput([]provider.Member{{Provider: member, Model: "fake-1"}})
+	if known, yes := acceptsImage(&candidate{p: member, model: "fake-1"}); input == nil || !*input || !known || !yes {
+		t.Fatalf("expected image support: %v %v %v", input, known, yes)
 	}
 	rec := blindAsk(s, "/v1/responses", codexImage("auto/fake-1"))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from vp") || len(tp.sent()) != 1 {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") || len(tp.sent()) != 1 || len(vp.sent()) != 0 {
 		t.Fatalf("the user's image: %d %s (plugin %d, vp %d)", rec.Code, rec.Body.String(), len(tp.sent()), len(vp.sent()))
 	}
-	// the screenshot goes to it omitted, up front, its place kept
 	rec = blindAsk(s, "/v1/responses", codexScreenshot("auto/fake-1"))
-	if got := tp.sent(); rec.Code != 200 || !strings.Contains(rec.Body.String(), "from plugin") || len(vp.sent()) != 1 || len(got) != 2 || strings.Contains(got[1], "aGVsbG8=") {
+	if got := tp.sent(); rec.Code != 400 || !strings.Contains(rec.Body.String(), "cannot take images") || len(vp.sent()) != 0 || len(got) != 2 || !strings.Contains(got[1], "aGVsbG8=") {
 		t.Fatalf("a screenshot: %d %s (plugin %d, vp %d)", rec.Code, rec.Body.String(), len(got), len(vp.sent()))
 	}
 }
@@ -250,11 +228,5 @@ func TestImageRefusalMovesOnOnlyForAnImage(t *testing.T) {
 				t.Fatalf("%d %s (tp %d, vp %d): want the 400, the next member not asked", rec.Code, rec.Body.String(), len(tp.sent()), len(vp.sent()))
 			}
 		})
-	}
-}
-
-func TestCatPawRefusalIsAnImageRefused(t *testing.T) {
-	if !imageRefused(400, wordsOf([]byte(catpawImageRefusal))) {
-		t.Fatal("CatPaw's refusal is not read as an image refused")
 	}
 }

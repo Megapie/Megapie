@@ -191,6 +191,11 @@ type HubServer struct {
 	// limit isn't given it from another computer; a key for MCP servers
 	// only, held to no model, is (hubVisitor).
 	Program bool
+	// Settings: the server is MegaPie's own settings one, which a held
+	// gateway key (heldKey) is refused at its own address (settingsMCP).
+	// It is reached from here with MegaPie's own key, so it is held back
+	// here too.
+	Settings bool
 	// Client: the server receives _meta["magpie/client"] (without workspace
 	// roots): another magpie's router bridge or a PassClient server (#10906)
 	Client bool
@@ -199,21 +204,42 @@ type HubServer struct {
 }
 
 // HubVisitor is who a hub request is from, for what it is given of the
-// servers behind it (HubServer's HereOnly and Program): Away, another
-// computer, a tunnel or a web page; Held, by a gateway key held to some
-// models, accounts or a spend limit. A caller on this computer is given
-// every server. Key identifies a visitor from another computer.
+// servers behind it (HubServer's HereOnly, Program and Settings): Away,
+// another computer, a tunnel or a web page; Held, from there by a gateway
+// key held to some models, accounts or a spend limit; Guest, from anywhere
+// by a key that is someone else's to use (heldKey). Any other caller on
+// this computer is given every server. Key identifies a visitor from
+// another computer.
 type HubVisitor struct {
-	Away, Held bool
-	Key        string
+	Away, Held, Guest bool
+	Key               string
+}
+
+// heldBack is what keeps s from v, one of hubHeldWhys' kinds, "" when v is
+// given it.
+func (v HubVisitor) heldBack(s HubServer) string {
+	switch {
+	case v.Away && s.HereOnly:
+		return "here"
+	case v.Guest && s.Settings:
+		return "settings"
+	case v.Away && v.Held && s.Program:
+		return "program"
+	}
+	return ""
 }
 
 // Gives is whether v is given s.
-func (v HubVisitor) Gives(s HubServer) bool {
-	if !v.Away {
-		return true
+func (v HubVisitor) Gives(s HubServer) bool { return v.heldBack(s) == "" }
+
+// Refusal is what v is told of the server s, after its name: that it isn't
+// given it, why, and what would let it through; "" when it is given it.
+func (v HubVisitor) Refusal(s HubServer) string {
+	kind := v.heldBack(s)
+	if kind == "" {
+		return ""
 	}
-	return !s.HereOnly && !(v.Held && s.Program)
+	return "isn't given to this caller. " + hubHeldSay(kind, 1)
 }
 
 type hubVisitorKey struct{}
@@ -234,13 +260,14 @@ func HubVisitorOf(ctx context.Context) HubVisitor {
 func hubVisitor(r *http.Request) HubVisitor {
 	away := !local(r) || hubFromPage(r)
 	held := access.Caller(r.Context())
+	guest := heldKey(held)
 	if held.ModelsOff() {
 		// a key for MCP servers only (ifitscolorful on X) is held to no
 		// model, not to some: no limit of its models is there for a
 		// program to slip past, and its MCP list holds it to servers
 		held.Models = nil
 	}
-	v := HubVisitor{Away: away, Held: away && nativeHeld(held)}
+	v := HubVisitor{Away: away, Held: away && nativeHeld(held), Guest: guest}
 	if !local(r) && !hubFromPage(r) {
 		v.Key = access.Caller(r.Context()).KeyID
 	}
@@ -368,32 +395,23 @@ func (q hubRequest) hubServersOf(ctx context.Context) []HubServer {
 }
 
 // hubHeld are the servers behind agent's tools that the request of ctx
-// isn't given, by why (Passings_z on X: a held key from the host of a
-// Docker magpie was given 54 of 157 tools and told nothing). program: a
-// program run here, to a key held to some models, accounts or a spend
-// limit from elsewhere; here: one that acts as this computer's user;
-// keyMCP counts those the calling key may not use, without naming them.
+// isn't given (Passings_z on X: a held key from the host of a Docker
+// magpie was given 54 of 157 tools and told nothing): their names by what
+// keeps them back (hubHeldWhys); keyMCP counts those the calling key may
+// not use, without naming them.
 type hubHeld struct {
-	program, here []string
-	keyMCP        int
+	names  map[string][]string
+	keyMCP int
 }
 
 func (q hubRequest) hubHeldOf(ctx context.Context) hubHeld {
-	var h hubHeld
+	h := hubHeld{names: map[string][]string{}}
 	v, who := HubVisitorOf(ctx), access.Caller(ctx)
 	for _, s := range q.view.Servers() {
 		if ok, _ := who.MCPServer(s.Name); !ok {
 			h.keyMCP++
-			continue
-		}
-		if v.Gives(s) {
-			continue
-		}
-		switch hubHeldKind(s) {
-		case "here":
-			h.here = append(h.here, s.Name)
-		default:
-			h.program = append(h.program, s.Name)
+		} else if kind := v.heldBack(s); kind != "" {
+			h.names[kind] = append(h.names[kind], s.Name)
 		}
 	}
 	return h
@@ -411,7 +429,11 @@ func hubHeldNames(names []string) string {
 	return out
 }
 
-// hubHeldWhy is why servers of kind k are held back, as one sentence for
+// hubHeldKinds are what keeps a server from a visitor, in the order they
+// are told.
+var hubHeldKinds = []string{"program", "here", "settings"}
+
+// hubHeldWhys is why servers of a kind are held back, as one sentence for
 // one server and one for several, each saying what lets them through.
 var hubHeldWhys = map[string][2]string{
 	"program": {
@@ -421,6 +443,11 @@ var hubHeldWhys = map[string][2]string{
 	"here": {
 		"It acts as the user of the computer MegaPie runs on, so only a caller on that computer is given it.",
 		"They act as the user of the computer MegaPie runs on, so only a caller on that computer is given them.",
+	},
+	// as the server's own address says it
+	"settings": {
+		"T" + heldSettings[1:] + ".",
+		"T" + heldSettings[1:] + ".",
 	},
 }
 
@@ -434,12 +461,9 @@ func hubHeldSay(kind string, n int) string {
 // say is a line for each kind of server held back, "" when none is.
 func (h hubHeld) say() string {
 	var out []string
-	for _, k := range []struct {
-		names []string
-		kind  string
-	}{{h.program, "program"}, {h.here, "here"}} {
-		if len(k.names) > 0 {
-			out = append(out, "Not given to this caller: "+hubHeldNames(k.names)+". "+hubHeldSay(k.kind, len(k.names)))
+	for _, kind := range hubHeldKinds {
+		if names := h.names[kind]; len(names) > 0 {
+			out = append(out, "Not given to this caller: "+hubHeldNames(names)+". "+hubHeldSay(kind, len(names)))
 		}
 	}
 	if h.keyMCP == 1 {
@@ -449,19 +473,6 @@ func (h hubHeld) say() string {
 	}
 	return strings.Join(out, "\n")
 }
-
-// hubHeldKind is which of hubHeld's kinds s is, for a visitor not given it.
-func hubHeldKind(s HubServer) string {
-	switch {
-	case s.HereOnly:
-		return "here"
-	}
-	return "program"
-}
-
-// HubHeldReason is why a visitor that isn't given s (HubVisitor.Gives)
-// isn't, and what would let it through, as one sentence.
-func HubHeldReason(s HubServer) string { return hubHeldSay(hubHeldKind(s), 1) }
 
 // hubHeldWhy is why a tools/call of name isn't run for the request of ctx,
 // when name is a tool of a server held back from it (hubHeld): "" when it
@@ -476,10 +487,9 @@ func (q hubRequest) hubHeldWhy(ctx context.Context, name string) string {
 		if ok, _ := who.MCPServer(s.Name); !ok {
 			return keyMCPServerRefused(who, s.Name)
 		}
-		if v.Gives(s) {
-			continue
+		if why := v.Refusal(s); why != "" {
+			return "the MCP server " + s.Name + " " + why
 		}
-		return "the MCP server " + s.Name + " isn't given to this caller. " + HubHeldReason(s)
 	}
 	return ""
 }
@@ -544,11 +554,10 @@ const hubBody = 96 << 20
 const errHubOff = "MegaPie's MCP hub is off, so it runs no server's tools: turn it on in MegaPie's Library → MCP"
 
 // An empty MCP list grants all servers locally, never remote access.
-func remoteHubAllowed(r *http.Request) bool {
+func remoteHubAllowed(r *http.Request, who access.Identity) bool {
 	if r.URL.Path != HubMCPAll || !sharedWith(r) || !settings.Ref().LAN {
 		return false
 	}
-	who := access.Caller(r.Context())
 	return who.KeyID != "" && len(who.MCP) > 0 && !who.ReadOnly
 }
 
@@ -1005,7 +1014,8 @@ func (s *Server) hubMCPCall(r *http.Request, agent string, m mcpMessage) (any, m
 			}
 		}
 		if onDevice && hubCodeOn(len(ts)) {
-			list = append(list, hubCodeSpec(where, onDemand, q.view.Skills(), hubCodeBudget(ts)))
+			skills, _ := s.hubSkillWriter(r)
+			list = append(list, hubCodeSpec(where, onDemand, q.view.Skills(), skills != nil, hubCodeBudget(ts)))
 		}
 		return map[string]any{"tools": list}, nil
 	case "tools/call":
@@ -1139,7 +1149,7 @@ func (q hubRequest) hubMCPRun(r *http.Request, t hubTool, args json.RawMessage) 
 	if who := access.Caller(r.Context()); !who.MCPAllows(t.Server, t.Tool) {
 		return toolResult(keyMCPToolRefused(who, t.Server, t.Tool), true)
 	}
-	release, _, err := reserveFor(access.Caller(r.Context()), int64(len(args)), "", limitClock())
+	release, _, err := reserveFor(access.Caller(r.Context()), int64(len(args)), 0, "", limitClock())
 	if err != nil {
 		return toolResult(err.Error(), true)
 	}

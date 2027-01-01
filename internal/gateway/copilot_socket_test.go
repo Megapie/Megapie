@@ -111,32 +111,34 @@ func TestCopilotSocketOnlyForItsModels(t *testing.T) {
 	}
 }
 
-// A Copilot that refuses the handshake has the turn over HTTP.
-func TestCopilotSocketRefusedGoesOverHTTP(t *testing.T) {
+func TestCopilotSocketRefusedReturns404(t *testing.T) {
 	f := &fakeSocketBackend{keep: true, refuse: http.StatusNotFound}
 	f.frames = keptReply(f)
 	copilotSocketFake(t, f)
 	s := New()
-	copilotPost(t, s, copilotTurn("gpt-5.5", userPing))
-	copilotPost(t, s, copilotTurn("gpt-5.5", userPing, asstPong, userAgain))
-	if posts, sockets := f.counts(); posts != 2 || sockets != 0 {
-		t.Fatalf("%d over HTTP, %d on a socket; want both over HTTP", posts, sockets)
+	for _, body := range []string{copilotTurn("gpt-5.5", userPing), copilotTurn("gpt-5.5", userPing, asstPong, userAgain)} {
+		r := keysCall(s.Handler(), "POST", "/v1/responses", fromHere, "", body)
+		if r.Code != 404 || strings.TrimSpace(r.Body.String()) != "no sockets here" {
+			t.Fatalf("%d %s", r.Code, r.Body)
+		}
+	}
+	if posts, sockets := f.counts(); posts != 0 || sockets != 0 {
+		t.Fatalf("%d HTTP posts, %d socket turns", posts, sockets)
 	}
 }
 
-// Copilot's error frame names no status ({"type":"error","error":
-// {"code":"bad_request",...}}, the real account's answer to a
-// previous_response_id from another socket): the turn is asked over HTTP,
-// whose reply has the status resting and retries read.
-func TestCopilotSocketErrorFrameGoesOverHTTP(t *testing.T) {
+func TestCopilotSocketErrorWithoutStatusRetainsCode(t *testing.T) {
 	f := &fakeSocketBackend{keep: true}
 	f.frames = func(socketTurn) []string {
 		return []string{`{"type":"error","error":{"type":"invalid_request_error","code":"bad_request","message":"previous_response_id is not supported"}}`}
 	}
 	copilotSocketFake(t, f)
-	copilotPost(t, New(), copilotTurn("gpt-5.5", userPing))
-	if posts, sockets := f.counts(); posts != 1 || sockets != 1 {
-		t.Fatalf("%d over HTTP, %d on a socket; want the socket's refusal asked again over HTTP", posts, sockets)
+	r := keysCall(New().Handler(), "POST", "/v1/responses", fromHere, "", copilotTurn("gpt-5.5", userPing))
+	if r.Code != 502 || gjson.GetBytes(r.Body.Bytes(), "error.code").String() != "bad_request" {
+		t.Fatalf("%d %s", r.Code, r.Body)
+	}
+	if posts, sockets := f.counts(); posts != 0 || sockets != 1 {
+		t.Fatalf("%d HTTP posts, %d socket turns", posts, sockets)
 	}
 }
 

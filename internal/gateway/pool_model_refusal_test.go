@@ -17,20 +17,12 @@ import (
 // gpt-6-sol: a 503 whose last upstream error is the model's refusal.
 const cpaNoAuth = `{"error":{"message":"auth_unavailable: no auth available (providers=codex, model=gpt-6-sol; last upstream error: model_not_found: The 'gpt-6-sol' model is not supported when using Codex with a ChatGPT account.)","type":"server_error","code":"internal_server_error"}}`
 
-// A relay pooling ChatGPT accounts (CLIProxyAPI) lists gpt-6-sol, which
-// its accounts' plans don't serve, and answers it 503 auth_unavailable.
-// Read as an outage, that rested the whole key with every model on it.
-// Only the model rests: the key's other models are asked straight, and
-// no key rests for it.
-func TestPoolModelRefusalRestsTheModelNotTheKey(t *testing.T) {
+func TestPoolModelRefusalPreservesKeyAndModelRoute(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
 	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
 	restingUntil.Unlock()
-	routed.Lock()
-	routed.failures = map[string]int{}
-	routed.Unlock()
 	var seen []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -67,20 +59,20 @@ func TestPoolModelRefusalRestsTheModelNotTheKey(t *testing.T) {
 	}
 	for i := range 3 {
 		before := len(seen)
-		if code, body := send("gpt-6-sol"); code != http.StatusServiceUnavailable || !strings.Contains(body, "not supported when using Codex with a ChatGPT account") {
+		if code, body := send("gpt-6-sol"); code != http.StatusServiceUnavailable || body != cpaNoAuth {
 			t.Fatalf("gpt-6-sol: %d %s", code, body)
 		}
 		asked := seen[before:]
-		if len(asked) > 2 || len(asked) == 2 && asked[0] == asked[1] {
-			t.Fatalf("request %d repeated a key after a model refusal: %v", i+1, asked)
+		if len(asked) != 1 || asked[0] != "k-one:gpt-6-sol" {
+			t.Fatalf("request %d must reach k-one once: %v", i+1, asked)
 		}
 	}
 	for _, k := range saved.KeyList() {
 		if r, ok := RestOf(saved.RestKey(k)); ok {
 			t.Errorf("key %s rests for a model its accounts lack: %+v", k.Name, r)
 		}
-		if _, ok := RestOf(saved.RestKey(k) + "/gpt-6-sol"); !ok {
-			t.Errorf("key %s: gpt-6-sol doesn't rest", k.Name)
+		if _, ok := RestOf(saved.RestKey(k) + "/gpt-6-sol"); ok {
+			t.Errorf("key %s: gpt-6-sol unexpectedly rests", k.Name)
 		}
 	}
 	seen = nil

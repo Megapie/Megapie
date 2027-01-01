@@ -42,12 +42,7 @@ func threeGroup(t *testing.T, a, b, c *scripted) {
 	orderedTestGroup(t, "m", "a/m", "b/m", "c/m")
 }
 
-// A group member's 200 stream that ends with finish_reason "stop" having
-// said nothing at all — no text, no reasoning, no call — is no answer
-// (#6712): the held stream fails before anything of it reaches the agent,
-// the group's next member answers, and nobody rests. So in each protocol
-// an agent speaks, the reply relayed as it came (Chat) or translated.
-func TestEmptyStopFailsOverToTheNextMember(t *testing.T) {
+func TestEmptyStopPreservedAcrossProtocols(t *testing.T) {
 	for _, x := range []struct {
 		name, path, body string
 	}{
@@ -66,24 +61,22 @@ func TestEmptyStopFailsOverToTheNextMember(t *testing.T) {
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", x.path, strings.NewReader(x.body)))
 			code, body := rec.Code, rec.Body.String()
-			if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "chatcmpl_1794688838638417321_17") {
+			end := map[string]string{"chat": `"finish_reason":"stop"`, "messages": "event: message_stop", "responses": "event: response.completed", "gemini": `"finishReason":"STOP"`}
+			if code != 200 || strings.Contains(body, "from b") || strings.Count(body, end[x.name]) != 1 {
 				t.Fatalf("%d %s %+v", code, body, lastRoute(s))
 			}
-			if b.n != 1 || c.n != 0 {
+			if a.n != 1 || b.n != 0 || c.n != 0 {
 				t.Fatalf("a asked %d, b asked %d, c asked %d", a.n, b.n, c.n)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 || r.Tries[0].Status != 502 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil ||
-				!strings.Contains(r.Tries[0].Error, emptyReply) {
+			if len(r.Tries) != 1 || r.Tries[0].Rest != nil {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
 	}
 }
 
-// The same reply given whole, to an agent that didn't ask for a stream,
-// goes to the next member too.
-func TestEmptyWholeReplyFailsOverToTheNextMember(t *testing.T) {
+func TestEmptyWholeReplyPreserved(t *testing.T) {
 	fresh(t)
 	empty := `{"id":"x","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":2048,"completion_tokens":0,"total_tokens":2048}}`
 	a := &scripted{replies: []reply{{200, "", empty}}}
@@ -92,19 +85,16 @@ func TestEmptyWholeReplyFailsOverToTheNextMember(t *testing.T) {
 	threeGroup(t, a, b, c)
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || b.n != 1 || c.n != 0 {
+	if code != 200 || !strings.Contains(body, `"content":""`) || !strings.Contains(body, `"finish_reason":"stop"`) || a.n != 1 || b.n != 0 || c.n != 0 {
 		t.Fatalf("%d %s (a %d, b %d, c %d)", code, body, a.n, b.n, c.n)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil || !strings.Contains(r.Tries[0].Error, emptyReply) {
+	if len(r.Tries) != 1 || r.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 }
 
-// A reply meant to be empty doesn't go round for ever: every member is
-// asked once, and the last one's empty reply is the agent's, a 200 as it
-// came. A model asked alone, outside a group, answers empty as before.
-func TestEmptyStopEndsAtTheLastMember(t *testing.T) {
+func TestEmptyStopEndsWithTheFirstMember(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", emptyStop}}}
 	b := &scripted{replies: []reply{{200, "text/event-stream", emptyStop}}}
@@ -115,7 +105,7 @@ func TestEmptyStopEndsAtTheLastMember(t *testing.T) {
 	if code != 200 || !strings.Contains(body, `"finish_reason":"stop"`) || strings.Contains(body, emptyReply) {
 		t.Fatalf("%d %s", code, body)
 	}
-	if a.n != 1 || b.n != 1 || c.n != 1 {
+	if a.n != 1 || b.n != 0 || c.n != 0 {
 		t.Fatalf("a asked %d, b asked %d, c asked %d", a.n, b.n, c.n)
 	}
 
@@ -164,21 +154,7 @@ func thoughtGroup(t *testing.T, model string, a, b, c *scripted) {
 	orderedTestGroup(t, model, "a/"+model, "b/"+model, "c/"+model)
 }
 
-// A member's reply that only reasoned and then stopped said nothing an
-// agent shows or acts on — thinking is not said (#2972) — so it is an
-// empty reply (#7446): paom-x's longcat-2.5 in a group spent seven of
-// fifteen turns so, each a 200 with no text and no call, and the agent
-// stalled with the group's other members never asked. The group's next
-// member answers now, as for a reply with nothing at all (#6712), and
-// nobody rests. Reasoning shown as it comes (longcat's, GLM's) stays
-// with the agent and the next member's answer follows it in the same
-// stream (refusalHandover); reasoning held (DeepSeek's while it isn't
-// trusted, holdsThinking) never reaches it. A relayed Chat stream holds
-// the read its stop is in (passthrough's holdTail), and here the whole
-// reply is one read, so whether a's reasoning shows is not asked of it.
-// So in each protocol an agent speaks, relayed or translated, and with
-// the stop in a chunk of its own or in the reasoning's.
-func TestReasonedThenStoppedGoesToTheNextMember(t *testing.T) {
+func TestReasonedThenStoppedDoesNotChangeMembers(t *testing.T) {
 	for _, x := range []struct {
 		name, model, reply, path, body string
 		shown                          int // 1 shown, 0 not, -1 either
@@ -189,13 +165,12 @@ func TestReasonedThenStoppedGoesToTheNextMember(t *testing.T) {
 		{"messages/one-chunk", "m", longcatThoughtStopped, "/v1/messages", `{"model":"auto/m","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, 1},
 		{"responses", "m", longcatThought, "/v1/responses", `{"model":"auto/m","stream":true,"input":"hi"}`, 1},
 		{"chat/held", "deepseek-v4.1-flash", longcatThought, "/v1/chat/completions", `{"model":"auto/deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`, -1},
-		{"messages/held", "deepseek-v4.1-flash", longcatThought, "/v1/messages", `{"model":"auto/deepseek-v4.1-flash","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, 0},
-		// no usage frame: not chatThoughtEmpty's (7a2d0b6879), the hold's
+		{"messages/held", "deepseek-v4.1-flash", longcatThought, "/v1/messages", `{"model":"auto/deepseek-v4.1-flash","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, 1},
 		{"chat/uncounted", "m", longcatThoughtUncounted, "/v1/chat/completions", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`, -1},
 		{"messages/uncounted", "m", longcatThoughtUncounted, "/v1/messages", `{"model":"auto/m","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, 1},
 		{"responses/uncounted", "m", longcatThoughtUncounted, "/v1/responses", `{"model":"auto/m","stream":true,"input":"hi"}`, 1},
 		{"chat/held/uncounted", "deepseek-v4.1-flash", longcatThoughtUncounted, "/v1/chat/completions", `{"model":"auto/deepseek-v4.1-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`, -1},
-		{"messages/held/uncounted", "deepseek-v4.1-flash", longcatThoughtUncounted, "/v1/messages", `{"model":"auto/deepseek-v4.1-flash","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, 0},
+		{"messages/held/uncounted", "deepseek-v4.1-flash", longcatThoughtUncounted, "/v1/messages", `{"model":"auto/deepseek-v4.1-flash","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, 1},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			fresh(t)
@@ -208,37 +183,31 @@ func TestReasonedThenStoppedGoesToTheNextMember(t *testing.T) {
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", x.path, strings.NewReader(x.body)))
 			code, body := rec.Code, rec.Body.String()
 			shown := strings.Contains(body, "让我做")
-			if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "an empty reply") ||
+			counted := x.reply != longcatThoughtUncounted
+			if code != 200 || strings.Contains(body, "from b") || strings.Contains(body, emptyReply) != counted ||
 				x.shown == 1 && !shown || x.shown == 0 && shown {
 				t.Fatalf("%d %s %+v", code, body, lastRoute(s))
 			}
-			// a's end went to nobody: the agent's stream ends once, at b's
 			for _, end := range []string{`"finish_reason":"stop"`, `data: [DONE]`, `"stop_reason":"end_turn"`, `event: message_stop`, `event: response.completed`} {
 				if n := strings.Count(body, end); n > 1 {
 					t.Fatalf("%s %d times: %s", end, n, body)
 				}
 			}
-			// a's numbers as a JSON value: the reply's own ids are random
-			// hex, which spell "811" now and then (rs_…03811…)
-			if strings.Contains(body, ":811") || strings.Contains(body, ":50811") || strings.Contains(body, ":50000") {
-				t.Fatalf("a's usage reached the agent: %s", body)
+			if counted && !strings.Contains(body, "811") {
+				t.Errorf("missing token count: %s", body)
 			}
-			if b.n != 1 || c.n != 0 {
+			if a.n != 1 || b.n != 0 || c.n != 0 {
 				t.Fatalf("a asked %d, b asked %d, c asked %d", a.n, b.n, c.n)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 || r.Tries[0].Status != 502 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil ||
-				!strings.Contains(r.Tries[0].Error, emptyReply) || r.Tries[1].Status != 200 {
+			if len(r.Tries) != 1 || r.Tries[0].Rest != nil {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
 	}
 }
 
-// A Messages or Responses upstream's turn that only reasoned and then
-// ended (takomitkm's zcode turns counted 279 to 401 output tokens) is no
-// answer either.
-func TestReasonedThenEndedFromEachUpstreamFailsOver(t *testing.T) {
+func TestReasonedEndKeepsEachUpstreamsReply(t *testing.T) {
 	for _, x := range []struct {
 		name  string
 		proto provider.Protocol
@@ -268,19 +237,17 @@ func TestReasonedThenEndedFromEachUpstreamFailsOver(t *testing.T) {
 			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
 			code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-			if code != 200 || !strings.Contains(body, "from b") || a.n != 1 || b.n != 1 || strings.Count(body, `"finish_reason":"stop"`) != 1 {
+			if code != 200 || strings.Contains(body, "from b") || a.n != 1 || b.n != 0 || strings.Count(body, `"finish_reason":"stop"`) != 1 || chatThinkOf(body) == "" {
 				t.Fatalf("%d %s (a %d, b %d) %+v", code, body, a.n, b.n, lastRoute(s).Tries)
 			}
-			if r := lastRoute(s); r.Tries[0].Rest != nil || !strings.Contains(r.Tries[0].Error, emptyReply) {
+			if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Rest != nil {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
 	}
 }
 
-// The same turn given whole, to an agent that didn't ask for a stream,
-// goes to the next member too, relayed or translated.
-func TestReasonedWholeReplyFailsOverToTheNextMember(t *testing.T) {
+func TestReasonedWholeReplyReturnsEmptyReplyError(t *testing.T) {
 	thought := `{"id":"c1","object":"chat.completion","created":1763600000,"model":"longcat-2.5","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"Let me output tool calls. Let me start with reads."},"finish_reason":"stop"}],"usage":{"prompt_tokens":50000,"completion_tokens":811,"total_tokens":50811}}`
 	for _, x := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`},
@@ -297,11 +264,11 @@ func TestReasonedWholeReplyFailsOverToTheNextMember(t *testing.T) {
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", x.path, strings.NewReader(x.body)))
 			code, body := rec.Code, rec.Body.String()
-			if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "Let me output") || b.n != 1 || c.n != 0 {
+			if code != 502 || !strings.Contains(body, emptyReply) || !strings.Contains(body, "811") || strings.Contains(body, "hello") || a.n != 1 || b.n != 0 || c.n != 0 {
 				t.Fatalf("%d %s (a %d, b %d, c %d)", code, body, a.n, b.n, c.n)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil || !strings.Contains(r.Tries[0].Error, emptyReply) {
+			if len(r.Tries) != 1 || r.Tries[0].Rest != nil || !strings.Contains(r.Tries[0].Error, emptyReply) {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
@@ -315,13 +282,7 @@ var longcatThoughtUncounted = sse(
 	`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"created":1763600000,"id":"c1","model":"longcat-2.5"}`,
 	`data: [DONE]`)
 
-// A reply that reasoned and then ended without a word is still the
-// agent's where an empty reply is (TestEmptyStopEndsAtTheLastMember): at
-// the group's last member, each member asked once, and asked of one
-// model alone. A relayed Chat one that counted its usage is the empty
-// reply's error there instead (7a2d0b6879, chatThoughtEmpty). One that
-// reasoned and then answered is the answer.
-func TestReasonedThenStoppedEndsAtTheLastMember(t *testing.T) {
+func TestReasonedThenStoppedEndsAtTheFirstMember(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", longcatThoughtUncounted}}}
 	b := &scripted{replies: []reply{{200, "text/event-stream", longcatThoughtUncounted}}}
@@ -331,7 +292,7 @@ func TestReasonedThenStoppedEndsAtTheLastMember(t *testing.T) {
 	if code != 200 || strings.Count(body, `"finish_reason":"stop"`) != 1 || !strings.Contains(body, "让我做") || strings.Contains(body, emptyReply) {
 		t.Fatalf("%d %s", code, body)
 	}
-	if a.n != 1 || b.n != 1 || c.n != 1 {
+	if a.n != 1 || b.n != 0 || c.n != 0 {
 		t.Fatalf("a asked %d, b asked %d, c asked %d", a.n, b.n, c.n)
 	}
 
@@ -341,10 +302,10 @@ func TestReasonedThenStoppedEndsAtTheLastMember(t *testing.T) {
 	c = &scripted{replies: []reply{{200, "text/event-stream", longcatThought}}}
 	threeGroup(t, a, b, c)
 	code, body = postAs(t, New(), "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "C: "+emptyReply) || strings.Contains(body, `"finish_reason":"stop"`) {
+	if code != 200 || !strings.Contains(body, "A: "+emptyReply) || strings.Contains(body, `"finish_reason":"stop"`) {
 		t.Fatalf("counted: %d %s", code, body)
 	}
-	if a.n != 1 || b.n != 1 || c.n < 1 {
+	if a.n != 1 || b.n != 0 || c.n != 0 {
 		t.Fatalf("counted: a asked %d, b asked %d, c asked %d", a.n, b.n, c.n)
 	}
 
@@ -404,47 +365,7 @@ func TestStreamEventEmptyEnd(t *testing.T) {
 	}
 }
 
-// readWhole tells a whole reply with nothing in it apart from one with
-// something, or one cut at its length, in each protocol.
-func TestReadWholeEmpty(t *testing.T) {
-	for _, x := range []struct {
-		body  string
-		empty bool
-	}{
-		{`{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`, true},
-		{`{"choices":[{"message":{"role":"assistant","content":null},"finish_reason":"stop"}]}`, true},
-		{`{"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`, false},
-		{`{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"t"}]},"finish_reason":"tool_calls"}]}`, false},
-		{`{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"hm"},"finish_reason":"stop"}]}`, true},
-		{`{"choices":[{"message":{"role":"assistant","content":null,"reasoning":"hm"},"finish_reason":"stop"}]}`, true},
-		{`{"choices":[{"message":{"role":"assistant","content":"hi","reasoning_content":"hm"},"finish_reason":"stop"}]}`, false},
-		{`{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"hm"},"finish_reason":"length"}]}`, false},
-		{`{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"length"}]}`, false},
-		{`{"type":"message","content":[],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":0}}`, true},
-		{`{"type":"message","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn"}`, false},
-		{`{"type":"message","content":[{"type":"thinking","thinking":"hm","signature":"s"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":279}}`, true},
-		{`{"type":"message","content":[{"type":"thinking","thinking":"hm"},{"type":"tool_use","id":"t","name":"Read","input":{}}],"stop_reason":"tool_use"}`, false},
-		{`{"type":"message","content":[],"stop_reason":"max_tokens"}`, false},
-		{`{"status":"completed","output":[]}`, true},
-		{`{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}`, false},
-		{`{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"hm"}]}]}`, true},
-		{`{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"hm"}]},{"type":"function_call","name":"f","arguments":"{}"}]}`, false},
-		{`{"candidates":[{"content":{"parts":[{"text":""}]},"finishReason":"STOP"}]}`, true},
-		{`{"candidates":[{"content":{"parts":[{"functionCall":{"name":"f"}}]},"finishReason":"STOP"}]}`, false},
-		{`{"candidates":[{"content":{"parts":[{"text":"hm","thought":true}]},"finishReason":"STOP"}]}`, true},
-		{`{"candidates":[{"content":{"parts":[{"text":"hm","thought":true},{"text":"hi"}]},"finishReason":"STOP"}]}`, false},
-		{`{"error":{"message":"boom"}}`, false},
-	} {
-		if _, _, empty := readWhole([]byte(x.body)); empty != x.empty {
-			t.Errorf("readWhole(%s) empty = %v, want %v", x.body, empty, x.empty)
-		}
-	}
-}
-
-// A Messages or Responses upstream that ends its turn with nothing in it,
-// though it counted the prompt's tokens, is no answer either: the
-// group's next member gives the agent its reply.
-func TestEmptyEndFromEachUpstreamFailsOver(t *testing.T) {
+func TestEmptyEndStaysWithEachUpstream(t *testing.T) {
 	for _, x := range []struct {
 		name  string
 		proto provider.Protocol
@@ -468,10 +389,10 @@ func TestEmptyEndFromEachUpstreamFailsOver(t *testing.T) {
 			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
 			code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-			if code != 200 || !strings.Contains(body, "from b") || a.n != 1 || b.n != 1 {
+			if code != 200 || strings.Contains(body, "from b") || a.n != 1 || b.n != 0 || strings.Count(body, `"finish_reason":"stop"`) != 1 {
 				t.Fatalf("%d %s (a %d, b %d) %+v", code, body, a.n, b.n, lastRoute(s).Tries)
 			}
-			if r := lastRoute(s); r.Tries[0].Rest != nil || !strings.Contains(r.Tries[0].Error, emptyReply) {
+			if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Rest != nil {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})

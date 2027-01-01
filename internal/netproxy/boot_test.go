@@ -59,8 +59,8 @@ func TestHeldRequestNeverLeaves(t *testing.T) {
 	why := errors.New("not asked")
 	for _, ctx := range []context.Context{
 		Hold(context.Background(), why),
-		With(Hold(context.Background(), why), "direct"),
-		Hold(With(context.Background(), "http://127.0.0.1:9"), why),
+		WithoutProvider(Hold(context.Background(), why)),
+		Hold(WithoutProvider(context.Background()), why),
 	} {
 		req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL, nil)
 		if resp, err := c.Do(req); err == nil {

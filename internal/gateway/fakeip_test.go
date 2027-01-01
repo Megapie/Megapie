@@ -44,7 +44,12 @@ func useProxy(t *testing.T, v string) {
 	t.Helper()
 	was := settings.Load()
 	st := was
-	st.Proxy = v
+	st.Proxy = ""
+	if v == "direct" {
+		st.Proxy = "direct"
+	} else {
+		t.Setenv("ALL_PROXY", v)
+	}
 	if err := settings.Save(st); err != nil {
 		t.Fatal(err)
 	}

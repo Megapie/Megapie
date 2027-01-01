@@ -22,19 +22,12 @@ func TestRouteKeepsVendorFailure(t *testing.T) {
 		{"Vercel cycle", vercelKey(), 403, vercelSpentRefusal, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := &holdWriter{p: tc.c.p, status: tc.status}
-			h.held.WriteString(tc.body)
-			result := rulesOf(tc.c.p).classify(h, &tc.c)
-			if !result.retryable {
-				t.Fatal("never offered to the next account")
+			text := readError([]byte(tc.body))
+			why := text.failureOf(&tc.c, tc.status)
+			if spent := why == failQuota || why == failCredit; spent != tc.spent {
+				t.Fatalf("route classified %s, want spent=%v", why, tc.spent)
 			}
-			if _, retry := result.retryInPlace(&tc.c, 0); tc.spent && (result.busy || retry) {
-				t.Errorf("spent allowance considered temporary: busy=%t, retry=%t", result.busy, retry)
-			}
-			other, spent := keepFailure(nil, nil, &result, &Call{Status: tc.status, Error: tc.body})
-			if (spent != nil) != tc.spent || (other != nil) == tc.spent {
-				t.Fatalf("route classified %s but kept failure as spent=%v, want %v", result.reason, spent != nil, tc.spent)
-			}
+			checkErrorOutput(t, tc.status, []byte(tc.body))
 		})
 	}
 }

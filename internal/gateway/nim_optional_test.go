@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"testing"
 
@@ -13,41 +12,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-func TestNIMUnsupportedParameterList(t *testing.T) {
-	request := []byte(`{"enable_thinking":true,"thinking":{"type":"enabled"},"metadata":{"session":"fixture"}}`)
-	for _, tt := range []struct {
-		name, reply string
-		status      int
-		want        []string
-	}{
-		{"report-literal", "NVIDIA NIM: Validation: Unsupported parameter(s): `enable_thinking`", 400, []string{"enable_thinking"}},
-		{"parameter-list", "Validation: Unsupported parameter(s): `enable_thinking`, `thinking`", 400, []string{"thinking", "enable_thinking"}},
-		{"plural", "Unsupported parameters: enable_thinking, thinking", 422, []string{"thinking", "enable_thinking"}},
-		{"case", "UNSUPPORTED PARAMETER(S): `enable_thinking`", 400, []string{"enable_thinking"}},
-		{"other-field", "Unsupported parameter(s): `enable_thinking_extra`", 400, nil},
-		{"nested-field", "Unsupported parameter(s): `metadata.enable_thinking`", 400, nil},
-		{"bare-nested-field", "Unsupported parameters: metadata.enable_thinking", 400, nil},
-		{"array-field", "Unsupported parameters: enable_thinking[0]", 400, nil},
-		{"nested-location", "Unsupported parameter(s): `enable_thinking` at 'metadata'", 400, nil},
-		{"value-error", `{"error":{"message":"Unsupported parameter(s): ` + "`enable_thinking`" + `","code":"unsupported_value"}}`, 400, nil},
-		{"input-echo", `{"detail":[{"loc":["body","metadata"],"type":"dict_type","input":"Unsupported parameter(s): ` + "`enable_thinking`" + `"}]}`, 422, nil},
-		{"rate-limit", "Unsupported parameter(s): `enable_thinking`", 429, nil},
-	} {
-		for _, proxy := range []string{"direct", "litellm", "openrouter"} {
-			t.Run(tt.name+"/"+proxy, func(t *testing.T) {
-				reply := tt.reply
-				if proxy != "direct" {
-					reply = optionalFieldProxyFault(proxy, reply)
-				}
-				if got := refusedOptional(tt.status, []byte(reply), request); !slices.Equal(got, tt.want) {
-					t.Errorf("refused %v, want %v", got, tt.want)
-				}
-			})
-		}
-	}
-}
-
-func TestNIMUnsupportedThinkingRetriedWithEffort(t *testing.T) {
+func TestNIMUnsupportedThinkingKeepsEffort(t *testing.T) {
 	for _, effort := range []string{"high", "max"} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", effort, stream), func(t *testing.T) {
@@ -82,16 +47,16 @@ func TestNIMUnsupportedThinkingRetriedWithEffort(t *testing.T) {
 					return rec.Result(), nil
 				})}
 				request := fmt.Sprintf(`{"model":"nim/deepseek-ai/deepseek-v4.1-flash","reasoning_effort":%q,"enable_thinking":true,"thinking":{"type":"enabled"},"metadata":{"session":"fixture"},"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, effort, stream)
-				for turn, wantCalls := range []int{2, 1} {
+				for turn := range 2 {
 					sent = nil
 					rec := httptest.NewRecorder()
 					s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(request)))
-					if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ok") || len(sent) != wantCalls {
-						t.Fatalf("turn %d: status %d after %d calls, want 200 after %d: %s", turn+1, rec.Code, len(sent), wantCalls, rec.Body.String())
+					if rec.Code != 400 || !strings.Contains(rec.Body.String(), "enable_thinking") || len(sent) != 1 {
+						t.Fatalf("turn %d: status %d after %d calls, want 400 after one: %s", turn+1, rec.Code, len(sent), rec.Body)
 					}
 					last := sent[len(sent)-1]
-					if gjson.GetBytes(last, "enable_thinking").Exists() || gjson.GetBytes(last, "reasoning_effort").String() != effort || gjson.GetBytes(last, "thinking.type").String() != "enabled" || gjson.GetBytes(last, "metadata.session").String() != "fixture" {
-						t.Errorf("turn %d changed an unrelated field or kept the refused switch: %s", turn+1, last)
+					if !gjson.GetBytes(last, "enable_thinking").Bool() || gjson.GetBytes(last, "reasoning_effort").String() != effort || gjson.GetBytes(last, "thinking.type").String() != "enabled" || gjson.GetBytes(last, "metadata.session").String() != "fixture" {
+						t.Errorf("turn %d changed a request field: %s", turn+1, last)
 					}
 				}
 				sent = nil

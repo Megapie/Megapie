@@ -71,11 +71,8 @@ func TestBodyStalledByFlowControlIsGivenUp(t *testing.T) {
 	if failure(http.StatusBadGateway, []byte(err.Error())) != failProxy {
 		t.Fatalf("failure() = %q; the vendor never had the request, so nobody rests (%q)", failure(http.StatusBadGateway, []byte(err.Error())), failProxy)
 	}
-	// the request went again on a new connection: both tries reached the
-	// vendor's handler (a first connection, still starved, would hold the
-	// second try too)
-	if n := hits.Load(); n != 2 {
-		t.Fatalf("the vendor saw %d tries; want 2 (one, then one more on a new connection)", n)
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("stalled upload reached the vendor %d times, want once", n)
 	}
 }
 
@@ -207,6 +204,9 @@ func TestMCPRelayBodyStalledIsGivenUp(t *testing.T) {
 	if !strings.Contains(err.Error(), stalledWords) {
 		t.Fatalf("error = %v (ctx: %v); want one saying %q", err, ctx.Err(), stalledWords)
 	}
+	if n := hits.Load(); n != 1 {
+		t.Fatalf("stalled MCP upload received %d times", n)
+	}
 }
 
 // A stalled upload's try is cancelled and the connection it was on was
@@ -280,13 +280,11 @@ func TestStalledUploadLeavesOtherStreamsOnTheConnection(t *testing.T) {
 	}
 }
 
-// The gateway's own transport, which pools its HTTP/2 connections itself:
-// a reply streaming on the connection an upload stalls on goes on to its
-// end, the upload is sent again on another, and so is the request after
-// it, though the first connection is still open with that reply on it
-// (#7182).
 func TestStalledUploadRetiresItsConnection(t *testing.T) {
 	fresh(t)
+	oldBytes := uploadBytes
+	uploadBytes = 1 << 20
+	t.Cleanup(func() { uploadBytes = oldBytes })
 	was := bodyStall
 	bodyStall = 400 * time.Millisecond
 	t.Cleanup(func() { bodyStall = was })
@@ -347,21 +345,28 @@ func TestStalledUploadRetiresItsConnection(t *testing.T) {
 	}
 	on := (<-hits).addr
 	body := bytes.Repeat([]byte("a"), 512<<10)
-	for _, path := range []string{"/upload", "/after"} {
-		res := send(http.MethodPost, path, body)
-		got, _ := io.ReadAll(res.Body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, vendor.URL+"/upload", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := s.client.Do(req)
+	if res != nil {
 		res.Body.Close()
-		if string(got) != fmt.Sprint(len(body)) {
-			t.Fatalf("%s: the vendor read %q bytes; want %d", path, got, len(body))
-		}
+	}
+	if err == nil || !strings.Contains(err.Error(), stalledWords) || uploads.Load() != 1 {
+		t.Fatalf("stalled upload sent %d times, error %v", uploads.Load(), err)
 	}
 	if h := <-hits; h.path != "/upload" || h.addr != on {
-		t.Fatalf("the upload's first try was %v; want it on the stream's connection, %s", h, on)
+		t.Fatalf("upload %v, want it on stream connection %s", h, on)
 	}
-	for _, path := range []string{"/upload", "/after"} {
-		if h := <-hits; h.path != path || h.addr == on {
-			t.Fatalf("then came %v; want %s, on a connection no upload stalled on (%s)", h, path, on)
-		}
+	after := send(http.MethodPost, "/after", body)
+	got, err := io.ReadAll(after.Body)
+	after.Body.Close()
+	if err != nil || string(got) != fmt.Sprint(len(body)) {
+		t.Fatalf("new request: %q, %v", got, err)
+	}
+	if h := <-hits; h.path != "/after" || h.addr == on || len(hits) != 0 {
+		t.Fatalf("next request %v, want a fresh connection after %s, %d extra requests", h, on, len(hits))
 	}
 	close(release)
 	if tail, err := br.ReadString('\n'); err != nil || tail != "tail\n" {

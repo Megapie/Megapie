@@ -149,12 +149,7 @@ func TestCodexKeptOnChatGPT(t *testing.T) {
 // and once the account has room puts Codex back on the one picked, beside
 // its sign-in.
 func TestCodexOwnModelGoesThroughMagpieWhileUsedUp(t *testing.T) {
-	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-a\"\n")
-	// the Codex subscription falls back to another provider while the
-	// account is out: magpie has something to serve the turn on
-	if err := provider.Save(provider.Provider{ID: "codex", Fallback: []string{"fake/m1"}}); err != nil {
-		t.Fatal(err)
-	}
+	home, read := codexWithTwoAccounts(t, "gpt-a")
 	os.WriteFile(filepath.Join(home, ".codex", "models_cache.json"),
 		[]byte(`{"models":[{"slug":"gpt-a","display_name":"A","priority":1}]}`), 0o644)
 	cx := codex(home)
@@ -256,9 +251,6 @@ func TestCodexOwnModelOneSpentAccountStaysOnItsSignIn(t *testing.T) {
 	if codexOwnViaMagpie("gpt-a") == "" {
 		t.Fatal("MegaPie lists no codex/gpt-a: the test proves nothing")
 	}
-	if codexOtherModel() != "" {
-		t.Fatalf("MegaPie has another model %q: the test proves nothing", codexOtherModel())
-	}
 	route, _, known := codexAppRoute()
 	if !known {
 		t.Fatal("route not known")
@@ -292,14 +284,7 @@ func TestCodexOwnModelOneSpentAccountStaysOnItsSignIn(t *testing.T) {
 	}
 }
 
-// The same account, with a model of another provider in magpie (fake/m1)
-// but nothing to serve Codex's own model on (CodexServesWhileOut false):
-// the Codex app greys Send for every model while the account is out, so
-// magpie takes Codex over on that model (shamen, chenhan on Discord),
-// once, and puts Codex back on its own model at the reset, once. A steady
-// held state writes nothing and ends no app-server. This reverses
-// f37742e14, which stayed on the sign-in.
-func TestCodexOwnModelOneSpentAccountTakenOverForOtherModels(t *testing.T) {
+func TestCodexSpentAccountCannotPickAnUnrelatedModel(t *testing.T) {
 	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-a\"\n")
 	os.WriteFile(filepath.Join(home, ".codex", "models_cache.json"),
 		[]byte(`{"models":[{"slug":"gpt-a","display_name":"A","priority":1}]}`), 0o644)
@@ -311,15 +296,15 @@ func TestCodexOwnModelOneSpentAccountTakenOverForOtherModels(t *testing.T) {
 	if provider.CodexServesWhileOut("gpt-a") {
 		t.Fatal("MegaPie serves gpt-a while out: the test proves nothing")
 	}
-	if codexOtherModel() != "fake/m1" {
-		t.Fatalf("other model %q", codexOtherModel())
+	if _, err := provider.Find("fake"); err != nil {
+		t.Fatalf("missing alternate provider: %v", err)
 	}
 	codexUsedUp = func() bool { return true }
 	if err := cx.Sync(); err != nil {
 		t.Fatal(err)
 	}
 	cfg := read()
-	if !strings.Contains(cfg, `model_provider = "magpie"`) || !strings.Contains(cfg, `model = "fake/m1"`) || !cx.AppOut() {
+	if strings.Contains(cfg, "model_provider =") || !strings.Contains(cfg, `model = "gpt-a"`) || !strings.Contains(cfg, "openai_base_url") || cx.AppOut() {
 		t.Fatalf("used up:\n%s", cfg)
 	}
 	route, _, _ := codexAppRoute()
@@ -383,17 +368,13 @@ func TestCodexOwnModelKeptOnChatGPT(t *testing.T) {
 // permission): Codex goes back on its sign-in at once, on the model it
 // picked, beside it as joined, and no later Sync moves it again.
 func TestCodexOwnModelOutThenKeptOnChatGPT(t *testing.T) {
-	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-a\"\n")
+	home, read := codexWithTwoAccounts(t, "gpt-a")
 	os.WriteFile(filepath.Join(home, ".codex", "models_cache.json"),
 		[]byte(`{"models":[{"slug":"gpt-a","display_name":"A","priority":1}]}`), 0o644)
 	cx := codex(home)
 	codexTakesOver(t, cx)
 	if ok, err := cx.Join(); err != nil || !ok {
 		t.Fatalf("join: %v %v", ok, err)
-	}
-	// a fallback for magpie to serve the turn on (TestCodexOwnModelOneSpentAccountStaysOnItsSignIn)
-	if err := provider.Save(provider.Provider{ID: "codex", Fallback: []string{"fake/m1"}}); err != nil {
-		t.Fatal(err)
 	}
 	codexUsedUp = func() bool { return true }
 	t.Cleanup(func() { codexUsedUp = func() bool { return false } })
@@ -435,14 +416,6 @@ func TestCodexOwnModelOutThenKeptOnChatGPT(t *testing.T) {
 	onSignIn("kept on ChatGPT, allowance back")
 }
 
-// Codex wired beside its ChatGPT sign-in by picking a magpie model (codex.beside
-// without codex.joined), after which Codex itself switched back to one of its
-// own models in config.toml: with the sign-in ChatGPT, magpie at the limit,
-// when the ChatGPT account runs out, Sync must still take Codex over onto
-// magpie (via codex/<model> with a fallback, or another provider's model
-// without one), restore the own model and beside state when allowance
-// returns or on Keep on ChatGPT, and take over again at once if the sign-in
-// goes back to magpie at the limit while still out.
 func TestCodexBesideOwnModelTakenOverWhileUsedUp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -450,10 +423,10 @@ func TestCodexBesideOwnModelTakenOverWhileUsedUp(t *testing.T) {
 		wantOut  string
 	}{
 		{name: "with fallback", fallback: []string{"fake/m1"}, wantOut: "codex/gpt-a"},
-		{name: "other provider", wantOut: "fake/m1"},
+		{name: "no fallback", wantOut: "codex/gpt-a"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-a\"\n")
+			home, read := codexWithTwoAccounts(t, "gpt-a")
 			if len(tc.fallback) > 0 {
 				if err := provider.Save(provider.Provider{ID: "codex", Fallback: tc.fallback}); err != nil {
 					t.Fatal(err)
@@ -535,12 +508,7 @@ func TestCodexBesideOwnModelTakenOverWhileUsedUp(t *testing.T) {
 	}
 }
 
-// Joined on one of Codex's own models, taken over onto a stand-in model of
-// another provider (no fallback on Codex), then Keep on ChatGPT: Codex goes
-// back to the own model it was on beside its sign-in rather than staying on
-// the stand-in model, and returning the sign-in to ChatGPT, magpie at the
-// limit while still out takes over again at once.
-func TestCodexOwnModelStandInOutThenKeptOnChatGPT(t *testing.T) {
+func TestCodexChangingSignInDoesNotChangeModelAtLimit(t *testing.T) {
 	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-a\"\n")
 	os.WriteFile(filepath.Join(home, ".codex", "models_cache.json"),
 		[]byte(`{"models":[{"slug":"gpt-a","display_name":"A","priority":1}]}`), 0o644)
@@ -554,7 +522,7 @@ func TestCodexOwnModelStandInOutThenKeptOnChatGPT(t *testing.T) {
 	if err := cx.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !strings.Contains(cfg, `model = "fake/m1"`) || !cx.AppOut() {
+	if cfg := read(); strings.Contains(cfg, "model_provider =") || !strings.Contains(cfg, `model = "gpt-a"`) || !strings.Contains(cfg, "openai_base_url") || cx.AppOut() {
 		t.Fatalf("used up:\n%s", cfg)
 	}
 	if err := cx.Field("login").Set("chatgpt"); err != nil {
@@ -570,16 +538,12 @@ func TestCodexOwnModelStandInOutThenKeptOnChatGPT(t *testing.T) {
 	if err := cx.Field("login").Set(codexSwitchLogin); err != nil {
 		t.Fatal(err)
 	}
-	if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !strings.Contains(cfg, `model = "fake/m1"`) || !cx.AppOut() {
-		t.Fatalf("back to MegaPie at the limit while out:\n%s", cfg)
+	if cfg := read(); strings.Contains(cfg, "model_provider =") || !strings.Contains(cfg, `model = "gpt-a"`) || !strings.Contains(cfg, "openai_base_url") || cx.AppOut() {
+		t.Fatalf("changed model after choosing sign-in: %s", cfg)
 	}
 }
 
-// Codex on an own model not listed under its magpie catalog (codexOwnViaMagpie
-// empty) while CodexServesWhileOut is true (a fallback is configured): Sync
-// falls through to another provider's model so the Codex app is not left
-// greyed out on the used-up account, and puts the model back at the reset.
-func TestCodexOwnModelUnlistedFallsBackToOtherModelWhileUsedUp(t *testing.T) {
+func TestCodexUnlistedModelIgnoresLegacyFallback(t *testing.T) {
 	home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, "model = \"gpt-unlisted\"\n")
 	if err := provider.Save(provider.Provider{ID: "codex", Fallback: []string{"fake/m1"}}); err != nil {
 		t.Fatal(err)
@@ -594,15 +558,15 @@ func TestCodexOwnModelUnlistedFallsBackToOtherModelWhileUsedUp(t *testing.T) {
 	if codexOwnViaMagpie("gpt-unlisted") != "" {
 		t.Fatalf("codexOwnViaMagpie(gpt-unlisted) = %q, want empty", codexOwnViaMagpie("gpt-unlisted"))
 	}
-	if !provider.CodexServesWhileOut("gpt-unlisted") {
-		t.Fatal("CodexServesWhileOut(gpt-unlisted) = false, want true so the fall-through is exercised")
+	if provider.CodexServesWhileOut("gpt-unlisted") {
+		t.Fatal("a legacy fallback made the model available")
 	}
 	t.Cleanup(func() { codexUsedUp = func() bool { return false } })
 	codexUsedUp = func() bool { return true }
 	if err := cx.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !strings.Contains(cfg, `model = "fake/m1"`) || !cx.AppOut() {
+	if cfg := read(); strings.Contains(cfg, "model_provider =") || !strings.Contains(cfg, `model = "gpt-unlisted"`) || !strings.Contains(cfg, "openai_base_url") || cx.AppOut() {
 		t.Fatalf("used up:\n%s", cfg)
 	}
 	codexUsedUp = func() bool { return false }

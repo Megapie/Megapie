@@ -196,10 +196,7 @@ func TestAtOnceCmd(t *testing.T) {
 	}
 }
 
-// magpie provider first-token sets how long a streamed reply may take to
-// begin before the next key is asked (GoForceX on X), off for none of its
-// own; a number out of range is an error and keeps the saved one.
-func TestFirstTokenCmd(t *testing.T) {
+func TestFirstTokenCmdRemoved(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -216,27 +213,12 @@ func TestFirstTokenCmd(t *testing.T) {
 		}
 		return p.FirstToken
 	}
-	if err := providerCmd([]string{"provider", "first-token", "or", "20"}); err != nil {
-		t.Fatal(err)
-	}
-	if n := ft(); n != 20 {
-		t.Fatalf("set: %d, want 20", n)
-	}
-	if err := providerCmd([]string{"provider", "first-token", "or"}); err != nil {
-		t.Fatal(err)
-	}
-	for _, bad := range [][]string{{"-3"}, {"601"}, {"x"}, {"2", "3"}} {
-		if err := providerCmd(append([]string{"provider", "first-token", "or"}, bad...)); err == nil {
-			t.Fatalf("%v taken", bad)
+	for _, args := range [][]string{nil, {"20"}, {"off"}, {"-3"}, {"601"}, {"x"}, {"2", "3"}} {
+		if err := providerCmd(append([]string{"provider", "first-token", "or"}, args...)); err == nil {
+			t.Fatalf("first-token %q was accepted", args)
 		}
-	}
-	if n := ft(); n != 20 {
-		t.Fatalf("after refused ones: %d, want 20", n)
-	}
-	if err := providerCmd([]string{"provider", "first-token", "or", "off"}); err != nil {
-		t.Fatal(err)
-	}
-	if n := ft(); n != 0 {
-		t.Fatalf("off: %d", n)
+		if n := ft(); n != 0 {
+			t.Fatalf("first-token %q changed the limit: %d", args, n)
+		}
 	}
 }

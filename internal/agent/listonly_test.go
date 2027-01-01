@@ -104,7 +104,8 @@ func TestCatalogSyncLeavesAHandWrittenMagpieBlock(t *testing.T) {
 // connected: every one of them connected by magpie reads so, or its list
 // would never follow the catalog again.
 func TestListOnlyAgentsReadConnected(t *testing.T) {
-	codexHome(t, "", "")
+	home, _ := codexHome(t, "", "")
+	deeptutorFixture(t, home)
 	n := 0
 	for _, a := range All() {
 		if !a.ListOnly {

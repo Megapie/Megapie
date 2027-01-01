@@ -152,7 +152,7 @@ func TestTraySpendCapCard(t *testing.T) {
 		t.Fatalf("key, zh: %q %q", label, tip)
 	}
 	cells, _, _ := TrayCardsView("en", cards, time.Now(), nil)
-	if len(cells) != 2 || cells[0].ID != ids[0] || cells[0].Plain {
+	if len(cells) != 2 || len(cells[0].Rows) != 1 || cells[0].Rows[0] != "40%" || cells[0].Plain {
 		t.Fatalf("cells: %+v", cells)
 	}
 	if v := QuotaView(ids[1]); v != "providers&edit=ds" {

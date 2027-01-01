@@ -42,6 +42,9 @@ func newSearchingRelay(t *testing.T) *searchingRelay {
 		switch r.URL.Path {
 		case "/v1/alpha/search":
 			if status != 200 {
+				w.Header().Set("Retry-After", "9")
+				w.Header().Set("X-Request-Id", "search-17")
+				w.Header().Set("X-Private", "hidden")
 				http.Error(w, `{"error":"no search here"}`, status)
 				return
 			}
@@ -117,7 +120,7 @@ func TestCodexWebRunGoesToRelayThatSearches(t *testing.T) {
 	}
 
 	relay.reset(404)
-	if w := codexSearchPost(h, "/v1/alpha/search", codexSearchBody("relay/gpt-5.5")); w.Code != 502 || !strings.Contains(w.Body.String(), "404") {
+	if w := codexSearchPost(h, "/v1/alpha/search", codexSearchBody("relay/gpt-5.5")); w.Code != 404 || w.Body.String() != `{"error":"no search here"}`+"\n" || len(relay.reached()) != 1 {
 		t.Fatalf("failed relay: %d %s", w.Code, w.Body)
 	}
 }
@@ -149,7 +152,7 @@ func TestCodexWebRunHonorsModelPicks(t *testing.T) {
 	}
 }
 
-func TestCodexWebRunChecksEveryCandidate(t *testing.T) {
+func TestCodexWebRunPassesRelayRefusalForBothKeys(t *testing.T) {
 	fresh(t)
 	first, next := newSearchingRelay(t), newSearchingRelay(t)
 	first.reset(http.StatusTooManyRequests)
@@ -166,14 +169,11 @@ func TestCodexWebRunChecksEveryCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := New().Handler()
-	ask := func(secret string) int {
-		return keyDo(h, secret, "POST", "/v1/alpha/search", codexSearchBody("first/m")).Code
-	}
-	if code := ask(secrets[0]); code != http.StatusBadGateway || len(first.reached()) != 1 || len(next.reached()) != 0 {
-		t.Fatalf("limited key: %d, first %v, next %v", code, first.reached(), next.reached())
-	}
-	if code := ask(secrets[1]); code != http.StatusOK || len(first.reached()) != 2 || len(next.reached()) != 1 {
-		t.Fatalf("unrestricted key: %d, first %v, next %v", code, first.reached(), next.reached())
+	for i, secret := range secrets {
+		w := keyDo(h, secret, "POST", "/v1/alpha/search", codexSearchBody("first/m"))
+		if w.Code != 429 || w.Body.String() != `{"error":"no search here"}`+"\n" || w.Header().Get("Retry-After") != "9" || w.Header().Get("X-Request-Id") != "search-17" || w.Header().Get("X-Private") != "" || len(first.reached()) != i+1 || len(next.reached()) != 0 {
+			t.Fatalf("key %d: %d %q headers %v first %v next %v", i, w.Code, w.Body.String(), w.Header(), first.reached(), next.reached())
+		}
 	}
 }
 

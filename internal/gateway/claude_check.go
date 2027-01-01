@@ -240,26 +240,12 @@ func (s *Server) claudeCheckAsk(r *http.Request, hook gjson.Result, model string
 	defer cancel()
 	ctx = context.WithValue(ctx, onlyAtKey{}, onlyAt{p.ID, m})
 	ctx = withAdviseFor(OwnSampling(ownAsk(ctx)), http.Header{"X-Claude-Code-Session-Id": {session}})
-	ask := func(effort string) (string, error) {
-		body := map[string]any{"model": p.ID + "/" + m, "stream": false, "temperature": 0, "max_tokens": claudeCheckTokens,
-			"messages": []map[string]any{{"role": "system", "content": system}, {"role": "user", "content": user}}}
-		if effort != "" {
-			body["reasoning_effort"] = effort
-		}
-		return s.claudeCheckSend(ctx, r, p.ID+"/"+m, body)
+	body := map[string]any{"model": p.ID + "/" + m, "stream": false, "temperature": 0, "max_tokens": claudeCheckTokens,
+		"messages": []map[string]any{{"role": "system", "content": system}, {"role": "user", "content": user}}}
+	if effort := checkEffort(p.ID, m); effort != "" {
+		body["reasoning_effort"] = effort
 	}
-	effort := checkEffort(p.ID, m)
-	if effort != "" && !s.fits(p.ID, checkEffortField(m), provider.Chat) {
-		effort = ""
-	}
-	said, err := ask(effort)
-	var f chatFailed
-	if effort != "" && errors.As(err, &f) {
-		if refused, _ := ownEffortRefused(f.code, f.body, effort); refused {
-			s.markUnfit(p.ID, checkEffortField(m), provider.Chat)
-			said, err = ask("")
-		}
-	}
+	said, err := s.claudeCheckSend(ctx, r, p.ID+"/"+m, body)
 	switch {
 	case errors.Is(r.Context().Err(), context.Canceled):
 		return false, "Claude Code no longer waits"
@@ -285,17 +271,6 @@ func checkEffort(pid, model string) string {
 	return "none"
 }
 
-// checkEffortField is checkEffort remembered in unfit for a model whose
-// upstream turned the field away.
-func checkEffortField(model string) string { return "classifier effort\x00" + model }
-
-// chatFailed is an answer that was an error, with its status and body.
-type chatFailed struct {
-	error
-	code int
-	body []byte
-}
-
 // claudeCheckSend asks for a whole reply and gives its text back, an error
 // for one that isn't whole.
 func (s *Server) claudeCheckSend(ctx context.Context, from *http.Request, model string, body map[string]any) (string, error) {
@@ -317,7 +292,7 @@ func (s *Server) claudeCheckSend(ctx context.Context, from *http.Request, model 
 	}
 	out := gjson.ParseBytes(w.Body.Bytes())
 	if w.Code >= 300 || out.Get("error").Exists() && out.Get("error").Type != gjson.Null {
-		return "", chatFailed{fmt.Errorf("%d %s", w.Code, provider.APIError(w.Body.Bytes(), http.StatusText(w.Code))), w.Code, w.Body.Bytes()}
+		return "", fmt.Errorf("%d %s", w.Code, provider.APIError(w.Body.Bytes(), http.StatusText(w.Code)))
 	}
 	if how := out.Get("choices.0.finish_reason").Str; how != "stop" {
 		return "", fmt.Errorf("its reply wasn't whole (%s)", how)

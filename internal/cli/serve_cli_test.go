@@ -85,3 +85,33 @@ func TestShareLines(t *testing.T) {
 		t.Error("shared:", l)
 	}
 }
+
+// A Docker image sets MAGPIE_ADDR=0.0.0.0, which nothing outside the
+// container reaches until sharing is on: its log says so, and how.
+func TestServeSaysSharingIsOff(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	log := func(addr string) string {
+		t.Setenv("MAGPIE_ADDR", addr)
+		out, err := stdoutOf(t, func() error { printServe(); return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	const says = "megapie lan on"
+	if out := log("0.0.0.0:3425"); !strings.Contains(out, "MAGPIE_ADDR=0.0.0.0:3425") || !strings.Contains(out, says) {
+		t.Errorf("a Docker image's log, unshared:\n%s", out)
+	}
+	if out := log("127.0.0.1:3425"); strings.Contains(out, says) {
+		t.Errorf("on this computer alone, as asked:\n%s", out)
+	}
+	if err := settings.Save(settings.Settings{LAN: true, LANKey: "sk-magpie-k"}); err != nil {
+		t.Fatal(err)
+	}
+	if out := log("0.0.0.0:3425"); strings.Contains(out, says) {
+		t.Errorf("shared:\n%s", out)
+	}
+}

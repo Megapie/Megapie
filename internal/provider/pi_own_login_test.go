@@ -11,8 +11,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // piSignsIn is /login in pi: its auth.json holds email's ChatGPT login in
@@ -185,23 +183,7 @@ func TestPiOwnLoginNotListed(t *testing.T) {
 			t.Fatalf("%d accounts, had %d", count(), n)
 		}
 	})
-	t.Run("account discovery off", func(t *testing.T) {
-		_, path, _ := piFakes(t)
-		n := count()
-		off := func(v bool) {
-			t.Helper()
-			if err := settings.Edit(func(s *settings.Settings) error { s.NoAccountDiscovery = v; return nil }); err != nil {
-				t.Fatal(err)
-			}
-		}
-		off(true)
-		piSignsIn(t, path, "own@example.com", "acct-own", "r-own")
-		rememberLogins(true)
-		off(false) // what was saved is read again, nothing looked for
-		if count() != n {
-			t.Fatalf("%d accounts, had %d", count(), n)
-		}
-	})
+
 }
 
 // One refresh token, one holder. An account magpie signed in to itself

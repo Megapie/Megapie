@@ -34,25 +34,19 @@ func found(t *testing.T, id string) Provider {
 }
 
 // A request names a model by the id it is listed by, however it writes it:
-// a proxy or a price set for relay/foo was missed by relay/models/foo.
+// a price set for relay/foo was missed by relay/models/foo.
 func TestResolveNamesTheListedSpelling(t *testing.T) {
 	isolate(t)
 	lists(t, "relay", "", "foo", "bar:latest", "two", "two:latest", "models/gem")
-	if err := SetModelProxy("relay/foo", "http://127.0.0.1:9"); err != nil {
-		t.Fatal(err)
-	}
 	for asked, want := range map[string]string{
 		"foo": "foo", "models/foo": "foo", "foo:latest": "foo", "FOO": "foo", "/foo/": "foo", "models//Foo:LATEST": "foo",
 		"bar": "bar:latest", "models/bar": "bar:latest", "bar:latest": "bar:latest",
 		"two": "two", "two:latest": "two:latest", "gem": "models/gem",
 		"new": "new", "new:latest": "new:latest", "foo:free": "foo:free", "foo-high": "foo-high", "models/foo-high": "models/foo-high",
 	} {
-		p, m, ok := Resolve("relay/" + asked)
+		_, m, ok := Resolve("relay/" + asked)
 		if !ok || m != want {
 			t.Errorf("relay/%s: %q %v, want %q", asked, m, ok, want)
-		}
-		if got := p.ProxyChoiceFor(m) != ""; got != (want == "foo") {
-			t.Errorf("relay/%s goes through foo's proxy: %v", asked, got)
 		}
 	}
 }

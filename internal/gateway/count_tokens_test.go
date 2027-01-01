@@ -41,7 +41,7 @@ func TestCountTokensUpstreamErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
-			f := &fake{code: tc.status, ctype: "application/json", reply: `{"error":{"message":"` + tc.message + `"}}`}
+			f := &fake{code: tc.status, ctype: "application/json", reply: `{"type":"error","error":{"type":"` + tc.typ + `","message":"` + tc.message + `"}}`}
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.retryAfter != "" {
 					w.Header().Set("Retry-After", tc.retryAfter)
@@ -62,18 +62,7 @@ func TestCountTokensUpstreamErrors(t *testing.T) {
 			req := httptest.NewRequest("POST", "/v1/messages/count_tokens", strings.NewReader(
 				`{"model":"fake/m1","messages":[{"role":"user","content":"13812345678"}]}`))
 			New().Handler().ServeHTTP(rec, req)
-			var result struct {
-				Type  string
-				Error struct{ Type, Message string }
-			}
-			message := "Fake: " + tc.message
-			if tc.name == "prompt_too_long_zh" {
-				message = "prompt is too long: " + message
-			}
-			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != tc.status || result.Type != "error" ||
-				result.Error.Type != tc.typ || result.Error.Message != message {
-				t.Fatalf("upstream error: %d %s (decode: %v)", rec.Code, rec.Body.String(), err)
-			}
+			f.checkRefusal(t, rec.Code, rec.Body.String(), tc.status)
 			if rec.Header().Get("Retry-After") != tc.retryAfter {
 				t.Fatalf("retry hint: %v, want %q", rec.Header(), tc.retryAfter)
 			}
@@ -108,11 +97,8 @@ func TestCountTokensUnsupported(t *testing.T) {
 			f := &fake{ctype: "application/json", code: tc.status, reply: tc.reply}
 			setup(t, provider.Anthropic, f)
 			code, body := post(t, "/v1/messages/count_tokens", `{"model":"fake/m1","messages":[{"role":"user","content":"13812345678"}]}`)
-			var got struct {
-				Tokens int `json:"input_tokens"`
-			}
-			if err := json.Unmarshal([]byte(body), &got); err != nil || code != 200 || got.Tokens != 2 {
-				t.Fatalf("estimate: %d %s (decode: %v)", code, body, err)
+			if code != tc.status || body != tc.reply {
+				t.Fatalf("changed count refusal: %d %s", code, body)
 			}
 			if f.calls != 1 || f.path != "/v1/messages/count_tokens" || !strings.Contains(string(f.got), "13812345678") {
 				t.Fatalf("upstream: %d calls to %s, body %s", f.calls, f.path, f.got)
@@ -121,7 +107,7 @@ func TestCountTokensUnsupported(t *testing.T) {
 	}
 }
 
-func TestCountTokensKeyFailover(t *testing.T) {
+func TestCountTokensKeepsFirstKeyRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		status int
@@ -182,40 +168,13 @@ func TestCountTokensKeyFailover(t *testing.T) {
 					`{"model":"count/m1","messages":[{"role":"user","content":"13812345678"}]}`)))
 				return rec
 			}
-			rec := send()
-			want := tc.status
-			if want == 404 {
-				want = 200
-			}
-			if rec.Code != want || strings.Join(seen, ",") != "k-first,k-next" {
-				t.Fatalf("reply: %d %s; tried %v", rec.Code, rec.Body, seen)
-			}
-			if bodies[0] != bodies[1] || modelOf([]byte(bodies[0])) != "m1" || !strings.Contains(bodies[0], "13812345678") {
-				t.Fatalf("retried a different prompt: %v", bodies)
-			}
-			retry := ""
-			if tc.status == 429 {
-				retry = "7"
-			}
-			if rec.Header().Get("Retry-After") != retry {
-				t.Fatalf("retry hint: %v, want %q", rec.Header(), retry)
-			}
-			switch tc.status {
-			case 200:
-				if rec.Body.String() != tc.reply {
-					t.Fatalf("count reply: %s", rec.Body)
+			for i := 1; i <= 2; i++ {
+				rec := send()
+				if rec.Code != 429 || rec.Body.String() != `{"error":{"message":"first key limited"}}` || rec.Header().Get("Retry-After") != "60" || len(seen) != i || seen[i-1] != "k-first" {
+					t.Fatalf("reply: %d %s; tried %v; retry hint %s", rec.Code, rec.Body, seen, rec.Header().Get("Retry-After"))
 				}
-				seen = nil
-				if rec = send(); rec.Code != 200 || strings.Join(seen, ",") != "k-next" {
-					t.Fatalf("limited key did not rest: %d %s, tried %v", rec.Code, rec.Body, seen)
-				}
-			case 404:
-				if !strings.Contains(rec.Body.String(), `"input_tokens":2`) {
-					t.Fatalf("estimate: %s", rec.Body)
-				}
-			default:
-				if !strings.Contains(rec.Body.String(), "Count: "+provider.APIError([]byte(tc.reply), "")) {
-					t.Fatalf("last error was lost: %s", rec.Body)
+				if bodies[0] != bodies[i-1] || modelOf([]byte(bodies[0])) != "m1" || !strings.Contains(bodies[0], "13812345678") {
+					t.Fatalf("prompt changed: %v", bodies)
 				}
 			}
 		})
@@ -240,7 +199,7 @@ type countTransport func(*http.Request) (*http.Response, error)
 
 func (f countTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestCountTokensTransportFailover(t *testing.T) {
+func TestCountTokensTransportStopsOnFirstError(t *testing.T) {
 	for _, outcome := range []string{"success", "all-failed", "canceled", "pass"} {
 		t.Run(outcome, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -256,9 +215,7 @@ func TestCountTokensTransportFailover(t *testing.T) {
 					delete(restingUntil.m, id)
 					delete(restingUntil.note, id)
 					restingUntil.Unlock()
-					routed.Lock()
-					delete(routed.failures, id)
-					routed.Unlock()
+
 				}
 			})
 			if err := provider.Save(p); err != nil {
@@ -302,45 +259,31 @@ func TestCountTokensTransportFailover(t *testing.T) {
 				return rec
 			}
 			rec := send()
-			want := "first,next"
-			if outcome == "canceled" || outcome == "pass" {
-				want = "first"
+			if strings.Join(seen, ",") != "first" || len(bodies) != 1 || restedAny(p.ID+"#"+provider.KeyID("first")) {
+				t.Fatalf("tried %v: %d %s", seen, rec.Code, rec.Body)
 			}
-			if strings.Join(seen, ",") != want {
-				t.Fatalf("tried %v, want %s; reply: %d %s", seen, want, rec.Code, rec.Body)
+			var result struct {
+				Error struct{ Type, Message string }
 			}
-			if len(bodies) == 2 && bodies[0] != bodies[1] {
-				t.Fatalf("retry changed prompt: %v", bodies)
+			message := "first connection broke"
+			if outcome == "canceled" {
+				message = "context canceled"
+				if s.resting(p.ID + "#" + provider.KeyID("first")) {
+					t.Fatal("client cancellation rested a key")
+				}
 			}
-			if outcome == "success" {
-				if rec.Code != 200 || rec.Body.String() != `{"input_tokens":17}` {
-					t.Fatalf("count reply: %d %s", rec.Code, rec.Body)
-				}
-				seen = nil
-				if rec = send(); rec.Code != 200 || strings.Join(seen, ",") != "next" {
-					t.Fatalf("failed key did not rest: %d %s, tried %v", rec.Code, rec.Body, seen)
-				}
-			} else {
-				var result struct {
-					Error struct{ Type, Message string }
-				}
-				message := "last connection broke"
-				if outcome == "pass" {
-					message = "connection broke"
-					if restedAny(p.ID + "#" + provider.KeyID("first")) {
-						t.Fatal("passed transport error rested a key")
-					}
-				}
-				if outcome == "canceled" {
-					message = "context canceled"
-					if s.resting(p.ID + "#" + provider.KeyID("first")) {
-						t.Fatal("client cancellation rested a key")
-					}
-				}
-				if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 502 || result.Error.Type != "api_error" || !strings.Contains(result.Error.Message, message) {
-					t.Fatalf("transport error: %d %s (decode: %v)", rec.Code, rec.Body, err)
-				}
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || rec.Code != 502 || result.Error.Type != "api_error" || !strings.Contains(result.Error.Message, message) {
+				t.Fatalf("transport error: %d %s (decode: %v)", rec.Code, rec.Body, err)
 			}
 		})
+	}
+}
+
+func TestCountTokensUnknownModel(t *testing.T) {
+	f := &fake{t: t}
+	setup(t, provider.Anthropic, f)
+	code, body := post(t, "/v1/messages/count_tokens", `{"model":"missing/model","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 404 || !strings.Contains(body, "missing/model") || strings.Contains(body, "input_tokens") || f.calls != 0 {
+		t.Fatalf("count %d calls=%d: %s", code, f.calls, body)
 	}
 }

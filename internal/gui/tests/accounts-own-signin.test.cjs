@@ -38,7 +38,7 @@ function serve(lang) {
 }
 
 const says = {
-  en: ["Only requests through MegaPie use them; Antigravity itself stays signed in as it is.", "The gateway uses the first."],
+  en: ["Only requests through MegaPie use them; Antigravity itself stays signed in as it is.", "The gateway uses the first available account."],
   zh: ["只有经过 MegaPie 的请求会用这些账号；Antigravity 本身的登录不变。", "网关"],
 };
 const signsIn = { en: "Antigravity signs in to the first" };

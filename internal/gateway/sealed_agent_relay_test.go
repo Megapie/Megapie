@@ -158,14 +158,13 @@ func TestSealedTaskRefusedByAnotherRelay(t *testing.T) {
 // downgrade to a translation reads an agent_message's text and images
 // alone, which would keep the NEW_TASK header and drop the sealed body,
 // and the request would come back 200 with the task gone.
-func TestSealedTaskWithCustomToolStaysWithTheRelayWhenCustomToolsAreOff(t *testing.T) {
+func TestSealedTaskWithCustomToolStaysWithTheRelay(t *testing.T) {
 	fresh(t)
 	s2a := relayOn(t, "s2a")
 	s := New()
 	if rec := codexSubTurn(s, "s2a/gpt-6-astra", "lead-1", "", leadAsk); rec.Code != 200 {
 		t.Fatalf("lead: %d %s", rec.Code, rec.Body.String())
 	}
-	s.markUnfit("s2a", customToolRefused("gpt-6-astra"), provider.Responses)
 	rec := codexSubTurnTools(s, "s2a/gpt-6-astra", "worker-1", "lead-1", sealedHandoff, subTools)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "on it") {
 		t.Fatalf("subagent: %d %s", rec.Code, rec.Body.String())

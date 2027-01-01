@@ -92,12 +92,7 @@ func TestCodexResetUsageWaitsAtCleanup(t *testing.T) {
 	})
 }
 
-// shangyuan0818 on X: the week used up over an hour, the turns going on
-// on the account's credits, and no reset spent by itself. A turn magpie
-// relays spends it first (resetBeforeCredits) with the account's usage
-// read from the backend as magpie reads it, not handed to the routing:
-// relayed on Codex's own sign-in, and routed to it past one held.
-func TestCodexResetBeforeCreditsAsRead(t *testing.T) {
+func TestCodexResetIsNotSpentWhenUsageHasBeenRead(t *testing.T) {
 	old := allowances
 	allowances = provider.Allowances // the accounts' windows as read, here
 	t.Cleanup(func() { allowances = old })
@@ -111,7 +106,7 @@ func TestCodexResetBeforeCreditsAsRead(t *testing.T) {
 		readCodexResetUsage(t, "me@example.com")
 		srv := New()
 		code, body := resetPost(t, srv)
-		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || spent != "acct-1" {
+		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || spent != "" || tried != "acct-1" || len(resetsTraced(srv)) != 0 {
 			t.Fatalf("%d %s tried %q spent %q", code, body, tried, spent)
 		}
 	})
@@ -126,7 +121,7 @@ func TestCodexResetBeforeCreditsAsRead(t *testing.T) {
 		readCodexResetUsage(t, "me@example.com", "spare@example.com")
 		srv := New()
 		code, body := resetPost(t, srv)
-		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || spent != "acct-1" {
+		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || spent != "" || tried != "acct-1" || len(resetsTraced(srv)) != 0 {
 			t.Fatalf("%d %s tried %q spent %q", code, body, tried, spent)
 		}
 	})

@@ -69,7 +69,7 @@ func kimiModelTables(path string, legacy bool, wrote map[string]map[string]strin
 		name := "models." + strconv.Quote(magpieID+"/"+m.ID)
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = unknownWindow(kimiContext)
+			ctx = kimiContext
 		}
 		var was map[string]string
 		if slices.Contains(names, name) {

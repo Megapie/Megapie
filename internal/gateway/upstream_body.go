@@ -22,13 +22,6 @@ func (b upstreamBody) name() string {
 	return topGet(b.data, "model").String()
 }
 
-func (b upstreamBody) bytes() []byte {
-	if b.model == "" {
-		return b.data
-	}
-	return rewriteModel(b.data, b.model)
-}
-
 // set returns the complete bytes for body signing, compression or a
 // plugin. A plain relay can send the change directly and needs no copy.
 func (b upstreamBody) set(req *http.Request, p provider.Provider) []byte {

@@ -27,12 +27,17 @@ type Refusal interface {
 	ResetAt() time.Time
 	// WholeKey reports whether a peer must stop using the entire key.
 	WholeKey() bool
+	// Held reports whether the limit has something left, held by the key's
+	// requests in flight.
+	Held() bool
 }
 
 // Reserve returns the model limits already spent before this request's
-// hold. Spent reads them without a hold for free token counts.
+// hold: body is its size in bytes, -1 when unknown, and reply the most
+// tokens it asks its reply to hold, 0 when it doesn't say. Spent reads them
+// without a hold for free token counts.
 type Limiter interface {
-	Reserve(who access.Identity, body int64, model string, now time.Time) (release func(), spent []access.SpentScope, refused Refusal)
+	Reserve(who access.Identity, body, reply int64, model string, now time.Time) (release func(), spent []access.SpentScope, refused Refusal)
 	Spent(who access.Identity, now time.Time) []access.SpentScope
 }
 

@@ -29,7 +29,7 @@ func TestQuickPanelControls(t *testing.T) {
 		t.Run(tc.theme, func(t *testing.T) {
 			h := &host{}
 			scale := float32(tc.zoom) / 100
-			panel := ui.NewTester(func() { h.panelView("", tc.theme, tc.zoom) }, 440*scale, 560*scale)
+			panel := ui.NewTester(func() { h.panelView(tc.theme, tc.zoom) }, 440*scale, 560*scale)
 			defer panel.Close()
 
 			box := func(key string) ui.Rect {
@@ -190,7 +190,7 @@ func TestQuickPanelFollowsServingGateway(t *testing.T) {
 	}))
 	defer peer.Close()
 	t.Setenv("MAGPIE_ADDR", peer.Listener.Addr().String())
-	panel := ui.NewTester(func() { (&host{}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	defer panel.Close()
 	waitForPanelText(t, panel, "model-2")
 }
@@ -237,7 +237,7 @@ func TestQuickPanelReturnsToLastRequestWhileRefreshing(t *testing.T) {
 	}))
 	defer peer.Close()
 	t.Setenv("MAGPIE_ADDR", peer.Listener.Addr().String())
-	panel := ui.NewTester(func() { (&host{}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	defer panel.Close()
 	waitForPanelText(t, panel, "recent-1")
 	select {
@@ -320,8 +320,9 @@ func TestQuickPanelRefreshesAnAllowance(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset, Key: "sk-magpie-test", Chat: peer.URL}); err != nil {
 		t.Fatal(err)
 	}
-	panel := ui.NewTester(func() { (&host{tab: allowancesTab}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	defer panel.Close()
+	clickPanel(t, panel, word("Allowances"))
 	waitForPanelText(t, panel, "21%")
 	name := word("Refresh") + " tester"
 	clickPanel(t, panel, name)
@@ -400,8 +401,9 @@ func TestQuickPanelRefreshesAnAllowance(t *testing.T) {
 
 func TestQuickPanelUsageRefreshConfirmsEvenUnchanged(t *testing.T) {
 	t.Setenv("MAGPIE_ADDR", "127.0.0.1:0")
-	panel := ui.NewTester(func() { (&host{tab: usageTab}).panelView("", "dark", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("dark", 100) }, 440, 560)
 	defer panel.Close()
+	clickPanel(t, panel, word("Usage"))
 	waitForPanelText(t, panel, word("No requests today"))
 	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
 		if a, ok := panel.AccessNamed(word("Refresh")); ok && !a.Disabled {
@@ -453,7 +455,9 @@ func TestQuickPanelKeepsReadingsWhileAnotherProviderLoads(t *testing.T) {
 	}
 	addPeer("first", false)
 	open := func() *ui.Tester {
-		return ui.NewTester(func() { (&host{tab: allowancesTab}).panelView("", "light", 100) }, 440, 560)
+		p := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
+		clickPanel(t, p, word("Allowances"))
+		return p
 	}
 	initial := open()
 	waitForPanelText(t, initial, "first-user")
@@ -503,8 +507,9 @@ func TestQuickPanelExplainsAccountOnlyRefresh(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset, Key: "sk-magpie-test", Chat: peer.URL}); err != nil {
 		t.Fatal(err)
 	}
-	panel := ui.NewTester(func() { (&host{tab: allowancesTab}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	defer panel.Close()
+	clickPanel(t, panel, word("Allowances"))
 	waitForPanelText(t, panel, "21%")
 	reason := word("Refresh to have agy renew its sign-in and read this allowance")
 	when := time.Date(2026, 1, 2, 10, 30, 0, 0, time.UTC).Local().Format(word("Jan 2 15:04"))
@@ -539,8 +544,9 @@ func TestQuickPanelRefreshRereadsBalance(t *testing.T) {
 	}
 	provider.ForgetBalances()
 	t.Cleanup(provider.ForgetBalances)
-	panel := ui.NewTester(func() { (&host{tab: allowancesTab}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	defer panel.Close()
+	clickPanel(t, panel, word("Allowances"))
 	waitForPanelText(t, panel, word("Balance")+" · $1.00")
 	clickPanel(t, panel, word("Refresh"))
 	waitForPanelText(t, panel, word("Allowances refreshed"))
@@ -589,8 +595,9 @@ func TestQuickPanelResetFollowsVisibleTime(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "desk", Name: "Desk", Preset: provider.RemoteMagpiePreset, Key: "sk-magpie-test", Chat: peer.URL}); err != nil {
 		t.Fatal(err)
 	}
-	p := ui.NewTesterWith(func() { (&host{tab: allowancesTab}).panelView("", "light", 100) }, 440, 560, ui.TesterOptions{Now: now})
+	p := ui.NewTesterWith(func() { (&host{}).panelView("light", 100) }, 440, 560, ui.TesterOptions{Now: now})
 	defer p.Close()
+	clickPanel(t, p, word("Allowances"))
 	waitForPanelText(t, p, "74%")
 	if !p.HasText(word("in %dm", 3)) || !p.HasText("56%") {
 		t.Errorf("initial countdown: %q", p.Texts())
@@ -613,7 +620,7 @@ func TestQuickPanelResetFollowsVisibleTime(t *testing.T) {
 
 func TestQuickPanelSelectionFollowsFastSwitches(t *testing.T) {
 	t.Setenv("MAGPIE_ADDR", "127.0.0.1:0")
-	panel := ui.NewTester(func() { (&host{}).panelView("", "dark", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("dark", 100) }, 440, 560)
 	defer panel.Close()
 	background := func(key string) color.RGBA {
 		t.Helper()
@@ -652,7 +659,7 @@ func TestQuickPanelSelectionFollowsFastSwitches(t *testing.T) {
 
 func TestQuickPanelKeyboardNavigation(t *testing.T) {
 	t.Setenv("MAGPIE_ADDR", "127.0.0.1:0")
-	p := ui.NewTester(func() { (&host{}).panelView("", "dark", 100) }, 440, 560)
+	p := ui.NewTester(func() { (&host{}).panelView("dark", 100) }, 440, 560)
 	defer p.Close()
 	if err := p.Focus(word("Routing")); err != nil {
 		t.Fatal(err)
@@ -679,5 +686,42 @@ func TestQuickPanelKeyboardNavigation(t *testing.T) {
 	p.Key(ui.Cmd, ui.Key3)
 	if !p.Checked(word("7 days")) || !p.Checked(word("Usage")) {
 		t.Fatal("returning to Usage lost its period")
+	}
+}
+
+func TestQuickPanelReopensOnRouting(t *testing.T) {
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/magpie/trace" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Has("wait") {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"object":"trace","seq":1,"routes":[{"id":1,"model":"reopen-test","provider":"relay","done":true,"status":200}]}`)
+	}))
+	t.Cleanup(peer.Close)
+	t.Setenv("MAGPIE_ADDR", peer.Listener.Addr().String())
+	h := &host{}
+	open := func() *ui.Tester {
+		return ui.NewTester(func() { h.panelView("light", 100) }, 440, 560)
+	}
+	for _, tab := range []string{"Allowances", "Usage", "Routing"} {
+		t.Run(tab, func(t *testing.T) {
+			p := open()
+			defer p.Close()
+			if !p.Checked(word("Routing")) || p.Checked(word("Allowances")) || p.Checked(word("Usage")) {
+				t.Errorf("expected the Routing panel on reopen, saw %q", p.Texts())
+			}
+			waitForPanelText(t, p, "reopen-test")
+			if !p.HasText(word("Open Routing")) {
+				t.Errorf("missing link to Routing, saw %q", p.Texts())
+			}
+			clickPanel(t, p, word(tab))
+			if !p.Checked(word(tab)) {
+				t.Errorf("could not switch to %s", tab)
+			}
+		})
 	}
 }

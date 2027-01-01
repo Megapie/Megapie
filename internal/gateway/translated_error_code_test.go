@@ -42,17 +42,17 @@ func TestTranslatedErrorKeepsItsCode(t *testing.T) {
 		says  string // what every client is told besides, "" for nothing
 	}{
 		// the issue's own fixture: no "overloaded" in the message
-		{"responses failed overloaded", provider.Responses, failed("server_is_overloaded", "Waiting for an available slot; try another candidate."), 529, failOther, ""},
+		{"responses failed overloaded", provider.Responses, failed("server_is_overloaded", "Waiting for an available slot; try another candidate."), 529, failOverloaded, ""},
 		// Responses' own error event, its code beside its message: read
 		// with the message alone, relayed it failed as a 502 too
-		{"responses error overloaded", provider.Responses, respStart + "event: error\ndata: {\"type\":\"error\",\"code\":\"server_is_overloaded\",\"message\":\"Waiting for an available slot; try another candidate.\"}\n\n", 529, failOther, ""},
+		{"responses error overloaded", provider.Responses, respStart + "event: error\ndata: {\"type\":\"error\",\"code\":\"server_is_overloaded\",\"message\":\"Waiting for an available slot; try another candidate.\"}\n\n", 529, failOverloaded, ""},
 		{"responses rate limit", provider.Responses, failed("rate_limit_exceeded", "Slow down."), 429, failRate, ""},
 		{"responses out of credit", provider.Responses, failed("insufficient_quota", "Nope."), 429, failCredit, "insufficient_quota"},
-		{"responses context", provider.Responses, failed("context_length_exceeded", "Nope."), 400, failOther, ""},
+		{"responses context", provider.Responses, failed("context_length_exceeded", "Nope."), 400, failOverflow, ""},
 		{"responses server error", provider.Responses, failed("server_error", "Something broke."), 502, failOther, ""},
-		{"anthropic overloaded", provider.Anthropic, anthError("overloaded_error"), 529, failOther, ""},
+		{"anthropic overloaded", provider.Anthropic, anthError("overloaded_error"), 529, failOverloaded, ""},
 		{"anthropic rate limit", provider.Anthropic, anthError("rate_limit_error"), 429, failRate, ""},
-		{"chat overloaded", provider.Chat, "data: {\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Waiting for an available slot.\"}}\n\n", 529, failOther, ""},
+		{"chat overloaded", provider.Chat, "data: {\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"Waiting for an available slot.\"}}\n\n", 529, failOverloaded, ""},
 	}
 	clients := []struct {
 		proto provider.Protocol
@@ -72,17 +72,12 @@ func TestTranslatedErrorKeepsItsCode(t *testing.T) {
 				s := New()
 				_, body := sendRefusalError(t, s, cl.path, cl.ask)
 				tries := lastRoute(s).Tries
-				if len(tries) == 0 {
-					t.Fatalf("no try booked; body %q", body)
+				if len(tries) != 1 || tries[0].Rest != nil {
+					t.Fatalf("want one try without rest; body %q", body)
 				}
 				first := tries[0]
 				if first.Status != c.want || first.Fail != c.fail {
 					t.Errorf("first try booked %d %q, want %d %q (as relayed); body %q", first.Status, first.Fail, c.want, c.fail, body)
-				}
-				// the last try, after a rate limit's rests, passes as it
-				// came: relayed, it was booked 200 (#9464)
-				if last := tries[len(tries)-1]; last.Status != c.want || last.Fail != c.fail {
-					t.Errorf("last of %d tries booked %d %q, want %d %q; body %q", len(tries), last.Status, last.Fail, c.want, c.fail, body)
 				}
 				if u := lastUsage(t); u.Status != c.want {
 					t.Errorf("usage booked %d, want %d", u.Status, c.want)

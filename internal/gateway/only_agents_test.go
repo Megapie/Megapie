@@ -63,10 +63,7 @@ const keptToOthers = "is kept to other agents"
 
 // A provider kept to Claude Code (CyberCaius on Discord: only Claude Code
 // may use their own subscription, no other agent) serves it on every route
-// that picks an account; any other agent, and a caller magpie can't tell
-// the agent of, never reaches it: the request goes to the model's fallback,
-// and with none it is refused, saying which provider and where that is set.
-// Kept to nobody, everyone is served as before.
+// that picks an account.
 func TestOnlyAgentsServesThemAlone(t *testing.T) {
 	got, _ := agentRelay(t)
 	knowClaudeCode(t)
@@ -88,8 +85,8 @@ func TestOnlyAgentsServesThemAlone(t *testing.T) {
 				w := agentCall(h, agent, "POST", rt.path, "application/json", rt.body)
 				if keys := got(); len(relayKeys(slices.Clone(keys))) != 0 {
 					t.Fatalf("%q went on %v: %d %s", agent, keys, w.Code, w.Body.String())
-				} else if rt.name != "count_tokens" && (w.Code != 200 || !slices.Equal(keys, []string{"sk-S"})) {
-					t.Fatalf("%q isn't on the fallback: %v %d %s", agent, keys, w.Code, w.Body.String())
+				} else if reason := map[bool]string{true: "no permitted account can count tokens", false: keptToOthers}[rt.name == "count_tokens"]; w.Code != 403 || len(keys) != 0 || !strings.Contains(strings.ToLower(w.Body.String()), reason) {
+					t.Fatalf("%q should be forbidden before any upstream: %v %d %s", agent, keys, w.Code, w.Body.String())
 				}
 			}
 		})
@@ -110,8 +107,6 @@ func TestOnlyAgentsServesThemAlone(t *testing.T) {
 	}
 }
 
-// An account set for an agent on a provider it is kept from is passed
-// over, and the agent's accounts on other providers still hold it.
 func TestOnlyAgentsOverAccountsByAgent(t *testing.T) {
 	got, _ := agentRelay(t)
 	if err := provider.SetAgentAccount("relay", "codex", provider.KeyID("sk-B")); err != nil {
@@ -122,10 +117,13 @@ func TestOnlyAgentsOverAccountsByAgent(t *testing.T) {
 	}
 	onlyFor(t, "relay", "claude")
 	h := New().Handler()
-	for agent, want := range map[string]string{"codex": "sk-S", "claude": "sk-A"} {
-		if w := agentAsk(t, h, agent, agentRoutes[0].path, agentRoutes[0].body); w.Code != 200 || !slices.Equal(got(), []string{want}) {
-			t.Fatalf("%s: %d %s, want %s", agent, w.Code, w.Body.String(), want)
-		}
+	w := agentAsk(t, h, "codex", agentRoutes[0].path, agentRoutes[0].body)
+	if k := got(); w.Code != 403 || len(k) != 0 || !strings.Contains(w.Body.String(), keptToOthers) {
+		t.Fatalf("codex must not reach a key: %d %s (%v)", w.Code, w.Body.String(), k)
+	}
+	w = agentAsk(t, h, "claude", agentRoutes[0].path, agentRoutes[0].body)
+	if k := got(); w.Code != 200 || !slices.Equal(k, []string{"sk-A"}) {
+		t.Fatalf("claude: %d %s, asked %v, want sk-A", w.Code, w.Body.String(), k)
 	}
 }
 
@@ -159,10 +157,8 @@ func TestOnlyAgentsWithAGatewayKey(t *testing.T) {
 // members it may use.
 func TestOnlyAgentsListsTheirModelsAlone(t *testing.T) {
 	agentRelay(t)
-	for id, members := range map[string][]string{"kept": {"relay/m"}, "both": {"relay/m", "spare/m"}} {
-		if err := provider.SaveGroup(provider.Group{ID: id, Name: id, Members: members}); err != nil {
-			t.Fatal(err)
-		}
+	if err := provider.RestoreGroups([]provider.Group{{ID: "kept", Name: "kept", Members: []string{"relay/m"}}, {ID: "both", Name: "both", Members: []string{"relay/m", "spare/m"}}}); err != nil {
+		t.Fatal(err)
 	}
 	onlyFor(t, "relay", "claude")
 	h := New().Handler()
@@ -189,12 +185,10 @@ func TestOnlyAgentsListsTheirModelsAlone(t *testing.T) {
 // agent asking.
 func TestOnlyAgentsSkippedInAGroup(t *testing.T) {
 	got, _ := agentRelay(t)
-	if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"relay/m", "spare/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "relay/m", "spare/m")
 	onlyFor(t, "relay", "claude")
 	h := New().Handler()
-	body := strings.ReplaceAll(agentRoutes[0].body, "relay/m", "group/g")
+	body := strings.ReplaceAll(agentRoutes[0].body, "relay/m", "group/auto-m")
 	for agent, want := range map[string]string{"claude": "sk-0", "codex": "sk-S", "": "sk-S"} {
 		if w := agentCall(h, agent, "POST", agentRoutes[0].path, "application/json", body); w.Code != 200 || !slices.Equal(got(), []string{want}) {
 			t.Fatalf("%q: %d %s, want %s", agent, w.Code, w.Body.String(), want)

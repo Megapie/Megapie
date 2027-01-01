@@ -210,3 +210,8 @@ func TestAccountModelsNewModelNotBarred(t *testing.T) {
 		t.Fatalf("a model offered and left out of every list: %d %s", code, body)
 	}
 }
+
+func perKey(p provider.Provider, model string, from provider.Protocol) []candidate {
+	out, aside, _, _ := perKeyBarred(&p, model, from)
+	return append(out, aside...)
+}

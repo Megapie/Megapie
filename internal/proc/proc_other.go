@@ -4,6 +4,7 @@ package proc
 
 import (
 	"os/exec"
+	"strings"
 	"time"
 )
 
@@ -58,7 +59,7 @@ func startedUnder(pid int) []Kin {
 		}
 		var kids []Kin
 		for _, k := range under(all, pid) {
-			kids = append(kids, Kin{PID: k, Args: commandLine(k)})
+			kids = append(kids, Kin{PID: k, Args: strings.Join(argv(k), " ")})
 		}
 		done <- kids
 	}()

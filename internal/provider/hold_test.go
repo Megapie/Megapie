@@ -389,7 +389,6 @@ func TestHeldGroupsAreTheCallers(t *testing.T) {
 // and every dsh round each 30s, most of its idle CPU (xsw on Discord).
 func TestAllReadsNoSettingsPerLookWhileHeld(t *testing.T) {
 	signIn(t)
-	t.Setenv("MAGPIE_NO_ACCOUNTS", "")
 	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
 		t.Fatal(err)
 	}
@@ -420,13 +419,7 @@ func TestAllReadsNoSettingsPerLookWhileHeld(t *testing.T) {
 	if n := settings.Parses() - before; n >= looks {
 		t.Fatalf("settings.json parsed %d times for %d looks at %d accounts under one Hold: once a look or more", n, looks, accounts)
 	}
-	// turned off, the accounts are still left out
-	t.Setenv("MAGPIE_NO_ACCOUNTS", "1")
-	for _, p := range All() {
-		if p.Account != nil {
-			t.Fatalf("%s's account listed with discovery off", p.ID)
-		}
-	}
+
 }
 
 // heldBuilding starts a build of key that waits for its go-ahead, and

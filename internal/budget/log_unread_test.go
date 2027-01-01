@@ -91,7 +91,7 @@ func eachKeyCap(t *testing.T, test func(t *testing.T, who access.Identity, used 
 // asked is what a request of who's for plan/m1 is told at at, nil when it
 // is let in.
 func asked(who access.Identity, at time.Time) *Refusal {
-	release, _, refused := Reserve(who, -1, "plan/m1", at)
+	release, _, refused := Reserve(who, -1, 0, "plan/m1", at)
 	if refused == nil {
 		release()
 	}
@@ -162,7 +162,7 @@ func TestKeyCapWithTheLogUnreadableFromTheStart(t *testing.T) {
 			t.Error("a key with no cap:", r)
 		}
 		if len(who.Limit.Models) > 0 {
-			release, _, r := Reserve(who, -1, "plan/m2", now)
+			release, _, r := Reserve(who, -1, 0, "plan/m2", now)
 			if r != nil {
 				t.Fatal("a model its cap isn't of:", r)
 			}

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -96,18 +95,9 @@ func TestZhipuAnthropicWindowRenewedIsAsked(t *testing.T) {
 	c := perKey(*saved, "glm-5.3", provider.Anthropic)[0]
 	t.Cleanup(func() { clearRest(c.restKey()) })
 	provider.KeyBalances(context.Background()) // its five hours read: used up
-	s := &Server{}
-	refusal := []byte(anthropicRateError(strings.Replace(zhipu1308Zh, "2026-11-10 16:01:04", reset.In(zhipuZone).Format("2006-01-02 15:04:05"), 1)))
-	r := s.restAfter(&c, http.StatusTooManyRequests, http.Header{}, refusal)
-	if r.Why != failQuota || r.By != "resets" {
-		t.Fatalf("refused out of its 5 hours till %s: rests %s by %s", reset.Format(time.TimeOnly), r.Why, r.By)
-	}
-	if d := r.Until.Sub(reset); d < -time.Second || d > time.Second {
-		t.Errorf("rests till %s, want Zhipu's %s", r.Until, reset)
-	}
-	held := func() bool {
-		ok := holdsFor([]candidate{c}).timed
-		return ok
+	held := func() bool { return c.quotaUntil(time.Now()).After(time.Now()) }
+	if until := c.quotaUntil(time.Now()); until.Sub(reset).Abs() > time.Second {
+		t.Errorf("quota until %v, want %v", until, reset)
 	}
 	if !held() {
 		t.Fatal("refused till a named time: not held")

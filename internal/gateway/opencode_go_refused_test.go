@@ -100,12 +100,6 @@ func goRefusing(t *testing.T, zen func() (*http.Response, error)) (*Server, func
 	return s, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), reached...) }
 }
 
-// plugins#1818 (AlanWu-lab): OpenCode Go's list still named hungerg-free
-// and hy4-flash-free after Go took them off, and an agent that picked one
-// was refused on every call. Each refusal now takes that model off the Go
-// provider's lists, for that provider alone; the key is never rested, so
-// its other models are served at once; the 410's replacement is named as
-// magpie serves it, and the agent's model is left as it was.
 func TestOpenCodeGoRefusedModelsLeaveTheList(t *testing.T) {
 	s, reached := goRefusing(t, func() (*http.Response, error) { return nil, errors.New("dial tcp: connection refused") })
 	keyWindows(t, nil)
@@ -121,44 +115,35 @@ func TestOpenCodeGoRefusedModelsLeaveTheList(t *testing.T) {
 	if rec.Code != http.StatusGone || !strings.Contains(rec.Body.String(), "Use step-5 instead.") {
 		t.Fatalf("hungerg-free answered %d %s", rec.Code, rec.Body)
 	}
-	if !strings.Contains(rec.Body.String(), "MegaPie serves it as go/step-5") {
-		t.Errorf("the replacement isn't named as MegaPie serves it: %s", rec.Body)
+	if rec.Body.String() != goHungergDeprecated {
+		t.Errorf("changed 410: %s", rec.Body)
 	}
 	rec = askGo(s, "hy4-flash-free")
-	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "isn't included in OpenCode Go") {
+	if rec.Code != http.StatusBadRequest || rec.Body.String() != goHy4NotIncluded {
 		t.Fatalf("hy4-flash-free answered %d %s", rec.Code, rec.Body)
 	}
 	for _, m := range []string{"hungerg-free", "hy4-flash-free"} {
 		if !provider.Retired("go", m) {
-			t.Errorf("%s isn't remembered as refused", m)
+			t.Errorf("%s still offered after explicit retirement or plan exclusion", m)
 		}
 	}
 	ids := listedModels(t, s)
 	if slices.Contains(ids, "go/hungerg-free") || slices.Contains(ids, "go/hy4-flash-free") {
-		t.Errorf("a refused model is still listed: %v", ids)
+		t.Errorf("retired or excluded model still visible: %v", ids)
 	}
 	if !slices.Contains(ids, "go/glm-5.3") || !slices.Contains(ids, "go/step-5") {
 		t.Errorf("the provider's other models left with them: %v", ids)
 	}
-	restingUntil.Lock()
-	for id, r := range restingUntil.note {
-		if !strings.HasPrefix(id, "go/hungerg-free") && !strings.HasPrefix(id, "go/hy4-flash-free") {
-			t.Errorf("rests more than the refused models: %s by %s (%s)", id, r.By, r.Why)
-		}
-	}
-	restingUntil.Unlock()
+	checkNoAccountPenalty(t, "go", "go/hungerg-free", "go/hy4-flash-free")
 	if rec := askGo(s, "glm-5.3"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "from go") {
 		t.Fatalf("the key's other model wasn't served: %d %s", rec.Code, rec.Body)
 	}
-	if got := reached(); !slices.Contains(got, "go:glm-5.3") {
+	if got := reached(); !slices.Equal(got, []string{"go:hungerg-free", "go:hy4-flash-free", "go:glm-5.3"}) {
 		t.Fatalf("Go reached for %v", got)
 	}
 }
 
-// Go's 400 for hy4-flash-free is its "Model is unavailable" in new words:
-// a free model it gave Zen's free tier is asked there, signed out, as
-// OpenCode asks it, and nothing is retired when Zen serves it.
-func TestOpenCodeGoNotIncludedFreeModelAskedOnZen(t *testing.T) {
+func TestOpenCodeGoNotIncludedFreeModelStaysOnGo(t *testing.T) {
 	s, reached := goRefusing(t, func() (*http.Response, error) {
 		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}},
 			Body: io.NopCloser(strings.NewReader(streamFor("/zen/v1/chat/completions", "from zen")))}, nil
@@ -166,13 +151,13 @@ func TestOpenCodeGoNotIncludedFreeModelAskedOnZen(t *testing.T) {
 	keyWindows(t, nil)
 	t.Cleanup(func() { provider.Unretire("go", "hy4-flash-free") })
 	rec := askGo(s, "hy4-flash-free")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from zen") {
+	if rec.Code != 400 || rec.Body.String() != goHy4NotIncluded {
 		t.Fatalf("hy4-flash-free answered %d %s", rec.Code, rec.Body)
 	}
-	if got := strings.Join(reached(), " "); got != "go:hy4-flash-free zen:hy4-flash-free" {
+	if got := strings.Join(reached(), " "); got != "go:hy4-flash-free" {
 		t.Fatalf("asked %s", got)
 	}
-	if provider.Retired("go", "hy4-flash-free") {
-		t.Fatal("retired though Zen served it")
+	if !provider.Retired("go", "hy4-flash-free") {
+		t.Fatal("the catalog still offers a model the plan explicitly excludes")
 	}
 }

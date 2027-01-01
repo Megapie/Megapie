@@ -99,11 +99,6 @@ func TestCodexReadNowSwitchesAtOnce(t *testing.T) {
 	}
 }
 
-// Whether magpie has anything to serve Codex's own model on while the
-// account Codex is signed in to is out (xiaoq6285 on Discord, one Plus
-// account): with that account alone and no fallback, nothing; another
-// ChatGPT account not known out, or a fallback on the Codex
-// subscription, is something. Another account known out is not.
 func TestCodexServesWhileOut(t *testing.T) {
 	home := signIn(t) // me@example.com
 	rememberLogins(true)
@@ -152,7 +147,7 @@ func TestCodexServesWhileOut(t *testing.T) {
 	if err := Save(Provider{ID: "codex", Fallback: []string{"fb/m"}}); err != nil {
 		t.Fatal(err)
 	}
-	if !CodexServesWhileOut("gpt-5.5") {
-		t.Fatal("a fallback on the Codex subscription: doesn't serve")
+	if CodexServesWhileOut("gpt-5.5") {
+		t.Fatal("a legacy fallback must not make a depleted subscription available")
 	}
 }

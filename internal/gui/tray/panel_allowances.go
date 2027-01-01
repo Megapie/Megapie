@@ -20,7 +20,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-func (p *panel) allowances(focus string) {
+func (p *panel) allowances() {
 	c := ui.Current()
 	ctx, cancel := context.WithCancel(context.Background())
 	ui.OnCleanup(cancel)
@@ -38,7 +38,7 @@ func (p *panel) allowances(focus string) {
 		}
 		go func() {
 			if !manual {
-				if previous := gui.CachedPanelAllowances(focus); len(previous) > 0 {
+				if previous := gui.CachedPanelAllowances(); len(previous) > 0 {
 					c.Post(func() {
 						source.Resolve(previous)
 						state.Set(refreshing(""))
@@ -48,7 +48,7 @@ func (p *panel) allowances(focus string) {
 			if ctx.Err() != nil {
 				return
 			}
-			next, err := gui.PanelAllowances(ctx, focus, manual, q.Provider, q.User)
+			next, err := gui.PanelAllowances(ctx, manual, q.Provider, q.User)
 			c.Post(func() {
 				if ctx.Err() != nil {
 					return

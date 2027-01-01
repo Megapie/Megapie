@@ -82,13 +82,9 @@ const providerUsage = `usage:
                                           upstream-providers=on, on a Remote MegaPie, names its models by the
                                           provider serving each there (Claude · Office › RelayA); off, the
                                           default, as that MegaPie's own list names them
-                                          socket=auto sends its Responses turns over the Responses WebSocket,
-                                          over HTTP when it can't, and over HTTP alone for 10m once the host
-                                          refuses it; socket=on tries it every turn; socket=off sends them
-                                          over HTTP alone; socket=default, auto on api.openai.com, else off
-                                          errors=pass sends the agent its errors as the vendor sent them:
-                                          asked once, nothing read into them, no other provider tried;
-                                          errors=magpie, the default, has MegaPie handle them
+                                          socket=on uses WebSocket for supported Responses turns
+                                          socket=off uses HTTP. socket=default enables WebSocket
+                                          for ChatGPT and api.openai.com. Errors go to the client.
                                           stream=only always asks the vendor streamed, gathering SSE into
                                           JSON when a client sends stream:false (for stream-only relays);
                                           stream=off asks the vendor for every reply whole, for a relay
@@ -97,7 +93,6 @@ const providerUsage = `usage:
   megapie provider keys <id> [add [key…|-]]   print every key, one a line, or add keys (as words,
                                           or one a line on stdin), to carry them to another MegaPie
   megapie provider icon <id> <file|name>   give a custom provider a picture (PNG, JPEG, SVG…) or a built-in icon
-  megapie provider fallback <id> <provider/model>…   where requests go when it's out of quota or down (none clears)
   megapie provider models <id> [ids…]      fetch the vendor's model list, or choose which models to expose:
                                           ids… replace the list, +id adds one, -id takes one out, all: the default,
                                           none: serve none of them, its balance and usage still shown,
@@ -119,10 +114,9 @@ const providerUsage = `usage:
   megapie provider account-cap <id> <account> --window <name> --amount <n|off>
                                           a fixed amount of a window counted in a unit (e.g. "Daily credits" 300),
                                           by the vendor's count, spending outside MegaPie included
-  megapie provider pool <id> [--accounts a,b,… [--for 7d]] [--cap percent|off] [--stop on|off] [--careful on|off]
+  megapie provider pool <id> [--accounts a,b,… [--for 7d]] [--cap percent|off] [--careful on|off]
                                           a subscription's accounts as one pool: which are in use and in what order,
-                                          each one's cap, --stop: answer 429 at the caps rather than go on to the
-                                          fallbacks, --careful: read usage again near a cap, holding what can't be read,
+                                          each account's cap, --careful to check usage near the cap,
                                           --for: the accounts left out are used again after that long (7d, 12h)
   megapie provider account-concurrency <id> [account|key [n|off|default]]
                                           how many requests one account or key has out at once, over every model,
@@ -171,32 +165,13 @@ const providerUsage = `usage:
                                           one more waits for room, up to 2 minutes, then is turned away with a 429
   megapie provider sessions <id> [n|off]   how many conversations each account or key serves at once; a new one
                                           past them goes to the next account, idle 30 minutes frees one
-  megapie provider first-token <id> [seconds|off]
-                                          how long a streamed reply may take to begin before the next account or key
-                                          is asked; the last is asked again once, then waited for (off: the group's, or none)
   megapie provider at-once <id> [n|off|default]
                                           how many of its accounts or keys take requests at the same time, the first
-                                          in the list; the next takes over when one runs out or fails (off: no limit,
-                                          default: what its plugin says)
+                                          in the list (off for no limit, default for the plugin setting)
   megapie provider agents <id> [all|<agent>,…]
                                           the agents that alone may use it (claude,codex; MegaPie for MegaPie's
                                           own requests), or all: another agent isn't shown its models, and a
-                                          request of its for one goes to the model's fallbacks or is refused
-  megapie provider limit-rest <id> [both|quota|never]
-                                          what sets a key or account aside: out of quota or rate limited
-                                          (both, the default), only once its quota is used up, so a 429 with
-                                          quota left doesn't, or never; for a provider you added or a plugin's
-  megapie provider limit-rest-cap <id> [5m|30m|2h|1d|default]
-                                          the most a key or account sits out once the vendor says it is out of
-                                          quota or credit or rate limited, a reset time it names included
-                                          (default: as long as the vendor says)
-  megapie provider retry-in-place <id> yes|no
-                                          no: the last one left isn't asked again after a 429, a busy moment
-                                          or a dropped connection; the agent is told at once (default: yes)
-  megapie provider retries <id> [count=0..10|default] [on=<codes>|default] [pass=<codes>|default]
-                                          how many times a failed request is asked again, at which status
-                                          codes (429, 500-599), and which go to the agent at once; default:
-                                          as in Settings (#10287)
+                                          request of its for one is refused
   megapie provider listed <id> [yes|no|ungrouped]
                                           no: its models serve only through routing groups, not in the list;
                                           ungrouped: one leaves an agent's list only while a routing group in
@@ -393,9 +368,6 @@ func providers() error {
 		}
 		if e := p.ListError(); e != "" {
 			r.uses += amber.Render("  ! couldn't list its models: " + e)
-		}
-		if len(p.Fallback) > 0 {
-			r.uses += muted.Render("  ⤷ " + strings.Join(p.Fallback, " → "))
 		}
 		for i, s := range []string{r.name, r.id, r.host, r.key, r.models} {
 			w[i] = max(w[i], lipgloss.Width(s))
@@ -710,42 +682,6 @@ func providerCmd(args []string) error {
 		}
 		fmt.Println(green.Render("✓"), p.Name, "icon", muted.Render(p.Icon))
 		return nil
-	case "fallback":
-		// where requests go when this provider is out of quota, rate
-		// limited or down; "none" clears the list
-		if len(rest) < 1 {
-			return fmt.Errorf("megapie provider fallback <id> [provider/model… | group/<id>… | none]")
-		}
-		p, err := provider.Find(rest[0])
-		if err != nil {
-			return err
-		}
-		if len(rest) > 1 {
-			p.Fallback = nil
-			if !(len(rest) == 2 && rest[1] == "none") {
-				for _, id := range rest[1:] {
-					// a routing group's id ("group/<id>") resolves too: the
-					// gateway sends the request through the group
-					if _, _, ok := provider.Resolve(id); !ok {
-						return fmt.Errorf("MegaPie knows no model or group %q (megapie models lists them)", id)
-					}
-					p.Fallback = append(p.Fallback, id)
-				}
-			}
-			if err := provider.Save(*p); err != nil {
-				return err
-			}
-			if p, err = provider.Find(p.ID); err != nil {
-				return err
-			}
-		}
-		if len(p.Fallback) == 0 {
-			fmt.Println(p.Name, muted.Render("has no fallback · megapie provider fallback "+p.ID+" <provider/model>…"))
-			return nil
-		}
-		fmt.Println(green.Render("✓"), p.Name, "falls back to", strings.Join(p.Fallback, muted.Render(" → ")),
-			muted.Render("· when out of quota, rate limited or down"))
-		return nil
 	case "rm", "remove", "delete":
 		if len(rest) != 1 {
 			return fmt.Errorf("megapie provider rm <id>")
@@ -839,38 +775,10 @@ func providerCmd(args []string) error {
 		return rpmCmd(rest)
 	case "sessions":
 		return sessionLimitCmd(rest)
-	case "first-token":
-		return firstTokenCmd(rest)
 	case "at-once", "accounts-at-once":
 		return atOnceCmd(rest)
 	case "agents":
 		return onlyAgentsCmd(rest)
-	case "limit-rest":
-		return limitRestCmd(rest)
-	case "limit-rest-cap":
-		return limitRestCapCmd(rest)
-	case "retry-in-place":
-		// no: the last one left isn't asked again after a 429, a busy
-		// moment or a dropped connection (provider.RetryInPlaceOff, #1421)
-		if len(rest) != 2 || (rest[1] != "yes" && rest[1] != "no") {
-			return fmt.Errorf("megapie provider retry-in-place <id> yes|no")
-		}
-		p, err := provider.Find(rest[0])
-		if err != nil {
-			return err
-		}
-		p.RetryInPlaceOff = rest[1] == "no"
-		if err := provider.Save(*p); err != nil {
-			return err
-		}
-		if p.RetryInPlaceOff {
-			fmt.Printf("%s · the last one left isn't asked again in place: a 429, a busy moment or a dropped connection goes to the agent at once\n", p.Name)
-		} else {
-			fmt.Printf("%s · the last one left is asked again in place after a 429, a busy moment or a dropped connection (MegaPie's own)\n", p.Name)
-		}
-		return nil
-	case "retries":
-		return retriesCmd(rest)
 	case "listed":
 		// no: the provider's models leave the list agents see and serve
 		// only through the routing groups they are in; ungrouped: only those
@@ -1239,9 +1147,6 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	if p.NativeFetch {
 		kv("native-fetch", "on"+muted.Render("  DeepSeek search turns read pages with DeepSeek's own web tools and Fetch API"))
 	}
-	if p.PassesErrors() {
-		kv("errors", "pass"+muted.Render("  sent to the agent as the vendor sent them, asked once"))
-	}
 	if p.AsksWhole() {
 		kv("stream", "off"+muted.Render("  replies asked whole and streamed to the agent"))
 	} else if p.AsksStreamOnly() {
@@ -1249,9 +1154,6 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	}
 	if len(p.OnlyAgents) > 0 {
 		kv("agents", strings.Join(p.OnlyAgents, ", ")+muted.Render("  no other agent may use it"))
-	}
-	if v := p.LimitRests(); v != provider.LimitRestBoth {
-		kv("limit-rest", v+muted.Render("  "+limitRestSaid(v)))
 	}
 	if p.MagpieUserAgent {
 		kv("user-agent", "MegaPie's"+muted.Render("  not the one the agent gave"))
@@ -1284,7 +1186,7 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	if p.Socket != "" {
 		kv("socket", p.Socket)
 	} else if p.SocketByDefault() {
-		kv("socket", "auto (default)")
+		kv("socket", "on (default)")
 	}
 	switch {
 	case p.Account != nil:
@@ -1705,23 +1607,6 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 				return fmt.Errorf("socket=auto|on|off|default, not %q", v)
 			}
 			p.Socket = s
-		case "errors":
-			// pass: its errors go to the agent as the vendor sent them,
-			// asked once, nothing inferred, no other provider tried and
-			// none rested for (ne9ko9 on Discord); magpie: handled by
-			// magpie, the default
-			var on bool
-			switch strings.ToLower(v) {
-			case "pass", "pass-through", "passthrough", "on", "yes":
-				on = true
-			case "magpie", "default", "off", "no":
-			default:
-				return fmt.Errorf("errors=pass|magpie, not %q", v)
-			}
-			if on && !p.TakesPassErrors() {
-				return fmt.Errorf("%s isn't a provider with an API key; errors= is for one", p.Name)
-			}
-			p.PassErrors = on
 		case "stream":
 			// only: always ask upstream streamed and gather SSE into JSON
 			// for non-streaming requests (#10980, okerivy); off: every
@@ -2288,6 +2173,9 @@ func printServe() {
 	for _, l := range shareLines() {
 		fmt.Println(l)
 	}
+	if l := addrHeldBack(); l != "" {
+		fmt.Println(amber.Render("!"), l, "·", "megapie lan on")
+	}
 	n := len(provider.Catalog())
 	if err := provider.FileError(); err != nil {
 		fmt.Println(amber.Render("!"), err) // served without it, as no providers
@@ -2330,8 +2218,6 @@ func serve() error {
 	if follow != nil {
 		go follow.run(ctx)
 	}
-	// the models a Remote magpie's agents are on, as the app follows them
-	go agent.KeepFollowingRemote(ctx, 30*time.Second)
 	drained := make(chan struct{})
 	// a SIGTERM (Kubernetes', Docker's, a service manager's) finishes the
 	// requests in flight first (serve_drain.go)
@@ -2861,41 +2747,6 @@ func sessionLimitCmd(rest []string) error {
 	return nil
 }
 
-// firstTokenCmd shows, or sets, how many seconds a provider's streamed
-// reply may take to begin before its next account or key is asked
-// (GoForceX on X).
-func firstTokenCmd(rest []string) error {
-	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("megapie provider first-token <id> [seconds|off]")
-	}
-	p, err := provider.Find(rest[0])
-	if err != nil {
-		return err
-	}
-	if len(rest) > 1 {
-		n := 0
-		switch s := strings.ToLower(strings.TrimSpace(rest[1])); s {
-		case "off", "none", "no", "-":
-		default:
-			if n, err = strconv.Atoi(strings.TrimSuffix(s, "s")); err != nil {
-				return fmt.Errorf("a first token's wait is a whole number of seconds, or off, not %q", rest[1])
-			}
-		}
-		if err := provider.SetFirstToken(p.ID, n); err != nil {
-			return err
-		}
-		if p, err = provider.Find(p.ID); err != nil {
-			return err
-		}
-	}
-	if p.FirstToken > 0 {
-		fmt.Printf("%s · each streamed reply: the next account or key is asked after %ds with no first token\n", p.Name, p.FirstToken)
-	} else {
-		fmt.Printf("%s · each streamed reply: no first-token wait of its own\n", p.Name)
-	}
-	return nil
-}
-
 // atOnceCmd shows, or sets, how many of a provider's accounts or keys take
 // requests at the same time (01huadalang on Discord: three ZCode accounts
 // at once got the address refused with a 405, two didn't). The others wait
@@ -2996,92 +2847,6 @@ func agentIDsOf(list string) ([]string, error) {
 		return nil, errors.New("which agents? all for every one")
 	}
 	return out, nil
-}
-
-// limitRestCmd sets or shows what a provider's keys and accounts rest for
-// (provider.LimitRests).
-func limitRestCmd(rest []string) error {
-	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("megapie provider limit-rest <id> [both|quota|never]")
-	}
-	p, err := provider.Find(rest[0])
-	if err != nil {
-		return err
-	}
-	if len(rest) > 1 {
-		if err := provider.SetLimitRests(p.ID, strings.ToLower(rest[1])); err != nil {
-			return err
-		}
-		if p, err = provider.Find(p.ID); err != nil {
-			return err
-		}
-	}
-	fmt.Printf("%s · %s\n", p.Name, limitRestSaid(p.LimitRests()))
-	return nil
-}
-
-// limitRestSaid says what a provider's keys and accounts rest for.
-func limitRestSaid(v string) string {
-	switch v {
-	case provider.LimitRestQuota:
-		return "a key or account rests only once its quota is used up: rate limited with quota left, the next request asks it as usual"
-	case provider.LimitRestNever:
-		return "a key or account never rests for a limit: the next request asks it as usual"
-	}
-	return "a key or account rests when it is out of quota or rate limited (MegaPie's own)"
-}
-
-// limitRestCapCmd sets or shows the most a provider's keys and accounts
-// sit out for a limit, a time the vendor names included (#1421).
-func limitRestCapCmd(rest []string) error {
-	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("megapie provider limit-rest-cap <id> [5m|30m|2h|1d|default]")
-	}
-	p, err := provider.Find(rest[0])
-	if err != nil {
-		return err
-	}
-	if len(rest) > 1 {
-		minutes, err := restMinutes(rest[1])
-		if err != nil {
-			return err
-		}
-		if err := provider.SetLimitRestCap(p.ID, minutes); err != nil {
-			return err
-		}
-		if p, err = provider.Find(p.ID); err != nil {
-			return err
-		}
-	}
-	if p.LimitRestCap > 0 {
-		fmt.Printf("%s · a key or account out of quota or credit, or rate limited, sits out at most %s, a time the vendor names included\n", p.Name, restWords(time.Duration(p.LimitRestCap)*time.Minute))
-	} else {
-		fmt.Printf("%s · a key or account out of quota or credit, or rate limited, sits out as long as the vendor says (MegaPie's own)\n", p.Name)
-	}
-	return nil
-}
-
-// restMinutes reads a rest as limitRestCapCmd takes it: default (0), a
-// number of minutes, a Go duration (90m, 6h) or a number of days (7d).
-func restMinutes(s string) (int, error) {
-	s = strings.ToLower(strings.TrimSpace(s))
-	switch s {
-	case "default", "off", "none", "-", "0":
-		return 0, nil
-	}
-	if n, err := strconv.Atoi(s); err == nil {
-		return n, nil
-	}
-	if days, ok := strings.CutSuffix(s, "d"); ok {
-		if n, err := strconv.Atoi(days); err == nil {
-			return n * 24 * 60, nil
-		}
-	}
-	d, err := time.ParseDuration(s)
-	if err != nil || d < time.Minute {
-		return 0, fmt.Errorf("a rest is minutes, or as 30m, 6h or 7d, or default, not %q", s)
-	}
-	return int(d / time.Minute), nil
 }
 
 // restWords is a rest as a person says it: 7 days, 6 hours, 90 minutes.
@@ -3297,66 +3062,4 @@ func listChangeNote(c *provider.ListChange) string {
 		return "same as last time"
 	}
 	return strings.Join(parts, " · ")
-}
-
-// retriesCmd shows or sets a provider's own retry rules (#10287, HeavenZhi
-// on X): count= how many times a failed request is asked again, on= the
-// status codes asked again, pass= those handed to the agent at once; each
-// default to go back to Settings'.
-func retriesCmd(rest []string) error {
-	const usage = "megapie provider retries <id> [count=0..10|default] [on=<codes>|default] [pass=<codes>|default]"
-	if len(rest) < 1 {
-		return errors.New(usage)
-	}
-	p, err := provider.Find(rest[0])
-	if err != nil {
-		return err
-	}
-	count, on, pass := p.RetryCount, p.RetryCodes, p.PassCodes
-	for _, a := range rest[1:] {
-		k, v, ok := strings.Cut(a, "=")
-		v = strings.TrimSpace(v)
-		if v == "default" {
-			v = ""
-		}
-		switch {
-		case !ok:
-			return errors.New(usage)
-		case k == "count" && v == "":
-			count = nil
-		case k == "count":
-			n, err := strconv.Atoi(v)
-			if err != nil {
-				return fmt.Errorf("count is 0 to %d or default, not %q", settings.RetryCountMost, v)
-			}
-			count = &n
-		case k == "on":
-			on = v
-		case k == "pass":
-			pass = v
-		default:
-			return errors.New(usage)
-		}
-	}
-	if err := settings.RetryRulesOK(count, on, pass); err != nil {
-		return err
-	}
-	if len(rest) > 1 {
-		p.RetryCount, p.RetryCodes, p.PassCodes = count, on, pass
-		if err := provider.Save(*p); err != nil {
-			return err
-		}
-	}
-	times := "as in Settings"
-	if count != nil {
-		times = strconv.Itoa(*count)
-	}
-	or := func(s string) string {
-		if s == "" {
-			return "as in Settings"
-		}
-		return s
-	}
-	fmt.Printf("%s · asked again: %s · on: %s · to the agent at once: %s\n", p.Name, times, or(on), or(pass))
-	return nil
 }

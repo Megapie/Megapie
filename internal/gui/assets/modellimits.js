@@ -197,7 +197,7 @@ function modelListFill(at, m, p, changed) {
   if (m.offers) {
     const [tk, cb] = tick(t("Serves Fast"), fastNow());
     tk.classList.add("mfast");
-    tk.title = t("Codex is offered Fast on {id}, and the Fast an agent asks for is sent; turned away, the request goes again once at the usual speed and the same effort", { id });
+    tk.title = t("Offer Fast on {id} in Codex. If the provider rejects Fast, the agent receives the error.", { id });
     const stage = (v) => {
       if (v === !!m.fastOffered) delete pref().fastOffered; else pref().fastOffered = v;
       cb.checked = fastNow();

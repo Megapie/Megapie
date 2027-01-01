@@ -156,8 +156,6 @@ function addressLine(box, draft, remote, primary) {
   box.addEventListener("input", reset);
   box.addEventListener("change", reset);
   test.onclick = async () => {
-    const proxy = proxyOfDraft();
-    if (proxy === null) return proxyError(row.closest(".editor"));
     const check = new AbortController();
     pending = check;
     test.disabled = true;
@@ -166,7 +164,7 @@ function addressLine(box, draft, remote, primary) {
     const base = target();
     try {
       const { status, ms } = await api("provider/check-address", {
-        base, remote, api: apiField[draft.api] || "chat", proxy, http1: draft.http1,
+        base, remote, api: apiField[draft.api] || "chat", http1: draft.http1,
         resolve: draft.resolve, serverCA: draft.serverCA, serverPin: draft.serverPin, insecureTLS: draft.insecureTLS,
       }, null, check.signal);
       if (!check.signal.aborted && base === target()) {

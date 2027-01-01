@@ -157,8 +157,8 @@ func newRespSlab(ms []Message) (*respSlab, []any) {
 				s.items.left++
 			case ToolResult:
 				s.items.left++
-				if len(p.Images) > 0 {
-					s.parts.left += 1 + len(p.Images)
+				if n := len(p.Images) + len(p.Files); n > 0 {
+					s.parts.left += 1 + n
 				}
 			default:
 				said = 1

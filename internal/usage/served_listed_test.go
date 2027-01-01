@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -40,6 +41,31 @@ func TestListedNameIsTheModelAskedFor(t *testing.T) {
 	} {
 		if ListedAs(c[0], c[1], c[2]) {
 			t.Errorf("%s/%s answered as %s is another model", c[0], c[1], c[2])
+		}
+	}
+}
+
+// The list is read for the model by the id its provider was asked for it by,
+// so a call answered under the listed name is no swap whichever id the user
+// lists the model by since.
+func TestListedNameWhateverTheModelIsListedBy(t *testing.T) {
+	sessionHome(t)
+	if err := catalog.SaveLive("relay", "https://relay.example/v1", []catalog.Model{{ID: "qfmodel", Name: "Qwen3.8-Flash"}, {ID: "dfmodel", Name: "DeepSeek-V4.1-Flash"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "https://relay.example/v1", Models: []string{"qfmodel", "dfmodel"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, listed := range []struct{ model, id string }{{"qfmodel", "fast"}, {"dfmodel", "fast"}, {"dfmodel", ""}} {
+		if _, _, err := provider.SetModelID("relay/"+listed.model, listed.id); err != nil {
+			t.Fatal(err)
+		}
+		forgetListed()
+		if swapped, _ := ModelOutcome("relay", "fast", "qfmodel", "Qwen3.8-Flash"); swapped {
+			t.Errorf("once %s was listed as %q, a call sent as qfmodel and answered by its listed name reads as swapped", listed.model, listed.id)
+		}
+		if swapped, _ := ModelOutcome("relay", "fast", "qfmodel", "DeepSeek-V4.1-Flash"); !swapped {
+			t.Errorf("once %s was listed as %q, a call sent as qfmodel and answered by another model reads as that model", listed.model, listed.id)
 		}
 	}
 }

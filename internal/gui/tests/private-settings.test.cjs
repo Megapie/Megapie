@@ -44,15 +44,13 @@ for (const off of [[], ["gateway"], ["library", "usage", "gateway", "groups", "w
     assert.equal(await page.locator("#sideGw, .side-foot .side-gw").count(), 0);
     assert.ok(await page.locator("#setQ").isVisible());
     assert.equal(await page.locator("#sync").isVisible(), false);
-    for (const id of ["general", "usage", "network", "models", "privacy", "sync", "about"]) {
+    assert.equal(await page.locator("#setTab-models, #setPage-models, #groupDraftRow, .nav-s[data-of=setTab-models]").count(), 0);
+    for (const id of ["general", "usage", "network", "privacy", "sync", "about"]) {
       const link = page.locator(`.nav-s[data-of="setTab-${id}"]:visible`);
       await link.click({ timeout: 3000 });
       const panel = page.locator("#setPage-" + id);
       assert.ok(await panel.isVisible(), id);
       assert.equal(await panel.locator("details.adv-fold > summary").filter({ hasText: /^Advanced$/ }).count(), 0, id + " still has a collapsible Advanced section");
-      if (id === "models") {
-        assert.equal(await panel.locator("#groupDraftRow").count(), 0);
-      }
       if (id === "privacy") {
         assert.doesNotMatch(await panel.innerText(), /Hide accounts|Hide provider names too|Count me as a user|Share the agents, providers/);
         assert.ok(await panel.locator("#agentTelemetryAllRow").isVisible());

@@ -5,9 +5,10 @@ package gateway
 // held at its spend cap (spendHeld), the whole provider at once.
 //
 // The rules:
-//   - What the provider spent in a budget's period is the Usage page's
-//     estimate of this computer's calls to it (usage.ProviderSpent):
-//     every key and model of it, at the prices magpie knows.
+//   - What the provider spent in a budget's period is this computer's
+//     calls to it (usage.ProviderSpent), every key and model of it, at the
+//     Usage page's prices, and at the tokens magpie estimates where the
+//     vendor didn't say them (usage.Record.WithEstimates).
 //   - A request asks the provider only while every budget has something
 //     left after what its requests in flight are held at. A provider
 //     with a budget spent is left out of the plan (perKeyEvery), so a
@@ -16,10 +17,12 @@ package gateway
 //     renews (cappedError).
 //   - As a try begins (budgetTake) it is checked again, and holds what it
 //     is expected to cost until the request ends, by when its call is in
-//     the usage log: the larger of the provider's mean call in the window
-//     and the request's body at its model's input price
-//     (budget.HoldPrice). Parallel requests so go past a budget by about
-//     one call, as a gateway key's limit does (internal/budget).
+//     the usage log: what the model's latest calls came to, for a body of
+//     its size or on average, the larger; the most it may come to while
+//     the provider has answered none (budget.ExpectOf). Parallel requests
+//     so go past a budget by about one call, as a gateway key's limit does
+//     (internal/budget). A provider held for its requests in flight alone
+//     is asked again soon (budget.HeldRetry), not when its budget renews.
 //   - While the usage log can't be read, the last sum read of it whole
 //     for the period and the calls since are what was spent. With no such
 //     sum the provider is held, told so and which file it is, and it is
@@ -33,8 +36,8 @@ package gateway
 //     at the tokens the provider's calls used in its period
 //     (usage.ProviderUsed: uncached input, output, cache writes, and
 //     cache reads when it says so), no price needed. A try holds the
-//     provider's mean call in tokens, or with none yet its body's size
-//     in tokens (4 bytes a token).
+//     tokens the model's latest calls used on average, or with none the
+//     most it may use.
 //   - Every caller is held: a gateway key's request, one from this
 //     computer with no key (an agent magpie set up with its bare token),
 //     a LAN caller's. The budget is the provider's, not a key's.
@@ -99,12 +102,19 @@ func (r budgetRead) limit() float64 {
 	return r.b.USD
 }
 
-// perCall is the mean call in what used counts, 0 with none yet.
-func (r budgetRead) perCall() float64 {
-	if r.use.Calls == 0 {
-		return 0
+// expects is what a try expected to come to e holds of the budget: of
+// money, the larger of the calls like it on average and that for a body of
+// its size; of tokens, the calls' on average, and all it is expected to
+// use while there are none or when cache reads count.
+func (r budgetRead) expects(e budget.Expected) float64 {
+	if !r.b.IsTokens() {
+		return max(e.USD, e.Mean.USD)
 	}
-	return r.used() / float64(r.use.Calls)
+	mean := e.Mean.Tokens(r.b.CacheReads)
+	if mean == 0 || r.b.CacheReads {
+		return max(mean, float64(e.Tokens))
+	}
+	return mean
 }
 
 // budgetReads is each of p's budgets at now with what p spent in it.
@@ -134,6 +144,8 @@ func budgetHoldOf(p provider.Provider, reads []budgetRead, now time.Time) *capHo
 		unread := ""
 		if r.err != nil {
 			back, unread = now.Add(budgetUnreadRetry), r.err.Error()
+		} else if r.used() < r.limit() {
+			back = now.Add(budget.HeldRetry)
 		}
 		if out != nil && !back.After(out.back) {
 			continue
@@ -165,15 +177,15 @@ func budgetHeld(p *provider.Provider, now time.Time) *capHold {
 
 // budgetTake lets a try of model on p go, holding what it is expected to
 // cost in each of p's budgets' windows until release, or says how p is
-// held. body is the request's size in bytes.
-func budgetTake(p provider.Provider, model string, body int64, now time.Time) (release func(), held *capHold) {
+// held. keyID is the gateway key it came with, body the request's size in
+// bytes and reply the most tokens it asks its reply to hold (budget.Expect).
+func budgetTake(p provider.Provider, model, keyID string, body, reply int64, now time.Time) (release func(), held *capHold) {
 	if len(p.BudgetsOn()) == 0 {
 		return func() {}, nil
 	}
-	// the body at the input price of the model, looked up before the
-	// lock: it reads the settings and the providers' lists
-	tokens := max(body, 0) / 4
-	est := float64(tokens) * budget.HoldPrice(p.ID+"/"+model, tokens, now)
+	// looked up before the lock: it reads the settings, the providers'
+	// lists and at first the log
+	expected := budget.ExpectOf(keyID, p.ID, model, body, reply, now)
 	for try := 0; ; try++ {
 		budgetFlight.Lock()
 		gen := budgetFlight.gen[p.ID]
@@ -191,25 +203,10 @@ func budgetTake(p provider.Provider, model string, body int64, now time.Time) (r
 			budgetFlight.Unlock()
 			return nil, h
 		}
-		// what the try holds of a budget of money: the larger of its body
-		// at its model's price and the mean call; of tokens: the mean
-		// call, or with none yet its body, counting cache reads or not
-		cost := est
-		for _, r := range reads {
-			if !r.b.IsTokens() {
-				cost = max(cost, r.perCall())
-			}
-		}
 		holds := make([]float64, len(reads))
 		var ws []budgetWindow
 		for i, r := range reads {
-			holds[i] = cost
-			if r.b.IsTokens() {
-				holds[i] = r.perCall()
-				if r.use.Calls == 0 || r.b.CacheReads {
-					holds[i] = max(holds[i], float64(tokens))
-				}
-			}
+			holds[i] = r.expects(expected)
 			w := r.window(p.ID)
 			budgetFlight.held[w] += holds[i]
 			budgetFlight.n[w]++

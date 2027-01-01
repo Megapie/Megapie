@@ -20,9 +20,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"time"
 
-	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -89,115 +87,4 @@ func signedOutReply(req *http.Request, why string) *http.Response {
 		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 		Header: h, Body: io.NopCloser(bytes.NewReader(b)), ContentLength: int64(len(b)), Request: req,
 	}
-}
-
-func (r *routeResult) unsigned() bool {
-	return r.retryable && r.status == http.StatusUnauthorized
-}
-
-func (c *Call) failedTry() *Try {
-	return &Try{Status: c.Status, Error: c.Error, errType: c.Usage.ErrType}
-}
-
-// keepFailure keeps the failure of a try of one that isn't the last, as
-// what the agent may be told at the end: spent when an allowance or credit
-// ran out, other when it wasn't. A 401 is kept as neither:
-// the agent is told what the ones after it said.
-func keepFailure(other, spent *Try, result *routeResult, call *Call) (*Try, *Try) {
-	switch {
-	case result.outOfQuota():
-		if spent == nil {
-			spent = call.failedTry()
-		}
-	case other == nil && !result.unsigned():
-		other = call.failedTry()
-	}
-	return other, spent
-}
-
-// toldForUnsigned is what the agent is told in place of the 401 of the last
-// one asked, signed out or its key refused (unsigned): the failure of one
-// before it, or the cap those the plan left out are held at, and how long
-// until that one's window renews. nil when no other could have answered, as
-// signing in again is then all that helps.
-func toldForUnsigned(unsigned bool, other, spent *Try, left []Weighed, model string, who access.Identity) (*Try, time.Duration) {
-	switch {
-	case !unsigned:
-		return nil, 0
-	case other != nil:
-		return other, 0
-	case spent != nil:
-		return spent, 0
-	}
-	held := heldAtCap(left)
-	if len(held) == 0 {
-		return nil, 0
-	}
-	msg, back := cappedError(model, toldTo(who, held), time.Now())
-	return &Try{Status: http.StatusTooManyRequests, Error: msg}, time.Until(back)
-}
-
-// heldAtCap are those of left the plan left out only for a usage cap.
-func heldAtCap(left []Weighed) []Weighed {
-	var held []Weighed
-	for _, w := range left {
-		if w.Capped > 0 && !w.Barred && !w.Held && !w.StandIn {
-			held = append(held, w)
-		}
-	}
-	return held
-}
-
-// refusedForGood is whether c's refusal, a 401 or its sign-in's gone
-// (signInLost, failAuth), stands however often it is asked, until the user
-// signs its account in again or gives it another key: an account marked so
-// (outForGood), or a key's own 401. Not an account whose sign-in is renewed
-// for the next request (noteSignIn: a token expired, or revoked and
-// refreshed) or whose refresh got no answer: those aren't marked. A Remote
-// magpie's 401 may be one of its own accounts', which it may renew; it says
-// itself when asking again won't help.
-func refusedForGood(c *candidate, hw *holdWriter, signInLost bool) bool {
-	switch {
-	case c.p.Account != nil:
-		return signInLost && outForGood(c)
-	case c.p.IsRemoteMagpie():
-		return hw.noRetry
-	}
-	return keysOwn401(c, hw.code())
-}
-
-// keysOwn401 is whether status is the vendor refusing c's key: not an Azure
-// subscription suspended over a key that worked, nor Vertex AI, whose token
-// magpie makes anew from the service account.
-func keysOwn401(c *candidate, status int) bool {
-	return status == http.StatusUnauthorized && c.p.Account == nil && !c.p.IsRemoteMagpie() && !c.p.IsVertex() && !azureSuspended(c, status)
-}
-
-// outForGood is whether c, asked or not, can't answer until the user mends
-// it: its account is marked signed out, as its row says, or its key rests
-// from a 401.
-func outForGood(c *candidate) bool {
-	if a := c.p.Account; a != nil {
-		if a.Agent == "claude" {
-			return provider.ClaudeAccountSignedOut(a.User)
-		}
-		return signedOutNow(c)
-	}
-	r, resting := c.resting()
-	return resting && keysOwn401(c, r.Status)
-}
-
-// noRetryUnsigned tells the agent not to send again a request every one
-// asked refused for good (refusedForGood), none of left, those resting and
-// not asked, being able to answer either (zhao_jiaxi_3261 on X: Claude Code
-// sent one 21 times to an account signed out). It sends a 401 again when
-// its key is magpie's, as it would after its own sign-in is renewed; X-Should-Retry
-// stops it, and the SDKs.
-func noRetryUnsigned(w http.ResponseWriter, left []candidate) {
-	for i := range left {
-		if !outForGood(&left[i]) {
-			return
-		}
-	}
-	w.Header().Set("X-Should-Retry", "false")
 }

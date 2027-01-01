@@ -49,8 +49,7 @@ import (
 // name one, nor learn whether it is held. A dictionary it doesn't hold
 // (a restart, evicted, another scope), a body that doesn't decode, or a
 // decoded body whose digest differs is answered 400 with
-// DictMissHeader, before any provider is asked, and this side sends the
-// request again whole (dictSend.after): a body is never guessed.
+// DictMissHeader before any provider is asked.
 const (
 	// KeepBodyHeader on a request to another magpie offers its body as a
 	// dictionary for the next ("dcz")
@@ -64,7 +63,7 @@ const (
 	// BodyDigestHeader is the SHA-256 of the decoded body, checked after
 	// decoding
 	BodyDigestHeader = "X-Magpie-Body-Digest"
-	// DictMissHeader on a 400 says the body wasn't decoded: send it whole
+	// DictMissHeader on a 400 says the body was not decoded.
 	DictMissHeader = "X-Magpie-Dictionary-Miss"
 
 	// dictMin is the smallest body offered as a dictionary or compressed
@@ -563,12 +562,9 @@ var plainZstd = zstdidle.New(time.Minute, func() *zstd.Encoder {
 
 func zstdEncode(b []byte) []byte { return plainZstd.EncodeAll(b, make([]byte, 0, len(b)/4+64)) }
 
-// after reads the other magpie's answer to the request: a body it
-// couldn't decode goes again whole, by again; a body it kept is kept
-// here too.
-func (d *dictSend) after(req *http.Request, res *http.Response, err error, again func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+func (d *dictSend) heard(res *http.Response, err error) {
 	if err != nil || res == nil {
-		return res, err
+		return
 	}
 	if d.enc != "" && (res.Header.Get(DictMissHeader) != "" || res.StatusCode == http.StatusUnsupportedMediaType) {
 		if res.StatusCode == http.StatusUnsupportedMediaType {
@@ -576,16 +572,7 @@ func (d *dictSend) after(req *http.Request, res *http.Response, err error, again
 		} else {
 			sentDicts.forget(d.route)
 		}
-		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10))
-		res.Body.Close()
-		provider.SetBody(req, d.body)
-		req.Header.Del("Content-Encoding")
-		req.Header.Del(availableDictHeader)
-		req.Header.Del(BodyDigestHeader)
-		d.enc = ""
-		if res, err = again(req); err != nil || res == nil {
-			return res, err
-		}
+		return
 	}
 	for _, v := range res.Header.Values(KeptBodyHeader) {
 		if sum, ok := parseSFBinary(v); ok && sum == d.sum {
@@ -594,7 +581,6 @@ func (d *dictSend) after(req *http.Request, res *http.Response, err error, again
 		}
 	}
 	res.Header.Del(KeptBodyHeader)
-	return res, nil
 }
 
 // keptBodies is what a magpie keeps of the bodies other magpies offered,

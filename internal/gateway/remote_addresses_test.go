@@ -1,8 +1,8 @@
 package gateway
 
 import (
-	"context"
-	"net"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -19,16 +19,6 @@ import (
 // first address may be, while another takes the connection.
 func TestRemoteMagpieAskedAtItsOtherAddress(t *testing.T) {
 	fresh(t)
-	var nets atomic.Value
-	nets.Store("192.168.51.7/24")
-	lanNetsForTest(t, &nets)
-	// the reach check finds nothing at its first address
-	reachDial = func(ctx context.Context, hostport string) error {
-		if hostport == "127.0.0.1:1" {
-			return &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}
-		}
-		return nil
-	}
 	var officeHits, homeHits atomic.Int32
 	office := remoteMagpieAt(t, "office", &officeHits)
 	home := remoteMagpieAt(t, "home", &homeHits)
@@ -40,13 +30,13 @@ func TestRemoteMagpieAskedAtItsOtherAddress(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"office/m", "home/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "office/m", "home/m")
 	h := New().Handler()
 	// the group first, before a turn of its own has shown office answers
-	if got := askLANGroup(t, h); !strings.Contains(got, "from office") {
-		t.Fatalf("group: %s; want office, at its other address, asked first as its place says", got)
+	group := httptest.NewRecorder()
+	h.ServeHTTP(group, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)))
+	if group.Code != 200 || !strings.Contains(group.Body.String(), "from office") {
+		t.Fatalf("group: %d %s, want office at its other address", group.Code, group.Body)
 	}
 	for range 2 {
 		rec := httptest.NewRecorder()
@@ -61,4 +51,18 @@ func TestRemoteMagpieAskedAtItsOtherAddress(t *testing.T) {
 	if r := restingNow(t); len(r) > 0 {
 		t.Errorf("rests: %v", r)
 	}
+}
+
+// remoteMagpieAt is a fake magpie answering chat completions with its
+// name, counting what it was asked.
+func remoteMagpieAt(t *testing.T, name string, hits *atomic.Int32) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.ReadAll(r.Body)
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"from `+name+`"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
 }

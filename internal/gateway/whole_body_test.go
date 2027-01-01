@@ -172,86 +172,6 @@ func decodedShape(body []byte) (*codexTurnShape, bool) {
 	return s, true
 }
 
-func decodedCalls(proto provider.Protocol, body []byte) (names []string) {
-	seen := map[string]bool{"": true}
-	add := func(m map[string]any) {
-		if n, _ := m["name"].(string); !seen[n] {
-			seen[n] = true
-			names = append(names, n)
-		}
-	}
-	objects := func(v any) (ms []map[string]any) {
-		l, _ := v.([]any)
-		for _, e := range l {
-			if m, ok := e.(map[string]any); ok {
-				ms = append(ms, m)
-			}
-		}
-		return ms
-	}
-	m, _ := numbered(body).(map[string]any)
-	switch proto {
-	case provider.Chat:
-		for _, msg := range objects(m["messages"]) {
-			for _, c := range objects(msg["tool_calls"]) {
-				if fn, ok := c["function"].(map[string]any); ok {
-					add(fn)
-				}
-			}
-		}
-	case provider.Responses:
-		for _, it := range objects(m["input"]) {
-			if ns, _ := it["namespace"].(string); it["type"] == "function_call" && ns == "" {
-				add(it)
-			}
-		}
-	case provider.Anthropic:
-		for _, msg := range objects(m["messages"]) {
-			for _, b := range objects(msg["content"]) {
-				if b["type"] == "tool_use" {
-					add(b)
-				}
-			}
-		}
-	}
-	return names
-}
-
-func decodedNoStrict(proto provider.Protocol, body []byte) ([]byte, bool) {
-	m, _ := numbered(body).(map[string]any)
-	tools, _ := m["tools"].([]any)
-	if !bodyHas(body, `"strict"`) || !json.Valid(body) || !dropToolStrict(proto, tools) {
-		return body, false
-	}
-	b, _ := marshalPlain(m)
-	return b, true
-}
-
-func decodedNoAgents(body []byte) ([]byte, bool) {
-	var q map[string]json.RawMessage
-	var items []json.RawMessage
-	if json.Unmarshal(body, &q) != nil || json.Unmarshal(q["input"], &items) != nil {
-		return body, false
-	}
-	changed := false
-	for i, raw := range items {
-		var item map[string]any
-		if json.Unmarshal(raw, &item) != nil {
-			continue
-		}
-		if msg, ok := agentMessageAsUser(item); ok {
-			items[i], _ = marshalPlain(msg)
-			changed = true
-		}
-	}
-	if !changed {
-		return body, false
-	}
-	q["input"], _ = marshalPlain(items)
-	b, _ := marshalPlain(q)
-	return b, true
-}
-
 func decodedProbe(body []byte) bool {
 	var v struct {
 		MaxTokens int               `json:"max_tokens"`
@@ -286,43 +206,10 @@ func TestWholeBodyReaders(t *testing.T) {
 				t.Fatalf("seed %d: %s of\n%s\ngave %.900v\nwant %.900v", seed, name, body, got, want)
 			}
 		}
-		wrote := func(name string, got []byte, ok bool, want []byte, wantOK bool) {
-			t.Helper()
-			same(name, fmt.Sprint(ok, string(got)), fmt.Sprint(wantOK, string(want)))
-			if ok {
-				acted[name]++
-			}
-		}
-
 		got, want := desktopProbe(body), decodedProbe(body)
 		same("desktopProbe", got, want)
 		if want {
 			acted["desktopProbe"]++
-		}
-		b, ok := withoutAgentMessages(body)
-		wb, wok := decodedNoAgents(body)
-		wrote("withoutAgentMessages", b, ok, wb, wok)
-		for _, proto := range []provider.Protocol{provider.Chat, provider.Responses, provider.Anthropic} {
-			names := []string(nil)
-			if json.Valid(body) {
-				names = decodedCalls(proto, body)
-			}
-			same("calledNames "+string(proto), fmt.Sprint(calledNames(proto, body)), fmt.Sprint(names))
-			acted["calledNames "+string(proto)] += len(names)
-			if proto != provider.Anthropic {
-				b, ok = withoutToolStrict(proto, body)
-				wb, wok = decodedNoStrict(proto, body)
-				wrote("withoutToolStrict "+string(proto), b, ok, wb, wok)
-			}
-		}
-
-		for _, proto := range []provider.Protocol{provider.Chat, provider.Responses, provider.Anthropic} {
-			b, _, ok := withHistoryTools(proto, body)
-			if had, found, _ := topMember(body, "tool_choice"); ok && found {
-				got, _, _ := topMember(b, "tool_choice")
-				same("withHistoryTools' tool_choice", numbered(got), numbered(had))
-				acted["tool_choice"]++
-			}
 		}
 		shape, ok := codexShape(body)
 		wshape, wok := decodedShape(body)
@@ -366,9 +253,8 @@ func TestWholeBodyReaders(t *testing.T) {
 			t.Fatalf("seed %d: the request was written in:\n%s\nwas\n%s", seed, body, was)
 		}
 	}
-	for _, name := range []string{"desktopProbe", "withoutAgentMessages",
-		"calledNames " + string(provider.Chat), "calledNames " + string(provider.Responses), "calledNames " + string(provider.Anthropic),
-		"withoutToolStrict " + string(provider.Chat), "withoutToolStrict " + string(provider.Responses), "codexSocketItem", "codexShape", "tool_choice"} {
+	for _, name := range []string{"desktopProbe",
+		"codexSocketItem", "codexShape"} {
 		if acted[name] < least {
 			t.Errorf("%s had something to do in %d requests: that proves little", name, acted[name])
 		}
@@ -432,24 +318,16 @@ func wholeBodyReaders() map[provider.Protocol]map[string]func(body []byte) any {
 	bools := func(f func([]byte) ([]byte, bool)) func([]byte) any {
 		return func(b []byte) any { _, ok := f(b); return ok }
 	}
-	tools := func(proto provider.Protocol) func([]byte) any {
-		return func(b []byte) any { _, added, ok := withHistoryTools(proto, b); return fmt.Sprint(added, ok) }
-	}
 	return map[provider.Protocol]map[string]func(body []byte) any{
 		provider.Anthropic: {
-			"small":            func(b []byte) any { return small(b) },
-			"hasTools":         func(b []byte) any { return hasTools(b) },
-			"withSystemOnTop":  func(b []byte) any { return len(withSystemOnTop(b)) },
-			"withTokenFloor":   bools(func(b []byte) ([]byte, bool) { return withTokenFloor(b, 16) }),
-			"withHistoryTools": tools(provider.Anthropic),
+			"small":          func(b []byte) any { return small(b) },
+			"hasTools":       func(b []byte) any { return hasTools(b) },
+			"withTokenFloor": bools(func(b []byte) ([]byte, bool) { return withTokenFloor(b, 16) }),
 		},
 		provider.Responses: {
-			"compactKey":           func(b []byte) any { return compactKey(b) },
-			"hasOtherItem":         func(b []byte) any { return hasOtherItem(b) },
-			"withoutAgentMessages": bools(withoutAgentMessages),
-			"withTokenFloor":       bools(func(b []byte) ([]byte, bool) { return withTokenFloor(b, 16) }),
-			"withHistoryTools":     tools(provider.Responses),
-			"codexShape":           func(b []byte) any { s, ok := codexShape(b); return ok && len(s.sums) > 0 },
+			"hasOtherItem":   func(b []byte) any { return hasOtherItem(b) },
+			"withTokenFloor": bools(func(b []byte) ([]byte, bool) { return withTokenFloor(b, 16) }),
+			"codexShape":     func(b []byte) any { s, ok := codexShape(b); return ok && len(s.sums) > 0 },
 		},
 	}
 }

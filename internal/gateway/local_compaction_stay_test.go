@@ -175,9 +175,7 @@ func TestLocalCompactionStaySaysWhy(t *testing.T) {
 	}
 }
 
-// Its account out of its allowance, a compacted conversation goes on where
-// there is some left, and stays there once the first is back.
-func TestLocalCompactionMovesWhenItsAccountIsOut(t *testing.T) {
+func TestLocalCompactionReturnsThePinnedAccountsQuotaError(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	b := newLocalPool(t)
 	srv := New()
@@ -185,23 +183,24 @@ func TestLocalCompactionMovesWhenItsAccountIsOut(t *testing.T) {
 	b.mu.Lock()
 	b.out["acct-2"] = true
 	b.mu.Unlock()
+	if code, out := localTurn(t, srv, "sess-a", compactedInput()...); code != 429 || !strings.Contains(out, "usage_limit_reached") {
+		t.Fatalf("%d %s", code, out)
+	}
+	if got := b.took(); got != "acct-2" {
+		t.Fatalf("got %q, want only acct-2", got)
+	}
+	b.mu.Lock()
+	b.out["acct-2"] = false
+	b.mu.Unlock()
 	if code, out := localTurn(t, srv, "sess-a", compactedInput()...); code != 200 {
 		t.Fatalf("%d %s", code, out)
 	}
-	if got := b.took(); !strings.HasPrefix(got, "acct-2") || !strings.HasSuffix(got, "acct-1") {
-		t.Fatalf("went to %q, want acct-2 then acct-1", got)
-	}
-	if code, out := localTurn(t, srv, "sess-a", compactedInput()...); code != 200 {
-		t.Fatalf("%d %s", code, out)
-	}
-	if got := b.took(); got != "acct-1" {
-		t.Fatalf("the turn after went to %q, want acct-1", got)
+	if got := b.took(); got != "acct-2" {
+		t.Fatalf("the turn after went to %q, want acct-2", got)
 	}
 }
 
-// Stays: Off and Within a turn are the user's own, and an order they set
-// after the conversation was answered counts.
-func TestLocalCompactionLeavesTheUsersOwn(t *testing.T) {
+func TestLocalCompactionHonorsOrderAndIgnoresRetiredAffinityModes(t *testing.T) {
 	for _, mode := range []string{provider.AffinityOff, provider.AffinityTurn, "reordered"} {
 		t.Run(mode, func(t *testing.T) {
 			codexSignedIn(t, "spare@example.com")
@@ -221,8 +220,14 @@ func TestLocalCompactionLeavesTheUsersOwn(t *testing.T) {
 			if code, out := localTurn(t, srv, "sess-a", compactedInput()...); code != 200 {
 				t.Fatalf("%d %s", code, out)
 			}
-			if got := b.took(); got != "acct-1" {
-				t.Fatalf("went to %q, want acct-1, as the user has it", got)
+			want := "acct-2"
+			if mode == "reordered" {
+				want = "acct-1"
+			} else if p, err := provider.Find("codex"); err != nil || p.Affinity != "" {
+				t.Fatal("legacy affinity active", err)
+			}
+			if got := b.took(); got != want {
+				t.Fatalf("went to %q, want %q", got, want)
 			}
 		})
 	}

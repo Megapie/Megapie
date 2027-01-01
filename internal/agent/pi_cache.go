@@ -31,7 +31,7 @@ func piPromptCache(id, api string) map[string]any {
 		// Drift asks this of every group on each /api/drift poll: the
 		// members are found once while the files stay the same
 		l = provider.Kept("pi prompt cache "+api+" "+id, func() piLife { return piGroupLife(id, api) })
-	} else if p, model, ok := provider.Resolve(id); ok && !(piSeveral(p) && piGoesRound(p.Routing, p.Affinity)) && !piFallsToCostly(p, api) {
+	} else if p, model, ok := provider.Resolve(id); ok && !(piSeveral(p) && piGoesRound(p.Routing, p.Affinity)) {
 		l = piLifeOf(p, model, api, true)
 	}
 	if l.costly || l.short == 0 {
@@ -177,22 +177,6 @@ func piGoesRound(routing, affinity string) bool {
 		return routing == provider.Rotate
 	}
 	return routing == provider.Rotate
-}
-
-// piFallsToCostly is whether a request p can't take goes on to a model whose
-// replay is costly, by p's fallbacks: while p is out
-// of its allowance each replay is a turn there. One merely of an unknown
-// lifetime is asked for one token.
-func piFallsToCostly(p provider.Provider, api string) bool {
-	if len(p.Fallback) == 0 {
-		return false
-	}
-	// once for all of p's models, while the files stay the same
-	return provider.Kept("pi fallbacks "+api+" "+p.ID, func() bool {
-		return slices.ContainsFunc(provider.FallbackModels(p), func(m provider.Member) bool {
-			return piLifeOf(m.Provider, m.Model, api, false).costly
-		})
-	})
 }
 
 // piUncapped are the providers, by a subscription's or a plugin's id, that

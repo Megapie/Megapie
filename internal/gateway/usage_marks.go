@@ -48,8 +48,10 @@ func (u Usage) saidBy(p provider.Provider) Usage {
 }
 
 // toldTo notes on q who its reply is for: r's client, and whether that is
-// another magpie, which is told the marks when p's are believed.
+// another magpie, which is told a Chat stream's usage unasked, and the
+// marks when p's are believed.
 func (q *Request) toldTo(r *http.Request, p provider.Provider) {
 	q.startAlone = readsStartAlone(r)
 	q.marked = magpieAsks(r) && takesMarks(p)
+	q.usageUnasked = q.usageUnasked && !magpieAsks(r)
 }

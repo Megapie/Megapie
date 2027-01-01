@@ -7,17 +7,11 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A routing group renamed keeps its id, and a client the user typed the
-// group's name into (ZCode's model field) asks for it by that name: the
-// name is the group's, as its id is (MOMO on Discord: "magpie knows no
-// model" after magpie group set <id> name=…). A model a provider serves
-// by that id stays the provider's, and a name two groups share names
-// neither.
-func TestGroupAskedByItsName(t *testing.T) {
+func TestRestoredGroupUsesItsID(t *testing.T) {
 	fresh(t)
 	a := &keyed{}
 	serveOn(t, "a", "ka", []string{"deepseek-flash", "ds-pro"}, a)
-	if err := provider.SaveGroup(provider.Group{ID: "fast-pool", Name: "DS Flash", Members: []string{"a/deepseek-flash"}}); err != nil {
+	if err := provider.RestoreGroups([]provider.Group{{ID: "fast-pool", Name: "DS Flash", Members: []string{"a/deepseek-flash"}, Routing: provider.Ordered}}); err != nil {
 		t.Fatal(err)
 	}
 	s := New()
@@ -25,7 +19,7 @@ func TestGroupAskedByItsName(t *testing.T) {
 		t.Helper()
 		return postAs(t, s, "", `{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`)
 	}
-	for _, id := range []string{"DS Flash", "ds-flash", "group/fast-pool", "fast-pool"} {
+	for _, id := range []string{"group/fast-pool", "fast-pool"} {
 		code, body := ask(id)
 		if code != 200 {
 			t.Fatalf("%s: %d %s", id, code, body)
@@ -34,32 +28,51 @@ func TestGroupAskedByItsName(t *testing.T) {
 			t.Fatalf("%s went to %+v, not the group", id, r.Group)
 		}
 	}
+	for _, id := range []string{"DS Flash", "ds-flash"} {
+		if code, body := ask(id); code != 404 || !strings.Contains(body, "knows no model") {
+			t.Fatalf("%s: %d %s", id, code, body)
+		}
+	}
+	// the model's own id stays the provider's, not the group's
+	if code, body := ask("deepseek-flash"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group != nil {
+		t.Fatalf("deepseek-flash: %d %s, group %+v", code, body, s.trace.routes[len(s.trace.routes)-1].Group)
+	}
 
 	// a group named as a model a provider serves leaves the model the provider's
-	if err := provider.SaveGroup(provider.Group{ID: "pro-pool", Name: "ds-pro", Members: []string{"a/deepseek-flash"}}); err != nil {
+	if err := provider.RestoreGroups([]provider.Group{{ID: "pro-pool", Name: "ds-pro", Members: []string{"a/deepseek-flash"}, Routing: provider.Ordered}}); err != nil {
 		t.Fatal(err)
 	}
 	if code, body := ask("ds-pro"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group != nil {
 		t.Fatalf("ds-pro: %d %s, group %+v", code, body, s.trace.routes[len(s.trace.routes)-1].Group)
 	}
+	if code, body := ask("group/pro-pool"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group == nil || s.trace.routes[len(s.trace.routes)-1].Group.ID != "pro-pool" {
+		t.Fatalf("group/pro-pool: %d %s", code, body)
+	}
 
-	// a name in Chinese has no slug, and is the group's as written (ZCode
-	// lists a group by its name: 煮酒 on Discord)
-	if err := provider.SaveGroup(provider.Group{ID: "cn-pool", Name: "快速组", Members: []string{"a/ds-pro"}}); err != nil {
+	// a saved Chinese name is not kept either
+	if err := provider.RestoreGroups([]provider.Group{{ID: "cn-pool", Name: "快速组", Members: []string{"a/ds-pro"}, Routing: provider.Ordered}}); err != nil {
 		t.Fatal(err)
 	}
-	if code, body := ask("快速组"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group == nil || s.trace.routes[len(s.trace.routes)-1].Group.ID != "cn-pool" {
-		t.Fatalf("快速组: %d %s", code, body)
+	if code, body := ask("group/cn-pool"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group == nil || s.trace.routes[len(s.trace.routes)-1].Group.ID != "cn-pool" {
+		t.Fatalf("group/cn-pool: %d %s", code, body)
 	}
-	if code, body := ask("慢速组"); code != 404 {
-		t.Fatalf("a Chinese name no group has: %d %s", code, body)
+	for _, id := range []string{"快速组", "慢速组"} {
+		if code, body := ask(id); code != 404 {
+			t.Fatalf("%s: %d %s", id, code, body)
+		}
 	}
 
-	// two groups of one name: neither is meant
-	if err := provider.SaveGroup(provider.Group{ID: "other-pool", Name: "DS Flash", Members: []string{"a/ds-pro"}}); err != nil {
+	// two groups saved under one name: each is still its own id, and the name names neither
+	if err := provider.RestoreGroups([]provider.Group{{ID: "other-pool", Name: "DS Flash", Members: []string{"a/ds-pro"}, Routing: provider.Ordered}}); err != nil {
 		t.Fatal(err)
 	}
 	if code, body := ask("DS Flash"); code != 404 || !strings.Contains(body, "knows no model") {
 		t.Fatalf("a name two groups share: %d %s", code, body)
+	}
+	if code, body := ask("group/other-pool"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group == nil || s.trace.routes[len(s.trace.routes)-1].Group.ID != "other-pool" {
+		t.Fatalf("group/other-pool: %d %s", code, body)
+	}
+	if code, body := ask("group/fast-pool"); code != 200 || s.trace.routes[len(s.trace.routes)-1].Group == nil || s.trace.routes[len(s.trace.routes)-1].Group.ID != "fast-pool" {
+		t.Fatalf("group/fast-pool after the other: %d %s", code, body)
 	}
 }

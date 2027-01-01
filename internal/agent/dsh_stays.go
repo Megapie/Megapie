@@ -230,10 +230,13 @@ func dshWrittenRoutes(dir string) map[string]string {
 	split := false
 	add := func(providers *yaml.Node) {
 		for _, k := range dshRouteKeys(providers) {
+			api := dshKeyProto(dshCanon(k))
+			if api == "" {
+				continue // one provider's, on the API all of its models take
+			}
 			if dshCanon(k) != dshKinds[0].key {
 				split = true
 			}
-			api := dshKeyProto(dshCanon(k))
 			ms := yamlKey(yamlKey(providers, k), "models")
 			if ms == nil || ms.Kind != yaml.SequenceNode {
 				continue

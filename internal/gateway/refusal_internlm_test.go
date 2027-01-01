@@ -72,14 +72,11 @@ func TestInternLMRefusalRequiresTheErrorCode(t *testing.T) {
 	}
 }
 
-// A recognized error must obey the user's existing zero-retry setting and
-// leave the account usable, for both HTTP errors and streamed error frames.
-func TestInternLMRefusalHonorsZeroRetries(t *testing.T) {
+func TestInternLMRefusalIsReturnedOnce(t *testing.T) {
 	const body = `{"message":"The request contains sensitive content. Please modify your input and try again.","type":"content_check_error","code":"content_check_rejected"}`
 	for _, stream := range []bool{false, true} {
 		t.Run(map[bool]string{false: "HTTP", true: "SSE"}[stream], func(t *testing.T) {
 			fresh(t)
-			refusalRetries(t, 0)
 			var calls atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -99,7 +96,7 @@ func TestInternLMRefusalHonorsZeroRetries(t *testing.T) {
 			}
 			s := New()
 			status, got := sendTo(s, "/v1/chat/completions", `{"model":"internlm/m","messages":[{"role":"user","content":"hi"}]}`)
-			if status != refusedStatus || !strings.Contains(got, "safety filter") || calls.Load() != 1 {
+			if calls.Load() != 1 || (!stream && (status != 400 || got != body)) || (stream && (status != 200 || !strings.Contains(got, "content_check_rejected"))) {
 				t.Fatalf("status %d, calls %d: %s", status, calls.Load(), got)
 			}
 			route := lastRoute(s)

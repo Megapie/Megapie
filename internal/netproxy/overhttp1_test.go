@@ -23,7 +23,7 @@ func TestOverHTTP1EveryHost(t *testing.T) {
 			t.Errorf("%s under OverHTTP1 spoken %s", u, got)
 		}
 	}
-	if got := protoOf(t, d, With(h1, ""), srv.URL); got != "HTTP/1.1" {
+	if got := protoOf(t, d, WithoutProvider(h1), srv.URL); got != "HTTP/1.1" {
 		t.Errorf("With dropped OverHTTP1: spoken %s", got)
 	}
 	if got := protoOf(t, d, context.Background(), srv.URL); got != "HTTP/2.0" {

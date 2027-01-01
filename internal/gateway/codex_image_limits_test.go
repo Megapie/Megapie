@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -102,16 +103,13 @@ func TestCodexImageRowFromA200sHeaders(t *testing.T) {
 	}
 }
 
-// A refusal whose body names no reset, as Codex's own test has
-// imagegen_premium's (app-server imagegen_extension.rs), rests the image
-// model until the window its headers tell renews, in the limit's own
-// family (x-imagegen-premium-primary-*), not quotaRest's 15 minutes: the
-// card said "2 minutes" of a 24-hour window (#6412).
-func TestCodexImageRefusalRestsUntilItsWindow(t *testing.T) {
+func TestCodexImageRefusalUpdatesOnlyImageUsage(t *testing.T) {
 	codexSignedIn(t)
 	forgetImageHeard(t)
 	at := time.Now().Add(20 * time.Hour).Truncate(time.Second)
+	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		io.ReadAll(r.Body)
 		w.Header().Set("x-codex-active-limit", "imagegen_premium")
 		w.Header().Set("x-imagegen-premium-primary-used-percent", "100")
@@ -140,12 +138,12 @@ func TestCodexImageRefusalRestsUntilItsWindow(t *testing.T) {
 	})
 
 	code, _, raw := postImages(t, New(), "/v1/images/generations", "application/json", `{"model":"codex/gpt-image-2","prompt":"a MegaPie"}`)
-	if code != http.StatusTooManyRequests {
+	if code != 429 || calls.Load() != 1 || !strings.Contains(string(raw), "image limit reached") {
 		t.Fatalf("%d %s", code, raw)
 	}
 	// the model rests until then, so the next drawing asks another account first
-	if until, ok := imageRestOf("codex", "me@example.com", time.Now()); !ok || until.Sub(at).Abs() > 2*time.Second {
-		t.Fatalf("rests until %v (%v), want %v", until, ok, at)
+	if until, ok := imageRestOf("codex", "me@example.com", time.Now()); ok {
+		t.Fatalf("direct call rested the account until %v", until)
 	}
 	w := imageRowOf(t, "me@example.com")
 	if w.ResetsAt == nil || w.ResetsAt.Sub(at).Abs() > 2*time.Second || w.Display != "Used up" {

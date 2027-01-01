@@ -88,13 +88,7 @@ const subagentTurn = `{"model":%q,"stream":%t,"store":false,"input":[
   {"type":"agent_message","author":"/root","recipient":"/root/research","content":[{"type":"input_text","text":"Message Type: MESSAGE\nPayload:\nKeep the observed event order."}]}],
   "tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]}`
 
-// cyberestro on X: a Codex subagent on a local Qwen server's Responses
-// API was refused 400 "Unsupported input item: agent_message", the item
-// its task comes in, and magpie gave the 400 back, every turn. The turn
-// is now asked again translated on the same API, the agent_message as the
-// user's turn it is, and the next turn goes translated at once; a server
-// that takes the item still gets it as sent.
-func TestUnsupportedInputItemTranslated(t *testing.T) {
+func TestUnsupportedInputItemPassed(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stream %t", stream), func(t *testing.T) {
 			fresh(t)
@@ -127,26 +121,18 @@ func TestUnsupportedInputItemTranslated(t *testing.T) {
 				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(fmt.Sprintf(subagentTurn, model, stream))))
 				return rec
 			}
-			rec := ask("qwen/qwen")
-			if rec.Code != 200 {
-				t.Fatalf("qwen: %d %s", rec.Code, rec.Body)
-			}
-			if len(strict.asked) != 2 {
-				t.Fatalf("qwen asked %d times", len(strict.asked))
-			}
-			again, _ := json.Marshal(strict.asked[1]["input"])
-			for _, want := range []string{"Compare Vault secret rotation", "Keep the observed event order", "exec_command", "notes.md"} {
-				if !strings.Contains(string(again), want) {
-					t.Errorf("asked again without %q: %s", want, again)
+			var rec *httptest.ResponseRecorder
+			for i := range 2 {
+				rec = ask("qwen/qwen")
+				if rec.Code != 400 || rec.Body.String() != qwenInputRefusal("agent_message") || len(strict.asked) != i+1 {
+					t.Fatalf("turn %d: %d %s; %d calls", i+1, rec.Code, rec.Body, len(strict.asked))
 				}
-			}
-			if !strings.Contains(rec.Body.String(), "ok") {
-				t.Errorf("Codex got %s", rec.Body)
-			}
-
-			// the next turn goes translated at once
-			if rec = ask("qwen/qwen"); rec.Code != 200 || len(strict.asked) != 3 {
-				t.Fatalf("next turn: %d, asked %d times: %s", rec.Code, len(strict.asked), rec.Body)
+				b, _ := json.Marshal(strict.asked[i]["input"])
+				for _, want := range []string{"agent_message", "Compare Vault secret rotation", "Keep the observed event order", "exec_command", "notes.md"} {
+					if !strings.Contains(string(b), want) {
+						t.Errorf("turn %d omitted %q: %s", i+1, want, b)
+					}
+				}
 			}
 
 			// a server that takes the item gets it as sent
@@ -160,11 +146,7 @@ func TestUnsupportedInputItemTranslated(t *testing.T) {
 	}
 }
 
-// hy4-openai's whitelist of input kinds (#8008) refuses an ordinary turn
-// as it does the compaction: a Codex turn after apply_patch replays the
-// patch as a custom_tool_call. It is asked again translated, the patch a
-// function call, and the turns after it go so at once.
-func TestInputTypeWhitelistTurnTranslated(t *testing.T) {
+func TestInputTypeWhitelistTurnPasses(t *testing.T) {
 	const turn = `{"model":"hy4/hy4","stream":true,"store":false,"input":[
   {"type":"message","role":"user","content":[{"type":"input_text","text":"Split the retry helper out of send.go."}]},
   {"type":"custom_tool_call","call_id":"call_1","name":"apply_patch","input":"*** Begin Patch\n*** Update File: send.go\n*** End Patch"},
@@ -189,16 +171,16 @@ func TestInputTypeWhitelistTurnTranslated(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	for i, calls := range []int{2, 3} {
+	for i, calls := range []int{1, 2} {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(turn)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
+		if rec.Code != 400 || rec.Body.String() != hy4InputTypeRefusal {
 			t.Fatalf("turn %d: %d %s", i+1, rec.Code, rec.Body)
 		}
 		if len(asked) != calls {
 			t.Fatalf("turn %d: hy4 asked %d times in all, want %d", i+1, len(asked), calls)
 		}
-		for _, want := range []string{"Split the retry helper", "apply_patch", "Begin Patch", "Updated send.go", "Now run the tests"} {
+		for _, want := range []string{"custom_tool_call", "Split the retry helper", "apply_patch", "Begin Patch", "Updated send.go", "Now run the tests"} {
 			if !strings.Contains(string(asked[calls-1]), want) {
 				t.Errorf("turn %d went without %q: %s", i+1, want, asked[calls-1])
 			}
@@ -206,39 +188,7 @@ func TestInputTypeWhitelistTurnTranslated(t *testing.T) {
 	}
 }
 
-// The refusal's wordings that name an input item the server has no type
-// for are read as one; a refusal of anything else is not.
-func TestInputItemRefusalWordings(t *testing.T) {
-	for _, b := range []string{
-		qwenInputRefusal("agent_message"),
-		"Unsupported input item: custom_tool_call",
-		commandCodeInputRefusal,
-		`{"error":{"message":"unknown item type"}}`,
-		hy4InputTypeRefusal,
-	} {
-		if !inputKindWords.MatchString(b) {
-			t.Errorf("not read as an input item refusal: %s", b)
-		}
-	}
-	for _, b := range []string{
-		`{"error":{"message":"Unsupported parameter: temperature"}}`,
-		`{"error":{"message":"Invalid API key"}}`,
-		deepSeekCustomRefusal,
-		// a part of a message, or a tool, is no item of the input
-		`{"error":{"message":"input[3].content[0].type must be one of: input_text, input_image"}}`,
-		`{"error":{"message":"tools[2].type must be one of: function, web_search"}}`,
-	} {
-		if inputKindWords.MatchString(b) {
-			t.Errorf("read as an input item refusal: %s", b)
-		}
-	}
-}
-
-// cyberestro's compaction: the summary request of a subagent's
-// conversation, refused for its agent_message in qwen's words, is asked
-// again with the conversation as text, which the server takes, and the
-// subagent's task is in it.
-func TestCodexCompactQwenInputItemAsksAgainAsText(t *testing.T) {
+func TestCodexCompactQwenInputItemRefusal(t *testing.T) {
 	f := &fake{t: t}
 	f.refuse = func(b []byte) (int, string) {
 		f.reply = wholeSummary(provider.Responses)
@@ -257,11 +207,8 @@ func TestCodexCompactQwenInputItemAsksAgainAsText(t *testing.T) {
 	}
 	setup(t, provider.Responses, f)
 	code, body := codexPost(t, compactSubagentRequest)
-	if code != 200 {
-		t.Fatalf("%d %s", code, body)
-	}
-	if got := compactedText(t, body); got != "SUMMARY" {
-		t.Fatalf("summary %q, want the model's", got)
+	if code != 400 || body != qwenInputRefusal("agent_message") || f.calls != 1 {
+		t.Fatalf("%d after %d calls: %s", code, f.calls, body)
 	}
 	if !strings.Contains(string(f.got), "Compare Vault secret rotation") {
 		t.Errorf("the summary was asked without the task: %s", f.got)

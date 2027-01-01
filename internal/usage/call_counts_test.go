@@ -9,7 +9,7 @@ import (
 )
 
 // callCounts answers as CountsCall does, asked again and again, for
-// each window, provider and model.
+// each window and model, by its listed id and the provider's own.
 func TestCallCountsAsCountsCall(t *testing.T) {
 	ws := []provider.QuotaWindow{
 		{Name: "5 hours", Pool: "Gemini"},
@@ -33,8 +33,8 @@ func TestCallCountsAsCountsCall(t *testing.T) {
 			for w := range qs[q].Windows {
 				for _, pid := range []string{"antigravity", "codex"} {
 					for _, m := range models {
-						want := qs[q].Windows[w].CountsCall(qs[q].Windows, m, owns[pid])
-						if got := c.of(qs, q, w, pid, m, owns[pid]); got != want {
+						want := qs[q].Windows[w].CountsCall(qs[q].Windows, m, owns[pid](m))
+						if got := c.of(qs, q, w, m, owns[pid](m)); got != want {
 							t.Fatalf("card %d window %q, %s %q: %v, CountsCall says %v", q, qs[q].Windows[w].Name, pid, m, got, want)
 						}
 					}
@@ -43,7 +43,7 @@ func TestCallCountsAsCountsCall(t *testing.T) {
 		}
 	}
 	if !raceOn {
-		if n := testing.AllocsPerRun(100, func() { c.of(qs, 0, 0, "antigravity", "gemini-3.8-flash", owns["antigravity"]) }); n != 0 {
+		if n := testing.AllocsPerRun(100, func() { c.of(qs, 0, 0, "gemini-3.8-flash", "gemini-3.8-flash") }); n != 0 {
 			t.Fatalf("an answer asked before allocated %v times, want 0", n)
 		}
 	}
@@ -51,16 +51,16 @@ func TestCallCountsAsCountsCall(t *testing.T) {
 	buf := []byte("gemini-3.8-flash")
 	lent := unsafe.String(&buf[0], len(buf))
 	var d callCounts
-	if !d.of(qs, 0, 0, "antigravity", lent, owns["antigravity"]) {
+	if !d.of(qs, 0, 0, lent, lent) {
 		t.Fatal("gemini-3.8-flash doesn't count in the Gemini pool")
 	}
 	copy(buf, "claude-opus-5-5x")
 	for k := range d {
-		if k.model != "gemini-3.8-flash" {
-			t.Fatalf("after the buffer changed, the kept key reads %q: it was the buffer's, not a copy", k.model)
+		if k.model != "gemini-3.8-flash" || k.own != "gemini-3.8-flash" {
+			t.Fatalf("after the buffer changed, the kept key reads %q and %q: it was the buffer's, not a copy", k.model, k.own)
 		}
 	}
-	if !d.of(qs, 0, 0, "antigravity", "gemini-3.8-flash", owns["antigravity"]) || d.of(qs, 0, 0, "antigravity", "claude-opus-5-5x", owns["antigravity"]) {
+	if !d.of(qs, 0, 0, "gemini-3.8-flash", "gemini-3.8-flash") || d.of(qs, 0, 0, "claude-opus-5-5x", "claude-opus-5-5x") {
 		t.Fatal("answers changed after the buffer did")
 	}
 }

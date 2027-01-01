@@ -87,7 +87,7 @@ const probe = () => {
   requestAnimationFrame(tick);
 };
 
-const TABS = ["general", "usage", "network", "models", "privacy", "otel", "sync", "about"];
+const TABS = ["general", "usage", "network", "privacy", "sync", "about"];
 const LANGS = ["en", "zh"];
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -128,10 +128,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             const first = new Set(frames[0].rows);
             const late = [...new Set(frames.flatMap((f) => f.rows.filter((r) => !first.has(r))))];
             if (late.length) bad.push(`${tab}: rows in after the tab showed: ${late.join(", ")}`);
-            // the modules that drew General's rows a beat late, asked for
-            // after the settings came in (navorder.js a round trip later
-            // still, under navpages.js)
-            for (const m of ["appearance.js", "navpages.js", "navorder.js", "generalmore.js"]) {
+            for (const m of ["appearance.js", "currencyprefs.js", "agentcompact.js", "generalmore.js"]) {
               if (!(seen.mods[m] < seen.settingsAt)) bad.push(`${tab}: ${m} asked for ${seen.mods[m] ? seen.mods[m] - seen.settingsAt + "ms after" : "never, before"} the settings came in`);
             }
             assert.deepEqual(errors, [], tab);

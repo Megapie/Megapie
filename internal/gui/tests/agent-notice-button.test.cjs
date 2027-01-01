@@ -26,7 +26,6 @@ const cases = [
 const elsewhere = [
   "Codex builds its model list at start-up, and the app-server open", // "Restart on magpie's Agents page"
   "Obsidian holds Copilot's settings", // Obsidian's Settings › Community plugins
-  "dsh's web search goes through MegaPie", "DS Bot's web search goes through MegaPie", "DSH Desktop's web search goes through MegaPie", // Settings › Models › Web search
   "Codex's config names MegaPie as its model_provider but has no", // Codex's own error
   "Open Claude MegaPie from Applications", "Claude MegaPie is removed from Applications", // the Mac's Applications folder
   "Kimi Code reads this as it runs", // Kimi Code's Settings › Providers

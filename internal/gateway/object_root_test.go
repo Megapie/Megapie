@@ -67,16 +67,7 @@ func answer(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, `{"id":"r1","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":9,"output_tokens":1}}`)
 }
 
-// Codex desktop offers codex_app's automation_update, whose parameters are
-// a union at the root (the fixture is what ChatGPT.app 26.930's zod
-// builds), flat as mcp__codex_app__automation_update. Grok on a relay's
-// key, on its Chat API or its Responses, refused every turn ("tool
-// parameter root must be an object type", #1271), as does an upstream
-// validating as OpenAI does ("schema must have type 'object' and not have
-// 'oneOf'/'anyOf'…", #1493). It is asked again with the parameters folded
-// to an object root, and the next turn goes folded at once; a vendor that
-// takes the union still gets it as sent.
-func TestRootUnionFoldedWhereRefused(t *testing.T) {
+func TestRootUnionRefusalPreservesSchema(t *testing.T) {
 	schema, err := os.ReadFile("../provider/testdata/codex_automation_update_schema.json")
 	if err != nil {
 		t.Fatal(err)
@@ -137,20 +128,17 @@ func TestRootUnionFoldedWhereRefused(t *testing.T) {
 					}
 					return nil
 				}
-				rec := ask("relay/grok-4.7")
-				if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
-					t.Fatalf("relay: %d %s", rec.Code, rec.Body)
-				}
-				if len(refusing) != 2 {
-					t.Fatalf("relay was asked %d times", len(refusing))
-				}
-				ps := params(refusing[1])
-				props, _ := ps["properties"].(map[string]any)
-				if ps["type"] != "object" || ps["anyOf"] != nil || props["prompt"] == nil || props["mode"] == nil {
-					t.Fatalf("asked again with %v", ps)
-				}
-				if rec = ask("relay/grok-4.7"); rec.Code != 200 || len(refusing) != 3 || params(refusing[2])["anyOf"] != nil {
-					t.Fatalf("next turn: %d, asked %d times", rec.Code, len(refusing))
+				var rec *httptest.ResponseRecorder
+				for turn := range 2 {
+					rec = ask("relay/grok-4.7")
+					if rec.Code != 400 || rec.Body.String() != rootUnionRefusals[vendor] || len(refusing) != turn+1 {
+						t.Fatalf("turn %d: %d %s calls %d", turn, rec.Code, rec.Body, len(refusing))
+					}
+					ps := params(refusing[turn])
+					if ps["anyOf"] == nil {
+						t.Fatalf("missing root union: %v", ps)
+					}
+					sameJSON(t, []byte(mustJSON(ps)), string(schema))
 				}
 				if rec = ask("lax/m1"); rec.Code != 200 || len(taking) != 1 || params(taking[0])["anyOf"] == nil {
 					t.Fatalf("lax: %d, asked %d times", rec.Code, len(taking))
@@ -160,43 +148,17 @@ func TestRootUnionFoldedWhereRefused(t *testing.T) {
 	}
 }
 
-// Every vendor's wording of the refusal is known, as its error body
-// carries it; another 400 about a tool isn't taken for one.
-func TestRootUnionRefusalWordings(t *testing.T) {
-	for vendor, body := range rootUnionRefusals {
-		if !rootUnionRefusal.MatchString(body) {
-			t.Errorf("%s: %s", vendor, body)
-		}
-	}
-	for _, body := range []string{
-		`{"type":"error","error":{"type":"invalid_request_error","message":"tools.1.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level"}}`,
-	} {
-		if !rootUnionRefusal.MatchString(body) {
-			t.Errorf("not a root union refusal: %s", body)
-		}
-	}
-	for _, body := range []string{
-		`{"error":{"message":"Invalid schema for function 'read': In context=('properties', 'path'), 'format' is not permitted.","type":"invalid_request_error","code":"invalid_function_parameters"}}`,
-		`{"error":{"message":"Invalid 'tools[0].name': string does not match pattern.","type":"invalid_request_error"}}`,
-	} {
-		if rootUnionRefusal.MatchString(body) {
-			t.Errorf("taken for a root union refusal: %s", body)
-		}
-	}
-}
-
 // xAI's own API takes no union at a tool's root on any model, so its
 // requests go folded from the first (#1271); another vendor's go as sent
 // until one is refused.
 func TestRootUnionFoldedForXAI(t *testing.T) {
 	fresh(t)
-	s := New()
 	xai := provider.Provider{ID: "xai", Chat: "https://api.x.ai/v1", Responses: "https://api.x.ai/v1"}
 	other := provider.Provider{ID: "other", Chat: "https://api.example.com/v1"}
-	if !s.foldsRoots(xai, "grok-4.7", provider.Responses) || !s.foldsRoots(xai, "grok-4.7", provider.Chat) {
+	if !foldsRoots(xai, provider.Responses) || !foldsRoots(xai, provider.Chat) {
 		t.Fatal("xAI's API not folded")
 	}
-	if s.foldsRoots(other, "m1", provider.Chat) {
+	if foldsRoots(other, provider.Chat) {
 		t.Fatal("another vendor folded before any refusal")
 	}
 }

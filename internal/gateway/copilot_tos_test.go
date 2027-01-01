@@ -101,18 +101,11 @@ func TestCopilotToSRefusalAsksGitHubOnce(t *testing.T) {
 // was sent.
 func TestCopilotToSHintRestsAsRestricted(t *testing.T) {
 	body := []byte(`{"error":{"message":"copilot: GitHub refused this Copilot account (` + strings.ReplaceAll(`Resource not accessible by integration. For more on scraping GitHub and how it may affect your rights, please review our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service)`, `"`, `\"`) + `) — ` + provider.CopilotToSHint + `","type":"api_error"}}`)
-	if _, ok := readError(body).passing(502, nil, 0); ok {
-		t.Fatal("asked again in place")
-	}
+	checkErrorOutput(t, 502, body)
 	c := candidate{p: provider.Provider{ID: "copilot"}}
 	text := readError(body)
 	if why := text.failureOf(&c, 502); why != failRestricted {
 		t.Fatalf("failed as %q", why)
 	}
-	if readError(body).riskRefused(&c, 502, nil) {
-		t.Fatal("the provider's other accounts walled off")
-	}
-	if _, ok := readError([]byte(`{"error":{"message":"upstream busy"}}`)).passing(502, nil, 0); !ok {
-		t.Fatal("a busy 502 isn't asked again")
-	}
+	checkErrorOutput(t, 502, []byte(`{"error":{"message":"upstream busy"}}`))
 }

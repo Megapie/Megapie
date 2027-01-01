@@ -28,7 +28,7 @@ const codex = {
   },
 };
 const relay = {
-  ...base, id: "relay", name: "Relay", chat: "https://relay.example.invalid/v1", responses: "", anthropic: "", key: { set: true, masked: "sk-…1234" }, takesPassErrors: true,
+  ...base, id: "relay", name: "Relay", chat: "https://relay.example.invalid/v1", responses: "", anthropic: "", key: { set: true, masked: "sk-…1234" }, takesStreamOff: true,
   keyList: [1, 2].map((i) => ({ id: `key-${i}`, name: `Key ${i}`, masked: `sk-…000${i}`, active: i === 1, on: true })),
 };
 
@@ -74,8 +74,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, p));
-        await page.goto("http://magpie.test/?view=providers");
-        await page.locator(".row.provider", { hasText: p.name }).first().click();
+        await Promise.all([
+          page.waitForResponse((r) => r.url().endsWith("/api/providers") && r.ok()),
+          page.goto("http://magpie.test/?view=providers"),
+        ]);
+        await page.locator('.row.provider[data-id="' + p.id + '"]', { hasText: p.name }).first().click();
         await page.locator(".editor .accts").first().waitFor();
         await page.locator(".editor .advanced .adv-head").first().waitFor();
         const said = await page.evaluate(() => Object.fromEntries(["Routing", "Models", "Limits and cost", "Connection", "Stays", "Context window", "Requests at once", "Headers", "Proxy", "Codex client", "Errors", "Streaming"].map((k) => [k, t(k)])));
@@ -87,17 +90,22 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok(rows[0].head, `${at}: a heading comes first`);
         const under = (label) => rows.find((r) => r.label === label)?.under;
         assert.equal(under(said.Routing), said.Routing, at);
-        assert.equal(under(said.Stays), said.Routing, at);
+        assert.equal(under(said.Stays), undefined, at);
+        const routes = await page.locator(".editor .advanced > .inner > label").evaluateAll((labels, name) => {
+          const row = labels.find((label) => label.textContent === name);
+          return [...row.nextElementSibling.querySelectorAll(".opt")].map((button) => button.textContent.trim());
+        }, said.Routing);
+        const choices = await page.evaluate(() => ["Quota first", "In order", "In turn"].map((k) => t(k)));
+        assert.deepEqual(routes, choices, at);
         assert.equal(under(said["Context window"]), said.Models, at);
         assert.equal(under(said["Requests at once"]), said["Limits and cost"], at);
         assert.equal(under(said.Proxy), said.Connection, at);
         if (p === codex) assert.equal(under(said["Codex client"]), said.Connection, at);
         if (p === relay) {
-          // drawn by passerrors.js once it loads, at its place whenever
-          // that is (Jacknam23118929 on X)
-          await page.locator(".editor .stream-off").waitFor();
+          await page.locator(".editor .stream-mode").waitFor();
+          assert.equal(await page.locator(".editor .pass-errors, .editor .retry-count, .editor .retry-in-place").count(), 0);
           const now = await page.evaluate(layout), under = (label) => now.find((r) => r.label === label)?.under;
-          assert.equal(under(said.Errors), said.Routing, `${p.name}: ${JSON.stringify(now)}`);
+          assert.equal(under(said.Errors), undefined, `${p.name}: ${JSON.stringify(now)}`);
           assert.equal(under(said.Streaming), said.Routing, `${p.name}: ${JSON.stringify(now)}`);
         }
         // the heading takes the whole row: the labels keep their column

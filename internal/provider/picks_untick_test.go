@@ -61,12 +61,12 @@ func TestUntickedListedSinceStaysOut(t *testing.T) {
 	}
 
 	// another setting saved: the picks and the list they came from stay
-	p.Proxy = "direct"
+	p.MaxRPM = 60
 	if err := Save(p); err != nil {
 		t.Fatal(err)
 	}
 	if got := modelIDs(ptrTo(storedGo(t)).Exposed()); !slices.Contains(got, zen[0]) {
-		t.Fatalf("a Save for the proxy dropped %s, listed since: %v", zen[0], got)
+		t.Fatalf("a Save for the rate limit dropped %s, listed since: %v", zen[0], got)
 	}
 
 	// every Zen free model unticked
@@ -89,12 +89,12 @@ func TestUntickedListedSinceStaysOut(t *testing.T) {
 	}
 	// and a Save of those picks for anything else keeps them out
 	p = storedGo(t)
-	p.Proxy = ""
+	p.MaxRPM = 0
 	if err := Save(p); err != nil {
 		t.Fatal(err)
 	}
 	if got := modelIDs(ptrTo(storedGo(t)).Exposed()); slices.Contains(got, zen[0]) {
-		t.Errorf("%s back after a Save for the proxy: %v", zen[0], got)
+		t.Errorf("%s back after a Save for the rate limit: %v", zen[0], got)
 	}
 
 	// one ticked again is served

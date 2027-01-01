@@ -303,6 +303,31 @@ func TestHubBridgePassesListChanged(t *testing.T) {
 	}
 }
 
+// A message longer than the gateway takes is refused by the gateway, as one
+// an agent POSTs to it is, and the bridge goes on to the next.
+func TestBridgeOutlastsAMessageTooLong(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > 1<<20 {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "the request body is longer than this server takes", http.StatusRequestEntityTooLarge)
+			return
+		}
+		io.WriteString(w, `{"jsonrpc":"2.0","id":2,"result":{}}`)
+	}))
+	defer srv.Close()
+	var out bytes.Buffer
+	in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + strings.Repeat("x", 17<<20) + `"}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`
+	if err := serveSettings(strings.NewReader(in), &out, srv.URL); err != nil {
+		t.Errorf("the bridge ended: %v", err)
+	}
+	got := strings.Split(strings.TrimSpace(out.String()), "\n")
+	slices.Sort(got)
+	if len(got) != 2 || !strings.Contains(got[0], "longer than this server takes") || !strings.Contains(got[0], `"id":1`) || got[1] != `{"jsonrpc":"2.0","id":2,"result":{}}` {
+		t.Errorf("the agent is told %q, want the long call refused and the next answered", got)
+	}
+}
+
 // `magpie mcp hub` takes one agent, and says how it is run otherwise.
 func TestRunHubArgs(t *testing.T) {
 	for _, args := range [][]string{nil, {""}, {"--x"}, {"codex", "claude"}} {

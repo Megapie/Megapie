@@ -276,7 +276,7 @@ func realInstall(spec, npx, dir string, own map[string]string) error {
 // installCmd is the npm install of spec in dir. It goes as magpie's
 // downloads of plugins do (moooyo's #8233, a network that reaches npm
 // only through a registry of its own): through plugin downloads' proxy,
-// else magpie's, else the system's (netproxy.EnvDownloads), and from the
+// else magpie's, else the system's (netproxy.Env), and from the
 // registry in use (plugin.NPMEnv). The server's own npm settings are laid
 // over both, as npx would have read them.
 func installCmd(ctx context.Context, spec, npx, dir string, own map[string]string) *exec.Cmd {
@@ -293,7 +293,7 @@ func installCmd(ctx context.Context, spec, npx, dir string, own map[string]strin
 	}
 	cmd := proc.CommandContext(ctx, npm, "install", "--prefix", dir, "--no-save", "--no-package-lock", "--no-audit", "--no-fund", "--loglevel=error", spec)
 	cmd.Dir = dir
-	cmd.Env = withVars(plugin.NPMEnv(netproxy.EnvDownloads(os.Environ())), own)
+	cmd.Env = withVars(plugin.NPMEnv(netproxy.Env(os.Environ())), own)
 	return cmd
 }
 
@@ -343,7 +343,7 @@ func withVars(env []string, vars map[string]string) []string {
 // empty npm_config_*, and an empty proxy is none), then what they set, so
 // the last of a name wins where names are one in any case (Windows).
 func npmOver(base []string) []string {
-	want := plugin.NPMEnv(netproxy.EnvDownloads(base))
+	want := plugin.NPMEnv(netproxy.Env(base))
 	keys, kvs := map[string]bool{}, map[string]bool{}
 	for _, kv := range want {
 		k, _, _ := strings.Cut(kv, "=")

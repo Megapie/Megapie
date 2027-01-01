@@ -17,12 +17,7 @@ import (
 // fixture): a 429 GoUsageLimitError naming the window that ran out.
 const goUsageLimitBody = `{"type":"error","error":{"type":"GoUsageLimitError","message":"Go usage limit exceeded"},"metadata":{"workspace":"wrk_go_limit","limitName":"5 hour"}}`
 
-// An OpenCode Go provider holds several keys, as a subscription holds
-// several accounts (MelWoutersgghi on X: "支持opencode多个key配置和切换"):
-// when the first key's Go usage runs out, the next key that's on serves
-// the request, and the spent key rests until its window renews, so the
-// next request goes straight to the key with room.
-func TestOpenCodeGoKeysTakeOverAtUsageLimit(t *testing.T) {
+func TestOpenCodeGoUsageLimitDoesNotSwitchAPIKey(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
@@ -34,9 +29,6 @@ func TestOpenCodeGoKeysTakeOverAtUsageLimit(t *testing.T) {
 		Chat: "https://opencode.ai/zen/go/v1", Models: []string{"deepseek-v4.1-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	var mu sync.Mutex
 	var seen []string
 	s := New()
@@ -58,12 +50,12 @@ func TestOpenCodeGoKeysTakeOverAtUsageLimit(t *testing.T) {
 		return &http.Response{StatusCode: 200, Status: "200 OK", Header: h,
 			Body: io.NopCloser(strings.NewReader(strings.Replace(openCodeServed, `"ok"`, `"from-`+key+`"`, 1))), Request: r}, nil
 	})}
-	send := func() (int, string) {
+	send := func() *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/v1/chat/completions",
 			strings.NewReader(`{"model":"opencode-go/deepseek-v4.1-flash","messages":[{"role":"user","content":"hello"}]}`))
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, req)
-		return rec.Code, rec.Body.String()
+		return rec
 	}
 	tried := func() string {
 		mu.Lock()
@@ -72,17 +64,11 @@ func TestOpenCodeGoKeysTakeOverAtUsageLimit(t *testing.T) {
 		seen = nil
 		return out
 	}
-	if code, out := send(); code != 200 || !strings.Contains(out, "from-k-room") {
-		t.Fatalf("%d %s, tried %s", code, out, tried())
-	}
-	if got := tried(); got != "k-spent,k-room" {
-		t.Fatalf("tried %s, want the spent key then the second; the one that's off never", got)
-	}
-	// the spent key rests: the next request goes to the key with room
-	if code, out := send(); code != 200 || !strings.Contains(out, "from-k-room") {
-		t.Fatalf("%d %s", code, out)
-	}
-	if got := tried(); got != "k-room" {
-		t.Fatalf("tried %s, want only the second key while the first rests", got)
+	for i := 1; i <= 2; i++ {
+		rec := send()
+		if got := tried(); rec.Code != 429 || rec.Body.String() != goUsageLimitBody || rec.Header().Get("Retry-After") != "3600" || got != "k-spent" {
+			t.Fatalf("turn %d: %d %s %s sent %s", i, rec.Code, rec.Header(), rec.Body, got)
+		}
+		restsNobody(t, "opencode-go")
 	}
 }

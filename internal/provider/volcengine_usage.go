@@ -31,7 +31,6 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/proc"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 const (
@@ -115,7 +114,6 @@ func volcPlanQuotas(ctx context.Context) []SubscriptionQuota {
 	var arkCfg *volcArkCLIConfig
 	arkCfgRead, arkPathRead := false, false
 	arkPath := ""
-	discoverArkCLI := !settings.AccountDiscoveryOff()
 	for _, p := range planViews(All()) {
 		if p.Hidden || p.Off {
 			continue
@@ -131,18 +129,16 @@ func volcPlanQuotas(ctx context.Context) []SubscriptionQuota {
 				continue
 			}
 			j := job{p: p, action: action, plan: plan, region: region}
-			if discoverArkCLI {
-				if !arkPathRead {
-					arkPath, arkPathRead = proc.FindTool("arkcli"), true
+			if !arkPathRead {
+				arkPath, arkPathRead = proc.FindTool("arkcli"), true
+			}
+			if arkPath != "" {
+				if !arkCfgRead {
+					arkCfg, _ = readVolcArkCLIConfig()
+					arkCfgRead = true
 				}
-				if arkPath != "" {
-					if !arkCfgRead {
-						arkCfg, _ = readVolcArkCLIConfig()
-						arkCfgRead = true
-					}
-					if profile, product, yes := arkCfg.matchProvider(p, action, region); yes {
-						j.arkProfile, j.arkProduct = profile, product
-					}
+				if profile, product, yes := arkCfg.matchProvider(p, action, region); yes {
+					j.arkProfile, j.arkProduct = profile, product
 				}
 			}
 			keyless = append(keyless, j)

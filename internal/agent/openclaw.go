@@ -260,7 +260,7 @@ func openClawWant(raw gjson.Result, wrote map[string]string) (out []any, named m
 	for _, m := range sharedModels("openclaw") {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = unknownWindow(openClawContext)
+			ctx = openClawContext
 		}
 		e := openClawEntry{ID: m.ID, Name: cmp.Or(strings.TrimSpace(m.Name), m.ID), Input: []string{"text"}, ContextWindow: ctx}
 		if m.Images {

@@ -165,9 +165,6 @@ func (c windowWarmer) owned() map[string]string {
 // the times of day dayAts ("06:00", none for none), or the account's own
 // (ownAt) — and keeps what it saw.
 func (c windowWarmer) warmNow(ctx context.Context, which string, dayAts []string) []warmResult {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	st := readWarmState(c.path)
 	now := c.now()
 	own := c.owned()

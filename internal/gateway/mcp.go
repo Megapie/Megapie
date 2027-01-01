@@ -106,6 +106,8 @@ func (srv *Server) runMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer end()
+	// from this computer, by the check above
+	r = r.WithContext(WithHubVisitor(r.Context(), HubVisitor{Guest: heldKey(access.Caller(r.Context()))}))
 	srv.Library.ServeRun(w, r, r.PathValue("name"))
 }
 

@@ -3,17 +3,13 @@ package gateway
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Claude Code's auto mode classifier on Command Code's DeepSeek V4.1 Flash
-// Fast through its plugin (#394): its levels borrowed from those listing it
-// (none, low, high, max), the classifier asked for none, which Command Code
-// turns away naming the levels it takes. Asked again at low, and at low
-// from then on.
 func TestTranslatedEffortNoneRefused(t *testing.T) {
 	var sent []any
 	f := &fake{t: t, reply: sse(
@@ -34,10 +30,11 @@ func TestTranslatedEffortNoneRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := New()
-	for turn, want := range [][]any{{"none", "low"}, {"low"}} {
+	for turn := range 2 {
+		want := []any{"none"}
 		sent = nil
 		code, body := postTo(t, srv, "/v1/messages", autoModeAsk("m1"))
-		if code != 200 || !saidNo(body) {
+		if code != 400 || !strings.Contains(body, "Invalid option") {
 			t.Fatalf("turn %d: %d %s", turn+1, code, body)
 		}
 		if !slices.Equal(sent, want) {
@@ -46,20 +43,17 @@ func TestTranslatedEffortNoneRefused(t *testing.T) {
 	}
 }
 
-// Asking for low can fit back to minimal when the borrowed catalog offers
-// minimal and high. Once off is refused, both the retry and later requests
-// must pick a level that enables reasoning.
 func TestTranslatedEffortMinimalRefused(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
 		levels        []string
-		first, retry  string
+		first         string
 		rejectEnabled bool
 	}{
-		{"minimal-high", []string{"minimal", "high"}, "minimal", "high", false},
-		{"minimal-only", []string{"minimal"}, "minimal", "low", false},
-		{"none-minimal-high", []string{"none", "minimal", "high"}, "none", "high", false},
-		{"enabled-also-refused", []string{"minimal", "high"}, "minimal", "high", true},
+		{"minimal-high", []string{"minimal", "high"}, "minimal", false},
+		{"minimal-only", []string{"minimal"}, "minimal", false},
+		{"none-minimal-high", []string{"none", "minimal", "high"}, "none", false},
+		{"enabled-also-refused", []string{"minimal", "high"}, "minimal", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var sent []string
@@ -73,10 +67,6 @@ func TestTranslatedEffortMinimalRefused(t *testing.T) {
 				}
 				json.Unmarshal(b, &v)
 				sent = append(sent, v.Effort)
-				if len(sent) > 2 {
-					// Bound the test if a regression keeps retrying off.
-					return 400, `{"error":{"message":"retry did not make progress"}}`
-				}
 				if v.Effort == "none" || v.Effort == "minimal" || tt.rejectEnabled {
 					return 400, `{"error":{"message":"Invalid option: expected one of \"low\"|\"medium\"|\"high\"|\"max\"","type":"invalid_request_error"}}`
 				}
@@ -87,14 +77,11 @@ func TestTranslatedEffortMinimalRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			srv := New()
-			for turn, want := range [][]string{{tt.first, tt.retry}, {tt.retry}} {
+			for turn := range 2 {
+				want := []string{tt.first}
 				sent = nil
 				code, body := postTo(t, srv, "/v1/messages", autoModeAsk("m1"))
-				if tt.rejectEnabled {
-					if code != 400 {
-						t.Errorf("turn %d: %d %s", turn+1, code, body)
-					}
-				} else if code != 200 || !saidNo(body) {
+				if code != 400 || !strings.Contains(body, "Invalid option") {
 					t.Errorf("turn %d: %d %s", turn+1, code, body)
 				}
 				if !slices.Equal(sent, want) {

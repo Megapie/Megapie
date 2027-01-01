@@ -1,18 +1,21 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -32,6 +35,8 @@ type sideRoute struct {
 	members   []provider.Member
 	walk      *routeWalk
 	operation string
+	maySwitch bool
+	refusal   *sideRefusal
 }
 
 type sideRequest struct {
@@ -131,41 +136,84 @@ func (s *Server) planSide(w http.ResponseWriter, r *http.Request, call *Call, re
 	if len(cs) == 0 {
 		return refuse(http.StatusForbidden, provider.LocalFolderError(staysHere[0].p, asked))
 	}
-	tr := s.trace.beginFor(r, Route{Time: call.Time, Agent: call.Agent, Model: call.Model, Provider: cs[0].p.ID,
-		Group: ref, Media: pl.media, Session: sessionOf(r.Header), Order: pl.order, Left: pl.left, Archive: call.archiveName()})
-	call.Route = tr.ID
-	return &sideRoute{s: s, r: r, tr: tr, call: call, skipped: passedOver(staysHere), members: ms, walk: s.sideWalk(cs, group), operation: req.operation}
+	if req.kind == catalog.ServesEmbedding && len(cs) > 1 && r.Header.Get(AccountHeader) == "" {
+		incompatible := func(c *candidate) bool {
+			return !c.p.IsVertex() && embeddingProtocolRestricted(c.p.KeyProtocol) && c.p.OpenAIBase() == ""
+		}
+		if someOf(cs, func(c *candidate) bool { return !incompatible(c) }) {
+			cs, pl = candsWithout(cs, pl, incompatible)
+		}
+	}
+	maySwitch := group && (provider.IsGroupRef(asked) || g.ID != provider.KindGroupID(req.kind, model))
+	sr := &sideRoute{s: s, r: r, call: call, skipped: passedOver(staysHere), members: ms, operation: req.operation, maySwitch: maySwitch}
+	if denial := sr.begin(w, cs, pl, ref, nil); denial != nil {
+		return refuse(denial.status, denial.message)
+	}
+	return sr
 }
 
-// A protocol can rule out peers that share the same limitation (drop).
+func (sr *sideRoute) begin(w http.ResponseWriter, cs []candidate, pl planned, ref *GroupRef, body []byte) *modelRefusal {
+	s, r, call := sr.s, sr.r, sr.call
+	pin := strings.TrimSpace(r.Header.Get(AccountHeader))
+	if pin != "" {
+		var status int
+		var msg string
+		cs, pl, status, msg = pinTo(pin, cs, pl, call.From, false, pinScopeOf(r))
+		if status != 0 {
+			return &modelRefusal{status, "account not available", msg}
+		}
+	}
+	sr.maySwitch = sr.maySwitch && pin == "" && !boundRequest(r, body)
+	if sr.maySwitch {
+		var until time.Time
+		cs, pl, until = readyGroup(cs, pl, time.Now())
+		if len(cs) == 0 {
+			retryAfterOn(w, time.Until(until))
+			return &modelRefusal{429, groupSpent, groupSpent}
+		}
+	}
+	if call.Kind == "web_search" {
+		searches := func(c *candidate) bool {
+			return (c.p.Account != nil && c.p.Account.Agent == "codex") || upstreamSearches(c.p)
+		}
+		if !searches(&cs[0]) {
+			const msg = "no connected provider supports native web search for this model"
+			return &modelRefusal{http.StatusBadGateway, msg, msg}
+		}
+		cs, pl = candsWithout(cs, pl, func(c *candidate) bool { return !searches(c) })
+	}
+	sr.tr = s.trace.beginFor(r, Route{Time: call.Time, Agent: call.Agent, Model: call.Model, Provider: cs[0].p.ID,
+		Group: ref, Media: pl.media, Session: sessionOf(r.Header), Order: pl.order, Left: pl.left, Archive: call.archiveName()})
+	call.Route = sr.tr.ID
+	sr.walk = s.sideWalk(cs, ref != nil)
+	sr.walk.queue.checkQuota = sr.maySwitch
+	return nil
+}
+
 type sideReply[T any] struct {
 	sentModel string
 	value     T
 	status    int
 	err       error
-	retry     bool
-	drop      func(*candidate) bool
 	fail      string
 	rest      *Rest
 }
 
-// A reply handed straight to the caller must not change account health.
-func (c *candidate) sideFailure(status int, raw []byte) *upstreamFailure {
-	rules := rulesOf(c.p)
-	if c.p.PassesErrors() || rules.passes(status) {
-		return nil
-	}
-	f := rules.failure(c.p, status, readError(raw))
-	return &f
+type sideRefusal struct {
+	status int
+	header http.Header
+	body   []byte
 }
 
 type sideAttempt struct {
-	route  *sideRoute
-	member *candidate
-	minute *rpmTicket
-	try    Try
-	once   sync.Once
-	sent   bool
+	route   *sideRoute
+	member  *candidate
+	minute  *rpmTicket
+	try     Try
+	once    sync.Once
+	sent    bool
+	sends   atomic.Int32
+	refusal *sideRefusal
 }
 
 type sideAttemptKey struct{}
@@ -178,6 +226,7 @@ func (s *Server) dispatchSide(ctx context.Context, p *provider.Provider) context
 	if a == nil {
 		return s.metered(ctx, *p, "")
 	}
+	a.sends.Add(1)
 	a.once.Do(func() {
 		a.sent = true
 		sr := a.route
@@ -192,7 +241,23 @@ func (s *Server) sendSide(p *provider.Provider, req *http.Request) (*http.Respon
 	if err := req.Context().Err(); err != nil {
 		return nil, err
 	}
-	return p.Transport(s.client).Do(req.WithContext(s.dispatchSide(req.Context(), p)))
+	res, err := p.Transport(s.client).Do(req.WithContext(s.dispatchSide(req.Context(), p)))
+	if err != nil || res.StatusCode < 400 {
+		return res, err
+	}
+	a, _ := req.Context().Value(sideAttemptKey{}).(*sideAttempt)
+	if a == nil || a.sends.Load() != 1 {
+		return res, nil
+	}
+	b, err := readErrorBody(res.Body)
+	if err != nil {
+		b, _ = json.Marshal(map[string]any{"error": map[string]string{"message": p.MaskError(err.Error())}})
+		res.Header.Set("Content-Type", "application/json")
+		res.ContentLength = int64(len(b))
+	}
+	res.Body = readCloser{Reader: bytes.NewReader(b), Closer: res.Body}
+	a.refusal = &sideRefusal{res.StatusCode, res.Header.Clone(), b}
+	return res, nil
 }
 
 func (a *sideAttempt) release(seat seatRelease) {
@@ -211,15 +276,19 @@ func (a *sideAttempt) finish(status int, err error, fail string, rest *Rest) {
 		t.Error = err.Error()
 		if usage.CanceledBy(status, t.Error) {
 			t.Fail = failCanceled
-		} else if fail == "" && mediaRefused(status, err) {
-			t.Fail = failRefused
+		} else if fail == "" {
+			if mediaRefused(status, err) {
+				t.Fail = failRefused
+			} else {
+				t.Fail = failure(status, []byte(t.Error))
+			}
 		}
 	}
 	a.route.s.trace.finishTry(a.route.tr, t)
 }
 
 func (s *Server) sideWalk(cs []candidate, group bool) *routeWalk {
-	return &routeWalk{queue: s.routeQueue(cs, group), choices: probeOne(cs)}
+	return &routeWalk{queue: s.routeQueue(cs, group), choices: cs}
 }
 
 func askSide[T any](ctx context.Context, sr *sideRoute, ask func(context.Context, *candidate) sideReply[T]) (last candidate, reply sideReply[T]) {
@@ -247,7 +316,6 @@ func askSide[T any](ctx context.Context, sr *sideRoute, ask func(context.Context
 			}
 			break
 		}
-		c.p.ResolveRetryDefaults(settings.Ref())
 		a := sideAttempt{route: sr, member: &c, minute: seat.minute, try: Try{Start: q.began, Queued: q.waited.Milliseconds()}}
 		got := func() sideReply[T] {
 			defer a.release(seat.release)
@@ -260,15 +328,26 @@ func askSide[T any](ctx context.Context, sr *sideRoute, ask func(context.Context
 		if sr.r != nil {
 			got.status, got.err = agentLeft(sr.r, got.status, got.err)
 		}
+		var next *candidate
 		if a.sent {
+			sr.refusal = nil
+			if f := a.refusal; f != nil && f.status == got.status && a.sends.Load() == 1 {
+				sr.refusal = f
+				if sr.maySwitch && got.err != nil && ctx.Err() == nil {
+					if quota := c.p.ExhaustedAccountQuota(got.status, f.header, f.body, time.Now()); quota != nil {
+						got.fail, got.rest = failQuota, c.rememberQuota(quota.ResetsAt)
+						if sr.tries == 0 {
+							next = quotaMate(&c, walk.left(), time.Now())
+						}
+					}
+				}
+				f.body = clientErrorBody(&c.p, f.body)
+			}
 			if got.sentModel != c.model {
 				a.try.Wire = got.sentModel
 			}
 			sr.wire = a.try.Wire
 			a.finish(got.status, got.err, got.fail, got.rest)
-			if got.err == nil {
-				q.asker.answered()
-			}
 			q.waited = 0
 			if sr.tries > 0 && reply.err != nil {
 				sr.skipped = append(sr.skipped, last.p.ID+"/"+last.model+": "+reply.err.Error())
@@ -280,13 +359,11 @@ func askSide[T any](ctx context.Context, sr *sideRoute, ask func(context.Context
 		if a.sent || sr.tries == 0 {
 			last, reply = c, got
 		}
-		if !got.retry || ctx.Err() != nil {
+		if next == nil {
 			break
 		}
-		if got.drop != nil && walk.more() {
-			walk.dropPending(got.drop)
-			q.planned = lessThose(q.planned, got.drop)
-		}
+		walk.replace(next.alone())
+		q.planned = walk.left()
 	}
 	call := sr.call
 	call.Status, call.Millis, call.Fallback = reply.status, time.Since(call.Time).Milliseconds(), strings.Join(sr.skipped, "; ")
@@ -297,6 +374,15 @@ func askSide[T any](ctx context.Context, sr *sideRoute, ask func(context.Context
 }
 
 func (sr *sideRoute) writeError(w http.ResponseWriter) {
+	if f := sr.refusal; f != nil && f.status == sr.call.Status {
+		copyErrorHeaders(w.Header(), f.header)
+		if ct := f.header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		w.WriteHeader(f.status)
+		w.Write(f.body)
+		return
+	}
 	if sr.after != "" {
 		w.Header().Set("Retry-After", sr.after)
 	}
@@ -304,7 +390,7 @@ func (sr *sideRoute) writeError(w http.ResponseWriter) {
 	if sr.call.Fallback != "" {
 		msg += " (tried first: " + sr.call.Fallback + ")"
 	}
-	writeError(w, provider.Chat, sr.call.Status, msg)
+	writeError(w, sr.call.From, sr.call.Status, msg)
 }
 
 func (sr *sideRoute) record(c *candidate, cost *float64) {
@@ -315,7 +401,7 @@ func (sr *sideRoute) record(c *candidate, cost *float64) {
 	if sr.tries == 0 {
 		call.To, call.refused = "", true
 	} else {
-		call.To = provider.Chat
+		call.To = call.From
 		to = billedOn(p, model)
 		to.offset = sr.dispatch
 	}

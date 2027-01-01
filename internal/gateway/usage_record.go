@@ -54,6 +54,12 @@ type generationUsage struct {
 	reply                      *holdWriter
 	tierAsked                  string
 	sent, own, retried, queued int64
+
+	proto  provider.Protocol // the agent's
+	live   *liveRow
+	before int64 // live's content as the try began
+	took   bool  // estimateUnsaid's
+	prompt func() *Prompt
 }
 
 func (g *generationUsage) timing(call *Call, first, asked, wrote time.Time) {
@@ -89,17 +95,57 @@ func (g *generationUsage) charges(call *Call) []RouteUsage {
 	return routeUsage(g.from(call.Time), g.attempt, call.Usage)
 }
 
+// wrote is the content the try's vendor wrote: what the agent got of it, and
+// what is held of it still.
+func (g *generationUsage) wrote() int64 {
+	n := g.live.content() - g.before
+	if !g.reply.passing {
+		held := liveContentCounter{proto: g.proto}
+		held.add(g.reply.held.Bytes())
+		n += held.content()
+	}
+	return n
+}
+
+// estimateUnsaid puts on rec what the call used that its vendor didn't say,
+// for the caps that count it (usage.Record.WithEstimates): the prompt as the
+// gateway reads it from the body, and the tokens the reply's content comes
+// to. The vendor says all of it with a reply's end, so one that ended with
+// its usage has nothing to estimate, and one cut off before that has used at
+// least what had come of it. took says the vendor took the request: it
+// answered it, or was still at it when the agent or magpie ended it. One it
+// failed before a word of a reply used nothing.
+func estimateUnsaid(rec *usage.Record, took bool, wrote func() int64, prompt func() *Prompt) {
+	said, ended := rec.Input+rec.CacheRead+rec.CacheWrite, rec.Status < 400 && rec.Error == ""
+	if said > 0 && rec.Output > 0 && ended {
+		return
+	}
+	out := liveRates.tokens(rec.Provider, unprefixed(rec.Model), wrote())
+	if !took && out == 0 {
+		return
+	}
+	if said == 0 {
+		if p := prompt(); p != nil {
+			rec.EstInput, rec.EstCacheRead = p.Tokens-p.again, p.again
+		}
+	}
+	if rec.Output == 0 || !ended {
+		rec.EstOutput = max(out-rec.Output, 0)
+	}
+}
+
 func (g *generationUsage) handoff(r *http.Request, call *Call, log *trace, tr *Route) {
 	t := g.attempt
 	rec := g.row(call, 0, t.Start)
 	rec.HandedOn = true
+	estimateUnsaid(&rec, g.took, g.wrote, g.prompt)
 	rec.Millis = t.Millis
 	rec.TTFT, rec.FirstText, rec.FirstReasoning = t.TTFT, t.FirstText, t.FirstReasoning
 	rec.ReasoningHidden, rec.Flow = t.ReasoningHidden, t.Flow
 	rec.ResponseID, rec.Stop = "", ""
 	if usage.ObservedBodies() != usage.NoBodies {
 		rec.BodyIn = call.requestForExport()
-		rec.BodyOut = bodyForExport(string(g.reply.errRaw()), false)
+		rec.BodyOut = bodyForExport(string(g.reply.held.Bytes()), false)
 	}
 	if charges := g.charges(call); len(charges) > 0 {
 		log.update(tr, func(t *Route) { t.Usage = append(t.Usage, charges...) })
@@ -110,6 +156,7 @@ func (g *generationUsage) handoff(r *http.Request, call *Call, log *trace, tr *R
 func (g *generationUsage) finish(r *http.Request, call *Call, tries int, prompt *Prompt) {
 	rec := g.row(call, tries, call.Time)
 	rec.Sent, rec.Own, rec.Retried, rec.Queued = g.sent, g.own, g.retried, g.queued
+	estimateUnsaid(&rec, g.took, g.wrote, g.prompt)
 	recordTraffic(r, &rec, prompt)
 	withBodies(&rec, call)
 	appendAdvised(r, rec, call.Usage)

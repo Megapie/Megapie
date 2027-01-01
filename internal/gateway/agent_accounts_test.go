@@ -126,11 +126,7 @@ func TestAgentAccountsHoldEachAgentToItsKey(t *testing.T) {
 	}
 }
 
-// The key an agent is set to use resting, its request goes on to the
-// model's fallback, never to the provider's other keys; with no fallback
-// it is refused, and the agent's other providers and the other agents
-// are served as before. A key taken out of the provider holds nothing.
-func TestAgentAccountsRestingKeyFallsBack(t *testing.T) {
+func TestAgentAccountsKeepTheirSelectedKeyOn429(t *testing.T) {
 	got, limited := agentRelay(t)
 	if err := provider.SetAgentAccount("relay", "claude", provider.KeyID("sk-A")); err != nil {
 		t.Fatal(err)
@@ -140,30 +136,29 @@ func TestAgentAccountsRestingKeyFallsBack(t *testing.T) {
 	limited["sk-A"] = true
 	w := agentAsk(t, h, "claude", "/v1/chat/completions", body)
 	keys := got()
-	if w.Code != 200 || !strings.Contains(w.Body.String(), "from sk-S") {
+	const failure = `{"error":{"message":"rate limited","type":"rate_limit_error"}}`
+	if w.Code != 429 || w.Body.String() != failure {
 		t.Fatalf("the agent's key limited: %d %s (%v)", w.Code, w.Body.String(), keys)
 	}
-	if !slices.Equal(keys, []string{"sk-A", "sk-S"}) {
+	if !slices.Equal(keys, []string{"sk-A"}) {
 		t.Fatalf("the agent's key limited went on %v", keys)
 	}
-	// resting now: straight to the fallback
 	w = agentAsk(t, h, "claude", "/v1/chat/completions", body)
-	if keys := got(); w.Code != 200 || slices.ContainsFunc(keys, func(k string) bool { return k == "sk-0" || k == "sk-B" }) {
-		t.Fatalf("the agent's key resting: %d %s (%v)", w.Code, w.Body.String(), keys)
+	if keys := got(); w.Code != 429 || w.Body.String() != failure || !slices.Equal(keys, []string{"sk-A"}) {
+		t.Fatalf("the agent's key second request: %d %s (%v)", w.Code, w.Body.String(), keys)
 	}
 	// another agent is served by the relay's keys as before
 	w = agentAsk(t, h, "codex", "/v1/chat/completions", body)
 	if keys := got(); w.Code != 200 || !slices.Equal(keys, []string{"sk-0"}) {
 		t.Fatalf("another agent: %d %v", w.Code, keys)
 	}
-	// with no fallback, the agent is told its key is the one set
 	p, _ := provider.Find("relay")
 	p.Fallback = nil
 	if err := provider.Save(*p); err != nil {
 		t.Fatal(err)
 	}
 	w = agentAsk(t, h, "claude", "/v1/chat/completions", body)
-	if keys := got(); w.Code < 400 || slices.ContainsFunc(keys, func(k string) bool { return k != "sk-A" }) {
+	if keys := got(); w.Code != 429 || w.Body.String() != failure || !slices.Equal(keys, []string{"sk-A"}) {
 		t.Fatalf("no fallback: %d %s (%v)", w.Code, w.Body.String(), keys)
 	}
 	// the key off: refused, saying it is the agent's choice
@@ -319,11 +314,7 @@ func TestOwnRequestsHeldToMagpiesKey(t *testing.T) {
 	}
 }
 
-// Magpie's own requests are held as an agent's are: their key resting,
-// a request goes to the model's fallback, never to the provider's other
-// keys; their key off, it is refused, saying it is magpie's own
-// requests' setting and where it is.
-func TestOwnRequestsRestingKeyFallsBack(t *testing.T) {
+func TestOwnRequestsKeepTheirSelectedKeyOn429(t *testing.T) {
 	got, limited := agentRelay(t)
 	if err := provider.SetAgentAccount("relay", OwnAgent, provider.KeyID("sk-B")); err != nil {
 		t.Fatal(err)
@@ -332,7 +323,7 @@ func TestOwnRequestsRestingKeyFallsBack(t *testing.T) {
 	body := agentRoutes[2].body
 	limited["sk-B"] = true
 	w := agentAsk(t, h, OwnAgent, "/v1/messages", body)
-	if keys := got(); w.Code != 200 || !slices.Equal(keys, []string{"sk-B", "sk-S"}) {
+	if keys := got(); w.Code != 429 || w.Body.String() != `{"error":{"message":"rate limited","type":"rate_limit_error"}}` || !slices.Equal(keys, []string{"sk-B"}) {
 		t.Fatalf("MegaPie's key limited: %d %s (%v)", w.Code, w.Body.String(), keys)
 	}
 	limited["sk-B"] = false

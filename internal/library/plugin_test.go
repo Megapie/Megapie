@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,7 +43,7 @@ func TestPluginImportCarryOnOffRemove(t *testing.T) {
 		t.Fatalf("probe: %v %+v", err, p)
 	}
 	c := p.Candidates[0]
-	if c.Name != "acme-kit" || c.Skills != 1 || c.MCP != 1 || len(c.Left) != 0 || len(c.ClaudeOnly) != 0 {
+	if c.Name != "acme-kit" || c.Skills != 1 || c.MCP != 1 || !slices.Equal(whats(c.Left), []string{"commands", "subagents", "hooks"}) || len(c.ClaudeOnly) != 0 {
 		t.Fatalf("candidate: %+v", c)
 	}
 

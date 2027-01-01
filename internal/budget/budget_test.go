@@ -72,7 +72,7 @@ func TestCostLimitCountsTheRateWindow(t *testing.T) {
 	spent := func(k access.Key, when time.Time) bool {
 		t.Helper()
 		who := access.Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More}
-		_, _, refused := Reserve(who, -1, "", when)
+		_, _, refused := Reserve(who, -1, 0, "", when)
 		return refused != nil
 	}
 	call := func(k access.Key, h, m int) {
@@ -172,7 +172,7 @@ func TestCostReservationIncludesCacheReads(t *testing.T) {
 				}
 			})
 			for i := range 4 {
-				rel, _, refused := Reserve(who, bodyBytes, "relay/m1", now)
+				rel, _, refused := Reserve(who, bodyBytes, 0, "relay/m1", now)
 				if refused != nil {
 					t.Fatalf("parallel call %d refused far below cap: %v", i+1, refused)
 				}
@@ -200,14 +200,14 @@ func TestCostReservationIncludesCacheReads(t *testing.T) {
 			Status:      200,
 			CallerKeyID: keyID,
 		})
-		rel1, _, refused := Reserve(who, 400_000, "relay/m1", now) // est = 100_000 + 100 = 100_100
+		rel1, _, refused := Reserve(who, 400_000, 0, "relay/m1", now) // est = 100_000 + 100 = 100_100
 		if refused != nil {
 			t.Fatalf("first call refused: %v", refused)
 		}
 		defer rel1()
 		// Under the old bug, rel1 reserved 100_100 * $0.50295 / 100 = $503.45,
 		// so a second parallel call was refused immediately.
-		rel2, _, refused := Reserve(who, 400_000, "relay/m1", now)
+		rel2, _, refused := Reserve(who, 400_000, 0, "relay/m1", now)
 		if refused != nil {
 			t.Fatalf("second parallel call refused: %v", refused)
 		}
@@ -234,7 +234,7 @@ func TestCostReservationIncludesCacheReads(t *testing.T) {
 			Status:      200,
 			CallerKeyID: keyID,
 		})
-		rel, _, refused := Reserve(who, 4_000, "relay/m1", now)
+		rel, _, refused := Reserve(who, 4_000, 0, "relay/m1", now)
 		if refused != nil {
 			t.Fatalf("cache reads should not exhaust token cap when CacheReads is false: %v", refused)
 		}

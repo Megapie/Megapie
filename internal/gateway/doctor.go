@@ -118,12 +118,11 @@ type doctorLook struct {
 	claude map[string]bool       // Claude's accounts signed out, which out leaves to Claude's own code
 	unread map[string]string     // by pin, why its usage couldn't be read last
 	groups func(id string) (provider.Group, []provider.Member, bool)
-	fell   map[string][]fellSeat
 }
 
 func newDoctorLook(now time.Time) *doctorLook {
 	d := &doctorLook{now: now, out: provider.SignedOut(), claude: map[string]bool{}, unread: map[string]string{},
-		groups: provider.GroupFinder(), fell: map[string][]fellSeat{}}
+		groups: provider.GroupFinder()}
 	for _, l := range provider.Logins("claude") {
 		if l.Lapsed != "" {
 			d.claude[strings.ToLower(l.User)] = true
@@ -168,9 +167,6 @@ func (d *doctorLook) seat(c candidate) seatState {
 			}
 			return s
 		}
-	}
-	if c.model != "" && lacksModel(&c, d.now) {
-		return seatState{can: seatNo, why: "it said lately that it has no such model"}
 	}
 	if c.usedUp(d.now) {
 		return seatState{can: seatNo, why: "its allowance is used up", until: c.full(d.now)}
@@ -267,48 +263,14 @@ func (d *doctorLook) accounts(p provider.Provider, seats []candidate, named bool
 	return f
 }
 
-// fellSeat is one a provider's fallback reaches.
-type fellSeat struct {
-	standIn bool // may take another model's request (not provider.NoStandIn)
-	seatState
-}
-
-// fallback are those the fallback entry id reaches, in the order they are
-// tried. A fallback's own fallbacks are never followed.
-func (d *doctorLook) fallback(id string) []fellSeat {
-	if had, ok := d.fell[id]; ok {
-		return had
-	}
-	var out []fellSeat
-	put := func(cs []candidate) {
-		for _, c := range cs {
-			out = append(out, fellSeat{!c.p.NoStandIn, d.seat(c)})
-		}
-	}
-	if g, ms, ok := provider.FallbackGroup(id); ok {
-		pl := planned{dry: true}
-		put(planFallbackGroup(g, ms, planFrom, &pl))
-	} else if p, model, ok := provider.ResolveRoute(id); ok {
-		on, aside, _, _ := perKeyEvery(&p, model, planFrom)
-		put(on)
-		put(aside)
-	}
-	d.fell[id] = out
-	return out
-}
-
-// model is whether someone can serve a request for p's model: its own
-// accounts or keys, else its fallbacks (fell).
-func (d *doctorLook) model(p provider.Provider, model string) (best seatState, fell bool) {
+func (d *doctorLook) model(p provider.Provider, model string) (best seatState) {
 	on, aside, unlisted, barred := perKeyEvery(&p, model, planFrom)
 	for _, c := range append(on, aside...) {
 		if best = best.or(d.seat(c)); best.can == seatYes {
-			return best, false
+			return best
 		}
 	}
-	atCap := false
 	for _, c := range barred {
-		atCap = atCap || c.capped != nil
 		best = best.or(d.left(barredOf([]candidate{c}, &p, false, planFrom)[0]))
 	}
 	for _, c := range unlisted {
@@ -319,26 +281,7 @@ func (d *doctorLook) model(p provider.Provider, model string) (best seatState, f
 	if best.can == "" {
 		best = seatState{can: seatNo, why: "it has no account or key for it"}
 	}
-	if p.CapStop && len(on) == 0 && atCap {
-		return best, false // the user ends it there
-	}
-	other := !p.NoStandIn
-	for _, id := range p.Fallback {
-		for _, s := range d.fallback(id) {
-			if s.standIn {
-				other = true
-			} else if other {
-				continue // standInsOut
-			}
-			if s.can == seatYes {
-				return s.seatState, true
-			}
-			if s.can == seatUnknown {
-				best = best.or(s.seatState)
-			}
-		}
-	}
-	return best, false
+	return best
 }
 
 // models is what can be said of the models magpie lists: one finding for a
@@ -347,7 +290,7 @@ func (d *doctorLook) model(p provider.Provider, model string) (best seatState, f
 func (d *doctorLook) models(entries []provider.Entry) []Finding {
 	type mine struct {
 		p              *provider.Provider
-		ok, fell       int
+		ok             int
 		bad, uncertain []Finding
 	}
 	var order []string
@@ -361,14 +304,11 @@ func (d *doctorLook) models(entries []provider.Entry) []Finding {
 			m = &mine{p: e.Provider}
 			by[e.Provider.ID], order = m, append(order, e.Provider.ID)
 		}
-		s, fell := d.model(*e.Provider, e.Model)
+		s := d.model(*e.Provider, e.Model)
 		f := Finding{Check: "models", About: e.ID, Name: e.Name, State: s.state(), Why: s.why, Until: timeOr(s.until)}
 		switch s.can {
 		case seatYes:
 			m.ok++
-			if fell {
-				m.fell++
-			}
 		case seatUnknown:
 			m.uncertain = append(m.uncertain, f)
 		default:
@@ -398,11 +338,8 @@ func (d *doctorLook) models(entries []provider.Entry) []Finding {
 			continue
 		}
 		f.State = DoctorOK
-		if m.ok < n || m.fell > 0 {
+		if m.ok < n {
 			f.Why = fmt.Sprintf("%d of its %d models can be served", m.ok, n)
-		}
-		if m.fell > 0 {
-			f.Why += fmt.Sprintf(", %d by a fallback alone", m.fell)
 		}
 		out = append(out, f)
 	}
@@ -515,35 +452,12 @@ func memberGone(id string, known map[string]bool) bool {
 	return !ok
 }
 
-// picks are the proxies the user's settings name that magpie
-// can't find any more, and the fallbacks of a provider that lead nowhere.
-func (d *doctorLook) picks(ps []provider.Provider) []Finding {
-	var out []Finding
-	for _, p := range ps {
-		if n := provider.ProxyGone(p); n != "" {
-			out = append(out, Finding{Check: "reach", About: p.ID, Name: p.Name, State: DoctorProblem, Why: "it is set to go through the proxy " + n + ", which isn't saved on this computer"})
-		}
-		for _, id := range p.Fallback {
-			if _, _, ok := provider.FallbackGroup(id); ok {
-				continue
-			}
-			if _, _, ok := provider.ResolveRoute(id); !ok {
-				out = append(out, Finding{Check: "models", About: p.ID, Name: p.Name, State: DoctorOK, Why: "its fallback " + id + " can't be reached now, and is passed over"})
-			}
-		}
-	}
-	return out
-}
-
 // doctorEfforts is where a reasoning level magpie lists for a model isn't the one
 // it would send (#10878): reckoned from the levels it knows, never asked.
 func (s *Server) doctorEfforts(entries []provider.Entry) []Finding {
 	var out []Finding
 	var mixed []string
 	n := 0
-	sent := func(p provider.Provider, model, level string) string {
-		return s.fitTaken(p, model, fitFor(p, model, level))
-	}
 	finder := provider.GroupFinder()
 	for _, e := range entries {
 		if e.Provider == nil || len(e.Efforts) == 0 {
@@ -553,7 +467,7 @@ func (s *Server) doctorEfforts(entries []provider.Entry) []Finding {
 		if e.Group != "" {
 			_, ms, _ := finder(provider.GroupPrefix + e.Group)
 			if slices.ContainsFunc(ms, func(m provider.Member) bool {
-				return len(m.Provider.Efforts(m.Model)) > 0 && slices.ContainsFunc(e.Efforts, func(l string) bool { return sent(m.Provider, m.Model, l) != l })
+				return len(m.Provider.Efforts(m.Model)) > 0 && slices.ContainsFunc(e.Efforts, func(l string) bool { return fitFor(m.Provider, m.Model, l) != l })
 			}) {
 				mixed = append(mixed, e.Name)
 			}
@@ -568,7 +482,7 @@ func (s *Server) doctorEfforts(entries []provider.Entry) []Finding {
 			if offEffort(l) {
 				continue
 			}
-			if to := sent(*e.Provider, e.Model, l); to != l {
+			if to := fitFor(*e.Provider, e.Model, l); to != l {
 				differ = append(differ, l+" as "+to)
 			} else if len(accounts) > 0 && !someOf(accounts, func(c *candidate) bool { return takesEffort(c, l) }) {
 				refused = append(refused, l)
@@ -608,11 +522,8 @@ const (
 // connectTo is netproxy.Connect, for a test to stand in for.
 var connectTo = netproxy.Connect
 
-// reachWay is one address asked by one route: an account can have a proxy
-// of its own.
 type reachWay struct {
 	origin string
-	proxy  string // its choice (ProxyChoice)
 	err    string
 	state  string
 	note   string
@@ -638,11 +549,11 @@ func reachPlan(p provider.Provider, seats []candidate) reachOf {
 	}
 	for _, c := range seats {
 		for _, base := range c.p.SendsTo() {
-			origin, choice := provider.OriginOf(base), c.p.ProxyChoice()
-			if slices.ContainsFunc(r.ways, func(w *reachWay) bool { return w.origin == origin && w.proxy == choice }) {
+			origin := provider.OriginOf(base)
+			if slices.ContainsFunc(r.ways, func(w *reachWay) bool { return w.origin == origin }) {
 				continue
 			}
-			w := &reachWay{origin: origin, proxy: choice, state: DoctorUnknown, note: "not tried in time"}
+			w := &reachWay{origin: origin, state: DoctorUnknown, note: "not tried in time"}
 			r.ways = append(r.ways, w)
 			p := c.p
 			r.do = append(r.do, func(ctx context.Context) { w.try(ctx, p, base) })
@@ -665,7 +576,7 @@ func (w *reachWay) try(ctx context.Context, p provider.Provider, base string) {
 	via, err := connectTo(p.Via(ctx), u)
 	w.note = "directly"
 	if via != nil {
-		w.note = "through the proxy " + cmp.Or(provider.ProxyNamed(w.proxy), provider.OriginOf(via.String()), "it is set to")
+		w.note = "through the proxy " + netproxy.Redact(via.String())
 	}
 	switch {
 	case err != nil:
@@ -757,7 +668,6 @@ func (s *Server) Doctor(ctx context.Context, named bool) []Finding {
 		entries := provider.Catalog()
 		out = append(out, d.models(entries)...)
 		out = append(out, d.routingGroups()...)
-		out = append(out, d.picks(on)...)
 		out = append(out, s.doctorEfforts(entries)...)
 		if s.Agents.Doctor != nil {
 			out = append(out, s.Agents.Doctor()...)

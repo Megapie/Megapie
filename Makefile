@@ -10,7 +10,7 @@ endif
 VERSION ?= $(or $(shell sh build/version.sh 2>/dev/null),dev)
 LDFLAGS  = -s -w -X main.version=$(VERSION)
 TAGS     = production mygo_nowebview mygo_noinspector
-TARGETS  = darwin/arm64 darwin/amd64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
+TARGETS  = darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64
 
 # `nogui` builds the terminal-only magpie, which cross-compiles anywhere.
 # Go 1.27 requires macOS 13 (https://go.dev/doc/go1.27#darwin).

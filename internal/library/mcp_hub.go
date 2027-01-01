@@ -30,7 +30,6 @@ package library
 // tools changed, or the server is edited.
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -470,10 +469,10 @@ func hereOnly(s *Server) bool {
 }
 
 // isSettings is whether s is magpie's own settings server (`magpie mcp
-// settings`), which reads how this computer's magpie is set up and changes
-// it.
+// settings`, or its address here), which reads how this computer's magpie
+// is set up and changes it.
 func isSettings(s *Server) bool {
-	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "settings"
+	return !s.Remote() && len(s.Args) >= 2 && s.Args[0] == "mcp" && s.Args[1] == "settings" || serverTool(s) == "settings"
 }
 
 // visitorServers are ss without those the hub's caller of ctx isn't
@@ -528,8 +527,10 @@ func (v hubView) Tools(ctx context.Context, servers ...string) []gateway.HubTool
 func (v hubView) Call(ctx context.Context, server, tool string, args json.RawMessage) (json.RawMessage, error) {
 	ss := v.servers
 	i := slices.IndexFunc(ss, func(s *Server) bool { return s.Name == server })
-	if i >= 0 && !gateway.HubVisitorOf(ctx).Gives(hubServerOf(ss[i])) {
-		return nil, errors.New("it isn't given to this caller. " + gateway.HubHeldReason(hubServerOf(ss[i])))
+	if i >= 0 {
+		if why := gateway.HubVisitorOf(ctx).Refusal(hubServerOf(ss[i])); why != "" {
+			return nil, errors.New("it " + why)
+		}
 	}
 	if i < 0 && v.agent == "" {
 		return nil, errors.New("it isn't in MegaPie's Library")
@@ -593,8 +594,10 @@ func (Hub) Request(ctx context.Context, agentID, server, method string, params j
 	}
 	ss := readHub(agentID).servers
 	i := slices.IndexFunc(ss, func(s *Server) bool { return s.Name == server })
-	if i >= 0 && !gateway.HubVisitorOf(ctx).Gives(hubServerOf(ss[i])) {
-		return nil, errors.New("it isn't given to this caller. " + gateway.HubHeldReason(hubServerOf(ss[i])))
+	if i >= 0 {
+		if why := gateway.HubVisitorOf(ctx).Refusal(hubServerOf(ss[i])); why != "" {
+			return nil, errors.New("it " + why)
+		}
 	}
 	if i < 0 {
 		return nil, errors.New("it isn't in MegaPie's Library")
@@ -787,12 +790,18 @@ type backend struct {
 	// router: the server is another magpie's router, whose event stream
 	// says when its tools change (watch); watching, it is open now
 	router, watching bool
-	// listing is closed when the list being asked for now is in (tools):
-	// every other list waits for it, not asking the server again; gaveUp,
-	// it ended with its caller, not with the server's answer
-	listing chan struct{}
+	// listing is the try at its list in hand, nil when there is none, and
+	// listErr why the last one failed (tools)
+	listing *listing
 	listErr error
-	gaveUp  bool
+}
+
+// listing is one try at a server's list of tools (backend.ask).
+type listing struct {
+	cancel context.CancelFunc
+	done   chan struct{} // closed when it ended, with tools or err set
+	tools  []map[string]json.RawMessage
+	err    error
 }
 
 var errHubStopped = errors.New("MegaPie stopped it")
@@ -840,11 +849,7 @@ func (b *backend) connect(ctx context.Context) (hubConn, error) {
 }
 
 func (b *backend) start(ready chan struct{}) {
-	each := remoteStep
-	if b.s.Transport == "stdio" {
-		each = stdioStep
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), each)
+	ctx, cancel := context.WithTimeout(context.Background(), stepOf(b.s))
 	defer cancel()
 	c, err := dialHub(ctx, b.s, b.changed)
 	b.mu.Lock()
@@ -871,14 +876,6 @@ func (b *backend) said() serverSays {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.says
-}
-
-// relist forgets the tools the server listed: it said they changed.
-func (b *backend) relist() {
-	forgetHubCatalog(b.catalog)
-	b.mu.Lock()
-	b.listed = false
-	b.mu.Unlock()
 }
 
 // A command started only to discover tools has no call in progress
@@ -945,17 +942,26 @@ func (b *backend) stop() {
 		b.idle.Stop()
 		b.idle = nil
 	}
-	c := b.conn
+	c, l := b.conn, b.listing
 	b.conn = nil
 	b.mu.Unlock()
+	if l != nil {
+		l.cancel()
+	}
 	if c != nil {
 		c.close()
 	}
 }
 
-// tools are the tools the server lists, every page of them. One list is
-// asked for at a time, whoever wants it: a server that reaches this
-// router again (an older magpie's router, or a command such as
+// tools are the tools the server lists. The backend asks for them, in its
+// own time (ask), and a request waits for that in its own: while the server
+// is first tried, and while its last try got an answer, if only a refusal.
+// One whose last try ran out of time is given as that at once, and tried
+// again behind the request, so a server that hangs holds up the others'
+// tools once; the agents are told when it does list its own.
+//
+// One try is made at a time, whoever wants the list: a server that reaches
+// this router again (an older magpie's router, or a command such as
 // mcp-remote at this magpie's /mcp/magpie/hub, which can't say which
 // routers it came through) asked for its list while its own was being
 // asked for, and each list asked again, without end (JiasongShao on X).
@@ -963,96 +969,104 @@ func (b *backend) stop() {
 // is given none at once when a router asks for a router's (an address
 // under /mcp/magpie/hub, which is how such a loop is met).
 func (b *backend) tools(ctx context.Context) ([]map[string]json.RawMessage, error) {
-	for {
-		b.mu.Lock()
-		if b.stopped {
-			b.mu.Unlock()
-			return nil, errHubStopped
-		}
-		if b.listed && !b.unwatched() {
-			ts := b.list
-			b.mu.Unlock()
-			return ts, nil
-		}
-		if wait := b.listing; wait != nil {
-			if b.router && gateway.FromRouter(ctx) {
-				// a router asks for a router's list while one is being
-				// asked for: it may be that one's own, come round through
-				// an older magpie, which says only that a router asks.
-				// Given none, at once: held, it would wait for itself
-				// until its caller went; given the last list, each list
-				// would hold the one before and grow without end
-				b.mu.Unlock()
-				return nil, errRouterListing
-			}
-			if b.router && b.list != nil {
-				// another magpie's router being asked again: its last
-				// list meanwhile
-				ts := b.list
-				b.mu.Unlock()
-				return ts, nil
-			}
-			b.mu.Unlock()
-			select {
-			case <-wait:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-			b.mu.Lock()
-			listed, ts, err, gaveUp := b.listed, b.list, b.listErr, b.gaveUp
-			b.mu.Unlock()
-			switch {
-			case listed:
-				return ts, nil
-			case gaveUp && ctx.Err() == nil:
-				// its caller went: asked again for this one
-				continue
-			case gaveUp:
-				return nil, ctx.Err()
-			}
-			return nil, err
-		}
-		done := make(chan struct{})
-		b.listing = done
-		first := b.at.IsZero()
+	b.mu.Lock()
+	if b.stopped {
 		b.mu.Unlock()
-		all, err := b.discover(ctx, first)
-		if err == nil {
-			noteCard(b.s, b.said(), all)
+		return nil, errHubStopped
+	}
+	if b.listed && !b.unwatched() {
+		defer b.mu.Unlock()
+		return b.list, nil
+	}
+	// another magpie's router being asked again, or not answering now, has
+	// its tools as last listed
+	var last []map[string]json.RawMessage
+	if b.router {
+		last = b.list
+	}
+	l, err := b.listing, b.listErr
+	switch {
+	case l == nil:
+		l = b.ask(ctx)
+	case b.router && gateway.FromRouter(ctx):
+		// a router asks for a router's list while one is being
+		// asked for: it may be that one's own, come round through
+		// an older magpie, which says only that a router asks.
+		// Given none, at once: held, it would wait for itself
+		// until its caller went; given the last list, each list
+		// would hold the one before and grow without end
+		b.mu.Unlock()
+		return nil, errRouterListing
+	case last != nil:
+		b.mu.Unlock()
+		return last, nil
+	}
+	b.mu.Unlock()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		select {
+		case <-l.done:
+			if l.err == nil {
+				return l.tools, nil
+			}
+			err = l.err
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
+	}
+	if last != nil {
+		return last, nil
+	}
+	return nil, err
+}
+
+// ask starts a try at the server's list. It goes on when ctx, the request
+// that wanted it, ends: the next is given what it finds. b.mu is held, with
+// no try in hand.
+func (b *backend) ask(ctx context.Context) *listing {
+	// the routers the request came through are the try's too
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	l := &listing{cancel: cancel, done: make(chan struct{})}
+	b.listing = l
+	first := b.at.IsZero()
+	go func() {
+		defer close(l.done)
+		defer cancel()
+		l.tools, l.err = b.discover(ctx, first)
+		if l.err == nil {
+			noteCard(b.s, b.said(), l.tools)
 		}
 		b.mu.Lock()
-		if b.unusedCommand() && b.conn != nil {
-			defer b.conn.close()
-			b.conn = nil
+		var unused hubConn
+		if b.unusedCommand() {
+			unused, b.conn = b.conn, nil
 		}
-		b.listing, b.listErr, b.gaveUp = nil, err, err != nil && ctx.Err() != nil
-		close(done)
-		if err != nil {
-			defer b.mu.Unlock()
-			if b.router && b.list != nil {
-				// another magpie's router not answering now: its tools as
-				// last listed, for this list, and asked again next time
-				return b.list, nil
-			}
-			return nil, err
-		}
-		was, had := b.list, b.at
-		changed := had.IsZero() || !sameTools(was, all)
+		b.listing, b.listErr = nil, l.err
+		changed := l.err == nil && (b.at.IsZero() || !sameTools(b.list, l.tools))
 		if changed {
 			// the Version changes before the list is given out: a reader
 			// that has the new list has its Version too (#8375)
 			hubGen.Add(1)
 		}
-		b.list, b.listed, b.at = all, true, time.Now()
+		if l.err == nil {
+			b.list, b.listed, b.at = l.tools, true, time.Now()
+		} else if !b.router {
+			// who asks meanwhile is given none, so the same ones listed
+			// again are a change to tell of
+			b.list = nil
+		}
 		b.mu.Unlock()
 		if changed {
 			toolsChanged()
 		}
-		return all, nil
-	}
+		if unused != nil {
+			unused.close()
+		}
+	}()
+	return l
 }
 
-// listAll asks the server for its tools, every page of them.
+// listAll asks the server for its tools, every page of them, each a step
+// with a budget of its own as the Library's check gives it (stepOf).
 func (b *backend) listAll(ctx context.Context) ([]map[string]json.RawMessage, error) {
 	c, err := b.connect(ctx)
 	if err != nil {
@@ -1065,7 +1079,9 @@ func (b *backend) listAll(ctx context.Context) ([]map[string]json.RawMessage, er
 		if cursor != "" {
 			params = map[string]any{"cursor": cursor}
 		}
-		m, err := c.ask(ctx, "tools/list", params)
+		step, cancel := context.WithTimeout(ctx, stepOf(b.s))
+		m, err := c.ask(step, "tools/list", params)
+		cancel()
 		if err != nil {
 			return nil, err
 		}
@@ -1145,6 +1161,12 @@ func (b *backend) call(ctx context.Context, tool string, args json.RawMessage, m
 	}
 }
 
+// lateErr is a server that didn't answer in the time it was given.
+type lateErr string
+
+func (e lateErr) Error() string        { return string(e) }
+func (e lateErr) Is(target error) bool { return target == context.DeadlineExceeded }
+
 // healthErr is a check's finding as the hub tells an agent.
 func healthErr(h ServerHealth) error {
 	var s string
@@ -1168,6 +1190,7 @@ func healthErr(h ServerHealth) error {
 		if h.Step != "" {
 			s = "it didn't answer " + h.Step + " in time"
 		}
+		return lateErr(s)
 	case h.Why == "http":
 		s = "it answered " + h.Detail
 	case h.Why == "refused" || h.Why == "unreachable":
@@ -1215,6 +1238,10 @@ func dialHub(ctx context.Context, s *Server, changed func()) (hubConn, error) {
 			return nil, nil
 		}
 		m, err := c.ask(ctx, method, params)
+		if errors.Is(err, context.DeadlineExceeded) {
+			h := timedOut(ctx)
+			return nil, &h
+		}
 		if err != nil {
 			h := failed("dial", err.Error())
 			return nil, &h
@@ -1345,10 +1372,12 @@ func (w *waiters) err() error {
 }
 
 // streamConn is a connection whose replies come on a stream: a command's
-// stdout or an SSE stream. send writes a message to the server.
+// stdout or an SSE stream. send writes a request to the server, while ctx
+// lasts, and tell a message with no answer to wait for.
 type streamConn struct {
 	w       waiters
 	send    func(ctx context.Context, b []byte) error
+	tell    func(b []byte)
 	stopped func()
 	once    sync.Once
 	says    serverSays
@@ -1373,7 +1402,7 @@ func (c *streamConn) read(b []byte, changed func()) {
 	case m.Method != "" && len(id) > 0 && string(id) != "null":
 		// on a stream every reply shares, a question is the one call's
 		// waiting then
-		answerServer(&m, c.w.lone, c.send)
+		answerServer(&m, c.w.lone, c.tell)
 	case m.Method == "notifications/tools/list_changed":
 		changed()
 	case m.Method == "notifications/progress":
@@ -1409,12 +1438,8 @@ func (c *streamConn) ask(ctx context.Context, method string, params any) (*rpcMs
 	case <-ctx.Done():
 		// the server can stop working on it
 		note, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": id, "reason": "the agent's call ended"}})
-		go func() {
-			c2, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = c.send(c2, note)
-		}()
-		return nil, errors.New("it didn't answer in time")
+		go c.tell(note)
+		return nil, lateErr("it didn't answer in time")
 	}
 }
 
@@ -1447,14 +1472,8 @@ func dialStdio(s *Server, changed func()) (*streamConn, error) {
 		close(exited)
 		closeOut(stdout, read, grace)
 	}()
-	var wmu sync.Mutex
-	c := &streamConn{}
-	c.send = func(_ context.Context, b []byte) error {
-		wmu.Lock()
-		defer wmu.Unlock()
-		_, err := stdin.Write(append(b, '\n'))
-		return err
-	}
+	in := newLineWriter(stdin)
+	c := &streamConn{send: in.send, tell: in.tell}
 	c.stopped = func() {
 		// asked to end first, as an agent leaving it does: its stdin
 		// closed; then its tree, whatever it started
@@ -1470,8 +1489,7 @@ func dialStdio(s *Server, changed func()) (*streamConn, error) {
 	}
 	go func() {
 		before(exited)
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64*1024), 16<<20)
+		sc := serverLines(stdout, maxReply)
 		for sc.Scan() {
 			c.read(sc.Bytes(), changed)
 		}
@@ -1505,7 +1523,7 @@ func dialSSE(ctx context.Context, s *Server, changed func()) (*streamConn, error
 		req.Header[k] = v
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	res, err := checkClient.Do(req)
+	res, err := remoteClient(hdr).Do(req)
 	if err != nil {
 		cancel()
 		return nil, healthErr(netHealth(ctx, err))
@@ -1526,7 +1544,7 @@ func dialSSE(ctx context.Context, s *Server, changed func()) (*streamConn, error
 			res.Body.Close()
 			cancel()
 			if ctx.Err() != nil {
-				return nil, errors.New("it didn't open its event stream in time")
+				return nil, lateErr("it didn't open its event stream in time")
 			}
 			return nil, errors.New("its event stream ended")
 		}
@@ -1550,7 +1568,7 @@ func dialSSE(ctx context.Context, s *Server, changed func()) (*streamConn, error
 			req.Header[k] = v
 		}
 		req.Header.Set("Content-Type", "application/json")
-		res, err := checkClient.Do(req)
+		res, err := remoteClient(hdr).Do(req)
 		if err != nil {
 			return healthErr(netHealth(ctx, err))
 		}
@@ -1563,6 +1581,11 @@ func dialSSE(ctx context.Context, s *Server, changed func()) (*streamConn, error
 			return healthErr(statusHealth(res))
 		}
 		return nil
+	}
+	c.tell = func(b []byte) {
+		ctx, cancel := context.WithTimeout(context.Background(), tellWait)
+		defer cancel()
+		_ = c.send(ctx, b)
 	}
 	c.stopped = func() { cancel(); res.Body.Close() }
 	go func() {
@@ -1623,11 +1646,6 @@ func (h *httpConn) ask(ctx context.Context, method string, params any) (*rpcMsg,
 			continue
 		}
 		if bad == nil {
-			// a token renewed and taken is one to renew again next time
-			// it runs out
-			h.c.mu.Lock()
-			h.c.renewed = false
-			h.c.mu.Unlock()
 			return m, nil
 		}
 		// a session the server no longer knows (it restarted) is opened

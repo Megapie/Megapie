@@ -5,9 +5,6 @@
 // provider", is there for such a provider alone, opens as it was saved, and
 // Save posts it. A Chat Completions relay and a Claude account have no such
 // row. In every language, wide and narrow.
-// #10669: since #7384 a ChatGPT account's compaction goes on on the
-// subscription's other ChatGPT accounts, and its row says so; a relay's
-// and a Copilot account's still say it stays with this provider and
 // account.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -59,11 +56,7 @@ const own = {
   expl: "Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, MegaPie writes the summary. A conversation compacted this way continues only on this provider and account: another is refused with an error, never sent without the context.",
   lead: "A conversation compacted this way continues only on this provider and account.",
 };
-const pooled = {
-  expl: "Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, MegaPie writes the summary. A conversation compacted this way continues on the ChatGPT account that compacted it, or on another of your ChatGPT accounts when that one can't: another provider is refused with an error, never sent without the context.",
-  lead: "A conversation compacted this way continues only on your ChatGPT accounts.",
-};
-const strings = ["Compaction", "Codex compacts on this provider", own.expl, own.lead, pooled.expl, pooled.lead];
+const strings = ["Compaction", "Codex compacts on this provider", own.expl, own.lead];
 const words = {
   en: { tick: "Codex compacts on this provider", save: "Save" },
   zh: { tick: "Codex 在此供应商上原生压缩", save: "保存" },
@@ -138,7 +131,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       test(`${engine} ${lang} ${width}: a ChatGPT account saved compacting natively opens ticked, and is saved off`, async (t) => {
         const { page, errors, posts } = await open(t, "Codex");
         assert.equal(await box(page).isChecked(), true);
-        assert.deepEqual(await said(page), await says(page, pooled), "a ChatGPT account's goes on on the others");
+        assert.deepEqual(await said(page), await says(page, own), "ChatGPT compaction stays with its writer");
         await box(page).scrollIntoViewIfNeeded();
         await box(page).uncheck();
         const saved = await save(page, posts);

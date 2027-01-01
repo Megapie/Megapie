@@ -2,14 +2,13 @@ package gateway
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"io"
-	"log"
 	"net/http"
-	"strings"
-	"time"
 
-	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
+	"time"
 )
 
 // AlphaSearchPath is where Codex's own web search, its web.run tool, goes:
@@ -36,19 +35,24 @@ func (s *Server) alphaSearchBody(w http.ResponseWriter, r *http.Request, body []
 		writeError(w, provider.Responses, http.StatusBadRequest, err.Error())
 		return
 	}
-	ts, denied := s.searchTargets(w, r, names.route)
+	caller := callerOf(r)
+	call := &Call{Time: time.Now(), From: provider.Responses, To: provider.Responses, Model: names.client, Agent: caller.agent, Via: caller.via, Kind: "web_search"}
+	side, denied := s.searchRoute(w, r, call, names.route, body)
 	if denied != nil {
 		writeError(w, provider.Responses, denied.status, denied.message)
 		return
 	}
-	if len(ts) == 0 {
+	if side == nil {
 		writeError(w, provider.Responses, http.StatusBadGateway, "no connected provider supports native web search for this model")
 		return
 	}
-	if answered, why := s.alphaSearchOn(w, r, body, ts); !answered {
-		log.Printf("web search on %s for %s: %s", ts[0].p.Name, names.client, why)
-		writeError(w, provider.Responses, http.StatusBadGateway, why)
+	last, reply := askSide(r.Context(), side, func(ctx context.Context, c *candidate) sideReply[bool] {
+		return s.alphaSearchOn(ctx, w, r, body, c)
+	})
+	if reply.err != nil && !reply.value && r.Context().Err() == nil {
+		side.writeError(w)
 	}
+	side.record(&last, nil)
 }
 
 func upstreamSearches(p provider.Provider) bool {
@@ -57,7 +61,7 @@ func upstreamSearches(p provider.Provider) bool {
 
 // A Codex search follows the same group permissions and account restrictions
 // as a turn. Only providers with native search can serve it.
-func (s *Server) searchTargets(w http.ResponseWriter, r *http.Request, model string) ([]candidate, *modelRefusal) {
+func (s *Server) searchRoute(w http.ResponseWriter, r *http.Request, call *Call, model string, body []byte) (*sideRoute, *modelRefusal) {
 	route := requestedModel(agentOf(r), model)
 	route.id = s.Agents.modelOrGroup(r, route.agent, route.id)
 	var p provider.Provider
@@ -77,10 +81,11 @@ func (s *Server) searchTargets(w http.ResponseWriter, r *http.Request, model str
 	if denied != nil {
 		return nil, denied
 	}
-	chatGPT := p.Account != nil && p.Account.Agent == "codex"
+	var ref *GroupRef
 	var cs []candidate
 	var pl planned
 	if group {
+		ref = groupRef(g, ms)
 		if held {
 			allowed := who.AllowedMembers(&g, ms)
 			if len(allowed) == 0 {
@@ -91,107 +96,83 @@ func (s *Server) searchTargets(w http.ResponseWriter, r *http.Request, model str
 		}
 		cs, pl = s.planGroup(g, ms, provider.Responses)
 	} else {
-		if chatGPT {
+		if p.Account != nil && p.Account.Agent == "codex" {
 			p = p.Alone()
 		}
 		cs, pl = s.plan(p, bare, provider.Responses)
 	}
 	if held || len(who.Accounts) > 0 {
 		var blocked bool
-		cs, _, blocked = allowedCandidates(who, cs, pl, ms)
+		cs, pl, blocked = allowedCandidates(who, cs, pl, ms)
 		if blocked {
 			return nil, &modelRefusal{http.StatusForbidden, "no allowed search account", keyAccountsError(who, model)}
 		}
 	}
-	if chatGPT || len(cs) == 0 {
-		return cs, nil
+	cs, pl, local, denied := route.allowedHere(r, cs, pl)
+	if denied != nil || len(cs) == 0 {
+		return nil, denied
 	}
-	// A relay without native search cannot delegate the query to a different provider.
-	if !upstreamSearches(cs[0].p) {
-		return nil, nil
+	sr := &sideRoute{s: s, r: r, call: call, members: ms, skipped: passedOver(local), maySwitch: ref != nil}
+	if denied := sr.begin(w, cs, pl, ref, body); denied != nil {
+		return nil, denied
 	}
-	return lessThose(cs, func(c *candidate) bool { return !upstreamSearches(c.p) }), nil
+	return sr, nil
 }
 
-func (s *Server) alphaSearchOn(w http.ResponseWriter, r *http.Request, body []byte, ts []candidate) (bool, string) {
-	start := time.Now()
-	var errs []string
-	for i := range ts {
-		on, model := &ts[i].p, ts[i].model
-		base := provider.CodexBase
-		if on.Account == nil {
-			base = on.Base(provider.Responses)
-		}
-		failed := func(reason string) {
-			name := on.Name
-			if on.Account != nil {
-				name = codexWho(refusalNames(access.Caller(r.Context())), "", on)
-			}
-			errs = append(errs, name+": "+reason)
-		}
-		ctx := on.Via(r.Context())
-		// the level Codex may name beside the search, within the calling
-		// key's (key_levels.go)
-		asked := s.namedWithinKeyLevels(r.Context(), body, *on, model)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+AlphaSearchPath, bytes.NewReader(withModel(asked, model)))
-		if err != nil {
-			failed(err.Error())
-			continue
-		}
-		for k, vs := range r.Header {
-			if codexHeader(k) {
-				req.Header[k] = vs
-			}
-		}
-		if on.Account != nil {
-			// the model searched on, as the body names it
-			provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
-		} else {
-			// a relay is asked as Codex asks it: its originator, and its
-			// User-Agent where the provider passes it on
-			if o := r.Header.Get("originator"); o != "" {
-				req.Header.Set("originator", o)
-			}
-			req.Header.Set("User-Agent", userAgentFor(*on, r.Header.Get("User-Agent")))
-			orcaAsTUI(req.Header)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		// a nil body: the search is answered in JSON, not streamed
-		if err := on.Sign(ctx, req, provider.Responses, nil); err != nil {
-			failed(err.Error())
-			continue
-		}
-		// a sign-in its vendor revoked isn't sent again (#1793)
-		if why, revoked := provider.RevokedSignIn(on.Account, req); revoked {
-			failed(why)
-			continue
-		}
-		res, err := on.Transport(s.client).Do(req)
-		if err != nil {
-			if r.Context().Err() != nil {
-				return true, ""
-			}
-			failed(err.Error())
-			continue
-		}
-		noteSignIn(ctx, on.Account, req, res)
-		c := Call{Time: start, From: provider.Responses, To: provider.Responses, Model: model, Provider: on.ID,
-			Agent: callerOf(r).agent, Via: callerOf(r).via, Kind: "web_search", Status: res.StatusCode}
-		if res.StatusCode < 200 || res.StatusCode > 299 {
-			msg, _ := io.ReadAll(io.LimitReader(res.Body, 4<<10))
-			res.Body.Close()
-			failed(res.Status + ": " + strings.TrimSpace(string(msg)))
-			c.Millis, c.Error = time.Since(start).Milliseconds(), res.Status
-			s.record(c)
-			continue
-		}
-		relayHeaders(w.Header(), res, hopHeader)
-		w.WriteHeader(res.StatusCode)
-		io.Copy(w, res.Body)
-		res.Body.Close()
-		c.Millis = time.Since(start).Milliseconds()
-		s.record(c)
-		return true, ""
+func (s *Server) alphaSearchOn(ctx context.Context, w http.ResponseWriter, r *http.Request, body []byte, c *candidate) sideReply[bool] {
+	on, model := &c.p, c.model
+	failed := func(err error) sideReply[bool] {
+		return sideReply[bool]{status: http.StatusBadGateway, err: mediaError(on, err)}
 	}
-	return false, strings.Join(errs, "; ")
+	base := provider.CodexBase
+	if on.Account == nil {
+		base = on.Base(provider.Responses)
+	}
+	ctx = on.Via(ctx)
+	// the level Codex may name beside the search, within the calling
+	// key's (key_levels.go)
+	asked := s.namedWithinKeyLevels(r.Context(), body, *on, model)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+AlphaSearchPath, bytes.NewReader(withModel(asked, model)))
+	if err != nil {
+		return failed(err)
+	}
+	for k, vs := range r.Header {
+		if codexHeader(k) {
+			req.Header[k] = vs
+		}
+	}
+	if on.Account != nil {
+		// the model searched on, as the body names it
+		provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
+	} else {
+		// a relay is asked as Codex asks it: its originator, and its
+		// User-Agent where the provider passes it on
+		if o := r.Header.Get("originator"); o != "" {
+			req.Header.Set("originator", o)
+		}
+		req.Header.Set("User-Agent", userAgentFor(*on, r.Header.Get("User-Agent")))
+		orcaAsTUI(req.Header)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	// a nil body: the search is answered in JSON, not streamed
+	if err := on.Sign(ctx, req, provider.Responses, nil); err != nil {
+		return failed(err)
+	}
+	// a sign-in its vendor revoked isn't sent again (#1793)
+	if why, revoked := provider.RevokedSignIn(on.Account, req); revoked {
+		return failed(errors.New(why))
+	}
+	res, err := s.sendSide(on, req)
+	if err != nil {
+		return failed(err)
+	}
+	defer res.Body.Close()
+	noteSignIn(ctx, on.Account, req, res)
+	if res.StatusCode < 200 || res.StatusCode > 299 {
+		return sideReply[bool]{status: res.StatusCode, err: errors.New(res.Status)}
+	}
+	relayHeaders(w.Header(), res, hopHeader)
+	w.WriteHeader(res.StatusCode)
+	_, err = io.Copy(w, res.Body)
+	return sideReply[bool]{status: res.StatusCode, value: true, err: mediaError(on, err)}
 }

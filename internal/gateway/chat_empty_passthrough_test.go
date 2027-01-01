@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -17,16 +16,8 @@ import (
 // no finish_reason. The Responses translation calls that an empty reply
 // (TestChatUsageOnlyReplyIsEmpty), but relayed as it came to a Chat
 // client it went through as a clean end, and dsh said "Stream ended
-// without finish_reason" (@yuushabu_buyinn on X). Relayed, it is an empty
-// reply too: asked again in place, the error when it comes empty every
-// time, [DONE] or the body just ending. A Gemini model on a local
-// OpenAI-compatible server is no exception: its missing finish_reason
-// used to be filled in as "stop" for the usage it counted. A reply with
-// text, and an empty one that ended with a stop, go as they did.
+// without finish_reason" (@yuushabu_buyinn on X).
 func TestChatPassthroughVoidStreamIsEmpty(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	for _, model := range []string{"gem", "gemini-4-hydrogen"} {
 		t.Run(model, func(t *testing.T) {
 			fresh(t)
@@ -58,12 +49,11 @@ func TestChatPassthroughVoidStreamIsEmpty(t *testing.T) {
 			} {
 				code, body := ask(void)
 				if code != 200 || !strings.Contains(body, "an empty reply") || !strings.HasSuffix(body, "data: [DONE]\n\n") ||
-					strings.Count(body, "[DONE]") != 1 || calls.Load() < 2 {
+					strings.Count(body, "[DONE]") != 1 || calls.Load() != 1 {
 					t.Errorf("a void stream ending in %s answered %d after %d calls, not the empty-reply error: %q", name, code, calls.Load(), body)
 				}
-				// asked again, the second answer is the client's alone
 				code, body = ask(void, sse(role, text, stopped, usage, `data: [DONE]`))
-				if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "an empty reply") || calls.Load() != 2 {
+				if code != 200 || strings.Contains(body, "hello") || !strings.Contains(body, emptyReply) || strings.Count(body, "[DONE]") != 1 || calls.Load() != 1 {
 					t.Errorf("a void stream ending in %s, then a reply: %d after %d calls: %q", name, code, calls.Load(), body)
 				}
 			}
@@ -78,7 +68,7 @@ func TestChatPassthroughVoidStreamIsEmpty(t *testing.T) {
 			} {
 				calls.Store(0)
 				replies = []string{sse(role, usage)}
-				if code, body := post(t, x.path, x.body); !strings.Contains(body, "an empty reply") || calls.Load() < 2 {
+				if code, body := post(t, x.path, x.body); !strings.Contains(body, "an empty reply") || calls.Load() != 1 {
 					t.Errorf("%s %s: a void stream answered %d after %d calls, not the empty-reply error: %q", x.path, x.body, code, calls.Load(), body)
 				}
 			}
@@ -93,9 +83,7 @@ func TestChatPassthroughVoidStreamIsEmpty(t *testing.T) {
 	}
 }
 
-// In a group, the void stream is held and fails over to the next member,
-// with nothing of it reaching the client and nobody rested.
-func TestChatPassthroughVoidStreamFailsOver(t *testing.T) {
+func TestChatPassthroughVoidStreamStopsAtFirstMember(t *testing.T) {
 	void := sse(`data: {"choices":[{"index":0,"delta":{"content":"","role":"assistant"}}],"created":1763600000,"id":"cvoid","model":"gemini-4-hydrogen"}`,
 		`data: {"choices":[],"created":1763600000,"id":"cvoid","usage":{"completion_tokens":0,"prompt_tokens":18342,"total_tokens":18342},"model":"gemini-4-hydrogen"}`,
 		`data: [DONE]`)
@@ -106,14 +94,14 @@ func TestChatPassthroughVoidStreamFailsOver(t *testing.T) {
 	threeGroup(t, a, b, c)
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "cvoid") || strings.Contains(body, emptyReply) {
+	if code != 200 || strings.Contains(body, "from b") || strings.Contains(body, "cvoid") || !strings.Contains(body, emptyReply) || strings.Count(body, "[DONE]") != 1 {
 		t.Fatalf("%d %q", code, body)
 	}
-	if b.n != 1 || c.n != 0 {
+	if a.n != 1 || b.n != 0 || c.n != 0 {
 		t.Fatalf("a asked %d, b asked %d, c asked %d", a.n, b.n, c.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if f := r.Tries[0]; f.Fail != failOther || f.Rest != nil || !strings.Contains(f.Error, emptyReply) {
+	if f := r.Tries[0]; len(r.Tries) != 1 || f.Fail != failOther || f.Rest != nil || !strings.Contains(f.Error, emptyReply) {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 	for _, x := range r.Tries {

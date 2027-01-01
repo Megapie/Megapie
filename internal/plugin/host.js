@@ -466,9 +466,7 @@ const PROXY_VARS = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"]
 function proxied(env) {
   env = { ...(env ?? process.env) }
   if (Object.keys(env).some((k) => PROXY_VARS.includes(k.toUpperCase()) && env[k])) return env
-  const mine = via.getStore()
-  if (mine === "direct") return env
-  const set = mine ? { HTTPS_PROXY: mine, HTTP_PROXY: mine } : { HTTPS_PROXY: globalProxy.https, HTTP_PROXY: globalProxy.http, NO_PROXY: proxyVar("NO_PROXY") }
+  const set = { HTTPS_PROXY: globalProxy.https, HTTP_PROXY: globalProxy.http, NO_PROXY: proxyVar("NO_PROXY") }
   if (set.HTTPS_PROXY || set.HTTP_PROXY) set.NODE_USE_ENV_PROXY = "1"
   for (const [k, v] of Object.entries(set)) {
     if (!v || Object.keys(env).some((e) => e.toUpperCase() === k)) continue
@@ -662,16 +660,8 @@ function inTime(step, ms, what, ctl) {
   return Promise.race([Promise.resolve().then(step), late]).finally(() => clearTimeout(timer))
 }
 
-// ---- a provider's own proxy ---------------------------------------------------
-
-// A request made for a provider or an account with a proxy of its own
-// (#237) goes through it, and so does every fetch the plugin makes for
-// it; one for a provider set to "direct" goes through none. Bun reads
-// *_PROXY once, and a fetch given no proxy option can't be told to skip
-// them, so the host is started with them as MAGPIE_*_PROXY and each
-// fetch is given magpie's own here when it has none of its own.
-// Loopback never goes through one.
-const via = new AsyncLocalStorage() // the proxy: "", "direct" or its URL
+// Bun reads *_PROXY once. Keep MAGPIE_*_PROXY separate so each
+// fetch can honour the global setting and bypass local addresses.
 const bunFetch = globalThis.fetch
 
 function proxyVar(k) {
@@ -704,9 +694,7 @@ function loopback(host) {
 // relay on the NAS — is reached directly, whatever proxy the host was
 // started with, as magpie's own requests reach it (netproxy.onLAN, lan.go,
 // #982, #1572): a proxy is for reaching vendors; one elsewhere can't reach
-// the user's network, and one here only goes there directly itself. A
-// provider's own proxy (via) is still taken as it is. The rule is lan.go's:
-// keep the two the same.
+// the user's network, and one here only goes there directly itself.
 
 // lanWait is how long a name is looked up for before it is taken as not on
 // the network; lanKeep is how long what it resolved to is kept.
@@ -776,18 +764,15 @@ function onLAN(host) {
 function proxyOf(input) {
   const u = hostOf(input)
   if (!u || loopback(u.host)) return { p: "" }
-  const own = via.getStore()
-  if (own === "direct") return { p: "" }
-  if (own) return { p: own }
   if (globalProxy.no.some((n) => n === "*" || u.host === n || u.host.endsWith("." + n))) return { p: "" }
   const p = u.protocol === "https:" ? globalProxy.https : u.protocol === "http:" ? globalProxy.http : ""
-  return { p, global: !!p, host: u.host }
+  return { p, host: u.host }
 }
 
 // proxyFor is the proxy a fetch of input goes through, "" for none.
 async function proxyFor(input) {
-  const { p, global, host } = proxyOf(input)
-  return global && (await onLAN(host)) ? "" : p
+  const { p, host } = proxyOf(input)
+  return p && (await onLAN(host)) ? "" : p
 }
 
 // proxyAsked is magpie.proxy: the proxy a fetch of url made here and now
@@ -904,9 +889,8 @@ function said(res, url) {
 
 async function hop(input, init) {
   const read = (res) => bodySaid(res, input)
-  if (init && "proxy" in init) return bunFetch(input, init).then(read, (e) => throwTLS(e, input))
   const p = await proxyFor(input)
-  if (!p) return bunFetch(input, init).then(read, (e) => throwTLS(e, input))
+  if (!p) return bunFetch(input, { ...init, proxy: undefined }).then(read, (e) => throwTLS(e, input))
   return bunFetch(input, { ...init, proxy: p }).then(read, async (e) => {
     if (e?.name === "AbortError" || init?.signal?.aborted) throw e
     const why = await proxyRefuses(p, input)
@@ -3273,7 +3257,7 @@ function tiersOf(v) {
 // typed are the option values the editor's form holds for a provider whose
 // list the user fetches (Fetch models), before a Save, by provider id:
 // its models hooks read them in place of the saved ones (withTyped).
-async function providers({ proxies, off, only, with: also, ask, refresh, typed, local } = {}, signal) {
+async function providers({ off, only, with: also, ask, refresh, typed, local } = {}, signal) {
   const stored = readAuth()
   // a provider switched off in magpie is asked nothing: its models hook
   // (and the sign-in renewal before it) would reach its vendor. It is
@@ -3303,7 +3287,6 @@ async function providers({ proxies, off, only, with: also, ask, refresh, typed, 
   // listWait: one whose vendor is stuck holds up no other's row
   const row = async ([id, a]) => {
     const keys = accountsOf(stored, id)
-    const through = (k) => proxies?.[id]?.[k ?? keys[0] ?? ""] ?? proxies?.[id]?.[""] ?? ""
     // each account's turn as the listing began: an info built from a
     // sign-in that changed meanwhile isn't kept
     const gens = new Map([keys[0] ?? id, ...keys.slice(1)].map((k) => [k, genOf(k)]))
@@ -3322,12 +3305,12 @@ async function providers({ proxies, off, only, with: also, ask, refresh, typed, 
     // request builds its own, as it would have
     const keep = values ? () => {} : fromKept.has(id) ? (k, q, g) => q.fellBack || keepInfo(k, q, g) : keepInfo
     const [p, own] = await withTyped(id, values, () => Promise.all([
-      via.run(through(), () => info(id, undefined, false, listWait, false, signal, refreshing.has(id), fromKept.has(id))).then((q) => (keep(keys[0] ?? id, q, gens.get(keys[0] ?? id)), q)),
+      info(id, undefined, false, listWait, false, signal, refreshing.has(id), fromKept.has(id)).then((q) => (keep(keys[0] ?? id, q, gens.get(keys[0] ?? id)), q)),
       // each account's own models, as the built-ins read each account's: a
       // plan may serve fewer, or others, than the first account's. One that
       // can't be read is taken to have them all, or the ones it was last
       // told to have, as a built-in account whose fetch failed keeps its own.
-      Promise.all(keys.slice(1).map((k) => via.run(through(k), () => info(id, k, true, listWait, false, signal, refreshing.has(id), fromKept.has(id))).then((q) => (keep(k, q, gens.get(k)), q)).catch((e) => ({ failed: true, listError: e?.message ?? String(e) })))),
+      Promise.all(keys.slice(1).map((k) => info(id, k, true, listWait, false, signal, refreshing.has(id), fromKept.has(id)).then((q) => (keep(k, q, gens.get(k)), q)).catch((e) => ({ failed: true, listError: e?.message ?? String(e) })))),
     ]))
     // models hooks may backfill account metadata (email, plan) via
     // client.auth.set during listing: read fresh auth so the returned
@@ -3606,7 +3589,7 @@ function signInKey(provider, account) {
 // the rest: Loomy's web session for its check-in, which went stale on its
 // own while the gateway session it chats with still worked, had no way in
 // but a whole new sign-in by SMS (plugins#2764).
-async function authorize({ provider, method, inputs, account, again, proxy }, signal) {
+async function authorize({ provider, method, inputs, account, again }, signal) {
   const m = authOf(provider).methods[method]
   if (!m) throw new Error(`no sign-in method ${method} for ${provider}`)
   if (m.type !== "oauth") throw new Error("not an oauth method")
@@ -3616,7 +3599,7 @@ async function authorize({ provider, method, inputs, account, again, proxy }, si
   // auth login) calls, and a plugin told so asks its questions on the
   // terminal, magpie's stdin here (opencode-antigravity-auth waited on its
   // "Project ID" prompt, the sign-in never starting)
-  const a = await signingIn(signal, proxy ?? "", provider, key, () => m.authorize(m.prompts?.length ? inputs ?? {} : undefined, signInCtx(provider, again, signal)))
+  const a = await signingIn(signal, provider, key, () => m.authorize(m.prompts?.length ? inputs ?? {} : undefined, signInCtx(provider, again, signal)))
   if (signal?.aborted) throw abortedSignIn()
   // a plugin that can't start the sign-in may say why as an api method's
   // authorize does ({ type: "failed", error }) rather than throw; with no
@@ -3628,7 +3611,7 @@ async function authorize({ provider, method, inputs, account, again, proxy }, si
   // A late callback or cancel must never reach a new host's first session.
   const session = randomUUID()
   const parallel = m.parallel === true && a.method === "code" && account === "new" && authOf(provider).single !== true
-  sessions.set(session, { provider, key, a, parallel, proxy: proxy ?? "", again: againOf(provider, again) })
+  sessions.set(session, { provider, key, a, parallel, again: againOf(provider, again) })
   // opened (not OpenCode's) is a page the plugin's own CLI opened already:
   // Grok Build's `grok login` opens it on macOS and Windows, and magpie's
   // opening it too showed it twice (andyfmyth on X)
@@ -3666,8 +3649,8 @@ function abortedSignIn() {
 
 // signingIn runs a plugin's sign-in step fn for key under proxy and
 // signal; it ends when signal aborts, whether fn does or not.
-function signingIn(signal, proxy, provider, key, fn) {
-  const step = via.run(proxy, () => inScope(provider, key, () => signInSignal.run(signal, fn), true))
+function signingIn(signal, provider, key, fn) {
+  const step = inScope(provider, key, () => signInSignal.run(signal, fn), true)
   return signal ? bounded(Promise.resolve(step), signal) : step
 }
 
@@ -3675,7 +3658,7 @@ async function callback({ session, code }, signal) {
   const s = sessions.get(session)
   if (!s) throw new Error("no such sign-in")
   sessions.delete(session)
-  const r = await signingIn(signal, s.proxy, s.provider, s.key, () => (s.a.method === "code" ? s.a.callback(code ?? "", { signal }) : s.a.callback(undefined, { signal })))
+  const r = await signingIn(signal, s.provider, s.key, () => (s.a.method === "code" ? s.a.callback(code ?? "", { signal }) : s.a.callback(undefined, { signal })))
   if (signal?.aborted) throw abortedSignIn()
   if (!r || r.type !== "success") return failed(r)
   const kept = keptAs(r)
@@ -3756,10 +3739,10 @@ async function cliInstalled({ provider }) {
 // What it says of its download goes to magpie as {event: "cliProgress",
 // provider, done, total}, four times a second at most, its newest count
 // always, before the install's answer.
-async function installCli({ provider, proxy }, signal) {
+async function installCli({ provider }, signal) {
   const c = cliHook(provider)
   const progress = cliProgressTo(provider, signal)
-  const step = via.run(proxy ?? "", () => c.install({ signal, progress }))
+  const step = c.install({ signal, progress })
   try {
     await (signal ? bounded(Promise.resolve(step), signal) : step)
   } finally {
@@ -3814,11 +3797,11 @@ function cliProgressTo(provider, signal) {
   return tell
 }
 
-async function importFiles({ provider, texts, proxy }, signal) {
+async function importFiles({ provider, texts }, signal) {
   const a = authOf(provider)
   if (typeof a.import !== "function") throw new Error(`${provider} takes no accounts from a file`)
   const files = (Array.isArray(texts) ? texts : []).filter((t) => typeof t === "string" && t.trim())
-  const got = await signingIn(signal, proxy ?? "", provider, freshKey(provider), () => a.import(files, { signal }))
+  const got = await signingIn(signal, provider, freshKey(provider), () => a.import(files, { signal }))
   if (signal?.aborted) throw abortedSignIn()
   const list = (Array.isArray(got) ? got : got ? [got] : []).slice(0, IMPORT_MOST)
   const results = []
@@ -3840,7 +3823,7 @@ async function importFiles({ provider, texts, proxy }, signal) {
   return { results }
 }
 
-async function apiKey({ provider, method, inputs, key, account, again, proxy }, signal) {
+async function apiKey({ provider, method, inputs, key, account, again }, signal) {
   const m = authOf(provider).methods[method]
   if (!m || m.type !== "api") throw new Error("not an API key method")
   const at = signInKey(provider, account)
@@ -3850,7 +3833,7 @@ async function apiKey({ provider, method, inputs, key, account, again, proxy }, 
     await setAuth(at, { type: "api", key, ...md })
     return { ok: true, provider, account: await settle(provider, at, to) }
   }
-  const r = await signingIn(signal, proxy ?? "", provider, at, () => m.authorize(inputs ?? {}, signInCtx(provider, again, signal)))
+  const r = await signingIn(signal, provider, at, () => m.authorize(inputs ?? {}, signInCtx(provider, again, signal)))
   if (signal?.aborted) throw abortedSignIn()
   if (!r || r.type !== "success") return failed(r)
   // nothing to keep: no key typed, and the plugin's authorize gave none
@@ -4017,22 +4000,20 @@ async function fresh(provider, key) {
 // whether the vendor turned it away for good (the account is marked, as a
 // request's renewal marks it). A renewal that failed lately isn't tried
 // again here either: waiting says so.
-async function keepSignedIn({ provider, account, proxy }) {
-  return via.run(proxy ?? "", async () => {
-    const key = accountKey(provider, account)
-    const a = auths().get(provider)?.auth
-    const was = readAuth()[key]
-    if (!was) throw new Error("not signed in")
-    const at = keepsAlive(a) ? renewAt(a, was) : 0
-    if (!at || Date.now() < at) return { due: false, renewed: false, waiting: false, gone: false, error: "" }
-    const r = renewal(provider, key)
-    if (r) await r
-    const now = readAuthState().all[key]
-    if (now && changed(now, was)) return { due: true, renewed: true, waiting: false, gone: false, error: "" }
-    const f = unrenewed.get(key)
-    const failed = !!f && f.secret === secretOf(was)
-    return { due: true, renewed: false, waiting: !r && failed, gone: failed && !!f.gone, error: failed ? f.error ?? "" : "" }
-  })
+async function keepSignedIn({ provider, account }) {
+  const key = accountKey(provider, account)
+  const a = auths().get(provider)?.auth
+  const was = readAuth()[key]
+  if (!was) throw new Error("not signed in")
+  const at = keepsAlive(a) ? renewAt(a, was) : 0
+  if (!at || Date.now() < at) return { due: false, renewed: false, waiting: false, gone: false, error: "" }
+  const r = renewal(provider, key)
+  if (r) await r
+  const now = readAuthState().all[key]
+  if (now && changed(now, was)) return { due: true, renewed: true, waiting: false, gone: false, error: "" }
+  const f = unrenewed.get(key)
+  const failed = !!f && f.secret === secretOf(was)
+  return { due: true, renewed: false, waiting: !r && failed, gone: failed && !!f.gone, error: failed ? f.error ?? "" : "" }
 }
 
 // keepsAlive says the plugin's sign-ins are renewed in the background as
@@ -4403,9 +4384,9 @@ async function options(provider, key) {
   return opts
 }
 
-async function load({ provider, account, proxy }) {
+async function load({ provider, account }) {
   const key = accountKey(provider, account)
-  const o = await via.run(proxy ?? "", () => inScope(provider, key, () => options(provider, key)))
+  const o = await inScope(provider, key, () => options(provider, key))
   return {
     baseURL: typeof o.baseURL === "string" ? o.baseURL : "",
     apiKey: typeof o.apiKey === "string" ? o.apiKey : "",
@@ -4486,8 +4467,8 @@ async function load({ provider, account, proxy }) {
 // magpie reads by itself (the menu bar, an alert, routing, the open page):
 // workbuddy may keep what seldom changes for a while then (#2156), and
 // reads everything without it.
-async function usage({ provider, account, proxy, printOnly, asked, usageCmdOnly, timed }, signal) {
-  return via.run(proxy ?? "", () => usageOf(provider, account, signal, printOnly === true, asked === true, usageCmdOnly === true, timed === true))
+async function usage({ provider, account, printOnly, asked, usageCmdOnly, timed }, signal) {
+  return usageOf(provider, account, signal, printOnly === true, asked === true, usageCmdOnly === true, timed === true)
 }
 
 // usageOptions are the options a usage hook is handed: none when there
@@ -4609,8 +4590,8 @@ function actionsOf(provider, key, a, list) {
   return out
 }
 
-async function action({ provider, account, proxy, id }, signal) {
-  return via.run(proxy ?? "", () => actionOf(provider, account, id, signal))
+async function action({ provider, account, id }, signal) {
+  return actionOf(provider, account, id, signal)
 }
 
 async function actionOf(provider, account, id, signal) {
@@ -4657,7 +4638,7 @@ function bodyOf(b64) {
 
 async function doFetch(id, record, params) {
   const key = accountKey(params.provider, params.account)
-  return via.run(params.proxy ?? "", () => inScope(params.provider, key, () => fetchAs(id, record, key, params)))
+  return inScope(params.provider, key, () => fetchAs(id, record, key, params))
 }
 
 // staleAccess is what a bare 401 says of the OAuth sign-in at key that
@@ -4898,13 +4879,13 @@ const handlers = {
   async check(p, signal) {
     const key = accountKey(p.provider, p.account)
     const r = { reached: false, failed: null, refused: null }
-    return via.run(p.proxy ?? "", () => reach.run(r, async () => {
+    return reach.run(r, async () => {
       await load({ provider: p.provider, account: key })
       const pi = await info(p.provider, key, true, undefined, false, signal)
       const u = typeof auths().get(p.provider)?.auth?.usage === "function" ? await usageOf(p.provider, key, signal) : null
       if (r.failed && !r.reached) throw new Error(`couldn't reach ${pi.name}: ${r.failed?.message ?? r.failed}`)
       return { models: Object.keys(pi.models), usage: u, refused: r.refused ?? "" }
-    }))
+    })
   },
   // import keeps a sign-in made elsewhere (a built-in subscription's, moved
   // onto its plugin) as one more account, or as the account it already is

@@ -57,7 +57,8 @@ func (f *mcpFile) ownFields(s *Server, e map[string]any, w timesWrote, off []str
 
 // ownBack are the fields kept of an entry as they go into the agent's file
 // again. JSON has one kind of number: a whole one read from library.json
-// is an integer there, as Codex wants of startup_timeout_ms.
+// is an integer there, as Codex wants of startup_timeout_ms. Nor has it an
+// expression of DeepSeek Harness's (dshJS), kept by its tag.
 func ownBack(own map[string]any) map[string]any {
 	if len(own) == 0 {
 		return nil
@@ -82,6 +83,9 @@ func wholeNumbers(v any) any {
 		}
 		return out
 	case map[string]any:
+		if js, ok := x[dshJSTag].(string); ok {
+			return dshJS(js)
+		}
 		return ownBack(x)
 	}
 	return v

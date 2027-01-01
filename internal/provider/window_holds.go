@@ -184,12 +184,13 @@ func (w QuotaWindow) CountsIn(ws []QuotaWindow, model string) bool {
 	return found
 }
 
-// CountsCall matches a logged, listed model id against its window.
-// Vendors and plugins bind their own ids; user quota groups bind the
-// listed ids picked from magpie's model list (#8661)
-func (w QuotaWindow) CountsCall(ws []QuotaWindow, model string, own func(string) string) bool {
+// CountsCall matches a logged call, its model by the listed id and by the
+// provider's own (SentModelID), against its window. Vendors and plugins bind
+// their own ids; user quota groups bind the listed ids picked from magpie's
+// model list (#8661)
+func (w QuotaWindow) CountsCall(ws []QuotaWindow, model, own string) bool {
 	if !w.Group {
-		model = own(model)
+		model = own
 	}
 	return w.CountsIn(ws, model)
 }

@@ -95,12 +95,6 @@ const modelUsage = `usage:
                                                   qwen); the window is the one Long conversations gives it.
                                                   default leaves the agent's own; a value you set in the
                                                   agent's own config stays
-  megapie model context-cap [<size>|off|all|own]  the longest context window any model is told, such as 200k:
-                                                  agents' lists and /v1/models say no more for every model
-                                                  that has no window of its own (megapie model context); a
-                                                  shorter or unknown window stays as it is. off takes it away;
-                                                  all also holds a window you set for a model or its
-                                                  provider (the shorter is told), own leaves those alone
   megapie model window <agent> [<model>=<size>…|off]
                                                   the context window one agent is told for a model, apart from
                                                   every other agent's (dsh compacts earlier than Codex at the
@@ -153,8 +147,6 @@ func modelCmd(args []string) error {
 		return modelCompactPct(args[1:])
 	case "window", "agent-context":
 		return modelAgentWindow(args[1:])
-	case "context-cap", "ctx-cap":
-		return modelContextCap(args[1:])
 	case "context", "ctx":
 		return modelContext(args[1:])
 	case "output", "max-output":
@@ -957,51 +949,6 @@ func codexTakeOut() error {
 		return err
 	}
 	fmt.Println(green.Render("✓"), "codex:", compactWords(settings.Load().ForAgent("codex")), muted.Render("· Codex's config.toml sets none of it now"))
-	return nil
-}
-
-// modelContextCap says or sets the longest context window any model is told
-// (settings.ContextCap).
-func modelContextCap(args []string) error {
-	if len(args) == 0 {
-		if n := settings.Shared().ContextCap; n > 0 {
-			fmt.Println(bold.Render(tokenCount(n)), muted.Render(map[bool]string{true: "· no model is told a longer window, one you set for it or its provider included · megapie model context-cap own", false: "· no model is told a longer window, unless you set one for it or its provider · megapie model context-cap all"}[settings.Shared().ContextCapAll]), muted.Render("· megapie model context-cap off"))
-		} else {
-			fmt.Println("off", muted.Render("· every model takes its own window · megapie model context-cap <size>"))
-		}
-		return nil
-	}
-	switch strings.ToLower(args[0]) {
-	case "all", "every":
-		if err := provider.SetContextCapAll(true); err != nil {
-			return err
-		}
-		fmt.Println(green.Render("✓"), "the longest context also holds a window you set for a model or a provider (the shorter is told)")
-		return nil
-	case "own", "unset":
-		if err := provider.SetContextCapAll(false); err != nil {
-			return err
-		}
-		fmt.Println(green.Render("✓"), "the longest context holds only models with no window of your own")
-		return nil
-	}
-	var n int
-	switch v := strings.ToLower(args[0]); v {
-	case "off", "no", "none", "0":
-	default:
-		var err error
-		if n, err = provider.ParseTokens(v); err != nil || n <= 0 {
-			return fmt.Errorf("megapie model context-cap <size such as 200k>|off, not %q", args[0])
-		}
-	}
-	if err := provider.SetContextCap(n); err != nil {
-		return err
-	}
-	if n == 0 {
-		fmt.Println(green.Render("✓"), "every model takes its own window again")
-	} else {
-		fmt.Println(green.Render("✓"), "no model is told a window longer than", tokenCount(n), muted.Render("· one you set for a model or a provider stays"))
-	}
 	return nil
 }
 

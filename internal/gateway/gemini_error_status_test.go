@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -71,9 +70,6 @@ func TestGeminiStreamErrorKeepsItsStatus(t *testing.T) {
 // same each time, ends a Gemini client's stream with 429
 // RESOURCE_EXHAUSTED: the error it ends with keeps the held one's status.
 func TestGeminiTranslatedStreamErrorKeepsItsStatus(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	f := &fake{t: t, reply: sse(
 		`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"msg_1","model":"m1","usage":{"input_tokens":7}}}`,
 		`event: content_block_start`+"\n"+`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,

@@ -60,11 +60,7 @@ func postChatTo(h http.Handler, body string) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
-// A Chat or Responses upstream that checks each history call's name
-// against tools turns pi's request away naming the tool: it is asked once
-// more with a stub declared for it, and the next request carries the
-// stub from the start.
-func TestUndeclaredHistoryToolRefusedThenStubbed(t *testing.T) {
+func TestUndeclaredHistoryToolRefusalKeepsDeclarations(t *testing.T) {
 	for _, tc := range []struct {
 		proto   provider.Protocol
 		ok      string
@@ -86,24 +82,22 @@ func TestUndeclaredHistoryToolRefusedThenStubbed(t *testing.T) {
 			}
 			setup(t, tc.proto, f)
 			h := New().Handler()
-			code, out := postChatTo(h, piDeferred)
-			if code != 200 || len(asked) != 2 {
-				t.Fatalf("code %d after %d asks, want 200 after 2: %s", code, len(asked), out)
-			}
-			last := asked[1]
-			d := declaredIn(tc.proto, last)
-			if !d["read"] || !d["tool_search"] || len(d) != 3 {
-				t.Fatalf("declared %v, want read, tool_search and the stub: %s", d, last)
-			}
-			if c := gjson.GetBytes(last, "tool_choice"); c.Exists() {
-				t.Fatalf("tool_choice %s set where the client offered tools", c.Raw)
-			}
-			if strings.Contains(strings.ToLower(string(last)), "magpie") {
-				t.Fatalf("the stub names MegaPie: %s", last)
-			}
-			asked = nil
-			if code, out := postChatTo(h, piDeferred); code != 200 || len(asked) != 1 {
-				t.Fatalf("next request: code %d after %d asks, want 200 after 1 (remembered): %s", code, len(asked), out)
+			for turn := range 2 {
+				code, out := postChatTo(h, piDeferred)
+				if code != 400 || !strings.Contains(out, gjson.Get(tc.refusal, "error.message").String()) || len(asked) != turn+1 {
+					t.Fatalf("code %d after %d asks, want one 400 per turn: %s", code, len(asked), out)
+				}
+				last := asked[turn]
+				d := declaredIn(tc.proto, last)
+				if !d["read"] || !d["tool_search"] || len(d) != 2 {
+					t.Fatalf("declared %v, want read, tool_search only: %s", d, last)
+				}
+				if c := gjson.GetBytes(last, "tool_choice"); c.Exists() {
+					t.Fatalf("tool_choice %s set where the client offered tools", c.Raw)
+				}
+				if strings.Contains(strings.ToLower(string(last)), "magpie") {
+					t.Fatalf("the request names MegaPie: %s", last)
+				}
 			}
 		})
 	}
@@ -137,9 +131,6 @@ func TestToollessHistoryToAnthropicDeclaresStubs(t *testing.T) {
 	}
 }
 
-// pi's "tools": [] to a Chat upstream that wants tools beside the calls
-// (a relay in front of Anthropic passing its refusal on) is asked once
-// more with the stubs, and tool_choice none.
 func TestToollessHistoryRefusedOnChat(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: histChatOK}
 	var asked [][]byte
@@ -152,14 +143,14 @@ func TestToollessHistoryRefusedOnChat(t *testing.T) {
 	}
 	setup(t, provider.Chat, f)
 	code, out := post(t, "/v1/chat/completions", piToolless)
-	if code != 200 || len(asked) != 2 {
-		t.Fatalf("code %d after %d asks, want 200 after 2: %s", code, len(asked), out)
+	if code != 400 || !strings.Contains(out, "blocks must define tools") || len(asked) != 1 {
+		t.Fatalf("code %d after %d asks, want 400 after 1: %s", code, len(asked), out)
 	}
-	if d := declaredIn(provider.Chat, asked[1]); !d["tool_search"] || !d["mcp__github__list_issues"] {
-		t.Fatalf("declared %v: %s", d, asked[1])
+	if d := declaredIn(provider.Chat, asked[0]); len(d) != 0 || !strings.Contains(string(asked[0]), "mcp__github__list_issues") {
+		t.Fatalf("changed tool-less history: %s", asked[0])
 	}
-	if c := gjson.GetBytes(asked[1], "tool_choice").String(); c != "none" {
-		t.Fatalf("tool_choice %q, want none", c)
+	if c := gjson.GetBytes(asked[0], "tool_choice"); c.Exists() {
+		t.Fatalf("unexpected tool_choice %s", c.Raw)
 	}
 }
 
@@ -180,34 +171,6 @@ func TestUndeclaredHistoryToolTakenAsSent(t *testing.T) {
 				t.Fatalf("declared %v, want read and tool_search alone: %s", d, f.got)
 			}
 		})
-	}
-}
-
-// A refusal over something else, or naming a tool the request declares,
-// is not this one.
-func TestRefusesHistoryToolsMatch(t *testing.T) {
-	names := []string{"mcp__github__list_issues"}
-	for _, b := range []string{
-		`{"error":{"message":"Tool 'mcp__github__list_issues' not found in tools"}}`,
-		`{"error":{"message":"unknown tool: mcp__github__list_issues"}}`,
-		`{"error":{"message":"function \"mcp__github__list_issues\" does not exist"}}`,
-	} {
-		if !refusesHistoryTools([]byte(b), names, false) {
-			t.Errorf("not matched: %s", b)
-		}
-	}
-	for _, b := range []string{
-		`{"error":{"message":"Tool 'read' not found in tools"}}`,
-		`{"error":{"message":"Invalid value for 'temperature'"}}`,
-		`{"error":{"message":"mcp__github__list_issues_extra not found"}}`,
-		`{"error":{"message":"Requests which include tool_use or tool_result blocks must define tools."}}`,
-	} {
-		if refusesHistoryTools([]byte(b), names, false) {
-			t.Errorf("matched: %s", b)
-		}
-	}
-	if !refusesHistoryTools([]byte(`Requests which include tool_use or tool_result blocks must define tools.`), names, true) {
-		t.Error("must define tools not matched with no tools")
 	}
 }
 

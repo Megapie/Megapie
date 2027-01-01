@@ -10,7 +10,6 @@ import (
 
 	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/lazyre"
-	"github.com/yetone/magpie/internal/provider"
 )
 
 // Gemini's thought signatures on tool calls (#687). Gemini 3 signs the
@@ -388,29 +387,6 @@ func chatCallSignatures(body []byte, gemini bool, by string, keep bool) []byte {
 	})
 }
 
-// withoutGoogleExtra takes Gemini's signature (extra_content.google) off
-// every tool call of a Chat body, for a backend that takes no google field
-// (googleFieldsRefused, #7935).
-func withoutGoogleExtra(body []byte) []byte {
-	return editMessages(body, []string{"tool_calls"}, func(m map[string]json.RawMessage) bool {
-		var calls []map[string]json.RawMessage
-		if json.Unmarshal(m["tool_calls"], &calls) != nil {
-			return false
-		}
-		changed := false
-		for _, c := range calls {
-			if googleSignature(c["extra_content"]) != "" {
-				delete(c, "extra_content")
-				changed = true
-			}
-		}
-		if changed {
-			m["tool_calls"], _ = marshalPlain(calls)
-		}
-		return changed
-	})
-}
-
 // sigTidy gives, in a Chat reply from Gemini relayed as it is, each tool
 // call that came with a thought signature an id carrying it (signedID).
 // Lines, or a whole reply, pass as they came unless one has a signature.
@@ -613,13 +589,6 @@ func dropSignatures(req *Request, drop func(sig string) bool) *Request {
 	return &r
 }
 
-// signatureRefused is Google turning a signature away as one it didn't
-// give: Vertex AI's 400 "Invalid thought signature.", AI Studio's 400
-// "Corrupted thought signature.". It is about the request's history, not
-// the account: the request is asked again without signatures, and no
-// account rests for it.
-var signatureRefused = lazyre.New(`(?i)\b(invalid|corrupted) thought signature`)
-
 // historyRefusedWords is a relay serving Gemini through Anthropic's API
 // (anthropic-genai-bridge) turning a model turn away as not the one it
 // signed: 500 "Error handling request Signed GenAI history no longer
@@ -627,37 +596,6 @@ var signatureRefused = lazyre.New(`(?i)\b(invalid|corrupted) thought signature`)
 // Part layout" (#9566, xiaoqun666; _iryssss on X, whose 36 failures came
 // with redaction on).
 var historyRefusedWords = lazyre.New(`(?i)\bsigned genai history\b`)
-
-// historyRefused says a vendor turned the request's history away as not
-// the one it signed, at whatever error status it gave. It is the
-// history's doing, not the account's or a moment's: the same turn is
-// refused on every ask and every account, so it is never asked again in
-// place (busy, passing) and no account rests for it (restAfterMarked).
-func historyRefused(status int, words []byte) bool {
-	return status >= 400 && historyRefusedWords.Match(words)
-}
-
-// signaturesReach says a request built for provider p on API to carries
-// Gemini's signatures there: Gemini's own API (Vertex AI, AI Studio, Code
-// Assist) or its OpenAI-compatible one.
-func signaturesReach(p provider.Provider, to provider.Protocol, model string) bool {
-	return to == provider.Gemini || to == provider.CodeAssist || p.IsVertex() || to == provider.Chat && geminiCompat(p.VendorHost(), model)
-}
-
-// signsOwn says req, built for chat completions to provider by, carries
-// a signature by gave: a relay serving Gemini under a host of its own,
-// which takes back the signatures it gave (buildChat) and may turn one
-// away as Google does.
-func signsOwn(req *Request, by string) bool {
-	for _, m := range req.Messages {
-		for _, p := range m.Parts {
-			if p.Kind == ToolCall && p.Signature != "" && signerOf(p.Signature) == by {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 var geminiSignatureField = []byte(`"thoughtSignature"`)
 

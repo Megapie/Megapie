@@ -22,15 +22,15 @@ const { watchSettingsReads, settingsDrawn, provPrefsProviders, openProvPrefs, in
 
 const assets = path.resolve(__dirname, "../assets");
 // the subscriptions signed in, each editor holding its warm-up or check-in
-const SUBS = ["codex", "claude", "workbuddy", "trae-cn", "minimax-code", "qoder", "one", "two"];
+const SUBS = ["codex", "claude"];
 const words = { en: { on: "On", off: "Off" }, zh: { on: "开启", off: "关闭" } };
 
-function serve(lang, posted, st) {
+function serve(lang, posted, st, platform) {
   const settings = () => ({ lang, theme: "light", searchVendors: [], searchAPIs: [], ...st });
   return async (r) => {
     const url = new URL(r.request().url());
     const json = (data, status = 200) => r.fulfill({ status, json: data });
-    if (url.pathname === "/boot.js") return r.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true,desktop:true};` });
+    if (url.pathname === "/boot.js") return r.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true,desktop:true,desktopOS:"${platform === "Win32" ? "windows" : "darwin"}"};` });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: settings() });
     if (url.pathname.startsWith("/api/settings")) {
       if (r.request().method() === "POST") {
@@ -44,8 +44,6 @@ function serve(lang, posted, st) {
     if (url.pathname === "/api/groups") return json({ models: [], groups: [], pools: [] });
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/usage/quotas") return json([]);
-    // sync set up, so its own controls are drawn
-    if (url.pathname === "/api/davsync") return json({ on: true, kind: "webdav", url: "https://dav.example.test/dav/", user: "u", auto: 3 });
     if (url.pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
     const contentType = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" }[path.extname(file)];
@@ -62,7 +60,7 @@ async function open(engine, lang, width, tab, posted, st, t, touch = false, plat
   page.setDefaultNavigationTimeout(60000);
   const errors = [];
   recordNavigationErrors(page, engine, errors); // a goto in WebKit can cut off a fetch (#1350)
-  await page.route("**/*", serve(lang, posted, st));
+  await page.route("**/*", serve(lang, posted, st, platform));
   if (platform) await page.addInitScript((p) => Object.defineProperty(Navigator.prototype, "platform", { get: () => p }), platform);
   await watchSettingsReads(page);
   await page.goto("http://magpie.test/?view=settings&tab=" + tab);
@@ -154,13 +152,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(posted.length, n, `dragged off, posted ${JSON.stringify(posted.slice(n))}`);
         assert.equal(await on(), w.on);
 
-        // dragged to the same option of another control (Keep awake's Off): nothing
-        await reveal(page, opt("keepAwakeSegs", w.off));
+        // dragged to the same option of another control (Open at login): nothing
+        await reveal(page, opt("loginSegs", w.off));
         await page.mouse.move(...mid(await reveal(page, opt("quitAskSegs", w.off))));
         await page.mouse.down();
         await page.evaluate(() => renderSettings());
-        await page.mouse.move(...mid(await opt("keepAwakeSegs", w.off).boundingBox()), { steps: 4 });
-        assert.equal(await under(), "keepAwakeSegs " + w.off);
+        await page.mouse.move(...mid(await opt("loginSegs", w.off).boundingBox()), { steps: 4 });
+        assert.equal(await under(), "loginSegs " + w.off);
         await page.mouse.up();
         await page.waitForTimeout(400);
         assert.equal(posted.length, n, `dragged to another control, posted ${JSON.stringify(posted.slice(n))}`);
@@ -216,12 +214,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       test(`${engine} ${lang} ${width}px: every Settings option pressed through a redraw clicks its new self once`, async (t) => {
         const posted = [];
-        // the warm-up and check-in lists, two Codex accounts' own warm-up
-        // times, a card beside the tray icon and the local network's address
-        // shown, so their controls are drawn. Not here: Gateway mode (a
-        // browser's page only) and the Omarchy bar icon (Omarchy only).
-        const st = { workbuddy: true, trae: true, minimax: true, qoder: true, codexUsers: ["a@example.test", "b@example.test"],
-          checkinPlugins: [{ id: "one", name: "One", on: false }, { id: "two", name: "Two", on: true }],
+        const st = { claudeWarmup: "all", codexUsers: ["a@example.test", "b@example.test"],
           trayUsages: ["codex|a@example.test"], lan: true, lanURLs: ["http://192.168.1.2:3999"] };
         const { page, errors } = await open(engine, lang, width, "general", posted, st, t);
         // each click on an option is noted and stopped there, so no pick is
@@ -270,16 +263,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.deepEqual(await page.evaluate(() => optClicks), [{ place, i, live: true }], `${tab}: ${place} option ${i}`);
           }
         };
-        for (const tab of ["general", "usage", "network", "models", "privacy", "otel", "sync", "about"]) {
+        assert.equal(await page.locator("#setTab-models, #keepAwakeRow").count(), 0);
+        for (const tab of ["general", "usage", "network", "privacy", "sync", "about"]) {
           await page.evaluate((tab) => document.querySelector("#setTab-" + tab).click(), tab);
           await page.locator(`#setPage-${tab}`).waitFor();
           await settle(page);
-          if (tab === "sync") {
-            // its form opened, for the kind of server it syncs to
-            await page.locator("#syncList .row.pref").first().locator(".val button").nth(1).click();
-            await page.locator("#syncList .sync-form .segs").waitFor();
-            await sweep(tab);
-          } else await sweep(tab);
+          await sweep(tab);
         }
         // each subscription's own, in its provider's editor
         for (const id of SUBS) {
@@ -289,8 +278,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await sweep(id, ".editor .prov-prefs");
         }
         assert.deepEqual(missed, [], "controls the redraw left in place");
-        // Theme, Language, Text size, … each warm-up's and check-in's, Proxy, the local network's, Privacy's, OTel's, Sync's, About's
-        assert(done.size >= 49, `only ${done.size} controls: ${[...done].join(", ")}`);
+        const menus = [...done].map((place) => place.split("@")[1].split(":")[0]);
+        assert.deepEqual(menus.sort(), [
+          "themeSegs", "contrastSegs", "colorblindSegs", "reduceMotionSegs", "birdSegs", "textSizeSegs",
+          "traySegs", "trayActivitySegs", "fullContextSegs", "loginSegs", "quitAskSegs", "openWindowSegs", "nameLinksSegs",
+          "quotaReadsSegs", "currencySegs", ...(lang === "zh" ? ["unitsSegs"] : []), "trayCostSegs", "trayLogosSegs", "trayBirdSegs",
+          "proxySegs", "localKeyList", "bareIdsSegs", "webPageList",
+          "agentTelemetryAllRow", "signInOpenRow", "skillCheckRow", "syncList",
+          ...Array(4).fill("codexResetList"), "claudeLeanRow", "claudeExtraRow", "claudeReadsRow",
+          "claudeRegionRow", "claudeWarmSegs", "claudeWarmAtSegs",
+        ].sort());
         assert.deepEqual(posted, [], "a stopped click saved something");
         assert.deepEqual(errors, []);
       });
@@ -298,7 +295,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   }
 
   // Some controls are drawn only on a Mac or on Windows: the menu bar
-  // card's Claude logo and Windows' tray icon number (traywindows.js). A
+  // card's logos and Windows' tray icon number (traywindows.js). A
   // redraw draws every visible control anew at once, as the sweep above
   // needs, there too: drawn a moment later, the old one stayed under a
   // press. Each tab with its own controls, English, 900px.
@@ -309,7 +306,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     // is the one that may draw them late
     await page.waitForFunction(() => typeof window.trayContentMenu === "function" && window.currencyPrefs);
     const left = [], seen = [];
-    for (const tab of ["general", "usage", "network", "models", "privacy", "otel", "sync", "about"]) {
+    for (const tab of ["general", "usage", "network", "privacy", "sync", "about"]) {
       await page.evaluate((tab) => document.querySelector("#setTab-" + tab).click(), tab);
       await page.locator(`#setPage-${tab}`).waitFor();
       await settle(page);
@@ -324,22 +321,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       left.push(...r[1]);
     }
     // the platform's own, so this tested what it is for
-    assert(seen.includes(platform === "Win32" ? "trayNumberSegs" : "trayClaudeSegs"), `not drawn: ${seen.join(", ")}`);
+    assert(seen.includes(platform === "Win32" ? "trayNumberSegs" : "trayLogosSegs"), `not drawn: ${seen.join(", ")}`);
     assert.deepEqual(left, [], "controls the redraw left in place");
     assert.deepEqual(errors, []);
   });
 
-  // About is drawn anew on every redraw. A part of it drawn a moment later
-  // (Download source's line, by updatesource.js) left the page shorter for
-  // a frame: a reader at its foot was moved up, the press let go off its
-  // option, and nothing was clicked (#8061). Pressed there through a
-  // redraw, the option is clicked once and the page doesn't move.
-  test(`${engine}: an About option pressed at the page's foot through a redraw clicks its new self once, the page held still`, async (t) => {
+  test(`${engine}: a General option pressed at the page's foot through a redraw clicks its new self once, the page held still`, async (t) => {
     const posted = [];
-    const { page, errors } = await open(engine, "en", 900, "about", posted, {}, t);
-    await page.locator("#about .update-restart-row .segs .opt").first().waitFor();
+    const { page, errors } = await open(engine, "en", 900, "general", posted, {}, t);
+    await page.locator("#quitAskSegs .segs .opt").first().waitFor();
     await settle(page);
-    // the window sized from the page, so About runs some 50px past it
+    // the window sized from the page, so General runs some 50px past it
     // whatever the fonts make its height
     const [sh, ch] = await page.evaluate(() => { const v = document.getElementById("view-settings"); return [v.scrollHeight, v.clientHeight]; });
     await page.setViewportSize({ width: 900, height: page.viewportSize().height - ch + sh - 50 });
@@ -354,9 +346,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     }
     const atFoot = () => page.evaluate(() => { const v = document.getElementById("view-settings"); return [v.scrollTop, v.scrollHeight - v.clientHeight]; });
     let foot = await atFoot();
-    assert(foot[0] > 0 && foot[0] >= foot[1] - 1, `not at About's foot: ${foot}`);
-    // Restart automatically's other option, as the sweep presses it
-    const opts = page.locator("#about .update-restart-row .segs > .opt");
+    assert(foot[0] > 0 && foot[0] >= foot[1] - 1, `not at General's foot: ${foot}`);
+    // Ask before quitting's other option, as the sweep presses it
+    const opts = page.locator("#quitAskSegs .segs > .opt");
     const i = (await opts.evaluateAll((os) => os.findIndex((o) => o.classList.contains("on"))) + 1) % await opts.count();
     await page.mouse.move(...mid(await reveal(page, opts.nth(i))));
     foot = await atFoot();
@@ -370,23 +362,23 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const b = e.target.closest?.(".segs > .opt");
         if (!b) return;
         e.stopPropagation();
-        optClicks.push({ restart: !!b.closest(".update-restart-row"), i: [...b.parentElement.children].filter((x) => x.matches(".opt")).indexOf(b), live: b.isConnected });
+        optClicks.push({ quit: !!b.closest("#quitAskSegs"), i: [...b.parentElement.children].filter((x) => x.matches(".opt")).indexOf(b), live: b.isConnected });
       }, true);
     });
     await page.mouse.down();
     // the page's height before, and at the redraw's first layout, once the
     // work it queued at once is done: a frame may be drawn from then on
     const [swapped, before, first] = await page.evaluate(() => new Promise((ok) => {
-      const v = document.getElementById("view-settings"), was = document.querySelector("#about .update-restart-row .segs"), h = v.scrollHeight;
+      const v = document.getElementById("view-settings"), was = document.querySelector("#quitAskSegs .segs"), h = v.scrollHeight;
       renderSettings();
       queueMicrotask(() => ok([!was.isConnected, h, v.scrollHeight]));
     }));
     assert(swapped, "the redraw left the pressed control in place, so this tested nothing");
-    assert.equal(first, before, "About drawn again was shorter at first");
+    assert.equal(first, before, "General drawn again was shorter at first");
     await page.mouse.up();
     await page.waitForTimeout(300);
     assert.deepEqual(await page.evaluate(() => moved), [], "the redraw moved the page under the pointer");
-    assert.deepEqual(await page.evaluate(() => optClicks), [{ restart: true, i, live: true }]);
+    assert.deepEqual(await page.evaluate(() => optClicks), [{ quit: true, i, live: true }]);
     assert.deepEqual(posted, [], "a stopped click saved something");
     assert.deepEqual(errors, []);
   });

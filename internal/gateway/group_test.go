@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"crypto/sha256"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -100,24 +99,7 @@ func fresh(t *testing.T) {
 		}
 	})
 	// and before those, a page's session turn, which may begin such reads
-	refusedSeals.Lock()
-	refusedSeals.m = map[string]sealsRefused{}
-	refusedSeals.Unlock()
-	poolRefused.Lock()
-	poolRefused.m = map[string]time.Time{}
-	poolRefused.Unlock()
-	refusedConvs.Lock()
-	refusedConvs.m = map[string]convRefusals{}
-	refusedConvs.Unlock()
-	xaiRefusals.Lock()
-	xaiRefusals.convs, xaiRefusals.rows = map[string]*xaiConv{}, map[string]*xaiRow{}
-	xaiRefusals.Unlock()
-	sealedWho.Lock()
-	sealedWho.m = map[[sha256.Size]byte]sealing{}
-	sealedWho.Unlock()
-	overflowLearned.Lock()
-	overflowLearned.m = map[string]map[string]refusedLong{}
-	overflowLearned.Unlock()
+
 	// a turn's state another test's account was told: its fake upstream
 	// numbers states by request, so -count=2 sent the first count's state
 	// on the second count's first request
@@ -136,9 +118,6 @@ func fresh(t *testing.T) {
 }
 
 func forgetRouting() {
-	routed.Lock()
-	routed.failures, routed.slow, routed.overloads, routed.answered = map[string]int{}, map[string]slowRun{}, map[string]slowRun{}, map[string]time.Time{}
-	routed.Unlock()
 	routes.Forget()
 }
 
@@ -374,9 +353,6 @@ func TestAffinity(t *testing.T) {
 	}
 }
 
-// Keys made for different protocols are not one pool: in turn goes round
-// the keys made for the protocol that suits the request, and a key made for
-// another is tried only after them.
 func TestKeyPoolsByProtocol(t *testing.T) {
 	fresh(t)
 	v := &keyed{}
@@ -400,7 +376,7 @@ func TestKeyPoolsByProtocol(t *testing.T) {
 	}
 	v.tried, v.fail = nil, map[string]int{"k1": 429, "k3": 429}
 	code, body := postAs(t, s, "", `{"model":"mix/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from k2") {
+	if code != 429 || body != `{"error":{"message":"slow down"}}` || strings.Join(v.tried, ",") != "k1" {
 		t.Fatalf("aside key: %d %s, tried %v", code, body, v.tried)
 	}
 }

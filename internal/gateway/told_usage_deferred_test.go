@@ -50,7 +50,7 @@ func callAllThreeProtocols(t *testing.T, h http.Handler, model string, stream bo
 		respTools = `,"tools":[{"type":"web_search"}]`
 	}
 	anthRaw = send("/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":128,"stream":%t,"messages":[{"role":"user","content":"check status"}]%s}`, model, stream, anthTools))
-	chatRaw = send("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":%t,"messages":[{"role":"user","content":"check status"}]%s}`, model, stream, chatSearch))
+	chatRaw = send("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"check status"}]%s}`, model, stream, chatSearch))
 	respRaw = send("/v1/responses", fmt.Sprintf(`{"model":%q,"stream":%t,"input":"check status"%s}`, model, stream, respTools))
 	return anthRaw, chatRaw, respRaw
 }
@@ -316,7 +316,7 @@ done
 			assertAnthropicDeferred(t, label, stream, anthRaw, tc.want)
 			assertLedgerMatches(t, label+"/anthropic", lastModelUsage(t), tc.want)
 
-			chatRaw := send("/v1/chat/completions", fmt.Sprintf(`{"model":"claude/claude-sonnet-5","stream":%t,"messages":[{"role":"user","content":%q}]}`, stream, prompt+" chat"))
+			chatRaw := send("/v1/chat/completions", fmt.Sprintf(`{"model":"claude/claude-sonnet-5","stream":%t,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":%q}]}`, stream, prompt+" chat"))
 			assertChatDeferred(t, label, stream, chatRaw, tc.want)
 			assertLedgerMatches(t, label+"/chat", lastModelUsage(t), tc.want)
 

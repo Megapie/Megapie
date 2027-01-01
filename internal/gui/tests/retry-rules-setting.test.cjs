@@ -1,41 +1,21 @@
-// Run with Node's test runner and Playwright on the module path; see README.md.
-// #10287 (HeavenZhi on X): retries set by the user, for every request and
-// for one provider. Settings › Models › Advanced has "Retries"
-// (Default pressed, then 0, 1, 3 and 5), "Retry on" and "Pass to the
-// agent", lists of status codes; the fold stays closed while all are
-// magpie's own. 5 saves retryCount 5 with the rest of the settings kept,
-// Default saves null; a list typed saves as typed. One set opens the fold
-// with its value, a count set by hand offered beside the others. A
-// provider's editor, under Advanced beside "Ask again in place", has its
-// own: "As in Settings" pressed, the lists empty with Settings' as their
-// placeholder; set, its Save sends them, and one saved with them opens
-// Advanced as saved. Unticking "Ask again in place" hides its count. No
-// native select. Every language, wide and narrow, both engines.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { reach, watchSettingsReads, settingsDrawn } = require("./reader.cjs");
+const { watchSettingsReads, settingsDrawn } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
-const strings = [
-  "Retries", "Retry on", "Pass to the agent", "Default", "As in Settings", "Times",
-  "How many times a failed request is asked again before its agent is told. A refusal of what the request says, or of the account, is never asked again, and a 429 waits no less than MegaPie's own pause",
-  "Status codes asked again, such as 429, 500-599. Empty: MegaPie's own",
-  "Status codes asked again, such as 429, 500-599. Empty: as in Settings",
-  "Status codes the agent gets at once, never asked again or sent on",
-];
 const base = {
   icon: "generic", chat: "", responses: "", anthropic: "", catalog: "",
   models: [{ id: "glm-5", name: "glm-5", on: true }], agents: [], fallback: [], headers: {},
   key: { set: true, masked: "sk-…agg" }, keyList: [], balanceToken: { takes: false, set: false }, proxy: "", searches: false,
 };
 const relay = { ...base, id: "relay", name: "Some Relay", chat: "http://127.0.0.1:8317/v1" };
-const ruled = { ...base, id: "ruled", name: "Ruled Relay", chat: "http://127.0.0.1:8318/v1", retryCount: 1, retryCodes: "500-599", passCodes: "429" };
+const ruled = { ...base, id: "ruled", passErrors: true, takesPassErrors: true, fallback: ["relay/glm-5"], name: "Ruled Relay", chat: "http://127.0.0.1:8318/v1", retryCount: 1, retryCodes: "500-599", passCodes: "429" };
 
 function serve(lang, saved, posts, set) {
-  const settings = { lang, theme: "light", keepAwake: true, ...set };
+  const settings = { lang, theme: "light", signInLinkOnly: true, ...set };
   const state = { agents: [], profiles: [], settings };
   const providers = { providers: [relay, ruled], presets: [], excluded: [], gateway: { running: true, window: true, url: "http://127.0.0.1:3999" } };
   return async (r) => {
@@ -85,149 +65,35 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       if (at === "settings") await watchSettingsReads(page);
       await page.goto(at === "settings" ? "http://magpie.test/?view=settings&tab=models" : "http://magpie.test/?view=providers");
       if (at === "settings") await settingsDrawn(page);
-      const w = await page.evaluate((ks) => Object.fromEntries(ks.map((k) => [k, t(k)])), [...strings, "Advanced", "Save", "Ask again in place"]);
+      const w = await page.evaluate(() => ({ Save: t("Save") }));
       return { page, errors, saved, posts, w };
     };
-    // the page's scroll capsule (.view-ends) comes on a frame after a
-    // wheel, over the lower right where the row's last button sits at
-    // 420px. A wheel there lands on the capsule, not the page, so the
-    // button is brought to the middle of the view instead, clear of it.
-    const pressed = async (page, loc) => {
-      for (let i = 0; ; i++) {
-        await reach(page, loc);
-        try {
-          return await loc.click({ timeout: 1500 });
-        } catch (e) {
-          if (i === 3) throw e;
-          await loc.evaluate((b) => b.scrollIntoView({ block: "center" }));
-          await page.waitForTimeout(200);
-        }
-      }
-    };
-    const fits = async (loc) => loc.evaluate((e) => {
-      const r = e.getBoundingClientRect();
-      return r.width > 0 && r.left >= -1 && r.right <= innerWidth + 1;
-    });
-
-    test(`${engine} ${lang} ${width}: Settings' retries are MegaPie's own, and are saved`, async (t) => {
-      const { page, errors, saved, w } = await launch(t, "settings-unset", {}, "settings");
-      if (lang !== "en") {
-        const missing = await page.evaluate(([lang, ks]) => ks.filter((k) => !(I18N[lang] || {})[k]), [lang, strings]);
-        assert.deepEqual(missing, [], `every string has its ${lang}`);
-      }
-      const fold = page.locator("#modelsMore");
-      const count = page.locator("#modelsMoreList #retryCountRow");
-      await count.waitFor({ state: "attached" });
-      await count.waitFor();
-      assert.equal(await count.locator(".name").textContent(), w.Retries);
-      assert.equal(await count.locator(".sub").textContent(), w[strings[6]]);
-      assert.deepEqual(await count.locator(".segs button").allTextContents(), [w.Default, "0", "1", "3", "5"]);
-      assert.equal(await count.locator(".segs button[aria-pressed=true]").textContent(), w.Default);
-      assert.equal(await page.locator("#view-settings select").count(), 0, "no native select");
-      const press = async (name) => {
-        const n = saved.length;
-        const b = count.locator(".segs").getByRole("button", { name, exact: true });
-        await pressed(page, b);
-        for (let i = 0; i < 200 && saved.length === n; i++) await page.waitForTimeout(50);
-        return saved.at(-1);
-      };
-      const five = await press("5");
-      assert.equal(five.retryCount, 5);
-      assert.equal(five.keepAwake, true, "the rest kept");
-      await page.waitForFunction(() => document.querySelector("#retryCountRow .segs button[aria-pressed=true]")?.textContent === "5", null, { timeout: 10000 });
-      const back = await press(w.Default);
-      assert.ok("retryCount" in back && back.retryCount === null, `Default is MegaPie's own, sent as null: ${JSON.stringify(back)}`);
-      for (const [id, name, sub, key, typed] of [["retryCodesRow", w["Retry on"], w[strings[7]], "retryCodes", "429, 500-599"], ["passCodesRow", w["Pass to the agent"], w[strings[9]], "passCodes", "400-403"]]) {
-        const row = page.locator("#modelsMoreList #" + id);
-        await row.waitFor();
-        assert.equal(await row.locator(".name").textContent(), name);
-        assert.equal(await row.locator(".sub").textContent(), sub);
-        const f = row.locator("input");
-        assert.equal(await f.inputValue(), "");
-        await reach(page, f);
-        assert(await fits(f), `${id}'s field fits at ${width}`);
-        const n = saved.length;
-        await f.fill(typed);
-        await f.press("Enter");
-        for (let i = 0; i < 200 && saved.length === n; i++) await page.waitForTimeout(50);
-        assert.equal(saved.at(-1)?.[key], typed, `${key} saved as typed`);
-      }
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
+    const obsolete = ["memberModel", "replyModel", "conciseOutput", "noLoopGuard", "busyLoad", "contextCap", "contextCapAll", "keepHeldAfter", "retryCount", "retryCodes", "passCodes", "retryAfterCap", "refusalRetries", "passErrors", "retryInPlaceOff", "fallback"];
+    test(`${engine} ${lang} ${width}: retired model and retry settings stay out of saved preferences`, async (t) => {
+      const { page, errors, saved } = await launch(t, "legacy", { memberModel: true, replyModel: "member", conciseOutput: true, noLoopGuard: true, busyLoad: 80, contextCap: 10000, contextCapAll: true, keepHeldAfter: 3, retryCount: 7, retryCodes: "401", passCodes: "400", refusalRetries: 3, retryAfterCap: 60 }, "settings");
+      assert.equal(await page.locator("#setTab-models, #setPage-models, #replyModelRow, #conciseOutputRow, #loopGuardRow, #busyLoadRow, #contextCapRow").count(), 0);
+      assert.ok(await page.locator("#setPage-general").isVisible());
+      assert.equal(await page.locator("#modelsMore, #keepHeldAfterRow, #retryCountRow, #retryCodesRow, #passCodesRow, #refusalRetriesRow, #retryAfterCapRow").count(), 0);
+      const post = page.waitForRequest((r) => r.url().endsWith("/api/settings") && r.method() === "POST");
+      await page.locator("#themeSegs button").last().click();
+      const body = (await post).postDataJSON();
+      assert.equal(body.theme, "dark");
+      assert.equal(body.signInLinkOnly, true);
+      for (const k of obsolete) assert.equal(k in body, false, k);
       assert.deepEqual(errors, []);
     });
 
-    test(`${engine} ${lang} ${width}: Settings' retries set open the fold as saved`, async (t) => {
-      const { page, errors } = await launch(t, "settings-set", { retryCount: 7, passCodes: "400" }, "settings");
-      const count = page.locator("#modelsMoreList #retryCountRow");
-      await count.waitFor({ state: "attached" });
-      assert.deepEqual(await count.locator(".segs button").allTextContents().then((x) => x.slice(1)), ["0", "1", "3", "5", "7"], "the count set by hand is offered");
-      assert.equal(await count.locator(".segs button[aria-pressed=true]").textContent(), "7");
-      assert.equal(await page.locator("#passCodesRow input").inputValue(), "400");
-      assert.deepEqual(errors, []);
-    });
-
-    const adv = (page) => page.locator(".editor .advanced");
-    const unfold = async (page) => {
-      await adv(page).waitFor();
-    };
-    const save = async (page, posts, w) => {
-      const n = posts.length;
-      await page.locator(".editor .bar").getByRole("button", { name: w.Save, exact: true }).click();
-      for (let i = 0; i < 50 && posts.length === n; i++) await page.waitForTimeout(50);
-      return posts.at(-1);
-    };
-
-    test(`${engine} ${lang} ${width}: a provider's own retries are Settings' until set`, async (t) => {
-      const { page, errors, posts, w } = await launch(t, "provider", { retryCodes: "502, 503" }, "providers");
-      await page.locator(".row.provider", { hasText: "Some Relay" }).click();
-      await page.locator(".editor .bar").waitFor();
-      await unfold(page);
-      const seg = page.locator(".editor .segs.retry-count");
-      await seg.waitFor();
-      assert.deepEqual(await seg.getByRole("button").allTextContents(), [w["As in Settings"], "0", "1", "3", "5"]);
-      assert.equal(await seg.locator("button[aria-pressed=true]").textContent(), w["As in Settings"]);
-      const retry = page.locator(".editor input.retryCodes"), pass = page.locator(".editor input.passCodes");
-      assert.equal(await retry.getAttribute("placeholder"), "502, 503", "Settings' list as the placeholder");
-      assert.equal(await pass.getAttribute("placeholder"), w["As in Settings"]);
-      assert.equal(await page.locator(".editor select").count(), 0, "no native select");
-      await seg.getByRole("button", { name: "3", exact: true }).scrollIntoViewIfNeeded();
-      assert(await fits(seg), `the count fits at ${width}`);
-      await seg.getByRole("button", { name: "3", exact: true }).click();
-      await retry.scrollIntoViewIfNeeded();
-      assert(await fits(retry), `the list fits at ${width}`);
-      await retry.fill("429, 500-599");
-      await pass.fill("400-403");
-      // asked again in place off: no count to set
-      const again = page.locator(".editor label.tick.retry-in-place input[type=checkbox]");
-      await again.scrollIntoViewIfNeeded();
-      await again.uncheck();
-      assert.equal(await seg.isVisible(), false, "the count is hidden while it isn't asked again in place");
-      await again.check();
-      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
-      const saved = await save(page, posts, w);
-      assert.equal(saved.body.id, "relay");
-      assert.equal(saved.body.retryCount, 3);
-      assert.equal(saved.body.retryCodes, "429, 500-599");
-      assert.equal(saved.body.passCodes, "400-403");
-      assert.deepEqual(errors, []);
-    });
-
-    test(`${engine} ${lang} ${width}: a provider saved with its own retries opens Advanced as saved, and goes back to Settings'`, async (t) => {
-      const { page, errors, posts, w } = await launch(t, "provider-set", {}, "providers");
+    test(`${engine} ${lang} ${width}: no retry or fallback controls for a provider`, async (t) => {
+      const { page, errors, w } = await launch(t, "provider", {}, "providers");
       await page.locator(".row.provider", { hasText: "Ruled Relay" }).click();
-      await page.locator(".editor .bar").waitFor();
-      const seg = page.locator(".editor .segs.retry-count");
-      await seg.waitFor();
-      assert.equal(await seg.locator("button[aria-pressed=true]").textContent(), "1");
-      assert.equal(await page.locator(".editor input.retryCodes").inputValue(), "500-599");
-      assert.equal(await page.locator(".editor input.passCodes").inputValue(), "429");
-      await seg.getByRole("button", { name: w["As in Settings"], exact: true }).scrollIntoViewIfNeeded();
-      await seg.getByRole("button", { name: w["As in Settings"], exact: true }).click();
-      await page.locator(".editor input.passCodes").fill("");
-      const saved = await save(page, posts, w);
-      assert.equal(saved.body.retryCount, -1, "As in Settings is sent as -1");
-      assert.equal(saved.body.retryCodes, "500-599", "kept");
-      assert.equal(saved.body.passCodes, "");
+      await page.locator(".editor .advanced").waitFor();
+      await page.locator(".editor input.max-rpm, .editor .bar").first().waitFor();
+      assert.equal(await page.locator(".editor .retry-count, .editor .retryCodes, .editor .passCodes, .editor .retry-in-place, .editor .fallback:not(.rt-pats), .editor .pass-errors").count(), 0);
+      const post = page.waitForRequest((r) => r.url().includes("/api/provider/") && r.method() === "POST");
+      await page.locator(".editor .bar").getByRole("button", { name: w.Save, exact: true }).click();
+      const body = (await post).postDataJSON();
+      assert.equal(body.id, "ruled");
+      for (const k of obsolete) assert.equal(k in body, false, k);
       assert.deepEqual(errors, []);
     });
   }

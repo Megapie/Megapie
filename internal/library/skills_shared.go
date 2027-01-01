@@ -100,7 +100,7 @@ func (l *Library) syncShared(all []*Target, res *Result) {
 				again = !current
 			}
 			if again {
-				if err := copyIn(p, s.Name); err != nil {
+				if err := copyIn("agents", p, s.Name); err != nil {
 					res.fail("agents", "skill:"+s.Name, err)
 				}
 			}
@@ -143,7 +143,7 @@ func (l *Library) syncShared(all []*Target, res *Result) {
 		}
 		put := link
 		if cp {
-			put = copyIn
+			put = func(p, name string) error { return copyIn("agents", p, name) }
 		}
 		if err := put(p, s.Name); err != nil {
 			res.fail("agents", "skill:"+s.Name, err)

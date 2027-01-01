@@ -46,6 +46,7 @@ import (
 	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/signinpage"
+	"github.com/yetone/magpie/internal/spent"
 	"github.com/yetone/magpie/internal/steady"
 )
 
@@ -634,6 +635,9 @@ func lockOf(name string) *sync.Mutex {
 	return m.(*sync.Mutex)
 }
 
+// renewLock is the file that holds the other magpies to the same.
+func renewLock(name string) string { return path() + ".renew-" + name + ".lock" }
+
 // Token is the access token for the server by that name, renewed first
 // when it runs out within renewLead.
 func Token(ctx context.Context, name string) (string, error) {
@@ -649,7 +653,7 @@ func Token(ctx context.Context, name string) (string, error) {
 	}
 	// Use a token that still lasts during the renewal's wait.
 	if cooling(r) {
-		return waiting(r, true, nil)
+		return waiting(r, true, retryLater(r, nil))
 	}
 	return renew(ctx, name, func(cur Record) bool { return due(cur) }, true)
 }
@@ -668,17 +672,23 @@ func due(r Record) bool {
 func cooling(r Record) bool { return r.RetryAt > clock().UnixMilli() }
 
 // waiting is what a request gets while r's renewal waits: its token while
-// it hasn't run out, when the server hasn't refused it (good), else
-// the wait.
-func waiting(r Record, good bool, cause error) (string, error) {
+// it hasn't run out, when the server hasn't refused it (good), else why it
+// waits.
+func waiting(r Record, good bool, why error) (string, error) {
 	if good && r.Expires > clock().UnixMilli() {
 		return r.Access, nil
 	}
+	return "", why
+}
+
+// retryLater is the wait r's last renewal ended in; cause is that renewal's
+// error, for the request that made it.
+func retryLater(r Record, cause error) error {
 	at := time.UnixMilli(r.RetryAt)
 	if r.RetryUnavailable {
-		return "", &RenewalUnavailableError{At: at, Cause: cause}
+		return &RenewalUnavailableError{At: at, Cause: cause}
 	}
-	return "", &RateLimitError{At: at, Cause: cause}
+	return &RateLimitError{At: at, Cause: cause}
 }
 
 // renew renews the sign-in while still holds for it; good says its token
@@ -688,12 +698,7 @@ func renew(ctx context.Context, name string, still func(Record) bool, good bool)
 	mu := lockOf(name)
 	mu.Lock()
 	defer mu.Unlock()
-	// one renewal at a time across magpies as well: a server that rotates
-	// its refresh tokens takes each once
-	unlock, held := filelock.Lock(path()+".renew.lock", filelock.Wait)
-	if !held {
-		return "", ErrRenewalUnavailable
-	}
+	unlock, held := filelock.Lock(renewLock(name), filelock.Wait)
 	defer unlock()
 	r, ok := Get(name)
 	if !ok {
@@ -705,8 +710,11 @@ func renew(ctx context.Context, name string, still func(Record) bool, good bool)
 	if !still(r) {
 		return r.Access, nil
 	}
+	if !held {
+		return waiting(r, good, ErrRenewalUnavailable)
+	}
 	if cooling(r) {
-		return waiting(r, good, nil)
+		return waiting(r, good, retryLater(r, nil))
 	}
 	if r.Refresh == "" {
 		markDead(name, r.Access)
@@ -721,7 +729,10 @@ func renew(ctx context.Context, name string, still func(Record) bool, good bool)
 	}
 	// A rotating server spends the old token before we can read its
 	// replacement. Once sent, the exchange runs under Client.Timeout.
-	t, err := tokenRequest(context.WithoutCancel(ctx), r, form)
+	t, err := given.Renew(r.TokenURL, r.Refresh, func() (tokens, string, error) {
+		t, err := tokenRequest(context.WithoutCancel(ctx), r, form)
+		return t, t.Refresh, err
+	})
 	if err != nil {
 		var te *tokenError
 		if errors.As(err, &te) {
@@ -729,7 +740,7 @@ func renew(ctx context.Context, name string, still func(Record) bool, good bool)
 			case te.Status == http.StatusTooManyRequests || te.Status/100 == 5:
 				r.RetryUnavailable = te.Status/100 == 5
 				r.RetryAt = markRetry(name, r, te.RetryAfter)
-				return waiting(r, good, err)
+				return waiting(r, good, retryLater(r, err))
 			case dead(te.Code) || te.Status == http.StatusUnauthorized:
 				markDead(name, r.Access)
 				return "", ErrExpired
@@ -738,7 +749,7 @@ func renew(ctx context.Context, name string, still func(Record) bool, good bool)
 		if errors.Is(err, errTokenTransport) {
 			r.RetryUnavailable = true
 			r.RetryAt = markRetry(name, r, 0)
-			return waiting(r, good, err)
+			return waiting(r, good, retryLater(r, err))
 		}
 		return "", err
 	}
@@ -838,13 +849,18 @@ type tokens struct {
 	Refresh   string `json:"refresh_token"`
 	ExpiresIn int64  `json:"expires_in"`
 	Scope     string `json:"scope"`
+
+	at time.Time // when they were given
 }
+
+// given is what the token endpoints gave for each refresh token.
+var given spent.Tokens[tokens]
 
 func (t tokens) expires() int64 {
 	if t.ExpiresIn <= 0 {
 		return 0
 	}
-	return clock().Add(time.Duration(t.ExpiresIn) * time.Second).UnixMilli()
+	return t.at.Add(time.Duration(t.ExpiresIn) * time.Second).UnixMilli()
 }
 
 type tokenError struct {
@@ -902,7 +918,7 @@ func tokenRequest(ctx context.Context, r Record, form url.Values) (tokens, error
 	if readErr != nil {
 		return tokens{}, fmt.Errorf("%w: %w", errTokenTransport, readErr)
 	}
-	var t tokens
+	t := tokens{at: clock()}
 	// GitHub's answers its errors with a 200 too
 	if te := (&tokenError{Status: resp.StatusCode}); json.Unmarshal(b, te) == nil && te.Code != "" {
 		return tokens{}, te

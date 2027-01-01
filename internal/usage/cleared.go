@@ -38,9 +38,6 @@ type clearSet struct {
 	passedIDs map[string]time.Time
 	// vias is the lock-free snapshot of this computer's gateway ViaIDs
 	vias *viaMap
-	// held are the session files' calls held back for a twin written from
-	// CC Switch (legacy_imports.go)
-	held *ccsHeld
 	key  string
 }
 
@@ -61,22 +58,20 @@ func readCleared() *clearSet {
 	if len(passedIDs) > 0 {
 		vias = loadViaIDs()
 	}
-	held := legacyImports().held
-	// P, I and H are left out when empty, so a key without them is the one
-	// written before they were: a computer that keeps no other's days and
-	// holds back no call builds no cache again
+	// P and I are left out when empty, so a key without them is the one
+	// written before they were: a computer that keeps no other's days builds
+	// no cache again
 	b, _ := json.Marshal(struct {
 		M []settings.UsageClear
 		N string
 		P passedWindows        `json:",omitempty"`
 		I map[string]time.Time `json:",omitempty"`
-		H string               `json:",omitempty"`
-	}{marks, names, passed, passedIDs, held.key()})
+	}{marks, names, passed, passedIDs})
 	key := string(b)
 	if cur := clearedAs.Load(); cur != nil && cur.key == key && cur.vias == vias {
 		return cur
 	}
-	c := &clearSet{marks: marks, passed: passed, passedIDs: passedIDs, vias: vias, held: held, key: key}
+	c := &clearSet{marks: marks, passed: passed, passedIDs: passedIDs, vias: vias, key: key}
 	if len(marks) > 0 {
 		c.alias = provider.UsageAlias()
 	}
@@ -97,16 +92,12 @@ func clearedNow() *clearSet { return clearedAs.Load() }
 
 // hides is whether r is left out of the rows the usage pages list beside
 // the other computers' (keepsRow): a call another computer counts in its
-// own days (passedOn), a session file's call whose twin was written from
-// CC Switch (ccsHeld), or one the user cleared (clears).
+// own days (passedOn), or one the user cleared (clears).
 func (c *clearSet) hides(r *Record) bool {
 	if c == nil {
 		return false
 	}
 	if r.Via != "" && c.passedOn(r) {
-		return true
-	}
-	if c.held.holds(r) {
 		return true
 	}
 	return c.clears(r)

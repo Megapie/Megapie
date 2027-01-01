@@ -18,7 +18,7 @@ const words = {
 };
 
 function serve(lang, saved) {
-  const settings = { lang, theme: "light", keepAwake: true };
+  const settings = { lang, theme: "light", signInLinkOnly: true };
   const state = { agents: [], profiles: [], settings };
   return async (r) => {
     const url = new URL(r.request().url());
@@ -84,13 +84,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(saved.length, 1, "saved once");
       assert.equal(saved[0].claudeNoExtraUsage, true);
       assert.equal(saved[0].claudeLeanPrompt, false, "the row beside it kept");
-      assert.equal(saved[0].keepAwake, true, "the rest kept");
+      assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
       assert.equal(saved[0].lang, lang);
       assert.deepEqual(await page.evaluate(() => [scrollX, scrollY, document.scrollingElement.scrollTop]), before, "the click moved nothing");
 
       // Settings has it no more, and its search leads to the editor
       await watchSettingsReads(page);
-      await page.goto("http://magpie.test/?view=settings&tab=models");
+      await page.goto("http://magpie.test/?view=settings&tab=general");
       await settingsDrawn(page);
       assert.equal(await page.locator("#view-settings #claudeExtraRow").count(), 0, "not in Settings");
       await page.locator("#setQ").fill(w.name);

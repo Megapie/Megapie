@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bufio"
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -10,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // heldStream is a fresh HOME whose provider "plan" streams one chunk, then
@@ -158,6 +162,47 @@ func TestDrainEndsAtItsGrace(t *testing.T) {
 	addr := s.ln.Addr().String()
 	s.lnMu.Unlock()
 	startStream(t, addr)
+	for path, body := range map[string]string{
+		"/v1/messages":  `{"model":"plan/m1","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+		"/v1/responses": `{"model":"plan/m1","stream":true,"input":"hi"}`,
+	} {
+		res, err := (&http.Client{Timeout: 15 * time.Second}).Post("http://"+addr+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		if res.StatusCode != http.StatusOK {
+			t.Fatal(path, res.Status)
+		}
+		sc := bufio.NewScanner(res.Body)
+		for !strings.Contains(sc.Text(), "first") {
+			if !sc.Scan() {
+				t.Fatalf("%s ended before the first text: %v", path, sc.Err())
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws://"+addr+"/v1/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := c.Write(ctx, websocket.MessageText, []byte(`{"type":"response.create","model":"plan/m1","input":"hi"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, frame, err := c.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(frame), "first") {
+			break
+		}
+		if strings.Contains(string(frame), `"type":"error"`) {
+			t.Fatalf("socket: %s", frame)
+		}
+	}
 	s.Drain(100 * time.Millisecond)
 	stop()
 	select {
@@ -168,13 +213,17 @@ func TestDrainEndsAtItsGrace(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the drain outlived its grace")
 	}
-	// the cut request's handler outlives the gateway's end, holding the
-	// provider catalog (holdCatalog) until it returns: the next test's
-	// catalog would be read through the hold (TestGrokGetsAgentMessageAsUser
-	// found migrations.json unread in a full run)
-	for deadline := time.Now().Add(30 * time.Second); s.Busy().Requests != 0; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the cut stream is still in flight: %d", s.Busy().Requests)
+	if n := s.InFlight(); n != 0 {
+		t.Errorf("gateway ended with %d requests still running", n)
+	}
+	var rows []usage.Record
+	usage.Visit(time.Time{}, func(r usage.Record) { rows = append(rows, r) })
+	if len(rows) != 4 {
+		t.Errorf("gateway recorded %d of four interrupted requests", len(rows))
+	}
+	for _, r := range rows {
+		if r.Status != usage.StatusCanceled || r.Canceled() || !strings.Contains(r.Error, "MegaPie") || !strings.Contains(r.Error, "shut") {
+			t.Errorf("cut request reported as %d %q (%s)", r.Status, r.Error, r.ErrType)
 		}
 	}
 }

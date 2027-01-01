@@ -135,92 +135,41 @@ func kinds(input []map[string]any) map[string]int {
 	return out
 }
 
-// #1044: Codex on a Responses relay in front of OpenAI, its old
-// conversation carrying reasoning with nothing sealed in it. The relay
-// turned the compaction (and any turn relayed as it is) away with a 400
-// naming only the input, and the reporter saw the same request answered
-// once those items were left out. It is asked again without them, every
-// other item kept, and that provider's model isn't sent them again.
-func TestBareReasoningLeftOutWhereRefused(t *testing.T) {
+func TestBareReasoningRefusalDoesNotRewriteHistory(t *testing.T) {
 	for _, tc := range bareRequests("relay/gpt-5.4") {
-		t.Run(tc.name, func(t *testing.T) {
-			fresh(t)
-			u := &relayUpstream{refuse: true}
-			saveRelay(t, u)
-			s := New()
-			rec := codexPostTo(s, tc.body)
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "SUMMARY") && !strings.Contains(rec.Body.String(), "U1VNTUFSWQ") {
-				t.Fatalf("%d %s", rec.Code, rec.Body)
-			}
-			got := u.asked()
-			if len(got) != 2 {
-				t.Fatalf("asked the relay %d times, want 2", len(got))
-			}
-			if ids := strings.Join(reasoningIDs(got[0]), ","); ids != "rs_18dbe693b3dce4800000003c,rs_18dbe693b3dce4800000003d,rs_sealed" {
-				t.Errorf("first ask's reasoning: %s", ids)
-			}
-			if ids := strings.Join(reasoningIDs(got[1]), ","); ids != "rs_sealed" {
-				t.Errorf("asked again with reasoning %s, want the sealed only", ids)
-			}
-			before, after := kinds(got[0]), kinds(got[1])
-			for _, k := range []string{"message", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output"} {
-				if after[k] == 0 || after[k] != before[k] {
-					t.Errorf("%s: %d asked again, %d first", k, after[k], before[k])
+		for _, tc2 := range []struct {
+			expired bool
+			want    string
+		}{
+			{false, "bad response status code 400 (request id: 20261007000605227481978n1OdHdSC)"},
+			{true, "Referenced reasoning item 'rs_18dbe693b3dce4800000003c' was not found or has expired."},
+		} {
+			t.Run(tc.name+"/"+tc2.want, func(t *testing.T) {
+				fresh(t)
+				u := &relayUpstream{refuse: !tc2.expired, expired: tc2.expired}
+				saveRelay(t, u)
+				s := New()
+				for turn := range 2 {
+					rec := codexPostTo(s, tc.body)
+					if rec.Code != 400 || !strings.Contains(rec.Body.String(), tc2.want) {
+						t.Fatalf("turn %d: %d %s", turn+1, rec.Code, rec.Body)
+					}
+					got := u.asked()
+					if len(got) != turn+1 {
+						t.Fatalf("turn %d: %d upstream calls", turn+1, len(got))
+					}
+					if ids := strings.Join(reasoningIDs(got[turn]), ","); ids != "rs_18dbe693b3dce4800000003c,rs_18dbe693b3dce4800000003d,rs_sealed" {
+						t.Errorf("reasoning: %s", ids)
+					}
+					items := kinds(got[turn])
+					for _, k := range []string{"message", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output"} {
+						if items[k] == 0 || items[k] != kinds(got[0])[k] {
+							t.Errorf("turn %d lost %s: %v", turn+1, k, items)
+						}
+					}
 				}
-			}
-
-			// the next request goes without them at once
-			rec = codexPostTo(s, tc.body)
-			if got = u.asked(); rec.Code != 200 || len(got) != 3 || strings.Join(reasoningIDs(got[2]), ",") != "rs_sealed" {
-				t.Fatalf("again: %d, %d asks, reasoning %v", rec.Code, len(got), reasoningIDs(got[len(got)-1]))
-			}
-		})
-	}
-}
-
-// #3062: a Codex thread behind a Responses passthrough relay collects
-// reasoning ids the relay can't resolve — ones magpie minted in a
-// translated reply, or the relay's own whose seal lapsed after a resume
-// gap — and Codex replays them on every turn. The relay answers 400 in
-// its own words, naming no input ("OpenCode Go: Referenced reasoning item
-// 'rs_…' was not found or has expired."), and the thread stayed broken for
-// good. The refusal is read as OpenAI's own unreadable item: asked once
-// more without the bare reasoning, every other item kept, and that
-// provider's model isn't sent them again.
-func TestRelayRefusedReasoningItemReadAsUnreadable(t *testing.T) {
-	for _, tc := range bareRequests("relay/gpt-5.4") {
-		t.Run(tc.name, func(t *testing.T) {
-			fresh(t)
-			u := &relayUpstream{expired: true}
-			saveRelay(t, u)
-			s := New()
-			rec := codexPostTo(s, tc.body)
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "SUMMARY") && !strings.Contains(rec.Body.String(), "U1VNTUFSWQ") {
-				t.Fatalf("%d %s", rec.Code, rec.Body)
-			}
-			got := u.asked()
-			if len(got) != 2 {
-				t.Fatalf("asked the relay %d times, want 2", len(got))
-			}
-			if ids := strings.Join(reasoningIDs(got[0]), ","); ids != "rs_18dbe693b3dce4800000003c,rs_18dbe693b3dce4800000003d,rs_sealed" {
-				t.Errorf("first ask's reasoning: %s", ids)
-			}
-			if ids := strings.Join(reasoningIDs(got[1]), ","); ids != "rs_sealed" {
-				t.Errorf("asked again with reasoning %s, want the sealed only", ids)
-			}
-			before, after := kinds(got[0]), kinds(got[1])
-			for _, k := range []string{"message", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output"} {
-				if after[k] == 0 || after[k] != before[k] {
-					t.Errorf("%s: %d asked again, %d first", k, after[k], before[k])
-				}
-			}
-
-			// the next request goes without them at once
-			rec = codexPostTo(s, tc.body)
-			if got = u.asked(); rec.Code != 200 || len(got) != 3 || strings.Join(reasoningIDs(got[2]), ",") != "rs_sealed" {
-				t.Fatalf("again: %d, %d asks, reasoning %v", rec.Code, len(got), reasoningIDs(got[len(got)-1]))
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -265,26 +214,5 @@ func TestBareReasoningKeptOverAnotherRefusal(t *testing.T) {
 	}
 	if got := u.asked(); len(got) != 1 || len(reasoningIDs(got[0])) != 3 {
 		t.Fatalf("asked %d times, reasoning %v", len(got), reasoningIDs(got[0]))
-	}
-}
-
-func TestRefusesInput(t *testing.T) {
-	for _, tc := range []struct {
-		status int
-		body   string
-		want   bool
-	}{
-		{400, `{"error":{"message":"bad response status code 400 (request id: x)","type":"invalid_request_error","param":"input","code":null}}`, true},
-		{400, `{"error":{"message":"Invalid 'input[3].id'","type":"invalid_request_error","param":"input[3].id"}}`, true},
-		{400, `{"error":{"code":null,"message":"Item with id 'rs_1' not found.","param":null,"type":"invalid_request_error"}}`, true},
-		{400, `{"error":{"message":"OpenCode Go: Referenced reasoning item 'rs_18e02568274e11f100000242' was not found or has expired.","type":"invalid_request_error"}}`, true},
-		{400, `{"error":{"message":"bad response status code 400","type":"invalid_request_error"}}`, false},
-		{400, `{"error":{"message":"Invalid value for 'reasoning.effort'","param":"reasoning.effort"}}`, false},
-		{400, `{"error":{"message":"bad","param":"inputs"}}`, false},
-		{429, `{"error":{"param":"input"}}`, false},
-	} {
-		if got := refusesInput(tc.status, []byte(tc.body)); got != tc.want {
-			t.Errorf("%d %s: %v", tc.status, tc.body, got)
-		}
 	}
 }

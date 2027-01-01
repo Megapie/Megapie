@@ -57,7 +57,9 @@ func (r *report) addPoint(index map[string]int, at time.Time, x request, m *memb
 		sample[0] += *x.Cost
 	}
 	sample[1] += float64(x.Input + x.Read + x.Output)
-	sample[2]++
+	if !x.tried {
+		sample[2]++
+	}
 	p[id] = sample
 }
 
@@ -192,7 +194,7 @@ func markRedo(rows []request) {
 	for i := len(rows) - 1; i >= 0; i-- {
 		x := &rows[i]
 		n := x.Input + x.Read
-		if n == 0 || x.Failed || x.Canceled {
+		if n == 0 || x.Failed || x.Canceled || x.tried {
 			continue
 		}
 		k := lane{x.Session, x.Provider, x.Model, x.sub, x.Kind}

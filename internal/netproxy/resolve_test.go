@@ -89,7 +89,9 @@ func newResolveEnv(t *testing.T, system map[string]string) *resolveEnv {
 	t.Cleanup(e.srv.Close)
 	_, e.port, _ = net.SplitHostPort(e.srv.Listener.Addr().String())
 	var dialer net.Dialer
+	clearProxyEnv(t)
 	base := &http.Transport{
+		Proxy:             Func,
 		ForceAttemptHTTP2: true,
 		TLSClientConfig:   &tls.Config{RootCAs: pool},
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -273,7 +275,7 @@ func TestResolveOnlyItsHost(t *testing.T) {
 	if got := e.dialed(); !slices.Equal(got, []string{"other.example.com:" + e.port}) {
 		t.Errorf("dialled %v", got)
 	}
-	if _, err := e.get(With(WithResolve(context.Background(), rule), "")); err == nil {
+	if _, err := e.get(WithoutProvider(WithResolve(context.Background(), rule))); err == nil {
 		t.Error("a request made for another provider took this one's rule")
 	}
 }
@@ -306,12 +308,9 @@ func TestResolveNotThroughAProxy(t *testing.T) {
 	t.Cleanup(proxy.Close)
 	pu, _ := url.Parse(proxy.URL)
 	rule := map[string][]string{"api.example.com": {"127.0.0.1:" + deadPort(t)}}
-	ctx := With(context.Background(), "")
-	ctx = WithResolve(With(ctx, proxy.URL), rule)
-	_ = ctx
-	ctx = With(context.Background(), proxy.URL)
-	ctx = WithResolve(ctx, rule)
-	// With(…) drops a rule made before it; the rule is made after it, as Via does
+	clearProxyEnv(t)
+	t.Setenv("ALL_PROXY", proxy.URL)
+	ctx := WithResolve(context.Background(), rule)
 	got, err := e.get(ctx)
 	if err != nil {
 		t.Fatalf("through the proxy: %v", err)
@@ -350,7 +349,9 @@ func TestResolveLeavesAProxyOfTheSameNameAlone(t *testing.T) {
 	_, pp, _ := net.SplitHostPort(proxy.Listener.Addr().String())
 	via := "http://api.example.com:" + pp
 	rule := map[string][]string{"api.example.com": {"127.0.0.1:" + deadPort(t)}}
-	if _, err := e.get(WithResolve(With(context.Background(), via), rule)); err != nil {
+	clearProxyEnv(t)
+	t.Setenv("ALL_PROXY", via)
+	if _, err := e.get(WithResolve(context.Background(), rule)); err != nil {
 		t.Fatal(err)
 	}
 	if d := e.dialed(); !slices.Equal(d, []string{"api.example.com:" + pp}) {

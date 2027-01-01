@@ -10,8 +10,6 @@ import (
 	"net/url"
 	"strings"
 	"testing"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // stubLookup answers names from m for the test, and forgets what earlier
@@ -30,27 +28,23 @@ func stubLookup(t *testing.T, m map[string]string) {
 }
 
 // #982: with a proxy set, a Remote magpie on the user's network is asked
-// directly; a vendor still goes through the proxy, and so does a provider
-// with a proxy of its own.
+// directly; a vendor still goes through the proxy, without a separate setting.
 func TestLANGoesAroundTheProxy(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	settings.Save(settings.Settings{Proxy: "127.0.0.1:7890"})
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:7890")
 	stubLookup(t, map[string]string{"server.lan": "192.168.131.20", "nas.tail1234.ts.net": "100.101.102.103", "api.openai.com": "162.159.140.245"})
-	req := func(host, choice string) *http.Request {
-		return (&http.Request{URL: &url.URL{Scheme: "http", Host: host}}).WithContext(With(context.Background(), choice))
+	req := func(host string) *http.Request {
+		return &http.Request{URL: &url.URL{Scheme: "http", Host: host}}
 	}
 	for _, h := range []string{"192.168.131.20:3425", "10.0.0.5:3425", "172.20.1.1", "100.101.102.103:3425", "[fd7a:115c:a1e0::1]:3425", "server.lan:3425", "nas.tail1234.ts.net:3425", "mac-mini.local:3425"} {
-		if p, err := Func(req(h, "")); p != nil || err != nil {
+		if p, err := Func(req(h)); p != nil || err != nil {
 			t.Errorf("%s: through %v (%v), want direct", h, p, err)
 		}
 	}
 	for _, h := range []string{"api.openai.com", "unresolvable.example", "8.8.8.8"} {
-		if p, _ := Func(req(h, "")); p == nil || p.Host != "127.0.0.1:7890" {
+		if p, _ := Func(req(h)); p == nil || p.Host != "127.0.0.1:7890" {
 			t.Errorf("%s: %v, want the proxy", h, p)
 		}
-	}
-	if p, _ := Func(req("192.168.131.20:3425", "socks5://127.0.0.1:1080")); p == nil || p.Host != "127.0.0.1:1080" {
-		t.Errorf("a provider's own proxy: %v", p)
 	}
 }
 
@@ -90,7 +84,7 @@ func TestLANModelListNotThroughProxy(t *testing.T) {
 	defer remote.Close()
 
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	settings.Save(settings.Settings{Proxy: proxy.URL})
+	t.Setenv("ALL_PROXY", proxy.URL)
 	clear(lanCache.m)
 	c := &http.Client{Transport: Dispatch(&http.Transport{Proxy: Func})}
 	req, _ := http.NewRequest("GET", remote.URL+"/v1/models", nil)

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/yetone/magpie/internal/ident"
 )
 
 // DeepSeek Harness's calls, read as its session summaries are (dsh.go): an
@@ -191,9 +193,7 @@ func dshUpstream(src dshSource) string {
 }
 
 // dshGatewayProvider is whether a dsh provider is magpie's own gateway, by the
-// names magpie writes it under ("magpie", "magpie-responses",
-// "magpie-anthropic" and "magpie-gemini", one route per protocol —
-// agent.dshKinds — and "dial"). A call
+// names magpie writes it under (ident.DshRoute, and "dial"). A call
 // through it is logged by the gateway itself, and dsh sends the gateway no
 // session header (unlike Codex and OpenCode), so the two records cannot be
 // paired afterwards: the token counts differ call to call and there is no id
@@ -208,13 +208,6 @@ func dshUpstream(src dshSource) string {
 // URL to the read would tell the two apart.
 func dshGatewayProvider(src dshSource) bool {
 	p := dshUpstream(src)
-	if p == "" {
-		return false
-	}
-	switch p {
-	case "megapie", "megapie-responses", "megapie-anthropic", "megapie-gemini",
-		"magpie", "magpie-responses", "magpie-anthropic", "magpie-gemini", "dial":
-		return true
-	}
-	return false
+	_, _, ours := ident.DshRoute(p)
+	return ours || p == "dial"
 }

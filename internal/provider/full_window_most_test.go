@@ -62,15 +62,6 @@ func TestFullWindowTellsTheMostAModelTakes(t *testing.T) {
 	check("Full window on", map[string]int{"codex": 872000, "claude": 872000, "claude-desktop": 872000, "grok": 872000, "kigi": 872000,
 		"pi": 272000, "opencode": 272000, "dsh": 272000})
 
-	// the longest context for every model still holds
-	if err := SetContextCap(500000); err != nil {
-		t.Fatal(err)
-	}
-	check("a 500K cap", map[string]int{"codex": 500000, "claude": 500000})
-	if err := SetContextCap(0); err != nil {
-		t.Fatal(err)
-	}
-
 	// Codex's own Long conversations, Full window off, over every agent's
 	if err := SetAgentCompact("codex", &settings.AgentCompact{}); err != nil {
 		t.Fatal(err)

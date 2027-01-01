@@ -161,29 +161,3 @@ func TestPlanListsNotCopied(t *testing.T) {
 		t.Fatalf("%d bytes copied for a plan nothing is left out of", r.AllocedBytesPerOp())
 	}
 }
-
-// The guard of a reply of a few lines holds a few lines' units, and one of
-// many the last loopWindow.
-func TestLoopGuardGrowsWithItsReply(t *testing.T) {
-	g := &loopGuard{}
-	for i := range 6 {
-		if _, ok := g.text.add(fmt.Sprintf("Line %d says something else.\n", i)); ok {
-			t.Fatal("a loop in six lines")
-		}
-	}
-	if n := cap(g.text.ring) + cap(g.text.cycle.ring); n == 0 || n > 32 {
-		t.Fatalf("%d units' room for six lines", n)
-	}
-	if g.think.ring != nil {
-		t.Fatal("room for reasoning, of which there was none")
-	}
-	for i := range 3 * loopWindow {
-		g.text.add(fmt.Sprintf("Word%s says something else.\n", string(rune('a'+i%26))+string(rune('a'+i/26))))
-	}
-	if n := len(g.text.ring); n != loopWindow {
-		t.Fatalf("%d units kept, want the last %d", n, loopWindow)
-	}
-	if n := len(g.text.cycle.words); n != loopWindow || len(g.text.cycle.data) != n || len(g.text.cycle.ring) != n {
-		t.Fatalf("%d units kept for the cycle, want the last %d", n, loopWindow)
-	}
-}

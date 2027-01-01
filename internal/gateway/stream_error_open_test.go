@@ -5,20 +5,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A key or account whose stream says it's rate limited (a 429 as an error
-// event, before any content) and then keeps its connection open hands the
-// turn to the next one at once; with none left, the agent is told the
-// error at once. Read on until the vendor hung up, the agent waited with
-// nothing sent, not even headers, and the next account was asked only
-// then (Discord: after an account's 429, Hermes waited with nothing shown
-// until the preferred account was changed).
-func TestStreamErrorKeptOpenFailsOverAtOnce(t *testing.T) {
+func TestStreamErrorReturnsBeforeUpstreamCloses(t *testing.T) {
 	chatAnswer := sse(`data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"}}]}`,
 		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
 		`data: [DONE]`)
@@ -40,7 +34,9 @@ func TestStreamErrorKeptOpenFailsOverAtOnce(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				fresh(t)
+				var requests atomic.Int32
 				up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requests.Add(1)
 					io.ReadAll(r.Body)
 					key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 					if key == "" {
@@ -93,11 +89,8 @@ func TestStreamErrorKeptOpenFailsOverAtOnce(t *testing.T) {
 				if took := time.Since(began); err != nil || took > 3*time.Second {
 					t.Fatalf("answered after %v (%v): %d %s", took, err, res.StatusCode, b)
 				}
-				if !both && (res.StatusCode != 200 || !strings.Contains(string(b), "hello") && !strings.Contains(string(b), "from b")) {
-					t.Fatalf("the next key didn't answer: %d %s", res.StatusCode, b)
-				}
-				if both && !strings.Contains(string(b), "rate limited") {
-					t.Fatalf("the agent isn't told: %d %s", res.StatusCode, b)
+				if res.StatusCode != 200 || strings.Count(string(b), "rate limited") != 1 || requests.Load() != 1 || strings.Contains(string(b), "hello") || strings.Contains(string(b), "from b") {
+					t.Fatalf("client got %d %s after %d requests", res.StatusCode, b, requests.Load())
 				}
 			})
 		}

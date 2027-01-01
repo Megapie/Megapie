@@ -38,9 +38,8 @@ import (
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/legacy"
-	"github.com/yetone/magpie/internal/netproxy"
+
 	"github.com/yetone/magpie/internal/plugin"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 )
 
@@ -275,10 +274,7 @@ func parseLoginFile(b []byte) (*loginFile, error) {
 }
 
 func loginIDsFor(agent string) func(string) string {
-	var ids map[[2]string]string
-	if !settings.AccountDiscoveryOff() {
-		ids = rawLoginFile().ids
-	}
+	ids := rawLoginFile().ids
 	return func(user string) string {
 		if id := ids[[2]string{agent, accountKey(user)}]; id != "" {
 			return id
@@ -356,9 +352,6 @@ var loginsCopied atomic.Int64
 // a copy of the whole list for each was 61 MB of what twenty window polls
 // allocated.
 func sharedLogins() []savedLogin {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	// an account whose timed stop is over is on again for every reader
 	// at once, before the next write keeps it so (KeepTimedOffWoken)
 	ls, _ := wakeDue(rawLogins(), offClock())
@@ -425,9 +418,6 @@ func writeLogins(ls []savedLogin) error { return writeLoginsTold(ls, true) }
 // idle magpie built every catalog again each seenEvery, ~42 MB for dsh's
 // round alone. A reader still finds the file's new time and size.
 func writeLoginsTold(ls []savedLogin, tell bool) error {
-	if settings.AccountDiscoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	// every account gets its stable id before it is written (#905): the
 	// one it has, or the stand-in made of its name, there to stay
 	for i := range ls {
@@ -885,7 +875,7 @@ func claudeProfilePath() string {
 }
 
 func readClaudeProfile() (map[string]any, error) {
-	b, err := readAccountFile(claudeProfilePath())
+	b, err := os.ReadFile(claudeProfilePath())
 	if err != nil {
 		return nil, err
 	}
@@ -902,9 +892,6 @@ func readClaudeProfile() (map[string]any, error) {
 // signed in to, read again only when the file changes: it is large, and a
 // page asks for it for every provider it lists. It must not be changed.
 func claudeProfileAccount() (map[string]any, bool) {
-	if settings.AccountDiscoveryOff() {
-		return nil, false
-	}
 	acct, err := filememo.Read("claude account", claudeProfilePath(), parseClaudeAccount)
 	return acct, err == nil && acct != nil
 }
@@ -937,12 +924,9 @@ func parseClaudeAccount(b []byte) (map[string]any, error) {
 // when set), read again only when the file changes. Only read, never
 // written: the answers are the user's. A file that isn't there trusts
 // nothing; one that can't be read or parsed, which Claude Code may be
-// writing, or account discovery turned off, is an error: unknown. What it
+// writing is an error: unknown. What it
 // returns is shared and must not be changed.
 func ClaudeTrustedProjects() (map[string]bool, error) {
-	if settings.AccountDiscoveryOff() {
-		return nil, errAccountDiscoveryOff
-	}
 	trusted, err := filememo.Read("claude trusted projects", claudeProfilePath(), func(b []byte) (map[string]bool, error) {
 		var m struct {
 			Projects map[string]struct {
@@ -1063,9 +1047,6 @@ func codexSignedOutWhy() Words {
 
 // liveLogin reads the account an agent is signed in to now.
 func liveLogin(agent string) (savedLogin, bool) {
-	if settings.AccountDiscoveryOff() {
-		return savedLogin{}, false
-	}
 	switch agent {
 	case "codex":
 		return codexLoginIn(codexHome())
@@ -1241,9 +1222,6 @@ func accountRemoved(agent string) bool {
 }
 
 func rememberLogins(force bool) {
-	if settings.AccountDiscoveryOff() {
-		return
-	}
 	// the time first, and the lock only for a look that is due: taken
 	// first, every ask (each list of accounts, each page's read) made and
 	// locked logins.json.lock, ~370 times in a start's first 25s on
@@ -1418,9 +1396,6 @@ var loginsRuns atomic.Int64
 
 func loginsNow(agent string) []Login {
 	loginsRuns.Add(1)
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	if pp, ok := pluginOfAgent(agent); ok {
 		return pluginLoginList(pp)
 	}
@@ -1693,9 +1668,6 @@ func loginRoom(agent string) func(user string) (known, spent bool) {
 // sign-in of a Claude Code on the gateway (claudeOnGateway); a switch the
 // user makes there asks only while it keeps its own claude.ai sign-in.
 func SwitchLogin(agent, user string) error {
-	if settings.AccountDiscoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	// the user's own choice: magpie doesn't sign the agent back in to the
 	// account it moved it off
 	if slices.Contains(loginAgents, agent) {
@@ -1738,14 +1710,6 @@ func switchLoginBy(agent, user string, byMagpie bool) error {
 	from, err := switchSavedLogin(agent, user)
 	if err == nil && agent == "codex" && from != "" {
 		noteCodexSwitchBy(from, user, byMagpie)
-	}
-	if err == nil && agent == "claude" {
-		// the account's own way out goes with it (#1807)
-		if p, perr := SyncClaudeProxyEnv(user); perr != nil {
-			log.Printf("claude: writing %s's proxy to settings.json: %v", user, perr)
-		} else if p != "" {
-			log.Printf("claude: Claude Code sessions started from now on go through %s's proxy %s", user, netproxy.Redact(p))
-		}
 	}
 	return err
 }
@@ -1996,9 +1960,6 @@ func putClaudeLogin(l savedLogin) error {
 // Code's last one that it can be signed in to is kept, and the removal
 // refused (SignedInError, Only): magpie never signs Claude Code out.
 func ForgetLogin(agent, user string) error {
-	if settings.AccountDiscoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	if pp, ok := pluginOfAgent(agent); ok {
 		return forgetPluginLogin(pp, user)
 	}
@@ -2343,3 +2304,5 @@ func claudeProfileKey(profile json.RawMessage) string {
 	}
 	return strings.ToLower(strings.TrimSpace(email)) + " " + org
 }
+
+func HasClaudeAccounts() bool { return len(Logins("claude")) != 0 }

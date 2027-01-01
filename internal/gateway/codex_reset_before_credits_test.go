@@ -7,14 +7,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// tongzhenbao on X: a Codex account set to spend a reset by itself when
-// its week runs out (that switch alone on), its week used up, holding a
-// reset that runs out after the week starts again, and let spend its
-// credits. ChatGPT answers it on its credits, so nothing refuses it as out
-// of its allowance, and the reset was never spent while ~10k credits were.
-// The reset is spent before the turn goes on the credits, once a week;
-// with the week's switch off, the turn goes on the credits as before.
-func TestCodexResetBeforeCredits(t *testing.T) {
+func TestCodexNoResetBeforeCredits(t *testing.T) {
 	reporter := func(t *testing.T, b *resetBackend, user, acct string) {
 		t.Helper()
 		// answers all the same, on its credits; the reset held runs out
@@ -34,13 +27,13 @@ func TestCodexResetBeforeCredits(t *testing.T) {
 		reporter(t, b, "Me@example.com", "acct-1")
 		srv := New()
 		code, body := resetPost(t, srv)
-		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" || spent != "acct-1" {
+		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" || spent != "" {
 			t.Fatalf("%d %s tried %q spent %q", code, body, tried, spent)
 		}
-		if got := resetsTraced(srv); len(got) != 1 || got[0] != "me@example.com: 2 windows started again" {
+		if got := resetsTraced(srv); len(got) != 0 {
 			t.Fatalf("traced %v", got)
 		}
-		if calls := srv.Recent(); len(calls) == 0 || !strings.Contains(calls[0].Fallback, "before its credits") {
+		if calls := srv.Recent(); len(calls) != 1 || calls[0].Fallback != "" {
 			t.Fatalf("request log %+v", calls)
 		}
 		// used up again in the same week: the credits go on, no second reset
@@ -50,7 +43,7 @@ func TestCodexResetBeforeCredits(t *testing.T) {
 		if code, _ := resetPost(t, srv); code != 200 {
 			t.Fatalf("second time in the week: %d", code)
 		}
-		if _, spent := b.seen(); spent != "acct-1" {
+		if tried, spent := b.seen(); tried != "acct-1,acct-1" || spent != "" {
 			t.Fatalf("second time in the week spent %q", spent)
 		}
 	})
@@ -63,10 +56,10 @@ func TestCodexResetBeforeCredits(t *testing.T) {
 		reporter(t, b, "me@example.com", "acct-1")
 		srv := New()
 		code, body := resetPost(t, srv)
-		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" || spent != "acct-1" {
+		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" || spent != "" {
 			t.Fatalf("%d %s tried %q spent %q", code, body, tried, spent)
 		}
-		if got := resetsTraced(srv); len(got) != 1 || got[0] != "me@example.com: 2 windows started again" {
+		if got := resetsTraced(srv); len(got) != 0 {
 			t.Fatalf("traced %v", got)
 		}
 	})

@@ -177,7 +177,7 @@ func (s *Reader) find(ctx context.Context, nodes []instance, q searchQuery) (mat
 	var out matches
 	first := true
 	for _, r := range slices.Backward(rows) {
-		if r.Session != q.Session || r.At < since || !slices.ContainsFunc(nodes, func(n instance) bool { return n.owns(r.Provider, r.Node) }) {
+		if r.tried || r.Session != q.Session || r.At < since || !slices.ContainsFunc(nodes, func(n instance) bool { return n.owns(r.Provider, r.Node) }) {
 			continue
 		}
 		if gateway.ArchiveVersion() != version {

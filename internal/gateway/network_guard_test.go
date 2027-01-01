@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/netguard"
 )
 
 // Whatever the gateway opens for itself is refused before it leaves this
@@ -25,9 +25,7 @@ func TestNoConnectionLeavesThisComputer(t *testing.T) {
 	try := func(name string, rt http.RoundTripper, u, via, host string) {
 		t.Helper()
 		ctx := context.Background()
-		if via != "" {
-			ctx = netproxy.With(ctx, via)
-		}
+		t.Setenv("ALL_PROXY", via)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -58,11 +56,8 @@ func TestNoConnectionLeavesThisComputer(t *testing.T) {
 			try("a URL's download", publicClient.Transport, u, via, "vendor.invalid")
 		}
 	}
-	if err := dialHost(context.Background(), "vendor.invalid:443"); err == nil || !strings.Contains(err.Error(), refused) {
-		t.Errorf("the offline check: %v", err)
-	}
-	if err := reachDial(context.Background(), "vendor.invalid:443"); err == nil || !strings.Contains(err.Error(), refused) {
-		t.Errorf("the LAN check: %v", err)
+	if err := netguard.Held("vendor.invalid:443"); err == nil || !strings.Contains(err.Error(), refused) {
+		t.Errorf("outbound dial: %v", err)
 	}
 	if _, err := lookupIP(context.Background(), "vendor.invalid"); err == nil || !strings.Contains(err.Error(), refused) {
 		t.Errorf("a name's lookup: %v", err)

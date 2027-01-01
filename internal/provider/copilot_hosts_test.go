@@ -305,7 +305,7 @@ func savedCopilotUsers(t *testing.T) string {
 	return strings.Join(out, " ")
 }
 
-// An enterprise account's proxy, cap, models and concurrency, saved under
+// An enterprise account's cap, models and concurrency, saved under
 // its login alone before #1220, are its own still once it is named with
 // its host; a github.com account of that login added after has none of
 // them (#1220).
@@ -322,9 +322,6 @@ func TestCopilotRenameKeepsSettings(t *testing.T) {
 	if got := savedCopilotUsers(t); got != "hubot mona@a.ghe.com" {
 		t.Fatalf("logins.json: %s", got)
 	}
-	if got := ProxyOfLogin("copilot", "mona@a.ghe.com"); got != "http://127.0.0.1:9" {
-		t.Fatalf("proxy: %q", got)
-	}
 	if got := AccountCapOf("copilot", "mona@a.ghe.com"); got != 70 {
 		t.Fatalf("cap: %v", got)
 	}
@@ -340,9 +337,6 @@ func TestCopilotRenameKeepsSettings(t *testing.T) {
 	}
 	if err := addCopilotLogin("mona", "Pro", "gho_m", ""); err != nil {
 		t.Fatal(err)
-	}
-	if got := ProxyOfLogin("copilot", "mona"); got != "" {
-		t.Fatalf("github.com's mona took the enterprise one's proxy: %q", got)
 	}
 	if got := AccountCapOf("copilot", "mona"); got != 0 {
 		t.Fatalf("github.com's mona took the enterprise one's cap: %v", got)
@@ -371,8 +365,8 @@ func TestCopilotOwnGHERenameKeepsSettings(t *testing.T) {
 	if got := copilotNames(); got != "mona@a.ghe.com*" {
 		t.Fatalf("listed: %s", got)
 	}
-	if AccountCapOf("copilot", "mona@a.ghe.com") != 60 || ProxyOfLogin("copilot", "mona@a.ghe.com") != "direct" {
-		t.Fatalf("settings: cap %v proxy %q", AccountCapOf("copilot", "mona@a.ghe.com"), ProxyOfLogin("copilot", "mona@a.ghe.com"))
+	if AccountCapOf("copilot", "mona@a.ghe.com") != 60 {
+		t.Fatalf("cap %v", AccountCapOf("copilot", "mona@a.ghe.com"))
 	}
 	if got := savedCopilotUsers(t); got != "mona@a.ghe.com" {
 		t.Fatalf("logins.json: %s", got)
@@ -405,7 +399,7 @@ func TestCopilotRenameWaitsForSettings(t *testing.T) {
 	}
 	renameFailedAt = time.Time{}
 	copilotNames()
-	if ProxyOfLogin("copilot", "mona@a.ghe.com") != "http://127.0.0.1:9" || AccountCapOf("copilot", "mona@a.ghe.com") != 70 {
+	if AccountCapOf("copilot", "mona@a.ghe.com") != 70 {
 		t.Fatalf("settings not moved once readable: %+v", load().Providers)
 	}
 	if got := savedCopilotUsers(t); !strings.Contains(got, "mona@a.ghe.com") {
@@ -417,7 +411,7 @@ func TestCopilotRenameWaitsForSettings(t *testing.T) {
 func TestCopilotRenameKeepsNewNamesSetting(t *testing.T) {
 	oldGHEFiles(t, `{"providers": [{"id": "copilot", "accountCaps": {"mona": 70, "mona@a.ghe.com": 40}, "accountProxies": {"mona": "direct"}}]}`)
 	copilotNames()
-	if AccountCapOf("copilot", "mona@a.ghe.com") != 40 || ProxyOfLogin("copilot", "mona@a.ghe.com") != "direct" {
+	if AccountCapOf("copilot", "mona@a.ghe.com") != 40 {
 		t.Fatalf("settings: %+v", load().Providers)
 	}
 }

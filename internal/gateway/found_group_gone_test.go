@@ -7,11 +7,7 @@ import (
 	"testing"
 )
 
-// Codex, switched off a model magpie no longer serves, compacts the thread
-// on the old model first (model_downshift): that compaction is magpie's own
-// local summary, never the turn's 404, so the thread goes on on the model
-// it was switched to.
-func TestCodexLeavingGoneGroupCompactsLocally(t *testing.T) {
+func TestCodexLeavingGoneGroupReturnsNotFound(t *testing.T) {
 	fresh(t)
 	serveOn(t, "a", "ka", []string{"gpt-5.6-sol"}, &keyed{})
 	meta := `{"session_id":"th1","thread_id":"th1","turn_id":"tu1","request_kind":"compaction","compaction":{"trigger":"auto","reason":"model_downshift","implementation":"responses_compaction_v2","phase":"pre_turn","strategy":"memento"}}`
@@ -24,7 +20,7 @@ func TestCodexLeavingGoneGroupCompactsLocally(t *testing.T) {
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body))
 	req.Header.Set(turnMetadataHeader, meta)
 	New().Handler().ServeHTTP(rec, req)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "response.completed") {
+	if rec.Code != 404 || !strings.Contains(rec.Body.String(), "group/auto-gpt-6-1-sol") || strings.Contains(rec.Body.String(), "response.completed") {
 		t.Fatalf("compaction on a gone group: %d %s", rec.Code, rec.Body.String())
 	}
 }

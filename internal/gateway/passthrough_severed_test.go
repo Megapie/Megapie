@@ -177,29 +177,24 @@ func TestPassthroughChatSeveredAtLineEnd(t *testing.T) {
 	chatEventsSevered(t)
 }
 
-// A reply the loop guard cuts (cutLoop) while the client is mid-line ends
-// in the same joined event: what is appended after it must begin after a
-// blank line too.
-func TestLoopCutMidLine(t *testing.T) {
+func TestRepeatedTextBeforeSeveredStream(t *testing.T) {
 	fresh(t)
-	run := strings.Repeat("mcp ", 1024) // 4096 chars, no break in it: one run-on unit
+	run := strings.Repeat("mcp ", 1024)
 	delta := func(txt string) string {
 		b, _ := json.Marshal(map[string]any{"type": "content_block_delta", "index": 0,
 			"delta": map[string]any{"type": "text_delta", "text": txt}})
 		return "event: content_block_delta\ndata: " + string(b) + "\n\n"
 	}
-	// the second run-on unit trips the guard (loop_guard.go: two units cut
-	// at 4096 are a loop); the line after it stops mid-line, and the write
-	// that trips ends there
 	f := &fake{reply: anthropicStart + delta(run) + delta(run) + "event: content_block_delta\ndata: {\"type\":\"te"}
 	setup(t, "anthropic", f)
 	code, body := postMessages(t, `{"model":"fake/m1","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
 	if code != 200 {
 		t.Fatalf("status = %d, want 200; body: %s", code, body)
 	}
-	if !strings.Contains(body, "stuck in a loop") {
-		t.Fatalf("the run-on reply was not cut by the loop guard: %s", body[:min(600, len(body))])
+	if strings.Count(body, run) != 2 || strings.Contains(body, "stuck in a loop") || strings.Contains(body, "message_stop") {
+		t.Fatalf("repeated text or end changed, tail %q", body[max(0, len(body)-400):])
 	}
+	atLineEnd(t, body)
 	// the upstream's own last line is the only event the client may read
 	// unparseable: a join of two halves is magpie's doing
 	joined := 0
@@ -293,9 +288,6 @@ func TestPassthroughResponsesBigLastEvent(t *testing.T) {
 	f := &fake{reply: reply}
 	setup(t, "responses", f)
 	code, body := post(t, "/v1/responses", `{"model":"fake/m1","stream":true,"input":"hi"}`)
-	// a stream held past keepHeldEvery (5s; 5.83s on macOS CI at
-	// 2d106b5c1) has its agent kept alive with a comment at a line's
-	// start, which is no change to the reply: only those are left out
 	kept := regexp.MustCompile(`(?m)^: keepalive\n`).ReplaceAllString(body, "")
 	if want := namedAs(reply, "fake/m1"); code != 200 || kept != want {
 		i := 0

@@ -80,40 +80,6 @@ func relayedChat(t *testing.T, body string, up ...string) (text string, calls ma
 	return text, calls, finish, raw
 }
 
-// A call DeepSeek wrote into its text, as Hermes' <tool_call> block, its
-// tag split across chunks, reaches a Chat client as the call it is, after
-// the text before it, and the reply ends as one that called a tool.
-func TestTextWrittenCallRelayed(t *testing.T) {
-	text, calls, finish, raw := relayedChat(t, `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}],`+textCallTools+`}`,
-		chunkOf("我先看看目录。\n\n<tool"),
-		chunkOf(`_call>{"name":"bash","arguments":{"command":"ls -la"}}`),
-		chunkOf("</tool_call>"),
-		stopChunk)
-	if text != "我先看看目录。\n\n" || calls["bash"] != `{"command":"ls -la"}` || finish != "tool_calls" || strings.Contains(raw, "tool_call>") {
-		t.Fatalf("text %q calls %v finish %q\n%s", text, calls, finish, raw)
-	}
-	if !strings.Contains(raw, `"total_tokens":5`) {
-		t.Fatalf("usage lost: %s", raw)
-	}
-}
-
-// #823's second screenshot: a block whose command has a raw newline in its
-// string, with DeepSeek's own closing tags strewn after it, and an edit
-// whose arguments came as a string of JSON.
-func TestTextWrittenCallWithJunkRelayed(t *testing.T) {
-	_, calls, finish, raw := relayedChat(t, `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}],`+textCallTools+`}`,
-		chunkOf("<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"cd /e && for s in a b; do\n\techo \\\"$s\\\"; done\"}}</｜DSML｜parameter>\n</｜DSML｜invoke"),
-		chunkOf(`<tool_call>{"name":"edit","arguments":"{\"path\":\"a.md\",\"oldText\":\"x\"}"}</tool_call>`),
-		stopChunk)
-	var bash struct{ Command string }
-	if json.Unmarshal([]byte(calls["bash"]), &bash) != nil || bash.Command != "cd /e && for s in a b; do\n\techo \"$s\"; done" {
-		t.Fatalf("bash %q\n%s", calls["bash"], raw)
-	}
-	if calls["edit"] != `{"oldText":"x","path":"a.md"}` || finish != "tool_calls" || strings.Contains(raw, "DSML") {
-		t.Fatalf("calls %v finish %q\n%s", calls, finish, raw)
-	}
-}
-
 // A block naming no tool the request offered, or none offered at all, or
 // one cut off, stays the text it was.
 func TestTextWrittenCallLeftAsText(t *testing.T) {
@@ -152,62 +118,5 @@ func TestTextWrittenCallBesideNative(t *testing.T) {
 		`data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}`)
 	if text != `<tool_call>{"name":"bash","arguments":{"command":"ls"}}` || len(calls) != 1 || calls["edit"] != "{}" || finish != "tool_calls" {
 		t.Fatalf("text %q calls %v finish %q", text, calls, finish)
-	}
-}
-
-// DeepSeek's own DSML, translated for an Anthropic client: the call is a
-// tool_use with its parameters, a string one as written and another read
-// as JSON, and the turn stops for it.
-func TestTextWrittenDSMLCallTranslated(t *testing.T) {
-	fresh(t)
-	up := sse(chunkOf("Running it.\n\n<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">ls -la</｜DSML｜parameter>\n"),
-		chunkOf("<｜DSML｜parameter name=\"timeout\" string=\"false\">30</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>"),
-		stopChunk, `data: [DONE]`)
-	a := &scripted{replies: []reply{{200, "text/event-stream", up}}}
-	scriptedOn(t, "a", provider.Chat, a)
-	for _, stream := range []bool{true, false} {
-		a.replies = []reply{{200, "text/event-stream", up}}
-		rec := httptest.NewRecorder()
-		s := "false"
-		if stream {
-			s = "true"
-		}
-		New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(
-			`{"model":"a/m","max_tokens":100,"stream":`+s+`,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"bash","input_schema":{"type":"object"}}]}`)))
-		body := rec.Body.String()
-		if rec.Code != 200 || strings.Contains(body, "DSML") || !strings.Contains(body, `"tool_use"`) ||
-			!strings.Contains(body, "Running it.") || !strings.Contains(body, `"stop_reason":"tool_use"`) {
-			t.Fatalf("stream=%v %d %s", stream, rec.Code, body)
-		}
-		if stream {
-			if !strings.Contains(body, `{\"command\":\"ls -la\",\"timeout\":30}`) {
-				t.Fatalf("arguments: %s", body)
-			}
-		} else if !strings.Contains(body, `"input":{"command":"ls -la","timeout":30}`) {
-			t.Fatalf("arguments: %s", body)
-		}
-	}
-}
-
-// #823 again (Dazzle-sys, Trae CN's DeepSeek V4.1 Flash in Pi): a reply
-// that was a <tool_call> with only DeepSeek's closing tags after it, cut
-// short, reached the agent as that text. Tags and nothing else are
-// dropped; a <tool_call> wrapping DeepSeek's own invoke is the call.
-func TestTextWrittenTagsOnly(t *testing.T) {
-	body := `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}],` + textCallTools + `}`
-	text, calls, finish, raw := relayedChat(t, body,
-		chunkOf("<tool_call>\n</｜DSML｜parameter>\n"), chunkOf("</｜DSML｜invoke>\n</"), stopChunk)
-	if text != "" || len(calls) != 0 || finish != "stop" || strings.Contains(raw, "DSML") {
-		t.Fatalf("tags only: text %q calls %v finish %q\n%s", text, calls, finish, raw)
-	}
-	text, calls, finish, raw = relayedChat(t, body,
-		chunkOf("看一下。<tool_call>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n</｜DSML｜invoke>\n</tool_call>"), stopChunk)
-	if text != "看一下。" || calls["bash"] != `{"command":"ls"}` || finish != "tool_calls" || strings.Contains(raw, "DSML") || strings.Contains(raw, "tool_call>") {
-		t.Fatalf("wrapped invoke: text %q calls %v finish %q\n%s", text, calls, finish, raw)
-	}
-	// text with a tag-like end stays
-	text, _, _, _ = relayedChat(t, body, chunkOf("x </tool_call> y"), stopChunk)
-	if text != "x </tool_call> y" {
-		t.Fatalf("lookalike: %q", text)
 	}
 }

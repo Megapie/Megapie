@@ -42,6 +42,8 @@ const claudeTokenEnvKey = "CLAUDE_CODE_OAUTH_TOKEN"
 
 var claudeTokenEnvMu sync.Mutex
 
+func claudeSettingsFile() string { return filepath.Join(appdir.ClaudeDir(), "settings.json") }
+
 func claudeTokenRecordPath() string {
 	return filepath.Join(filepath.Dir(Path()), "claude-token-env.json")
 }

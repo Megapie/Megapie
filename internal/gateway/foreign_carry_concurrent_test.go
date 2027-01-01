@@ -14,9 +14,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Both requests have already sent the seal when the first refusal is
-// remembered, so each needs its own retry (#8664, zane668)
-func TestConcurrentForeignCarriedReasoningRetriesEachRequest(t *testing.T) {
+func TestConcurrentForeignCarriedReasoningReturnsEachRefusal(t *testing.T) {
 	for _, from := range []provider.Protocol{provider.Chat, provider.Anthropic} {
 		t.Run(string(from), func(t *testing.T) {
 			fresh(t)
@@ -97,14 +95,14 @@ func TestConcurrentForeignCarriedReasoningRetriesEachRequest(t *testing.T) {
 				close(release[i])
 				select {
 				case result := <-results:
-					if result.Code != http.StatusOK {
+					if result.Code != 400 || !strings.Contains(result.Body.String(), xaiUndecryptable) {
 						t.Fatalf("concurrent request %d: %d %s", i+1, result.Code, result.Body)
 					}
 				case <-time.After(30 * time.Second):
 					t.Fatalf("concurrent request %d did not finish", i+1)
 				}
-				if seals, _ := target.taken(); fmt.Sprint(seals) != "[[source] []]" {
-					t.Fatalf("concurrent request %d sent reasoning %v, want the foreign seal then none", i+1, seals)
+				if seals, _ := target.taken(); fmt.Sprint(seals) != "[[source]]" {
+					t.Fatalf("concurrent request %d sent reasoning %v, want only the original foreign seal", i+1, seals)
 				}
 			}
 		})

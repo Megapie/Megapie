@@ -1,11 +1,8 @@
 package gateway
 
 import (
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -36,11 +33,7 @@ var anthropicThoughtThenAnswered = sse(`event: message_start`+"\n"+`data: {"type
 
 const claudeCodeAsk = `{"model":"group/g","max_tokens":10,"stream":true,"thinking":{"type":"adaptive"},"messages":[{"role":"user","content":"hi"}]}`
 
-// A refusal after nothing but reasoning is one with nothing said: the
-// reasoning was shown to nobody, and the next member answers (#248) — for
-// Claude Code on Anthropic's API, Codex on Responses, and each protocol's
-// own reasoning.
-func TestRefusalAfterThinkingFailsOver(t *testing.T) {
+func TestRefusalAfterThinkingGoesToClient(t *testing.T) {
 	chatThought := sse(`data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking it over"}}]}`,
 		`data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}`,
 		`data: [DONE]`)
@@ -79,15 +72,19 @@ func TestRefusalAfterThinkingFailsOver(t *testing.T) {
 				t.Fatal(err)
 			}
 			scriptedOn(t, "b", provider.Anthropic, b)
-			refusalGroup(t, "a/"+x.model, "b/m")
+			change(t, "b", func(p *provider.Provider) { p.Models = []string{x.model} })
+			orderedTestGroup(t, x.model, "a/"+x.model, "b/"+x.model)
 			s := New()
-			code, body := sendTo(s, x.path, x.ask)
-			if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"refusal"`) || strings.Contains(body, "Planning") ||
-				strings.Contains(body, "thinking it over") || strings.Contains(body, "user wants") || a.n != 1 || b.n != 1 {
-				t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
+			code, body := sendTo(s, x.path, strings.Replace(x.ask, "group/g", "auto/"+x.model, 1))
+			if code != 200 || a.n != 1 || b.n != 0 || strings.Contains(body, "from b") || (!strings.Contains(body, "refusal") && !strings.Contains(body, "filter") && !strings.Contains(body, "bio_policy")) {
+				t.Fatalf("%d %s (a %d b %d)", code, body, a.n, b.n)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 200 {
+			wantStatus := 200
+			if x.reply == responsesThought && x.path == "/v1/messages" {
+				wantStatus = 400
+			}
+			if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != wantStatus || r.Tries[0].Status != wantStatus {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
@@ -99,53 +96,13 @@ func TestRefusalAfterThinkingFailsOver(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "a/m", "b/m")
-	if code, body := sendTo(New(), "/v1/messages", claudeCodeAsk); code != 200 || body != namedAs(anthropicThoughtThenAnswered, "group/g") || b.n != 0 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	if code, body := sendTo(New(), "/v1/messages", strings.Replace(claudeCodeAsk, "group/g", "auto/m", 1)); code != 200 || body != namedAs(anthropicThoughtThenAnswered, "auto/m") || b.n != 0 {
 		t.Fatalf("answered: %d %s (b %d)", code, body, b.n)
 	}
 }
 
-// Reasoning keeps the stream held past the 15s a quiet one is: Claude
-// thought for 16–25s before refusing (#248). Past holdThinking it goes
-// through, as it did.
-func TestThinkingHeldLonger(t *testing.T) {
-	events := strings.SplitAfter(anthropicThoughtThenRefused, "\n\n")
-	start := func(ago time.Duration) *holdWriter {
-		h := newHoldWriter(httptest.NewRecorder(), true)
-		h.Header().Set("Content-Type", "text/event-stream")
-		h.WriteHeader(http.StatusOK)
-		h.since = time.Now().Add(-ago)
-		return h
-	}
-	// the reply begins at once; its thinking goes on past holdLongest
-	h := start(0)
-	h.Write([]byte(events[0] + events[1]))
-	h.since = time.Now().Add(-holdLongest - 10*time.Second)
-	for _, ev := range events[2:] {
-		h.Write([]byte(ev))
-	}
-	h.settle()
-	retryable := rulesOf(h.p).classify(h, &candidate{p: h.p}).retryable
-	if h.passing || !h.refused || !retryable {
-		t.Fatalf("thought 25s then refused: passing %v refused %v", h.passing, h.refused)
-	}
-	h = start(holdThinking + time.Second)
-	h.Write([]byte(events[0] + events[1] + events[2]))
-	if !h.passing {
-		t.Fatal("reasoning held past holdThinking")
-	}
-}
-
-// DeepSeek's filter refusing after it has reasoned, on WorkBuddy through
-// a group (itspig, plugins #540): deepseek-v4.1-flash reasoned for ~5s,
-// then ended finish_reason content_filter with 0 tokens counted, all under
-// a 200. The plugin takes the filter's "Sorry, I can't respond to this
-// question." out, so this is what reaches magpie: reasoning, then
-// content_filter with nothing said. Its reasoning went through as it came,
-// so the next member was never asked and DeepSeek Harness failed "The
-// model refused to complete the request"; held, the next member answers.
-// A DeepSeek reply that goes on to answer comes through whole.
-func TestDeepSeekRefusalAfterThinkingFailsOver(t *testing.T) {
+func TestDeepSeekRefusalAfterThinkingGoesToClient(t *testing.T) {
 	refused := sse(`data: {"id":"c1","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":""},"finish_reason":null}]}`,
 		`data: {"id":"c1","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"reasoning_content":"The user is asking"},"finish_reason":null}]}`,
 		`data: {"id":"c1","object":"chat.completion.chunk","model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"reasoning_content":" about it."},"finish_reason":null}]}`,
@@ -169,18 +126,19 @@ func TestDeepSeekRefusalAfterThinkingFailsOver(t *testing.T) {
 			t.Fatal(err)
 		}
 		scriptedOn(t, "b", provider.Anthropic, b)
-		refusalGroup(t, "a/deepseek-v4.1-flash", "b/m")
+		change(t, "b", func(p *provider.Provider) { p.Models = pa.Models })
+		orderedTestGroup(t, pa.Models[0], "a/deepseek-v4.1-flash", "b/deepseek-v4.1-flash")
 		s := New()
-		code, body := sendTo(s, "/v1/messages", claudeCodeAsk)
+		code, body := sendTo(s, "/v1/messages", strings.Replace(claudeCodeAsk, "group/g", "auto/deepseek-v4.1-flash", 1))
 		return a, b, s, code, body
 	}
 	t.Run("refused", func(t *testing.T) {
 		a, b, s, code, body := run(t, refused)
-		if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"refusal"`) || strings.Contains(body, "The user is asking") || a.n != 1 || b.n != 1 {
+		if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "refusal") || a.n != 1 || b.n != 0 {
 			t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 		}
 		r := lastRoute(s)
-		if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 200 {
+		if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 200 {
 			t.Fatalf("tries: %+v", r.Tries)
 		}
 	})
@@ -193,11 +151,11 @@ func TestDeepSeekRefusalAfterThinkingFailsOver(t *testing.T) {
 		`data: [DONE]`)
 	t.Run("workbuddy's own chunks", func(t *testing.T) {
 		a, b, s, code, body := run(t, workbuddy)
-		if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"refusal"`) || strings.Contains(body, " node") || a.n != 1 || b.n != 1 {
+		if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "refusal") || a.n != 1 || b.n != 0 {
 			t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 		}
 		r := lastRoute(s)
-		if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 200 {
+		if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 200 {
 			t.Fatalf("tries: %+v", r.Tries)
 		}
 	})
@@ -209,10 +167,10 @@ func TestDeepSeekRefusalAfterThinkingFailsOver(t *testing.T) {
 		`data: [DONE]`)
 	t.Run("workbuddy's wire", func(t *testing.T) {
 		a, b, s, code, body := run(t, wire)
-		if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, " node") || a.n != 1 || b.n != 1 {
+		if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "refusal") || a.n != 1 || b.n != 0 {
 			t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 		}
-		if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRefused {
+		if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Fail != failRefused {
 			t.Fatalf("tries: %+v", r.Tries)
 		}
 	})

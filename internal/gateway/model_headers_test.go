@@ -73,8 +73,6 @@ func TestModelHeadersReachTheirModelOnEveryRoute(t *testing.T) {
 	}
 }
 
-// A fallback provider serving the model by the same id is sent its own
-// headers alone, not the first provider's model's.
 func TestModelHeadersStayWithTheirProvider(t *testing.T) {
 	fresh(t)
 	noRests()
@@ -89,14 +87,16 @@ func TestModelHeadersStayWithTheirProvider(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"ag/sol","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "bad request, x") || spare.last() != nil {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	if h := first.last(); h == nil || h.Get("X-Endpoint") != "ep-1" {
 		t.Errorf("the model's provider was sent %v", h)
 	}
-	if h := spare.last(); h == nil || h.Get("X-Endpoint") != "" {
-		t.Errorf("the fallback was sent the other provider's model's header: %v", h)
+	rec = httptest.NewRecorder()
+	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"spare/sol","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)))
+	if h := spare.last(); rec.Code != 200 || h == nil || h.Get("X-Endpoint") != "" {
+		t.Errorf("the other provider was sent the other provider's model's header: %v", h)
 	}
 }
 

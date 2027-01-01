@@ -91,7 +91,7 @@ type Filter struct {
 	RouteID   int64
 	// Model, Agent and Provider each keep one, or any of several PickSep
 	// apart
-	Model    string // exact model selected in the ranking
+	Model    string // a model as the rows name it, or as a summary does (Record.named)
 	Agent    string
 	Provider string // a provider's id, as the ledger's rows have it
 	Purpose  string // PurposeOf's key; empty keeps every purpose
@@ -192,6 +192,16 @@ func sameGroupModel(recorded, filtered string) bool {
 		provider.CanonicalRef(recorded) == filtered
 }
 
+// named is whether m is r's model: its id, whoever served it, or the id after
+// its provider, "<provider>/<model>", as a summary names the two (Group.ID).
+func (r *Record) named(m string) bool {
+	if strings.EqualFold(r.Model, m) || sameGroupModel(r.Model, m) {
+		return true
+	}
+	p, model, ok := strings.Cut(m, "/")
+	return ok && p == r.Provider && strings.EqualFold(r.Model, model)
+}
+
 // PickSep parts the picks of a filter that keeps several of one kind
 // (Model, Agent, Provider: yapechan on Discord), as "a\nb": the Filter stays
 // a value that compares and keys a cache, and no id has a line break.
@@ -225,7 +235,7 @@ func (f Filter) keepsRecord(r *Record, thread threadIDs) bool {
 	if f.RouteID != 0 && r.RouteID != f.RouteID {
 		return false
 	}
-	if f.Model != "" && !anyPicked(f.Model, func(m string) bool { return strings.EqualFold(r.Model, m) || sameGroupModel(r.Model, m) }) {
+	if f.Model != "" && !anyPicked(f.Model, r.named) {
 		return false
 	}
 	if f.Agent != "" && !anyPicked(f.Agent, func(a string) bool { return AgentOf(r.Agent) == a }) {
@@ -755,7 +765,7 @@ func basePriceIn(s settings.Settings, a priceAsk) callPrice {
 	}
 	v, ok, ws := provider.BaseCallPriceIn(&s, provider.PriceQuery{
 		ProviderID: a.ID, KeyID: a.Key, Endpoint: provider.Protocol(a.Endpoint),
-		Model: a.Model, Served: a.Served, Swapped: p.swapped,
+		Model: a.Model, Wire: a.Wire, Served: a.Served, Swapped: p.swapped,
 	})
 	if ok {
 		p.price, p.windows = &v, ws

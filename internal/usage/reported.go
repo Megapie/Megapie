@@ -5,8 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 )
@@ -139,21 +137,11 @@ func ingestReported(recs []Record) ([]bool, error) {
 	if len(buf) == 0 {
 		return took, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
-	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	before, after, err := writeLog(path, buf)
 	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	before, _ := statLogHandle(f)
-	if _, err := f.Write(buf); err != nil {
 		// what part of it reached the file is read back by the next scan
 		return nil, err
 	}
-	after, _ := statLogHandle(f)
-	noteLogAppend(path, before, after)
 	// the lines are the log's now: the next scan starts after them
 	for rid := range batch {
 		reported.rids[rid] = true

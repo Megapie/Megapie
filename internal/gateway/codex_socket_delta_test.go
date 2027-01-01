@@ -22,10 +22,6 @@ func relayToolReply(f *fakeSocketBackend, reasoningOf, said string) func(socketT
 	return relayReplyAs(f, reasoningOf, said, relayTurns{})
 }
 
-// relayReplyAs is relayToolReply's answer as how says: the message with
-// its own phase, and a call to exec with its arguments as such a provider
-// writes them (spaced, & as it is, the rest of the text \u-escaped), not
-// as json.Marshal would.
 func relayReplyAs(f *fakeSocketBackend, reasoningOf, said string, how relayTurns) func(socketTurn) []string {
 	return func(turn socketTurn) []string {
 		f.mu.Lock()
@@ -38,7 +34,7 @@ func relayReplyAs(f *fakeSocketBackend, reasoningOf, said string, how relayTurns
 		reasoning := strings.ReplaceAll(reasoningOf, "%d", fmt.Sprint(n))
 		call := fmt.Sprintf(`{"id":"fc_%d","type":"function_call","status":"completed","arguments":"{\"path\":\"shot%d.png\"}","call_id":"call_%d","name":"view_image"}`, n, n, n)
 		if how.custom {
-			call = fmt.Sprintf(`{"id":"fc_%d","type":"function_call","status":"completed","arguments":"{\"input\": \"pwd && echo \\u4f60\\u597d <%d>\"}","call_id":"call_%d","name":"exec"}`, n, n, n)
+			call = fmt.Sprintf(`{"id":"ctc_%d","type":"custom_tool_call","status":"completed","input":"pwd && echo \u4f60\u597d <%d>","call_id":"call_%d","name":"exec"}`, n, n, n)
 		}
 		items := []string{reasoning}
 		if said != "" {
@@ -52,7 +48,7 @@ func relayReplyAs(f *fakeSocketBackend, reasoningOf, said string, how relayTurns
 		frames := []string{created}
 		for i, it := range items {
 			item := gjson.Get(it, "type").String()
-			if how == (relayTurns{}) || item == "reasoning" {
+			if how == (relayTurns{}) || item == "reasoning" || item == "custom_tool_call" {
 				frames = append(frames,
 					fmt.Sprintf(`{"type":"response.output_item.added","output_index":%d,"item":{"id":%q,"type":%q}}`, i, gjson.Get(it, "id").String(), item),
 					fmt.Sprintf(`{"type":"response.output_item.done","output_index":%d,"item":%s}`, i, it))
@@ -107,27 +103,16 @@ func TestRelayCodexSocketTurnsGoAsDeltas(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) { relayDeltaTurns(t, c.reasoning, c.said, relayTurns{}) })
 	}
-	// #10297 (Codex CLI 0.178.0-alpha.5, a third-party Responses API that
-	// had turned Codex's custom tools away, so each turn is translated):
-	// the model writes its message with a phase of its own, which the
-	// rebuilt turn leaves out, and calls exec, Codex's custom tool, as a
-	// function whose arguments it spaces and escapes its own way, which
-	// comes back from Codex as a custom_tool_call and is rebuilt as
-	// {"input":…} by json.Marshal. Each sent the turn after whole.
 	for _, phase := range []string{"commentary", "final_answer"} {
-		t.Run("translated, a message with phase "+phase+" and a custom tool's call", func(t *testing.T) {
+		t.Run("a message with phase "+phase+" and a custom tool's call", func(t *testing.T) {
 			relayDeltaTurns(t, sealed, "Running pwd.", relayTurns{phase: phase, custom: true})
 		})
 	}
-	t.Run("translated, a custom tool's call alone", func(t *testing.T) {
+	t.Run("a custom tool's call alone", func(t *testing.T) {
 		relayDeltaTurns(t, sealed, "", relayTurns{custom: true})
 	})
 }
 
-// relayTurns is how relayDeltaTurns' provider answers: phase on its
-// message, and a call to Codex's custom tool exec, the relay marked as
-// having turned custom tools away (so each turn is translated), in place
-// of view_image.
 type relayTurns struct {
 	phase  string
 	custom bool
@@ -142,10 +127,9 @@ func relayDeltaTurns(t *testing.T, reasoning, said string, how relayTurns) {
 		f.frames = relayReplyAs(f, reasoning, said, how)
 	}
 	relaySocket(t, f, provider.SocketOn)
-	s, ts := sockServer(t)
+	_, ts := sockServer(t)
 	tools := `[{"type":"function","name":"view_image","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}]`
 	if how.custom {
-		s.markUnfit("relay", customToolRefused("m1"), provider.Responses)
 		tools = `[{"type":"custom","name":"exec","description":"Run JavaScript.","format":{"type":"grammar","syntax":"lark","definition":"start: /[\\s\\S]+/"}}]`
 	}
 	h := http.Header{"User-Agent": {"codex_cli_rs/0.170.0"}, "Originator": {"codex_cli_rs"},
@@ -298,7 +282,11 @@ func TestRelayCodexReplayWithoutTurnIDGoesAsDelta(t *testing.T) {
 		if n > 1 {
 			items = []string{strings.NewReplacer(`"msg_1"`, `"msg_2"`, `"phase":"commentary"`, `"phase":"final_answer"`, "I'll check the working folder.", "It is /Users/me/project.").Replace(turnMsg10297)}
 		}
-		frames := []string{fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","object":"response","status":"in_progress","output":[]}}`, n)}
+		created := fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","object":"response","status":"in_progress","output":[]}}`, n)
+		if prev := gjson.GetBytes(turn.msg, "previous_response_id").String(); prev != "" {
+			created = fmt.Sprintf(`{"type":"response.created","response":{"id":"resp_%d","object":"response","status":"in_progress","previous_response_id":%q,"output":[]}}`, n, prev)
+		}
+		frames := []string{created}
 		for i, it := range items {
 			frames = append(frames,
 				fmt.Sprintf(`{"type":"response.output_item.added","output_index":%d,"item":{"id":%q,"type":%q}}`, i, gjson.Get(it, "id").String(), gjson.Get(it, "type").String()),

@@ -3,7 +3,7 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
-	"strings"
+
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -20,11 +20,6 @@ const (
 	relayed502          = `{"error":{"code":null,"message":"relay: ` + cloudflare502Detail + `","type":"https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-502/"}}`
 )
 
-// A CDN's guess at why the server behind it failed is not a vendor
-// saying it is overloaded: Cloudflare's 502 is a busy moment as any
-// 502 is. Read as an overload, a lone provider was never asked again in
-// place, rested on the overload ladder, and the requests after it were
-// answered "(overloaded: not asked again before …)" without a try.
 func TestCDNOriginGuessIsNoOverload(t *testing.T) {
 	for _, body := range []string{cloudflare502, relayed502} {
 		if readError([]byte(body)).vendorOverloaded(502) || saidOverloaded(502, cloudflare502Detail) {
@@ -49,35 +44,29 @@ func TestCDNOriginGuessIsNoOverload(t *testing.T) {
 	}
 
 	for _, body := range []string{cloudflare502, relayed502} {
-		// one 502, then an answer: asked again in place, the agent never
-		// sees the 502
 		fresh(t)
 		a := &scripted{replies: []reply{{502, "application/problem+json", body}, {200, "", chatOK}}}
 		scriptedLone(t, a)
-		if code, out := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); code != 200 || a.n != 2 {
-			t.Errorf("one 502: %d after %d tries, want it asked again in place and answered: %s", code, a.n, out)
+		srv := New()
+		if code, out := postAs(t, srv, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); code != 502 || a.n != 1 || out != body {
+			t.Errorf("one 502: %d after %d tries, want original error after one request: %s", code, a.n, out)
 		}
 
-		// 502 every time: the agent is told after the retries, and the
-		// next request is asked, not answered from an overload's rest
+		if code, out := postAs(t, srv, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); code != 200 || a.n != 2 || out != chatOK {
+			t.Errorf("new client request: %d %s (%d calls)", code, out, a.n)
+		}
 		fresh(t)
 		a = &scripted{replies: []reply{{502, "application/problem+json", body}}}
 		scriptedLone(t, a)
 		s := New()
 		code, out := postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 502 || a.n != 1+lastRetries {
-			t.Errorf("502s: %d after %d tries, want 502 after %d: %s", code, a.n, 1+lastRetries, out)
+		if code != 502 || a.n != 1 || out != body {
+			t.Errorf("502s: %d after %d tries, want 502 after %d: %s", code, a.n, 1, out)
 		}
-		restingUntil.Lock()
-		for k, r := range restingUntil.note {
-			if overloadRested(r) {
-				t.Errorf("%s rests for an overload: %+v", k, r)
-			}
-		}
-		restingUntil.Unlock()
+		checkNoAccountPenalty(t, "a", "a/m")
 		asked := a.n
 		code, out = postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-		if a.n == asked || strings.Contains(out, "not asked again") {
+		if a.n != asked+1 || code != 502 || out != body {
 			t.Errorf("the next request answered %d without asking: %s", code, out)
 		}
 	}
@@ -89,7 +78,7 @@ func scriptedLone(t *testing.T, a *scripted) {
 	t.Helper()
 	up := httptest.NewServer(a)
 	t.Cleanup(up.Close)
-	noPatience(t)
+
 	if err := provider.Save(provider.Provider{ID: "a", Name: "A", Key: "k", Models: []string{"m"}, Chat: up.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}

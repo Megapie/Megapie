@@ -11,6 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/legacy"
 	"io"
 	"io/fs"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
@@ -28,6 +29,7 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/library/sections"
 	"github.com/yetone/magpie/internal/skillscan"
 	"github.com/yetone/magpie/internal/source"
 	"gopkg.in/yaml.v3"
@@ -115,6 +117,16 @@ type HomeEntry struct {
 	Path  string `json:"path"`
 	Link  string `json:"link,omitempty"` // a link, and what it pointed at
 	Copy  bool   `json:"copy,omitempty"` // a copy of the very same files
+}
+
+// agentAt is the agent whose entry p was.
+func (h *SkillHome) agentAt(p string) string {
+	for _, e := range h.Entries {
+		if e.Path == p {
+			return e.Agent
+		}
+	}
+	return ""
 }
 
 // gives reports whether the agent id gets the skill on this computer: it
@@ -458,13 +470,15 @@ func markedHash(p string) (string, bool) {
 // copyIn puts a copy of the library's skill at p, marked as magpie's, in
 // place of a link: made beside it and put in the place of what is there,
 // so the agent never finds half of one.
-func copyIn(p, name string) error { return copyInAs(p, name, "") }
+func copyIn(agent, p, name string) error { return copyInAs(agent, p, name, "") }
 
 // copyInAs is copyIn with the copy's SKILL.md naming it as instead, for an
 // agent that drops the skill by the name it gives (skill_specname.go);
 // "" keeps the library's. The mark says the name, the library's hash it
-// was made from, and the name line it had, for an edit taken back.
-func copyInAs(p, name, as string) error {
+// was made from, and the name line it had, for an edit taken back. A copy
+// there with changes the library doesn't have goes to the backups, as
+// agent's.
+func copyInAs(agent, p, name, as string) error {
 	lib := skillDir(name)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
@@ -492,9 +506,10 @@ func copyInAs(p, name, as string) error {
 		return err
 	}
 	fi, err := os.Lstat(p)
-	if err != nil || !fi.IsDir() {
-		// nothing there yet, or a link, which goes in one step
-		if err := unlink(p); err != nil {
+	if err != nil || !fi.IsDir() || !sameAsLibrary(p, realDir(lib)) {
+		// nothing there yet, a link, which goes in one step, or a copy
+		// that is to be kept
+		if err := dropEntry(agent, p, name); err != nil {
 			os.RemoveAll(next)
 			return err
 		}
@@ -612,6 +627,21 @@ func (l *Library) libHash(name string) string {
 	l.hashes[name] = h
 	l.cacheMu.Unlock()
 	return h
+}
+
+// dropEntry takes magpie's entry for the library's skill name away from p:
+// its link, or its copy. A copy with changes the library doesn't have, or
+// that can't be read to know, goes to the backups as agent's instead.
+func dropEntry(agent, p, name string) error {
+	fi, err := os.Lstat(p)
+	if err != nil || linkEntry(fi) || sameAsLibrary(p, realDir(skillDir(name))) {
+		return unlink(p)
+	}
+	dst, err := setAside(agent, p)
+	if err == nil {
+		log.Printf("library: %s's copy of %s was changed there; kept at %s", agent, name, dst)
+	}
+	return err
 }
 
 func unlink(p string) error {
@@ -993,7 +1023,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 				mine = append(mine, name)
 				continue
 			}
-			if err := unlink(old); err != nil {
+			if err := dropEntry(id, old, name); err != nil {
 				res.fail(id, "skill:"+name, err)
 				mine = append(mine, name)
 				continue
@@ -1007,7 +1037,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 		if wanted(s) && !inShared(s) && !routed[name] || !ours(p, name) {
 			continue
 		}
-		if err := unlink(p); err != nil {
+		if err := dropEntry(id, p, name); err != nil {
 			res.fail(id, "skill:"+name, err)
 			mine = append(mine, name)
 			continue
@@ -1114,7 +1144,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 				again = !current
 			}
 			if ours(p, s.Name) && again {
-				if err := copyInAs(p, s.Name, as); err != nil {
+				if err := copyInAs(id, p, s.Name, as); err != nil {
 					res.fail(id, "skill:"+s.Name, err)
 				} else {
 					res.changed(id)
@@ -1162,7 +1192,7 @@ func (l *Library) syncSkills(t *Target, res *Result, all []*Target) {
 		}
 		put := link
 		if cp {
-			put = func(p, name string) error { return copyInAs(p, name, as) }
+			put = func(p, name string) error { return copyInAs(id, p, name, as) }
 		}
 		if err := put(p, s.Name); err != nil {
 			res.fail(id, "skill:"+s.Name, err)
@@ -1204,7 +1234,7 @@ func (l *Library) sweepShared(all []*Target, res *Result) {
 		if l.keepsShared(s) || slices.ContainsFunc(holders, func(o *Target) bool { return s.gives(o.Agent.ID) }) {
 			continue
 		}
-		if err := unlink(p); err != nil {
+		if err := dropEntry("agents", p, name); err != nil {
 			res.fail("agents", "skill:"+name, err)
 			continue
 		}
@@ -2850,8 +2880,13 @@ func skillsAgents(names, agents []string, on bool) (*Result, error) {
 		if !on {
 			agents = withTwins(agents, "skills") // twins.go
 		}
+		plugins := sections.On("plugins")
 		for _, s := range l.Skills {
 			if names != nil && !slices.Contains(names, s.Name) {
+				continue
+			}
+			// every skill is every one shown
+			if names == nil && s.Bundle != "" && !plugins {
 				continue
 			}
 			kept := slices.DeleteFunc(slices.Clone(s.Agents), func(a string) bool { return slices.Contains(agents, a) })
@@ -3000,13 +3035,7 @@ func removeSkillHow(l *Library, name, stamp string, giveBack bool) (*Problem, er
 		}
 		if puttingBack {
 			aside := filepath.Join(BackupDir(), keepAt, "skills", name)
-			warning = &Problem{What: "skill:" + name, Error: fmt.Sprintf("Could not put %s back in %s; its files are in %s", name, s.Home.Dir, aside)}
-			for _, entry := range s.Home.Entries {
-				if entry.Path == s.Home.Dir {
-					warning.Agent = entry.Agent
-					break
-				}
-			}
+			warning = &Problem{Agent: s.Home.agentAt(s.Home.Dir), What: "skill:" + name, Error: fmt.Sprintf("Could not put %s back in %s; its files are in %s", name, s.Home.Dir, aside)}
 		}
 	}
 	if shared != "" {
@@ -3277,6 +3306,7 @@ func (f *FoundSkill) addEntry(id, name, p, dir string) {
 }
 
 func foundSkills(l *Library) []FoundSkill {
+	defer l.whole()()
 	var out []*FoundSkill
 	byName := map[string]*FoundSkill{}
 	// the library's own folder first, for what it holds that the library
@@ -3619,7 +3649,7 @@ func putBack(s *Skill) (bool, error) {
 		if !ours(p, name) {
 			return false, nil
 		}
-		return true, unlink(p)
+		return true, dropEntry(h.agentAt(p), p, name)
 	}
 	dir := h.Dir
 	if linked(lib) {

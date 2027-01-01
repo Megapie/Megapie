@@ -68,7 +68,11 @@ func ModelOutcome(providerID, model, wire, served string) (swapped, routed bool)
 	if served == model || served == wire {
 		return false, false
 	}
-	return (wire == "" || Swapped(wire, served)) && Swapped(model, served) && !ListedAs(providerID, model, served), false
+	swapped = Swapped(model, served) && !ListedAs(providerID, model, served)
+	if swapped && wire != "" {
+		swapped = Swapped(wire, served) && !ListedAs(providerID, wire, served)
+	}
+	return swapped, false
 }
 
 // Swapped reports whether served is another model than sent: not the same
@@ -184,7 +188,8 @@ func agyGeminiAlias(sent, served string) bool {
 }
 
 // ListedAs reports whether served is the name the provider's own model
-// list gives the model asked for: Qoder's plugin lists its free Qwen model
+// list gives the model it was asked for by its own id, model: Qoder's plugin
+// lists its free Qwen model
 // as qfmodel, named Qwen3.8-Flash, and since 0.2.38 (plugins#412) answers
 // under that name, which was marked a swap to "actual Qwen3.8-Flash"
 // (jzing.draw on Discord, 10-27). The list is the provider's word that
@@ -219,8 +224,9 @@ type listedEntry struct {
 	at    time.Time
 }
 
-// listedModels is the provider's models as magpie lists them; a test
-// replaces it.
+// listedModels is the names magpie lists the provider's models by, each by
+// the provider's own id of the model, whatever id the user lists it by now; a
+// test replaces it.
 var listedModels = func(prov string) map[string]string {
 	p, err := provider.Find(prov)
 	if err != nil {
@@ -229,7 +235,7 @@ var listedModels = func(prov string) map[string]string {
 	out := map[string]string{}
 	for _, m := range p.Available() {
 		if m.Name != "" {
-			out[m.ID] = m.Name
+			out[p.OwnModelID(m.ID)] = m.Name
 		}
 	}
 	return out

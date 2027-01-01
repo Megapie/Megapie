@@ -122,6 +122,14 @@ func nextai(home, cfg string) *Agent {
 		return m
 	}
 	model := func() string { return modelIn(path) }
+	// wrote: the OpenAI engine still has the address or the key magpie gave
+	// it. One with neither is the user's own.
+	wrote := func() bool {
+		u, _ := get("apiURL")
+		k, _ := get("apiKeys")
+		gw := gateway.URL()
+		return sameAddress(u, gw) || keyHolds(k, agentKeyAt(nextaiID, gw))
+	}
 	// on: magpie wrote the settings and NextAI is still on the OpenAI
 	// engine they are for. A model of the user's own that is spelled as
 	// one of magpie's (an OpenRouter "vendor/model") is theirs otherwise.
@@ -130,7 +138,7 @@ func nextai(home, cfg string) *Agent {
 			return false
 		}
 		p, _ := get("provider")
-		return p == nextaiOpenAI
+		return p == nextaiOpenAI && wrote()
 	}
 	connect := func(v string) error {
 		if isDir(old) && !isDir(dir) {
@@ -163,6 +171,11 @@ func nextai(home, cfg string) *Agent {
 		var set []edit.KV
 		var del []string
 		for _, k := range nextaiKeys {
+			if k == "provider" {
+				if current, _ := get(k); current != nextaiOpenAI {
+					continue
+				}
+			}
 			if r, ok := was[k]; ok {
 				set = append(set, edit.KV{Path: k, Value: r})
 			} else {
@@ -201,8 +214,23 @@ func nextai(home, cfg string) *Agent {
 	return atomic(&Agent{
 		ID: nextaiID, Name: "NextAI Translator", Icon: "nextai-translator",
 		Aliases: []string{"nextai", "openai-translator"}, NoNames: true,
-		Spelled: func(string) bool { return on() },
-		Dir:     dir, Path: path,
+		Spelled:  func(v string) bool { return on() || v != model() },
+		ListOnly: true,
+		Unwire: func() error {
+			if on() {
+				return nil
+			}
+			held := peek(keyWas, keyNew)
+			if held[keyWas] == "" {
+				return nil
+			}
+			if !wrote() {
+				forgetValues(held)
+				return nil
+			}
+			return restore("", held)
+		},
+		Dir: dir, Path: path,
 		// installed on a Mac, a NextAI that has run here, or one still on
 		// magpie's settings, which a Disconnect then puts back
 		detect: func() bool {
@@ -247,6 +275,7 @@ func nextai(home, cfg string) *Agent {
 		Fields: []Field{{
 			Key: "model", Label: "model",
 			Get: model,
+			on:  on,
 			Set: func(v string) error {
 				if isMagpie(v) {
 					return connect(v)

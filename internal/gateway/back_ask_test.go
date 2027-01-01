@@ -7,7 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
+
 	"strings"
 	"sync"
 	"testing"
@@ -37,9 +37,6 @@ func newComeback(t *testing.T) *comeback {
 	t.Helper()
 	fresh(t)
 	v := &comeback{asked: map[string]int{}, status: map[string]int{}, held: map[string]chan struct{}{}, midway: map[string]chan struct{}{}}
-	was := backAskWait
-	backAskWait = time.Minute // a test that waits it out sets its own
-	t.Cleanup(func() { backAskWait = was })
 	return v
 }
 
@@ -133,138 +130,59 @@ func (v *comeback) times(who ...string) int {
 	return n
 }
 
-// restsOver ends every rest there is, as its time coming does, and has
-// those waiting in a lane look again.
-func restsOver(t *testing.T, s *Server) {
-	t.Helper()
-	restingUntil.Lock()
-	n := len(restingUntil.m)
-	for id := range restingUntil.m {
-		r := restingUntil.note[id]
-		r.Until, r.askAt = time.Now().Add(-time.Millisecond), time.Time{}
-		restingUntil.m[id], restingUntil.note[id] = r.Until, r
-	}
-	restingUntil.Unlock()
-	if n == 0 {
-		t.Fatal("nothing rests")
-	}
-	s.lanes.signal()
-}
-
-// The rest of a model its vendor refused three accounts ends, requests
-// waiting for a place beside it: each account is asked once, by one of
-// them. Before, every one of them went to it at once and was refused by
-// all three (FarSignalX on X: 11 refusals in the second it ended).
-func TestBackFromARefusalOneAsks(t *testing.T) {
-	v := newComeback(t)
-	serveOn(t, "front", "sk-front", []string{"m"}, v)
-	serveOn(t, "mini", "k1", []string{"m"}, v, "k2", "k3")
-	serveOn(t, "other", "sk-other", []string{"m"}, v)
-	change(t, "front", oneAtOnce)
-	change(t, "other", oneAtOnce)
-	saveGroup(t, provider.Group{Name: "G", Members: []string{"front/m", "mini/m", "other/m"}, Routing: provider.Ordered})
-	mini := []string{"k1", "k2", "k3"}
-	for _, k := range mini {
-		v.answers(k, 403)
-	}
-	s := New()
-	letFront, letOther := v.hold(t, "sk-front"), v.hold(t, "sk-other")
-	var a heldAsks
-	a.send(t, s, "group/g", "front", 1)
-	within(t, "front asked", func() bool { return v.times("sk-front") == 1 })
-	a.send(t, s, "group/g", "other", 1)
-	within(t, "mini refused, other asked", func() bool { return v.times("sk-other") == 1 })
-	if n := v.times(mini...); n != 3 {
-		t.Fatalf("mini asked %d times to begin with, want once an account", n)
-	}
-	a.send(t, s, "group/g", "waits", 8)
-	within(t, "eight waiting", func() bool { return waiting(s, "front")+waiting(s, "other") == 8 })
-	if n := v.times(mini...); n != 3 {
-		t.Fatalf("mini asked %d times as it rests, want 3", n)
-	}
-	restsOver(t, s)
-	within(t, "mini asked again", func() bool { return v.times(mini...) >= 6 })
-	within(t, "eight waiting again", func() bool { return waiting(s, "front")+waiting(s, "other") == 8 })
-	letFront()
-	letOther()
-	if n := a.from(t, "sk-front", "sk-other"); n != 10 {
-		t.Errorf("%d of 10 answered by the others: %v", n, a.got)
-	}
-	for _, k := range mini {
-		if n := v.times(k); n != 2 {
-			t.Errorf("%s was asked %d times, want once before its rest and once after", k, n)
-		}
-	}
-}
-
-// While one request asks whether it is back, those that come go on to the
-// next, the record saying why; once it answers they go to it again.
-func TestBackFromARefusalOthersGoOn(t *testing.T) {
-	v := newComeback(t)
-	serveOn(t, "mini", "k1", []string{"m"}, v)
-	serveOn(t, "other", "sk-other", []string{"m"}, v)
-	saveGroup(t, provider.Group{Name: "G", Members: []string{"mini/m", "other/m"}, Routing: provider.Ordered})
-	s := New()
-	v.answers("k1", 402)
-	var a heldAsks
-	a.send(t, s, "group/g", "refused", 1)
-	a.from(t, "sk-other")
-	restsOver(t, s)
-	v.answers("k1", 0)
-	end := v.closes(t, v.midway, "k1")
-	let := v.hold(t, "k1")
-	var first, others heldAsks
-	first.send(t, s, "group/g", "asks", 1)
-	within(t, "the one asks", func() bool { return v.times("k1") == 2 })
-	others.send(t, s, "group/g", "others", 5)
-	within(t, "the others go on", func() bool {
-		others.mu.Lock()
-		defer others.mu.Unlock()
-		return len(others.got) == 5
-	})
-	if n := others.from(t, "sk-other"); n != 5 || v.times("k1") != 2 {
-		t.Errorf("%d of 5 went on to the other as one asked, which was asked %d times, want 1", n, v.times("k1")-1)
-	}
-	if !slices.ContainsFunc(s.Recent(), func(c Call) bool { return strings.Contains(c.Fallback, backAskedSaid) }) {
-		t.Errorf("no call's record says why it went on: %+v", s.Recent())
-	}
-	// its first word: the rest of its answer isn't waited for
-	let()
-	var after []*heldAsks
-	within(t, "back once it speaks", func() bool {
-		a := &heldAsks{}
-		after = append(after, a)
-		a.send(t, s, "group/g", "after", 1)
-		within(t, "asked or answered", func() bool {
-			a.mu.Lock()
-			defer a.mu.Unlock()
-			return v.times("k1") > 2 || len(a.got) == 1
+func TestGroupRefusalDoesNotProbeOtherKeys(t *testing.T) {
+	for _, status := range []int{402, 403, 429} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			v := newComeback(t)
+			serveOn(t, "mini", "k1", []string{"m"}, v, "k2", "k3")
+			serveOn(t, "other", "sk-other", []string{"m"}, v)
+			change(t, "mini", func(p *provider.Provider) { p.Routing = provider.Ordered })
+			orderedTestGroup(t, "m", "mini/m", "other/m")
+			s := New()
+			v.answers("k1", status)
+			for turn := range 3 {
+				code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"q"}]}`)
+				want := map[int]string{402: outOfCredit, 403: unpaid1008, 429: `{"error":{"message":"slow down"}}`}[status]
+				if code != status || body != want || v.times("k1") != turn+1 || v.times("k2", "k3", "sk-other") != 0 {
+					t.Fatalf("turn %d: %d %s, tried %+v", turn, code, body, lastRoute(s).Tries)
+				}
+			}
+			v.answers("k1", 0)
+			end := v.closes(t, v.midway, "k1")
+			var a heldAsks
+			a.send(t, s, "auto/m", "concurrent", 8)
+			within(t, "all eight reach the first key", func() bool { return v.times("k1") == 11 })
+			end()
+			if a.from(t, "k1") != 8 || v.times("k2", "k3", "sk-other") != 0 {
+				t.Fatal("a previous refusal moved another request")
+			}
 		})
-		return v.times("k1") > 2
-	})
-	end()
-	first.from(t, "k1")
-	for _, a := range after {
-		a.wg.Wait()
 	}
+}
+func priorRefusal(key string, r Rest) {
+	restingUntil.Lock()
+	defer restingUntil.Unlock()
+	r.Key = key
+	r.Until = time.Now().Add(-time.Second)
+	restingUntil.m[key], restingUntil.note[key] = r.Until, r
 }
 
 func (v *comeback) refusedMini(t *testing.T, s *Server) int {
 	t.Helper()
 	v.answers("k1", 403)
-	for range 3 { // refused, asked once more to confirm, and held
+	for range 3 {
 		if code, body := postAs(t, s, "", `{"model":"mini/m","stream":true,"messages":[{"role":"user","content":"q"}]}`); code != 403 {
 			t.Fatalf("%d %.200s", code, body)
 		}
 	}
 	before := v.times("k1")
-	restsOver(t, s)
+	if before != 3 || s.resting("mini") {
+		t.Fatalf("three turns got %d calls, resting=%v", before, s.resting("mini"))
+	}
 	return before
 }
 
-// With nothing else to ask, the others wait for the one that asks: refused
-// again, it is told to them all; answered, they are all sent.
-func TestBackFromARefusalAlone(t *testing.T) {
+func TestConcurrentTurnsAreIndependentAfterRefusal(t *testing.T) {
 	for _, status := range []int{403, 0} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			v := newComeback(t)
@@ -274,15 +192,11 @@ func TestBackFromARefusalAlone(t *testing.T) {
 			let := v.hold(t, "k1")
 			var a heldAsks
 			a.send(t, s, "mini/m", "waits", 6)
-			within(t, "one asks", func() bool { return v.times("k1") == before+1 })
-			time.Sleep(100 * time.Millisecond) // room for the others to ask, were they to
-			if n := v.times("k1") - before; n != 1 {
-				t.Errorf("%d asked at once, want 1", n)
-			}
+			within(t, "all six sent", func() bool { return v.times("k1") == before+6 })
 			v.answers("k1", status)
 			let()
 			a.wg.Wait()
-			want, asked := "403", 1
+			want, asked := "403", 6
 			if status == 0 {
 				want, asked = "200", 6
 			}
@@ -298,30 +212,22 @@ func TestBackFromARefusalAlone(t *testing.T) {
 	}
 }
 
-// The one that asks is slow, or its agent goes away: the others aren't
-// held back past backAskWait, or at all.
-func TestBackFromARefusalAskNeverHolds(t *testing.T) {
+func TestSlowAndCanceledTurnsDoNotHoldOthers(t *testing.T) {
 	back := func(t *testing.T) (*comeback, *Server, int) {
 		v := newComeback(t)
 		serveOn(t, "mini", "k1", []string{"m"}, v)
 		s := New()
 		v.answers("k1", 403)
-		postAs(t, s, "", `{"model":"mini/m","stream":true,"messages":[{"role":"user","content":"q"}]}`)
-		restsOver(t, s)
+		v.refusedMini(t, s)
 		v.answers("k1", 0)
 		return v, s, v.times("k1")
 	}
 	t.Run("slow", func(t *testing.T) {
 		v, s, n := back(t)
-		backAskWait = 300 * time.Millisecond
 		let := v.hold(t, "k1")
 		var a heldAsks
-		began := time.Now()
 		a.send(t, s, "mini/m", "waits", 4)
 		within(t, "all sent though the first is still out", func() bool { return v.times("k1") == n+4 })
-		if d := time.Since(began); d < backAskWait {
-			t.Errorf("they were sent after %v, before the %v they wait", d, backAskWait)
-		}
 		let()
 		a.from(t, "k1")
 	})
@@ -338,62 +244,51 @@ func TestBackFromARefusalAskNeverHolds(t *testing.T) {
 		within(t, "it asks", func() bool { return v.times("k1") == n+1 })
 		var a heldAsks
 		a.send(t, s, "mini/m", "waits", 3)
-		within(t, "three waiting", func() bool { return len(s.Active()) == 4 })
+		within(t, "four independent calls", func() bool { return v.times("k1") == n+4 })
 		leave()
 		<-gone
-		within(t, "another asks", func() bool { return v.times("k1") == n+2 })
+		if v.times("k1") != n+4 {
+			t.Fatal("cancellation repeated a request")
+		}
 		let()
 		a.from(t, "k1")
 	})
 }
 
-// What is back at the time its vendor or its window named, a rate limit, an
-// outage or a slow start: everyone goes to it as before.
-func TestBackFromARateLimitUnchanged(t *testing.T) {
-	v := newComeback(t)
-	serveOn(t, "mini", "k1", []string{"m"}, v)
-	serveOn(t, "other", "sk-other", []string{"m"}, v)
-	saveGroup(t, provider.Group{Name: "G", Members: []string{"mini/m", "other/m"}, Routing: provider.Ordered})
-	s := New()
-	v.answers("k1", 429)
-	var a, b heldAsks
-	a.send(t, s, "group/g", "limited", 1)
-	a.from(t, "sk-other")
-	restsOver(t, s)
-	v.answers("k1", 0)
-	n := v.times("k1")
-	let := v.hold(t, "k1")
-	b.send(t, s, "group/g", "back", 4)
-	within(t, "all four sent", func() bool { return v.times("k1") == n+4 })
-	let()
-	b.from(t, "k1")
-
-	for _, c := range []struct {
-		r    Rest
-		want bool
-	}{
-		{Rest{Why: failCredit, By: "backoff", Status: 402}, true},
-		{Rest{Why: failQuota, By: "backoff", Status: 429}, true},
-		{Rest{Why: failRestricted, Status: 403}, true},
-		{Rest{Why: failVerify, Status: 403}, true},
-		{Rest{Why: failOther, By: "backoff", Status: 403}, true},
-		{Rest{Why: failOther, By: "backoff", Status: 404, unserved: true}, true},
-		{Rest{Why: failOther, By: "backoff", Status: 404}, false},
-		{Rest{Why: failOther, By: "backoff", Status: 500}, false},
-		{Rest{Why: failQuota, By: "resets", Status: 429}, false},
-		{Rest{Why: failCredit, By: "retry-after", Status: 402}, false},
-		{Rest{Why: failQuota, By: "window", Status: 429}, false},
-		{Rest{Why: failRate, By: "backoff", Status: 429}, false},
+func TestExpiredRefusalDoesNotElectAProbe(t *testing.T) {
+	for i, r := range []Rest{{Why: failCredit, By: "backoff", Status: 402},
+		{Why: failQuota, By: "backoff", Status: 429},
+		{Why: failRestricted, Status: 403},
+		{Why: failVerify, Status: 403},
+		{Why: failOther, By: "backoff", Status: 403},
+		{Why: failOther, By: "backoff", Status: 404},
+		{Why: failOther, By: "backoff", Status: 500},
+		{Why: failQuota, By: "resets", Status: 429},
+		{Why: failCredit, By: "retry-after", Status: 402},
+		{Why: failQuota, By: "window", Status: 429},
+		{Why: failRate, By: "backoff", Status: 429},
 	} {
-		if got := c.r.refusal(); got != c.want {
-			t.Errorf("%s by %q, %d: refusal %v, want %v", c.r.Why, c.r.By, c.r.Status, got, c.want)
-		}
+		t.Run(fmt.Sprint(i, r.Why), func(t *testing.T) {
+			v := newComeback(t)
+			serveOn(t, "mini", "k1", []string{"m"}, v, "k2")
+			change(t, "mini", func(p *provider.Provider) { p.Routing = provider.Ordered })
+			s := New()
+			priorRefusal("mini#"+provider.KeyID("k1"), r)
+			let := v.hold(t, "k1")
+			var a heldAsks
+			a.send(t, s, "mini/m", "first", 1)
+			within(t, "first reached k1", func() bool { return v.times("k1") == 1 })
+			a.send(t, s, "mini/m", "next", 3)
+			within(t, "all sent", func() bool { return v.times("k1", "k2") == 4 })
+			let()
+			if n := a.from(t, "k1"); n != 4 || v.times("k2") != 0 {
+				t.Errorf("got %d selected key replies, %d other calls", n, v.times("k2"))
+			}
+		})
 	}
 }
 
-// Embeddings, pictures and decisions pass over the key one request is
-// asking, as chats do, and all go to it again once that one is answered.
-func TestBackFromARefusalBesideChat(t *testing.T) {
+func TestExpiredBalanceRefusalDoesNotChangeSideRequests(t *testing.T) {
 	for _, c := range []struct{ name, path, body string }{
 		{"embeddings", "/v1/embeddings", `{"model":"mini/m","input":"hi"}`},
 		{"images", "/v1/images/generations", `{"model":"mini/gpt-image-2","prompt":"a MegaPie"}`},
@@ -409,14 +304,7 @@ func TestBackFromARefusalBesideChat(t *testing.T) {
 				}
 			})
 			s := New()
-			// the first key is out of credit, and its rest is over
-			p, err := provider.Find("mini")
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.restAfter(&candidate{p: p.WithKey(provider.KeyAccount{Key: "k1"}), model: "m", rest: "mini#" + provider.KeyID("k1")},
-				http.StatusPaymentRequired, nil, []byte(outOfCredit))
-			restsOver(t, s)
+			priorRefusal("mini#"+provider.KeyID("k1"), Rest{Why: failCredit, By: "backoff", Status: 402})
 			ask := func() string {
 				code, raw := postJSON(t, s, c.path, c.body)
 				return fmt.Sprintf("%d %.200s", code, raw)
@@ -429,16 +317,16 @@ func TestBackFromARefusalBesideChat(t *testing.T) {
 			for range 3 {
 				go func() { others <- ask() }()
 			}
-			within(t, "the others pass it over", func() bool { return len(others) == 3 })
+			within(t, "four calls sent", func() bool { return v.times("k1", "k2") == 4 })
+			let()
 			for range 3 {
 				if got := <-others; !strings.HasPrefix(got, "200") {
 					t.Fatal(got)
 				}
 			}
-			if v.times("k1") != 1 || v.times("k2") != 3 {
-				t.Errorf("as one asked k1, the others asked it %d times and k2 %d, want 0 and 3", v.times("k1")-1, v.times("k2"))
+			if v.times("k1") != 4 || v.times("k2") != 0 {
+				t.Errorf("k1=%d k2=%d", v.times("k1"), v.times("k2"))
 			}
-			let()
 			if got := <-done; !strings.HasPrefix(got, "200") {
 				t.Errorf("the one that asked: %s", got)
 			}
@@ -447,7 +335,7 @@ func TestBackFromARefusalBesideChat(t *testing.T) {
 			for range 3 {
 				go func() { done <- ask() }()
 			}
-			within(t, "all ask it", func() bool { return v.times("k1") == 4 })
+			within(t, "all ask it", func() bool { return v.times("k1") == 7 })
 			let()
 			for range 3 {
 				if got := <-done; !strings.HasPrefix(got, "200") {

@@ -1,11 +1,11 @@
 package gateway
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -107,24 +107,16 @@ func TestGatheredProbeCapIncomplete(t *testing.T) {
 	}
 }
 
-// A client that says how long it waits (provider.WaitHeader: a model test
-// asking a remote magpie) is told a busy failure while it still waits:
-// no retry pause or patience round is taken that would end past it
-// (plugins#827: the test waited 20s, the server held its 502 through the
-// provider's patience, and the test said only that nothing answered).
-// A client that said nothing, or a wait long enough, is retried as
-// before.
-func TestClientWaitBoundsPatience(t *testing.T) {
+func TestClientWaitDoesNotEnableRetries(t *testing.T) {
 	const busy = `{"type":"error","error":{"type":"api_error","message":"upstream went away"}}`
 	for _, c := range []struct {
-		name  string
-		wait  string
-		retry bool
-	}{{"short wait", "1", false}, {"no wait said", "", true}, {"unreadable", "soon", true}, {"long wait", "3600", true}} {
+		name string
+		wait string
+	}{{"short wait", "1"}, {"no wait said", ""}, {"unreadable", "soon"}, {"long wait", "3600"}} {
 		t.Run(c.name, func(t *testing.T) {
 			u := &busyUpstream{replies: []busyReply{{code: 502, body: busy}}}
 			s := busyProvider(t, u)
-			scaled(t, 300*time.Millisecond)
+
 			gw := httptest.NewServer(s.Handler())
 			t.Cleanup(gw.Close)
 			req, _ := http.NewRequest("POST", gw.URL+"/v1/messages", strings.NewReader(singleAsk(false)))
@@ -136,12 +128,10 @@ func TestClientWaitBoundsPatience(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			b, err := io.ReadAll(res.Body)
 			res.Body.Close()
-			if res.StatusCode != 502 {
-				t.Errorf("status %d, want the 502", res.StatusCode)
-			}
-			if n := u.asked(); (n > 1) != c.retry {
-				t.Errorf("upstream asked %d times, retried want %v", n, c.retry)
+			if err != nil || res.StatusCode != 502 || string(b) != busy || u.asked() != 1 {
+				t.Errorf("got %d %s (%v), upstream asked %d times", res.StatusCode, b, err, u.asked())
 			}
 		})
 	}

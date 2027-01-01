@@ -88,7 +88,7 @@ func TestGatewayRowsAsVersioned(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkDiskVersion(t, logRowsVersion, b,
-		"magpie-log-v3 2a6d88c3438251e5c4b3092a99e41c43dd193df98ef2c43af12cd7746b7bc2bb")
+		"magpie-log-v4 2a6d88c3438251e5c4b3092a99e41c43dd193df98ef2c43af12cd7746b7bc2bb")
 }
 
 func checkDiskVersion(t *testing.T, version string, b []byte, want string) {

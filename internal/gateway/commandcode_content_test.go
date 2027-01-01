@@ -46,7 +46,7 @@ func commandCodeAt(t *testing.T) (*commandCodeAPI, func(body string) (int, strin
 		Models: []string{"deepseek/deepseek-v4.1-flash"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
+	h := New().Handler()
 	return up, func(body string) (int, string) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
@@ -74,42 +74,22 @@ func toolSearchAnswer(t *testing.T, m map[string]any, i int) string {
 	return string(b)
 }
 
-// #7833 (kongk0ng): Command Code answers a tool_reference in a tool_result,
-// ToolSearch's answer, with 400 "Invalid input at messages.2.content", and
-// names no block. magpie reads message 2 of what it sent, finds the
-// reference there, asks again at once with it as text, and sends Command
-// Code text from then on.
-func TestCommandCodeContentRefusalAtToolSearchGoesAsText(t *testing.T) {
+func TestCommandCodeContentRefusalPreservesToolSearch(t *testing.T) {
 	up, post := commandCodeAt(t)
-	code, out := post(commandCodeRefsRepro)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) != 2 || !hasResultRefs(sentJSON(t, sent[0])) {
-		t.Fatalf("Command Code asked %d times, want the reference once and then text", len(sent))
-	}
-	if got := toolSearchAnswer(t, sent[1], 2); got != `[{"content":[{"text":"Tool TaskStop is loaded and can be called now.","type":"text"}],"tool_use_id":"call_1","type":"tool_result"}]` {
-		t.Errorf("the ToolSearch answer went as %s", got)
-	}
-
-	// learned: the next turn goes as text the first time
-	n := len(sent)
-	if code, out := post(commandCodeRefsRepro); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if sent = up.all(); len(sent) != n+1 || hasResultRefs(sentJSON(t, sent[n])) {
-		t.Fatalf("Command Code asked %d more times, want once, as text", len(sent)-n)
+	for turn := range 2 {
+		code, out := post(commandCodeRefsRepro)
+		checkReply(t, code, out, 400, "Invalid input at messages.2.content")
+		sent := up.all()
+		if len(sent) != turn+1 || !hasResultRefs(sentJSON(t, sent[turn])) {
+			t.Fatalf("turn %d sent %v", turn, sent)
+		}
+		if got := toolSearchAnswer(t, sent[turn], 2); !strings.Contains(got, `"tool_name":"TaskStop"`) || strings.Contains(got, "loaded and can be called") {
+			t.Fatalf("tool result %s", got)
+		}
 	}
 }
 
-// The reporter's turn had Claude Code's system message in messages, which
-// magpie moves to the top for Command Code (#1407), so the index in "Invalid
-// input at messages.72.content" counts the messages as sent, one fewer than
-// the client's. Here the reference is the client's message 3 and the sent
-// message 2; the client's message 2 is the tool_use. Text beside the
-// reference is refused the same.
-func TestCommandCodeContentRefusalCountsMessagesAsSent(t *testing.T) {
+func TestCommandCodeContentRefusalPreservesMessageIndices(t *testing.T) {
 	up, post := commandCodeAt(t)
 	code, out := post(`{"model":"commandcode/deepseek/deepseek-v4.1-flash","max_tokens":32,
 		"tools":[{"name":"ToolSearch","description":"Find a tool.","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},
@@ -119,27 +99,17 @@ func TestCommandCodeContentRefusalCountsMessagesAsSent(t *testing.T) {
 			{"role":"system","content":[{"type":"text","text":"# Environment <cwd>"}]},
 			{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"ToolSearch","input":{"query":"select:TaskStop"}}]},
 			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"Found 1 tool."},{"type":"tool_reference","tool_name":"TaskStop"}]}]}]}`)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
+	checkReply(t, code, out, 400, "Invalid input at messages.1.role")
 	sent := up.all()
-	if len(sent) != 3 {
-		t.Fatalf("Command Code asked %d times, want the role refused, then the content, then taken", len(sent))
+	if len(sent) != 1 || ccRoles(sent[0]) != "user,system,assistant,user" {
+		t.Fatalf("messages changed: %v", sent)
 	}
-	last := sent[2]
-	if got := toolSearchAnswer(t, last, 2); got != `[{"content":[{"text":"Found 1 tool.","type":"text"},{"text":"Tool TaskStop is loaded and can be called now.","type":"text"}],"tool_use_id":"call_1","type":"tool_result"}]` {
-		t.Errorf("the ToolSearch answer went as %s", got)
-	}
-	for _, x := range last["tools"].([]any) {
-		if tl := x.(map[string]any); tl["defer_loading"] != nil {
-			t.Errorf("%s went with defer_loading, but nothing can load it by reference", tl["name"])
-		}
+	got := toolSearchAnswer(t, sent[0], 3)
+	if !strings.Contains(got, "Found 1 tool.") || !strings.Contains(got, `"tool_reference"`) || !strings.Contains(got, `"tool_name":"TaskStop"`) || !strings.Contains(string(sentJSON(t, sent[0])), `"defer_loading":true`) {
+		t.Fatalf("tool reference or definition changed: %v", sent[0])
 	}
 }
 
-// The newer ToolSearch answer carries the loaded tool's definition in the
-// tool_result (#5404), which Command Code reads no better: the definition
-// goes on the tools list and its reference, refused next, as text.
 func TestCommandCodeContentRefusalAtToolDefinition(t *testing.T) {
 	up, post := commandCodeAt(t)
 	code, out := post(`{"model":"commandcode/deepseek/deepseek-v4.1-flash","max_tokens":32,
@@ -148,19 +118,16 @@ func TestCommandCodeContentRefusalAtToolDefinition(t *testing.T) {
 			{"role":"user","content":"stop the background task"},
 			{"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"ToolSearch","input":{"query":"select:TaskStop"}}]},
 			{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"tool_definition","definition":{"name":"TaskStop","description":"Stop a task.","input_schema":{"type":"object"}}}]}]}]}`)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
+	checkReply(t, code, out, 400, "Invalid input at messages.2.content")
 	sent := up.all()
-	if len(sent) != 3 {
-		t.Fatalf("Command Code asked %d times, want the definition refused, then its reference, then taken", len(sent))
+	if len(sent) != 1 {
+		t.Fatalf("requests %d", len(sent))
 	}
-	last := sent[2]
-	if got := toolSearchAnswer(t, last, 2); got != `[{"content":[{"text":"Tool TaskStop is loaded and can be called now.","type":"text"}],"tool_use_id":"call_1","type":"tool_result"}]` {
-		t.Errorf("the ToolSearch answer went as %s", got)
+	if got := toolSearchAnswer(t, sent[0], 2); !strings.Contains(got, `"tool_definition"`) || !strings.Contains(got, `"name":"TaskStop"`) {
+		t.Fatalf("tool definition %s", got)
 	}
-	if tools, _ := json.Marshal(last["tools"]); !strings.Contains(string(tools), `"TaskStop"`) {
-		t.Errorf("tools = %s, want TaskStop's definition on the list", tools)
+	if tools := sent[0]["tools"].([]any); len(tools) != 1 || tools[0].(map[string]any)["name"] != "ToolSearch" {
+		t.Fatalf("rewritten tool list %v", tools)
 	}
 }
 

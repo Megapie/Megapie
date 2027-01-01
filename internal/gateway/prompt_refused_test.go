@@ -9,16 +9,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// WorkBuddy's security policy turning away an agent's system prompt (Claude
-// Code's own) "from an unapproved channel", whichever account it goes to:
-// the next account is asked, and the one that answered so doesn't rest —
-// before, lemon's two WorkBuddy AI accounts both rested over one agent's
-// chat, for every agent (Discord). Told as the agent's prompt, not a
-// failure of the account.
-//
-// The AutoClaw plugin's 406 over another agent's identity line in the
-// system prompt (plugins#1094, ZCode's subagent line) is the same refusal
-// in its own words, which the group's next member was never asked after.
 func TestPromptRefusalRestsNobody(t *testing.T) {
 	refusalOf := func(status int, said string) func(w http.ResponseWriter) {
 		return func(w http.ResponseWriter) {
@@ -50,18 +40,14 @@ func TestPromptRefusalRestsNobody(t *testing.T) {
 			chatgptRefusing(t, &tried, refuse, x.also...)
 			s := New()
 			code, body := codexAskOn(s, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-			if strings.Join(tried, ",") != "acct-1,acct-2" {
+			if strings.Join(tried, ",") != "acct-1" {
 				t.Fatalf("tried %v", tried)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 || r.Tries[0].Fail != failPrompt || r.Tries[0].Rest != nil {
+			if len(r.Tries) != 1 || r.Tries[0].Fail != failPrompt || r.Tries[0].Rest != nil {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
-			if x.also == nil {
-				if code != 200 || !strings.Contains(body, "pong") || r.Tries[1].Status != 200 {
-					t.Fatalf("status %d: %s", code, body)
-				}
-			} else if code != x.status || !strings.Contains(body, x.word) || r.Tries[1].Fail != failPrompt || r.Tries[1].Rest != nil {
+			if code != x.status || body != x.said || !strings.Contains(body, x.word) {
 				t.Fatalf("status %d: %s; tries %+v", code, body, r.Tries)
 			}
 			for _, c := range []string{"codex", "codex@me@example.com", "codex@spare@example.com"} {

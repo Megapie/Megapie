@@ -5,15 +5,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-
-	"github.com/yetone/magpie/internal/provider"
 )
 
-// Packing1 on Discord: a Google AI Pro account's model list names Argon,
-// which Antigravity answers 404 NOT_FOUND. The model isn't the plan's, so
-// only it rests on that account; the account itself doesn't, and its
-// other models are asked as before.
-func TestCodeAssistMissingModelRestsTheModel(t *testing.T) {
+func TestCodeAssistMissingModelIsReturnedWithoutSwitching(t *testing.T) {
 	const notFound = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`
 	s, _ := googleGroupFor(t, []string{"u@example.com"}, "argon", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -21,25 +15,18 @@ func TestCodeAssistMissingModelRestsTheModel(t *testing.T) {
 		io.WriteString(w, notFound)
 	})
 	code, out := turnOn(t, s, claudeTurn("argon", "You are a helpful assistant."))
-	if code != 200 || !strings.Contains(out, "from the other") {
+	if code != 404 || !strings.Contains(out, "Requested entity was not found.") {
 		t.Fatalf("the turn: %d %s", code, out)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Status != 404 || r.Tries[0].Rest == nil {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 404 || r.Tries[0].Rest != nil {
 		t.Fatalf("the 404 try: %+v", r.Tries)
 	}
 	if _, ok := restOf("gemini@u@example.com"); ok {
 		t.Fatalf("the account rests for a model its plan lacks: %v", rests())
 	}
-	if _, ok := restOf("gemini@u@example.com/argon"); !ok {
-		t.Fatalf("argon doesn't rest on the account: %v", rests())
+	if _, ok := restOf("gemini@u@example.com/argon"); ok {
+		t.Fatalf("argon rests on the account: %v", rests())
 	}
-	// another vendor's 404 says nothing of the model: as before
-	other, err := provider.Find("other")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if codeAssistModelMissing(*other, 404, []byte(notFound)) {
-		t.Fatal("a key's 404 read as Code Assist's missing model")
-	}
+	assertGroupError(t, 404, notFound, false)
 }

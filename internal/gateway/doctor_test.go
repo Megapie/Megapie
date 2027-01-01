@@ -403,8 +403,9 @@ func TestDoctorEfforts(t *testing.T) {
 	if len(fs) != 1 || f.State != DoctorOK || f.Why != "1 models list reasoning levels, and each is sent as asked" {
 		t.Errorf("levels sent as listed: %+v", fs)
 	}
-	// the vendor has said which levels it takes, and high isn't one
-	s.effortsTaken = map[string][]string{effortsTakenKey("p", "m"): {"low", "medium"}}
+	if err := provider.SetModelEfforts("p/m", []string{"low", "medium"}); err != nil {
+		t.Fatal(err)
+	}
 	fs = s.doctorEfforts([]provider.Entry{{ID: "p/m", Name: "M", Provider: p, Model: "m", Efforts: []string{"low", "high"}}})
 	f = doctored(t, fs, "effort", "p/m")
 	if f.State != DoctorProblem || f.Why != "it lists levels it sends as another: high as medium" {

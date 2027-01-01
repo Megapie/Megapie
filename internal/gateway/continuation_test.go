@@ -92,20 +92,6 @@ func (f *cutChat) path(call int) string {
 	return f.paths[call]
 }
 
-// lastAssistant is the last message a call was asked with, when it's the
-// assistant's: the reply so far, sent back to go on from.
-func (f *cutChat) lastAssistant(t *testing.T, call int) map[string]any {
-	t.Helper()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	msgs, _ := f.bodies[call]["messages"].([]any)
-	last, _ := msgs[len(msgs)-1].(map[string]any)
-	if last["role"] != "assistant" {
-		return nil
-	}
-	return last
-}
-
 // cutAnthropic is an Anthropic upstream that severs the reply mid-stream
 // on the calls cut names, as cutChat does for a Chat one; fails calls it
 // answers with the status's error body instead. Bodies journals what each
@@ -149,31 +135,6 @@ func (f *cutAnthropic) calls() int {
 	return len(f.bodies)
 }
 
-// lastAssistantText is the text of the last message a call was asked
-// with, when it's the assistant's: the reply so far, sent back to go on
-// from. want is false when the last message is the user's.
-func (f *cutAnthropic) lastAssistantText(t *testing.T, call int) (string, bool) {
-	t.Helper()
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	msgs, _ := f.bodies[call]["messages"].([]any)
-	last, _ := msgs[len(msgs)-1].(map[string]any)
-	if last["role"] != "assistant" {
-		return "", false
-	}
-	var sb strings.Builder
-	for _, b := range last["content"].([]any) {
-		block, _ := b.(map[string]any)
-		if s, _ := block["text"].(string); s != "" {
-			sb.WriteString(s)
-		}
-	}
-	return sb.String(), true
-}
-
-// anthStart, anthThink and anthText are Anthropic stream events: the
-// reply's start (input tokens billed), a thinking and a text delta;
-// anthStop its end (output tokens billed).
 func anthStart(model string, input int) string {
 	return fmt.Sprintf(`{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":%q,"content":[],"usage":{"input_tokens":%d,"output_tokens":0}}}`, model, input)
 }
@@ -201,7 +162,11 @@ func continuationChatServer(t *testing.T, model string, f *cutAnthropic) string 
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}
-	code, body := post(t, "/v1/chat/completions", `{"model":"up/`+model+`","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	return chatClientRequest(t, model)
+}
+func chatClientRequest(t *testing.T, model string) string {
+	t.Helper()
+	code, body := post(t, "/v1/chat/completions", `{"model":"up/`+model+`","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)
 	if code != 200 {
 		t.Fatalf("status %d: %s", code, body)
 	}
@@ -325,55 +290,37 @@ func messageStops(body string) (starts, stops, errs int) {
 	return
 }
 
-// A reply the upstream cut after some text goes on: the same conversation
-// is asked again with what the client has sent back, and the client reads
-// one whole reply, its thinking with it.
-func TestStreamCutMidReplyContinues(t *testing.T) {
+func checkCutMessages(t *testing.T, calls int, body, text, thinking string) {
+	t.Helper()
+	starts, stops, errs := messageStops(body)
+	if calls != 1 || starts != 1 || stops != 0 || errs != 1 || textOf(body) != text || thinkOf(body) != thinking {
+		t.Fatalf("asked %d times: %s", calls, body)
+	}
+}
+func checkCutChat(t *testing.T, calls int, body, text, thinking string) {
+	t.Helper()
+	if calls != 1 || chatTextOf(body) != text || chatThinkOf(body) != thinking || strings.Count(body, `"error":{`) != 1 || strings.Contains(body, `"tool_calls":[`) {
+		t.Fatalf("asked %d times: %s", calls, body)
+	}
+}
+func TestStreamCutMidReplyKeepsPartialText(t *testing.T) {
 	f := &cutChat{
 		cuts:  map[int][]string{0: {chatThink("kimi-k3", "think-1"), chatText("kimi-k3", "hel")}},
 		whole: []string{chatThink("kimi-k3", "think-2"), chatText("kimi-k3", "lo"), chatStop("kimi-k3")},
 	}
 	body := continuationServer(t, "kimi-k3", f)
-	if f.calls() != 2 {
-		t.Fatalf("the cut reply wasn't asked of the same conversation again: %d calls", f.calls())
-	}
-	m := f.lastAssistant(t, 1)
-	if m == nil || m["content"] != "hel" || m["reasoning_content"] != "think-1" || m["partial"] != true {
-		t.Fatalf("the second ask didn't carry what the client has to go on from, in Kimi's partial mode: %v", m)
-	}
-	if got := textOf(body); got != "hello" {
-		t.Fatalf("client's text = %q, want %q", got, "hello")
-	}
-	if got := thinkOf(body); got != "think-1" {
-		// a continuation's fresh thinking isn't shown a second time
-		t.Fatalf("client's thinking = %q, want %q", got, "think-1")
-	}
-	if starts, stops, errs := messageStops(body); starts != 1 || stops != 1 || errs != 0 {
-		t.Fatalf("starts %d, stops %d, errors %d, want 1/1/0: %s", starts, stops, errs, body)
-	}
+	checkCutMessages(t, f.calls(), body, "hel", "think-1")
 }
 
-// A model that says what it was prefilled with again before going on has
-// the echo dropped: the client reads the text once.
-func TestStreamCutContinuationEchoDropped(t *testing.T) {
+func TestStreamCutNeverRepeatsPartialText(t *testing.T) {
 	f := &cutChat{
 		cuts:  map[int][]string{0: {chatText("kimi-k3", "hel")}},
 		whole: []string{chatText("kimi-k3", "hel"), chatText("kimi-k3", "lo"), chatStop("kimi-k3")},
 	}
 	body := continuationServer(t, "kimi-k3", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
-	}
-	if got := textOf(body); got != "hello" {
-		t.Fatalf("client's text = %q, want %q (echo not dropped)", got, "hello")
-	}
-	if _, _, errs := messageStops(body); errs != 0 {
-		t.Fatalf("error events in the stream: %s", body)
-	}
+	checkCutMessages(t, f.calls(), body, "hel", "")
 }
 
-// A reply a tool call of has begun can't be prefilled and go on: it ends
-// with the error in the stream, as it used to.
 func TestStreamCutAfterToolCallEndsAsBefore(t *testing.T) {
 	f := &cutChat{
 		cuts: map[int][]string{0: {
@@ -393,80 +340,33 @@ func TestStreamCutAfterToolCallEndsAsBefore(t *testing.T) {
 	}
 }
 
-// A reply whose every ask is cut ends with the error after the tries are
-// up, as it used to after one.
-func TestStreamCutContinuesOnlySoLong(t *testing.T) {
+func TestStreamCutDoesNotUseARetryBudget(t *testing.T) {
 	f := &cutChat{
 		cuts: map[int][]string{0: {chatText("kimi-k3", "hel")}, 1: {chatText("kimi-k3", "hel")}, 2: {chatText("kimi-k3", "hel")}},
 	}
 	body := continuationServer(t, "kimi-k3", f)
-	if f.calls() != 1+streamRetries {
-		t.Fatalf("calls = %d, want %d", f.calls(), 1+streamRetries)
-	}
-	if _, _, errs := messageStops(body); errs != 1 {
-		t.Fatalf("no error event in the stream: %s", body)
-	}
-	if got := textOf(body); got != "hel" {
-		t.Fatalf("client's text = %q, want %q", got, "hel")
-	}
+	checkCutMessages(t, f.calls(), body, "hel", "")
 }
 
-// A reply cut while it was only thinking goes on from the thinking the
-// client has, a model that reads it back asked with it; the client reads
-// its thinking once, then the answer.
-func TestStreamCutMidThinkingContinues(t *testing.T) {
+func TestStreamCutMidThinkingEmitsError(t *testing.T) {
 	f := &cutChat{
 		cuts:  map[int][]string{0: {chatThink("kimi-k3", "think-1")}},
 		whole: []string{chatThink("kimi-k3", "rethink"), chatText("kimi-k3", "done"), chatStop("kimi-k3")},
 	}
 	body := continuationServer(t, "kimi-k3", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
-	}
-	m := f.lastAssistant(t, 1)
-	if m == nil || m["reasoning_content"] != "think-1" || m["partial"] != true {
-		t.Fatalf("the second ask didn't carry the thinking to go on from, in Kimi's partial mode: %v", m)
-	}
-	if got := thinkOf(body); got != "think-1" {
-		t.Fatalf("client's thinking = %q, want %q", got, "think-1")
-	}
-	if got := textOf(body); got != "done" {
-		t.Fatalf("client's text = %q, want %q", got, "done")
-	}
-	if _, _, errs := messageStops(body); errs != 0 {
-		t.Fatalf("error events in the stream: %s", body)
-	}
+	checkCutMessages(t, f.calls(), body, "", "think-1")
 }
 
-// A reply cut while it was only thinking goes on where the upstream
-// prefills natively (an Anthropic one): its thinking can't be prefilled —
-// Anthropic takes a reply's thinking back only signed — so the same
-// conversation is asked again without it and answers anew; the client
-// reads the thinking the cut reply had, then the fresh answer.
-func TestStreamCutMidThinkingContinuesOnAnthropic(t *testing.T) {
+func TestStreamCutMidThinkingOnAnthropicEmitsError(t *testing.T) {
 	f := &cutAnthropic{
 		cuts:  map[int][]string{0: {anthStart("m", 7), anthThink("think-1")}},
 		whole: []string{anthStart("m", 11), anthThink("rethink"), anthText("done"), anthStop(4)},
 	}
 	body := continuationChatServer(t, "m", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
-	}
-	if prefill, ok := f.lastAssistantText(t, 1); ok {
-		t.Fatalf("a reply with nothing prefillable was sent back as a prefill: %q", prefill)
-	}
-	if got := chatThinkOf(body); got != "think-1" {
-		t.Fatalf("client's thinking = %q, want %q", got, "think-1")
-	}
-	if got := chatTextOf(body); got != "done" {
-		t.Fatalf("client's text = %q, want %q", got, "done")
-	}
+	checkCutChat(t, f.calls(), body, "", "think-1")
 }
 
-// A stream's own error event mid-reply, the connection kept open after
-// it, ends the read at once and the reply goes on: the client isn't made
-// to wait on the vendor hanging up.
-func TestStreamErrorMidReplyContinuesAtOnce(t *testing.T) {
+func TestStreamErrorMidReplyEndsAtOnce(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	var calls int
@@ -498,11 +398,9 @@ func TestStreamErrorMidReplyContinuesAtOnce(t *testing.T) {
 	mu.Lock()
 	n := calls
 	mu.Unlock()
-	if n != 2 {
-		t.Fatalf("calls = %d, want 2", n)
-	}
-	if got := textOf(body); got != "hello" {
-		t.Fatalf("client's text = %q, want %q", got, "hello")
+	checkCutMessages(t, n, body, "hel", "")
+	if !strings.Contains(body, "boom") {
+		t.Errorf("upstream error lost: %s", body)
 	}
 }
 
@@ -515,41 +413,17 @@ func continuationServerBody(t *testing.T, model string) string {
 	return body
 }
 
-// unecho drops a full echo of what a continuation was prefilled with,
-// however it comes in pieces: the client already has the prefill, so a
-// stream that starts with it is one, and what follows goes on; anything
-// else goes whole.
-func TestContinuationUnecho(t *testing.T) {
-	for _, c := range []struct {
-		echo   string
-		chunks []string
-		want   string
-	}{
-		{"hel", []string{"lo"}, "lo"},            // a plain continuation
-		{"hel", []string{"hel", "lo"}, "lo"},     // the echo, then the continuation
-		{"hel", []string{"h", "e", "llo"}, "lo"}, // the echo in pieces
-		{"hel", []string{"he", "lp"}, "p"},       // starts with the prefill: an echo
-		{"hel", []string{"x", "yz"}, "xyz"},      // nothing alike goes whole
-		{"hel", []string{"hel"}, ""},             // the echo alone
-		{"hel", []string{"he"}, ""},              // what could still be one is held
-		{"", []string{"hel"}, "hel"},             // nothing prefilled: nothing dropped
-	} {
-		con := &continuation{echo: c.echo}
-		var sb strings.Builder
-		for _, ch := range c.chunks {
-			sb.WriteString(con.unecho(ch))
+func TestStreamCutPreservesRepeatedAndSplitText(t *testing.T) {
+	for _, chunks := range [][]string{{"h", "e", "l"}, {"hel", "hel"}, {"hel", "l", "o"}, {"你", "好"}, {" ", "abc", " "}} {
+		var events []string
+		for _, ch := range chunks {
+			events = append(events, chatText("kimi-k3", ch))
 		}
-		if sb.String() != c.want {
-			t.Errorf("unecho(%q, %v) = %q, want %q", c.echo, c.chunks, sb.String(), c.want)
-		}
+		f := &cutChat{cuts: map[int][]string{0: events}}
+		body := continuationServer(t, "kimi-k3", f)
+		checkCutMessages(t, f.calls(), body, strings.Join(chunks, ""), "")
 	}
 }
-
-// A Chat upstream without a prefill mode answers the reply's part sent
-// back again from the start, reworded — spliced onto the part the client
-// has, with no error, the client would keep the garble as the reply.
-// There the cut reply ends with the error, as it used to: the agent can
-// try the turn again.
 func TestStreamCutOnPlainChatEndsAsBefore(t *testing.T) {
 	f := &cutChat{
 		cuts:  map[int][]string{0: {chatText("m", "Go's garbage collector is a concurrent, tri-color")}},
@@ -567,164 +441,89 @@ func TestStreamCutOnPlainChatEndsAsBefore(t *testing.T) {
 	}
 }
 
-// DeepSeek goes on from the reply's part in its prefix mode: the
-// continuation is asked of the /beta endpoint with "prefix": true on the
-// message.
-func TestStreamCutContinuesWithDeepSeekPrefix(t *testing.T) {
+func TestStreamCutDoesNotUseDeepSeekPrefix(t *testing.T) {
 	f := &cutChat{
 		cuts:  map[int][]string{0: {chatText("deepseek-chat", "hel")}},
 		whole: []string{chatText("deepseek-chat", "lo"), chatStop("deepseek-chat")},
 	}
 	body := continuationServer(t, "deepseek-chat", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
-	}
-	if p := f.path(1); p != "/beta/chat/completions" {
-		t.Fatalf("the continuation went to %q, want DeepSeek's prefix-mode /beta path", p)
-	}
-	m := f.lastAssistant(t, 1)
-	if m == nil || m["content"] != "hel" || m["prefix"] != true {
-		t.Fatalf("the continuation wasn't DeepSeek's prefix mode: %v", m)
-	}
-	if got := textOf(body); got != "hello" {
-		t.Fatalf("client's text = %q, want %q", got, "hello")
+	checkCutMessages(t, f.calls(), body, "hel", "")
+	if path := f.path(0); strings.Contains(path, "/beta/") {
+		t.Errorf("unexpected prefix mode: %s", path)
 	}
 }
 
-// An Anthropic upstream goes on from the reply's part natively: the
-// continuation is the same conversation with it as the last, assistant,
-// message — no mode field — and the client reads one whole reply.
-func TestStreamCutContinuesOnAnthropic(t *testing.T) {
+func TestStreamCutOnAnthropicEndsAtError(t *testing.T) {
 	f := &cutAnthropic{
 		cuts:  map[int][]string{0: {anthStart("m", 7), anthText("hel")}},
 		whole: []string{anthStart("m", 11), anthText("lo"), anthStop(4)},
 	}
 	body := continuationChatServer(t, "m", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
-	}
-	prefill, ok := f.lastAssistantText(t, 1)
-	if !ok || prefill != "hel" {
-		t.Fatalf("the second ask didn't carry what the client has to go on from: %q, %v", prefill, ok)
-	}
-	if got := chatTextOf(body); got != "hello" {
-		t.Fatalf("client's text = %q, want %q", got, "hello")
-	}
+	checkCutChat(t, f.calls(), body, "hel", "")
 }
 
-// A prefill's trailing whitespace, which Anthropic turns the request away
-// for, is trimmed: the client has it already, and the model goes on from
-// the reply's last word.
-func TestStreamCutTrimsPrefillWhitespace(t *testing.T) {
+func TestStreamCutPreservesWhitespace(t *testing.T) {
 	f := &cutAnthropic{
 		cuts:  map[int][]string{0: {anthStart("m", 7), anthText("hel\n")}},
 		whole: []string{anthStart("m", 11), anthText("lo"), anthStop(4)},
 	}
 	body := continuationChatServer(t, "m", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
+	checkCutChat(t, f.calls(), body, "hel\n", "")
+}
+
+func TestStreamCutDoesNotInventClosingTextOrCalls(t *testing.T) {
+	call := []string{
+		`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"run","input":{}}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`,
 	}
-	if prefill, _ := f.lastAssistantText(t, 1); prefill != "hel" {
-		t.Fatalf("the prefill kept its trailing whitespace: %q", prefill)
-	}
-	if got := chatTextOf(body); got != "hel\nlo" {
-		t.Fatalf("client's text = %q, want %q", got, "hel\nlo")
+	for _, c := range []struct {
+		name, first, rest string
+		then              []string
+	}{
+		{"a code fence's end", "```json\n{\"a\": 1}\n", "```", nil},
+		{"a bold phrase's end", "**Note:** take **care", "**", nil},
+		{"a code fence's end, then a call", "```json\n{\"a\": 1}\n", "```", call},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &cutAnthropic{
+				cuts:  map[int][]string{0: {anthStart("m", 7), anthText(c.first)}},
+				whole: append(append([]string{anthStart("m", 11), anthText(c.rest)}, c.then...), anthStop(4)),
+			}
+			body := continuationChatServer(t, "m", f)
+			checkCutChat(t, f.calls(), body, c.first, "")
+		})
 	}
 }
 
-// An upstream that turns the prefill itself away (the newest Claude
-// models answer one with a 400) ends the reply with the error, as it used
-// to, rather than ask again.
-func TestStreamCutPrefillRefusedEndsAsBefore(t *testing.T) {
+func TestStreamCutDoesNotSubmitPrefill(t *testing.T) {
 	f := &cutAnthropic{
 		cuts:  map[int][]string{0: {anthStart("m", 7), anthText("hel")}},
 		fails: map[int]string{1: `{"type":"error","error":{"type":"invalid_request_error","message":"prefill is not supported for this model"}}`},
 	}
 	body := continuationChatServer(t, "m", f)
-	if f.calls() != 2 {
-		t.Fatalf("calls = %d, want 2", f.calls())
-	}
-	if got := chatTextOf(body); got != "hel" {
-		t.Fatalf("client's text = %q, want %q", got, "hel")
-	}
-	if !strings.Contains(body, "prefill is not supported") {
-		t.Fatalf("the prefill's refusal didn't reach the client: %s", body)
+	checkCutChat(t, f.calls(), body, "hel", "")
+	if strings.Contains(body, "prefill is not supported") {
+		t.Fatalf("sent a prefill: %s", body)
 	}
 }
 
-// The tries are each billed in the ledger, and the client is told the
-// last try's prompt: the continuation re-sent the cut try's.
-func TestStreamCutUsageTellsLastTry(t *testing.T) {
+func TestStreamCutUsageCountsOnlyOriginalRequest(t *testing.T) {
 	f := &cutAnthropic{
 		cuts:  map[int][]string{0: {anthStart("m", 7), anthText("hel")}},
 		whole: []string{anthStart("m", 11), anthText("lo"), anthStop(4)},
 	}
 	body := continuationChatServer(t, "m", f)
-	u := chatUsageOf(body)
-	if u == nil {
-		t.Fatalf("no usage in the stream: %s", body)
+	checkCutChat(t, f.calls(), body, "hel", "")
+	if u := chatUsageOf(body); u != nil && (u["prompt_tokens"] != 7.0 || u["completion_tokens"] != 0.0) {
+		t.Errorf("usage %v", u)
 	}
-	// the client is told the continuation's prompt, which holds the cut
-	// try's; both are billed (sleepy_shibe, #5115)
-	if u["prompt_tokens"] != 11.0 || u["completion_tokens"] != 4.0 {
-		t.Fatalf("usage = %v, want the last try's prompt 11, completion 4", u)
-	}
-	if r := usage.Load(time.Time{}); len(r) != 1 || r[0].Input != 18 {
-		t.Fatalf("ledger %+v, want both tries billed: 7+11=18", r)
+	if r := usage.Load(time.Time{}); len(r) != 1 || r[0].Input != 7 || r[0].Output != 0 {
+		t.Fatalf("ledger %+v, want 7 input tokens on the only request", r)
 	}
 }
 
-// chatPrefill names DeepSeek's and Kimi's own prefill modes on their own
-// APIs, and takes a relay on this machine or the LAN serving one of their
-// models to front the vendor; every other Chat upstream re-answers.
-func TestChatPrefill(t *testing.T) {
-	for _, c := range []struct{ host, model, want string }{
-		{"api.deepseek.com", "deepseek-chat", "prefix"},
-		{"api.moonshot.cn", "kimi-k3", "partial"},
-		{"api.moonshot.ai", "kimi-k3", "partial"},
-		{"api.kimi.ai", "kimi-for-coding", "partial"},
-		{"api.openai.com", "gpt-5", ""},
-		{"openrouter.ai", "moonshotai/kimi-k3", ""}, // a relay elsewhere isn't taken to pass it on
-		{"relay.example.com", "kimi-k3", ""},
-		{"127.0.0.1:8080", "kimi-k3", "partial"},
-		{"127.0.0.1:8080", "deepseek-chat", "prefix"},
-		{"[::1]:8080", "kimi-k3", "partial"},
-		{"192.168.1.5:8080", "kimi-k3", "partial"},
-		{"localhost:8317", "kimi-for-coding", "partial"},
-		{"127.0.0.1:8080", "gpt-5", ""},
-	} {
-		if got := chatPrefill(c.host, c.model); got != c.want {
-			t.Errorf("chatPrefill(%q, %q) = %q, want %q", c.host, c.model, got, c.want)
-		}
-	}
-}
-
-// prefillHow: an Anthropic Messages upstream goes on from a trailing
-// assistant message natively, a Chat one in its vendor's own mode, and
-// every other API not at all.
-func TestPrefillHow(t *testing.T) {
-	chat := provider.Provider{Chat: "https://api.moonshot.cn/v1"}
-	if got := prefillHow(chat, provider.Chat, "kimi-k3"); got != "partial" {
-		t.Errorf("prefillHow(moonshot, Chat) = %q, want partial", got)
-	}
-	if got := prefillHow(chat, provider.Anthropic, "kimi-k3"); got != "anthropic" {
-		t.Errorf("prefillHow(moonshot, Anthropic) = %q, want anthropic", got)
-	}
-	if got := prefillHow(chat, provider.Responses, "kimi-k3"); got != "" {
-		t.Errorf("prefillHow(moonshot, Responses) = %q, want none", got)
-	}
-	plain := provider.Provider{Chat: "https://api.openai.com/v1"}
-	if got := prefillHow(plain, provider.Chat, "gpt-5"); got != "" {
-		t.Errorf("prefillHow(openai, Chat) = %q, want none", got)
-	}
-}
-
-// A Resume request's last assistant message carries the upstream's own
-// prefill mark — DeepSeek's prefix, Kimi's partial — and its reasoning
-// where the upstream reads reasoning_content back; an upstream without a
-// mode gets neither (and is never asked to go on).
-func TestBuildChatResumePrefillMarks(t *testing.T) {
-	r := &Request{Resume: true, Messages: []Message{
+func TestChatBuildDoesNotMarkPartialHistoryForResumption(t *testing.T) {
+	r := &Request{Messages: []Message{
 		{Role: "user", Parts: []Part{{Kind: Text, Text: "hi"}}},
 		{Role: "assistant", Parts: []Part{{Kind: Thinking, Text: "think-1"}, {Kind: Text, Text: "hel"}}},
 	}}
@@ -737,17 +536,11 @@ func TestBuildChatResumePrefillMarks(t *testing.T) {
 		}
 		return v.Messages[len(v.Messages)-1]
 	}
-	m := lastOf(buildChat(r, "deepseek-chat", "api.deepseek.com", false))
-	if m["prefix"] != true || m["reasoning_content"] != "think-1" {
-		t.Errorf("DeepSeek's prefill = %v, want prefix and the reasoning", m)
-	}
-	m = lastOf(buildChat(r, "kimi-k3", "api.moonshot.cn", false))
-	if m["partial"] != true || m["reasoning_content"] != "think-1" {
-		t.Errorf("Kimi's prefill = %v, want partial and the reasoning", m)
-	}
-	m = lastOf(buildChat(r, "gpt-5", "api.openai.com", false))
-	if m["prefix"] != nil || m["partial"] != nil || m["reasoning_content"] != nil {
-		t.Errorf("an upstream without a prefill mode got one marked: %v", m)
+	for _, tc := range [][2]string{{"deepseek-chat", "api.deepseek.com"}, {"kimi-k3", "api.moonshot.cn"}, {"gpt-5", "api.openai.com"}, {"kimi-k3", "localhost"}, {"deepseek-chat", "localhost"}} {
+		m := lastOf(buildChat(r, tc[0], tc[1], false))
+		if m["prefix"] != nil || m["partial"] != nil || m["role"] != "assistant" || m["content"] != "hel" {
+			t.Errorf("%v: unexpected assistant message: %v", tc, m)
+		}
 	}
 }
 

@@ -9,9 +9,6 @@ import (
 	"github.com/yetone/magpie/internal/routes"
 )
 
-// Where one conversation's turns go through a group's providers and their
-// keys: what the Routing groups page draws (memberTurns,
-// routing/memberflow.js; member-flow.test.cjs has the same turns).
 func TestGroupConversationTurns(t *testing.T) {
 	const day = 24 * time.Hour
 	for _, c := range []struct {
@@ -20,11 +17,9 @@ func TestGroupConversationTurns(t *testing.T) {
 		quota        bool   // the keys' weeks are known: x2's renews first
 		turns, fresh string // who was asked at each turn; where new conversations go
 	}{
-		// a key out of quota as the conversation returns gives way to its
-		// provider's next, and the provider to the next one with none left
-		{"in order", provider.Ordered, "", false, "x1 | x1>x2 | x2>y1 | x1", "x1 x1"},
-		{"in order, keys in turn", provider.Ordered, provider.Rotate, false, "x1 | x1>x2 | x2>y1 | x2", "x1 x2"},
-		{"quota not known", "", "", false, "x1 | x1>x2 | x2>y1 | x1", "x1 x1"},
+		{"in order", provider.Ordered, "", false, "x1 | x1 | x1 | x1", "x1 x1"},
+		{"in order, keys in turn", provider.Ordered, provider.Rotate, false, "x1 | x1 | x1 | x1", "x1 x2"},
+		{"quota not known", "", "", false, "x1 | x1 | x1 | x1", "x1 x1"},
 		// one nearly used up is left before it is asked
 		{"quota first", "", "", true, "x2 | x1 | y1 | y1", "y1 y1"},
 	} {
@@ -53,10 +48,19 @@ func TestGroupConversationTurns(t *testing.T) {
 			s := New()
 			ask := func(session, msgs string) string {
 				n := len(v.tried)
-				if code, body := postAs(t, s, session, `{"model":"group/auto-m","messages":[`+msgs+`]}`); code != 200 {
-					t.Fatalf("%d %s", code, body)
+				code, body := postAs(t, s, session, `{"model":"group/auto-m","messages":[`+msgs+`]}`)
+				if len(v.tried) != n+1 {
+					t.Fatalf("one request per turn: %d %s, sent %v", code, body, v.tried[n:])
 				}
-				return strings.Join(v.tried[n:], ">")
+				key := v.tried[n]
+				if v.fail[key] == 429 {
+					if code != 429 || body != `{"error":{"message":"slow down"}}` {
+						t.Fatalf("rate limit: %d %s", code, body)
+					}
+				} else if code != 200 || !strings.Contains(body, "from "+key) {
+					t.Fatalf("%d %s, expected %s", code, body, key)
+				}
+				return key
 			}
 			msgs := `{"role":"user","content":"hi"}`
 			got := []string{ask("s1", msgs)}
@@ -74,11 +78,6 @@ func TestGroupConversationTurns(t *testing.T) {
 					v.fail = map[string]int{"x1": 429, "x2": 429}
 				default:
 					v.fail = map[string]int{}
-					restingUntil.Lock()
-					for k := range restingUntil.m {
-						restingUntil.m[k] = time.Now().Add(-time.Second)
-					}
-					restingUntil.Unlock()
 				}
 				msgs += `,{"role":"assistant","content":"yo"},{"role":"user","content":"more"}`
 				got = append(got, ask("s1", msgs))

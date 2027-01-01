@@ -166,7 +166,6 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		ModelNotes:              map[string]string{"p/m": "For long refactors"},
 		ModelTiers:              map[string]string{"p/m": "ultrafast"},
 		ModelUpstreams:          map[string]string{"p/m": "deepinfra/fp4"},
-		ModelProxies:            map[string]string{"p/m": "direct"},
 		ModelEffortOverrides:    map[string][]string{"p/m": {"low", "high"}},
 		ModelFastOffered:        map[string]bool{"p/m": true},
 		LAN:                     true,
@@ -217,29 +216,18 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		GuideHidden:             true,
 		GatewayMode:             "off",
 		QuotaReads:              "asked",
-		NoAccountDiscovery:      true,
 		AgentTelemetryOff:       true,
 	}
 	was.DesktopSubagentEffort = "high"
 	was.DesktopIsolatedClaude, was.DesktopIsolatedClaudeChosen = true, true
-	was.ReplyModel = settings.ReplyMember
 	was.CodexAsyncCompact, was.CodexAsyncCompactPercent = true, 70
 	was.OrcaCodexAsTUI = true // Orca's Advanced › Send Codex requests as Codex TUI, set by its own row alone
 	was.RequestArchiveLocal = true
-	was.ProxyCustom = "http://me:secret@proxy.example:8080"
-	was.PluginProxyCustom = "http://me:secret@plugins.example:8080"
-	was.SyncProxyCustom = "http://me:secret@sync.example:8080"
-	was.SyncProxy = "direct"                                                                          // Sync and backup's own row sends it alone
-	was.Proxies = []settings.NamedProxy{{ID: "p1", Name: "Office", URL: "http://proxy.example:8080"}} // their own routes, /api/proxies/*
-	was.ProxyNames = map[string]string{"p1": "Office"}
-	was.ContextCap = 200000              // its own route, POST /api/settings/context-cap
-	was.ContextCapAll = true             // its own route, POST /api/settings/context-cap-mode
 	was.BareModelIDsOnly = true          // its own route, POST /api/settings/bare-ids
 	was.RouterNote = "Los Angeles"       // the Library's servers/hub-note
 	was.RouterAllTools = true            // the Library's servers/hub-tools
 	was.RouterNoCode = true              // the Library's servers/hub-code
 	was.MCPTelemetry = true              // the Library's servers/no-track
-	was.BusyLoad = 150                   // the Routing page's busy-load
 	was.Contrast = settings.ContrastMore // Settings > General's Increase contrast, sent by its own row alone
 	was.HTTPS = true                     // Network and sharing's settings/https
 	was.Translate = "p/m"                // Settings > Models' Advanced › Translation, sent by that row alone
@@ -248,9 +236,8 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.ClaudeReads = "asked"            // Claude Code › Claude allowance, settings/quota-reads
 	was.ClockZones = map[string]string{settings.ClockClaudeWarmOf("me@example.com"): "America/New_York"}
 	// the Routing groups page's defaults for every group (groups/defaults)
-	was.ConciseOutput = true // Settings › Models › Replies' Concise output, drawn by the gateway settings plugin, sent by its own row alone
-	was.OpenInTray = true    // General's Advanced Show window when magpie opens, settings/open-window
-	was.NoNameLinks = true   // General's Advanced Names open their settings, settings/name-links
+	was.OpenInTray = true  // General's Advanced Show window when magpie opens, settings/open-window
+	was.NoNameLinks = true // General's Advanced Names open their settings, settings/name-links
 	// the installed skills' question, sent alone (GoldenLoaf12h on X)
 	was.TranslateSkills = map[string]string{"relay": settings.SkillsTranslated}
 	// the Gateway page's Hide usage, settings/gateway-key-usage

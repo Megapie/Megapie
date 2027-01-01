@@ -367,16 +367,14 @@ func TestMiniMaxVideoFailuresSayWhy(t *testing.T) {
 	for _, c := range []struct {
 		prompt string
 		code   int
-		says   []string
+		says   string
 	}{
-		{"BROKE", 402, []string{"out of balance", "pay-as-you-go", "insufficient balance (1008)"}},
-		{"SENSITIVE", 422, []string{"sensitive content: change what the video asks for", "(1026)"}},
+		{"BROKE", 402, minimax402},
+		{"SENSITIVE", 422, minimax422},
 	} {
-		code, obj, raw, _ := request(t, s, http.MethodPost, "/v1/videos", "application/json", `{"model":"minimax/MiniMax-H3","prompt":"`+c.prompt+`"}`)
-		for _, want := range c.says {
-			if code != c.code || !strings.Contains(errorOf(obj), want) {
-				t.Fatalf("%s: want %d %q, got %d %s", c.prompt, c.code, want, code, raw)
-			}
+		code, _, raw, _ := request(t, s, http.MethodPost, "/v1/videos", "application/json", `{"model":"minimax/MiniMax-H3","prompt":"`+c.prompt+`"}`)
+		if code != c.code || string(raw) != c.says {
+			t.Fatalf("%s: want %d %s, got %d %s", c.prompt, c.code, c.says, code, raw)
 		}
 	}
 	// the key turned away
@@ -385,7 +383,7 @@ func TestMiniMaxVideoFailuresSayWhy(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, obj, raw, _ := request(t, s, http.MethodPost, "/v1/videos", "application/json", `{"model":"minimax/MiniMax-H3","prompt":"a kite"}`)
-	if code != 401 || !strings.Contains(errorOf(obj), "turned the API key away") || !strings.Contains(errorOf(obj), "(1004)") {
+	if code != 401 || string(raw) != minimax401 {
 		t.Fatalf("bad key: %d %s", code, raw)
 	}
 	p.Key = "key"
@@ -409,9 +407,7 @@ func TestMiniMaxVideoFailuresSayWhy(t *testing.T) {
 	}
 }
 
-// A key whose plan doesn't make H3 (a Token Plan's) hands the video to the
-// provider's next key.
-func TestMiniMaxVideoMovesPastATokenPlanKey(t *testing.T) {
+func TestMiniMaxVideoPassesTokenPlanRefusal(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	var auth []string
@@ -440,12 +436,12 @@ func TestMiniMaxVideoMovesPastATokenPlanKey(t *testing.T) {
 	}
 	s := New()
 	code, obj, raw, _ := request(t, s, http.MethodPost, "/v1/videos", "application/json", `{"model":"minimax/MiniMax-H3","prompt":"a kite"}`)
-	if code != 200 || !strings.HasSuffix(obj["id"].(string), "."+keyMark(provider.Provider{Key: "payg-key"})) {
+	if code != 403 || obj["id"] != nil || errorOf(obj) != "token plan not support model (2061)" {
 		t.Fatalf("create: %d %s (asked with %v)", code, raw, auth)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(auth) != 2 || auth[0] != "Bearer plan-key" || auth[1] != "Bearer payg-key" {
+	if len(auth) != 1 || auth[0] != "Bearer plan-key" {
 		t.Fatalf("asked with %v", auth)
 	}
 }

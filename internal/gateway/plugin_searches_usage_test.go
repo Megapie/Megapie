@@ -306,7 +306,7 @@ func TestAnthropicPluginMagpieSearchesToldAndLogged(t *testing.T) {
 	// magpie_searches and none of Anthropic's search fields.
 	for _, stream := range []bool{false, true} {
 		before := len(rowsNow())
-		raw := call("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":%t,"web_search_options":{},"messages":[{"role":"user","content":"search"}]}`, model, stream))
+		raw := call("/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"web_search_options":{},"messages":[{"role":"user","content":"search"}]}`, model, stream))
 		if got := len(rowsNow()) - before; got != 2 {
 			t.Fatalf("anthropic->chat stream=%t: search rows=%d, want 2", stream, got)
 		}

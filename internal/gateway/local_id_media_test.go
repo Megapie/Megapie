@@ -9,12 +9,14 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/provider/providertest"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 // mediaShop is a relay with OpenAI's APIs that are no chat. It knows its
@@ -113,14 +115,19 @@ func TestRenamedMediaModelsAskedByTheirOwnID(t *testing.T) {
 			if code != 200 || !slices.Equal(got, []string{c.own}) {
 				t.Fatalf("%s as %s: %d, the vendor was asked for %q, not %s: %.200s", c.path, id, code, got, c.own, raw)
 			}
+			// the ledger keeps what it was asked for by, which its price is
+			// read by once the user lists the model by another id
+			wire := ""
+			if id != c.own {
+				wire = c.own
+			}
+			row, route := lastUsage(t), lastRoute(s)
+			if row.Model != id || row.Wire != wire {
+				t.Errorf("%s as %s: ledger model %q, sent %q, want sent %q", c.path, id, row.Model, row.Wire, wire)
+			}
 			if c.path == "/v1/embeddings" || c.path == "/v1/rerank" {
-				wire := ""
-				if id != c.own {
-					wire = c.own
-				}
-				row, route := lastUsage(t), lastRoute(s)
-				if row.Model != id || row.Wire != wire || row.Served != c.own || row.Input == 0 {
-					t.Errorf("%s as %s: ledger model %q, sent %q, served %q, input %d", c.path, id, row.Model, row.Wire, row.Served, row.Input)
+				if row.Served != c.own || row.Input == 0 {
+					t.Errorf("%s as %s: ledger served %q, input %d", c.path, id, row.Served, row.Input)
 				}
 				if len(route.Tries) != 1 || route.Tries[0].Wire != wire || route.Served != c.own || route.Swapped ||
 					len(route.Usage) != 1 || route.Usage[0].Wire != wire || route.Usage[0].Served != c.own {
@@ -189,7 +196,8 @@ func TestRenamedGeminiSpeechOnVertex(t *testing.T) {
 
 // A realtime session of a model the user renamed names the vendor's own
 // id, on /v1/realtime and in a page's call, whose voice was found by the
-// name and lost once the name was the user's.
+// name and lost once the name was the user's. Its responses' rows keep that
+// id beside the user's.
 func TestRenamedRealtimeModelAskedByItsOwnID(t *testing.T) {
 	u, _, ts := rtServe(t)
 	for ref, id := range map[string]string{"oa/gpt-realtime": "talk", "plan/qwen-audio-3.0-realtime-plus": "chat"} {
@@ -204,6 +212,15 @@ func TestRenamedRealtimeModelAskedByItsOwnID(t *testing.T) {
 		}
 		if got := u.opened[i].URL.Query().Get("model"); got != c.own {
 			t.Errorf("%s: the vendor was asked for %q, not %s", c.ref, got, c.own)
+		}
+		rtSend(t, sock, websocket.MessageText, `{"type":"response.create"}`)
+		waitFor(t, "the response's row", func() bool { return len(usage.Load(time.Time{})) == i+1 })
+		wire := c.own
+		if _, model, _ := strings.Cut(c.ref, "/"); model == c.own {
+			wire = ""
+		}
+		if row := lastUsage(t); row.Requested != c.ref || row.Wire != wire {
+			t.Errorf("%s: the ledger has %q sent as %q, want %q", c.ref, row.Requested, row.Wire, wire)
 		}
 		sock.Close(websocket.StatusNormalClosure, "")
 		rtClosed(t, u)

@@ -63,7 +63,7 @@ func (f *fileProxy) got() []string {
 const filesAddr = "93.184.216.34:80"
 
 // relayed is a gateway whose provider "relay" answers images with URLs on
-// files.test, a host reached only through the provider's own proxy.
+// files.test, a host reached only through the system proxy.
 func relayed(t *testing.T, vendor http.HandlerFunc) (*Server, *fileProxy) {
 	t.Helper()
 	fresh(t)
@@ -75,7 +75,8 @@ func relayed(t *testing.T, vendor http.HandlerFunc) (*Server, *fileProxy) {
 	px := &fileProxy{files: map[string][]byte{}}
 	proxy := httptest.NewServer(px)
 	t.Cleanup(proxy.Close)
-	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Chat: up.URL + "/v1", Key: "key", Proxy: proxy.URL, Models: []string{"gpt-image-2.5-sunburst"}}); err != nil {
+	t.Setenv("ALL_PROXY", proxy.URL)
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Chat: up.URL + "/v1", Key: "key", Models: []string{"gpt-image-2.5-sunburst"}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := catalog.SaveLive("relay", up.URL+"/v1", []catalog.Model{{ID: "gpt-image-2.5-sunburst"}}); err != nil {
@@ -95,7 +96,7 @@ type fetchedAnswer struct {
 
 // #1576: a relay answers a 4K image by URL, whatever response_format says.
 // A caller that asked for b64_json (generate_image does) gets the image
-// itself, fetched through the provider's own proxy, the way the relay was
+// itself, fetched through the system proxy, the way the relay was
 // reached; one that can't be fetched is answered by its URL, not dropped;
 // a caller that asked for nothing gets the URL as before.
 func TestImageByURLIsFetchedForB64Caller(t *testing.T) {

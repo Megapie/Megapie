@@ -11,7 +11,7 @@ import (
 // MediaCost is what a call to p's media model (one that draws, films,
 // speaks or transcribes) cost, made at at and having used use: its price
 // by the image, second, character or token at p's catalogs, else at its
-// maker's (catalog.MediaPricedBy), at the rate p's key bills at
+// maker's (mediaPrice), at the rate p's key bills at
 // (PriceRate, KeyPriceRates) and the rate window's then (tmr11235 on X:
 // such calls were counted at no cost). A model p serves free costs
 // nothing. False when no price is known, or the call didn't count a part
@@ -25,7 +25,7 @@ func (p *Provider) MediaCost(s *settings.Settings, model string, at time.Time, u
 	if p.FreeModel(model) {
 		return 0, true
 	}
-	mp, ok := catalog.MediaPricedBy(p.priceCatalogsOf(), model)
+	mp, ok := p.mediaPrice(model)
 	if !ok {
 		return 0, false
 	}
@@ -38,6 +38,16 @@ func (p *Provider) MediaCost(s *settings.Settings, model string, at time.Time, u
 		return 0, false
 	}
 	return cost, true
+}
+
+// mediaPrice is the catalogs' price of p's media model by the provider's own
+// id of it, then by the id it is listed by, as listPriceIn looks for a chat
+// model's.
+func (p *Provider) mediaPrice(model string) (catalog.MediaPrice, bool) {
+	catalogs := p.priceCatalogsOf()
+	return byEither(p.OwnModelID(model), model, func(id string) (catalog.MediaPrice, bool) {
+		return catalog.MediaPricedBy(catalogs, id)
+	})
 }
 
 // mediaCostMost is the most one request for an image, a video or speech is
@@ -85,7 +95,7 @@ type UnitPrice struct {
 // UnitPriceAt is p's model's UnitPrice for a request made at at, at the
 // rate p's key bills at: free where the provider or the user says so
 // (FreeSaid), else the price the user typed, else the catalog's by the
-// image, second or character (catalog.MediaPricedBy), else by the token.
+// image, second or character (mediaPrice), else by the token.
 // A price of 0 that is only a catalog's says nothing: models.dev lists many
 // of these models at 0 for want of a price. False when no price is known.
 func (p *Provider) UnitPriceAt(s *settings.Settings, model string, at time.Time) (UnitPrice, bool) {
@@ -93,7 +103,7 @@ func (p *Provider) UnitPriceAt(s *settings.Settings, model string, at time.Time)
 		return UnitPrice{Free: true}, true
 	}
 	if _, own := userPrice(s, p, model); !own {
-		if mp, ok := catalog.MediaPricedBy(p.priceCatalogsOf(), model); ok {
+		if mp, ok := p.mediaPrice(model); ok {
 			by, price, ok := mp.Chief()
 			price *= p.mediaRate(s, model, at)
 			switch {

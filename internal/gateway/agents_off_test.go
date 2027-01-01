@@ -14,7 +14,7 @@ import (
 
 // Models turned off for agents on the Gateway page (辰林鸭~ on Discord):
 // every agent's /v1/models leaves them out, a key of no agent's too, while
-// the routing group made of them is listed, and a request to the group or
+// the found group of that model is listed, and a request to the group or
 // naming one of them is served.
 func TestAgentsOffModelsList(t *testing.T) {
 	f := &fake{t: t, reply: sse(`data: {"choices":[{"delta":{"content":"ok"}}]}`, `data: [DONE]`)}
@@ -24,7 +24,10 @@ func TestAgentsOffModelsList(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Chat: up.URL + "/v1", Models: []string{"m1", "m2", "m3"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "pool", Name: "Pool", Members: []string{"fake/m1", "fake/m2"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Key: "k", Chat: up.URL + "/v1", Models: []string{"m1", "m2", "m3"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := selectTestGroups(true); err != nil {
 		t.Fatal(err)
 	}
 	list := func(key string) map[string]bool {
@@ -45,19 +48,19 @@ func TestAgentsOffModelsList(t *testing.T) {
 	}
 	keys := []string{TokenFor("opencode"), TokenFor("cursor"), TokenFor("claude"), "magpie"}
 	for _, k := range keys {
-		if got := list(k); !got["fake/m1"] || !got["group/pool"] {
+		if got := list(k); !got["fake/m1"] || !got["auto/m1"] {
 			t.Fatalf("before: %v", got)
 		}
 	}
-	if err := provider.SetAgentsOff([]string{"fake/m1", "fake/m2"}, true); err != nil {
+	if err := provider.SetAgentsOff([]string{"fake/m1", "fake/m2", "other/m1", "other/m2"}, true); err != nil {
 		t.Fatal(err)
 	}
 	for _, k := range keys {
-		if got := list(k); got["fake/m1"] || got["fake/m2"] || !got["fake/m3"] || !got["group/pool"] {
+		if got := list(k); got["fake/m1"] || got["fake/m2"] || !got["fake/m3"] || !got["auto/m1"] {
 			t.Errorf("%s: %v", k, got)
 		}
 	}
-	for _, model := range []string{"group/pool", "fake/m2"} {
+	for _, model := range []string{"auto/m1", "fake/m2"} {
 		f.got = nil
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","stream":true,"messages":[{"role":"user","content":"hi"}]}`))

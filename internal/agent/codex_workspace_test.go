@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 const rulesOpenAI = `allowed_model_providers = ["openai"]`
@@ -236,16 +235,6 @@ func TestCodexRulesOnItsRow(t *testing.T) {
 	}
 	codexLook = func(string) (os.FileInfo, error) { return nil, fs.ErrNotExist }
 
-	// with sign-ins left unread, nothing is known of the workspace
-	if codex(home).Outside() == "" {
-		t.Fatal("not said before discovery is off")
-	}
-	if err := settings.Save(settings.Settings{NoAccountDiscovery: true}); err != nil {
-		t.Fatal(err)
-	}
-	if said := codex(home).Outside(); said != "" {
-		t.Errorf("discovery off: %q", said)
-	}
 }
 
 // A computer's own rules for Codex are looked for where Codex takes them

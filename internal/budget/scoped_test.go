@@ -55,7 +55,7 @@ func TestScopedLimitCountsItsModels(t *testing.T) {
 	}
 	refused := func(model string) *Refusal {
 		t.Helper()
-		release, _, r := Reserve(who, -1, model, now)
+		release, _, r := Reserve(who, -1, 0, model, now)
 		if release != nil {
 			release()
 		}
@@ -106,15 +106,17 @@ func TestScopedBesideTheWholeKey(t *testing.T) {
 		access.Limit{Period: "day", Tokens: 10_000},
 		access.Limit{Period: "day", Tokens: 1000, Models: []string{"plan/m1"}})
 	now := time.Now()
-	if _, _, r := Reserve(who, -1, "plan/m2", now); r != nil {
+	first, _, r := Reserve(who, -1, 0, "plan/m2", now)
+	if r != nil {
 		t.Fatal(r)
 	}
+	first()
 	Append(usage.Record{Time: now, Provider: "plan", Model: "m1", Input: 800, Status: 200, CallerKeyID: who.KeyID})
 	Append(usage.Record{Time: now, Provider: "plan", Model: "m2", Input: 800, Status: 200, CallerKeyID: who.KeyID})
 	if sp := Spent(who, now); len(sp) != 0 {
 		t.Fatal("spent before its cap:", sp)
 	}
-	release, _, r := Reserve(who, -1, "plan/m2", now)
+	release, _, r := Reserve(who, -1, 0, "plan/m2", now)
 	if r != nil {
 		t.Fatal(r)
 	}
@@ -139,10 +141,10 @@ func TestScopedBesideTheWholeKey(t *testing.T) {
 		t.Fatalf("binding %+v", b)
 	}
 	Append(usage.Record{Time: now, Provider: "plan", Model: "m1", Input: 300, Status: 200, CallerKeyID: who.KeyID})
-	if _, _, r := Reserve(who, -1, "plan/m1", now); r == nil {
+	if _, _, r := Reserve(who, -1, 0, "plan/m1", now); r == nil {
 		t.Fatal("plan/m1 past its cap was let in")
 	}
-	if release, _, r := Reserve(who, -1, "plan/m2", now); r != nil {
+	if release, _, r := Reserve(who, -1, 0, "plan/m2", now); r != nil {
 		t.Fatal("plan/m2 refused for plan/m1's cap:", r)
 	} else {
 		release()
@@ -163,7 +165,7 @@ func TestHoldPriceOfAnotherSpelling(t *testing.T) {
 		t.Fatal(err)
 	}
 	for model, want := range map[string]float64{"plan/m1": 7, "plan/models/m1": 7, "plan/m1:latest": 7, "plan/M1": 7, "plan/m1:high": 7, "plan/m2": 1} {
-		if got := HoldPrice(model, 1000, time.Now()) * 1e6; got < want-1e-6 || got > want+1e-6 {
+		if got := holdPrice(model, 1000, time.Now()).in * 1e6; got < want-1e-6 || got > want+1e-6 {
 			t.Errorf("%s is held at $%v per million, want $%v", model, got, want)
 		}
 	}
@@ -177,7 +179,7 @@ func TestScopedLimitCountsEverySpelling(t *testing.T) {
 	for _, model := range []string{"m2", "models/m2", "m1:free"} {
 		Append(usage.Record{Time: now, Provider: "plan", Model: model, Input: 5000, Status: 200, CallerKeyID: who.KeyID})
 	}
-	if _, _, r := Reserve(who, -1, "plan/m1", now); r != nil {
+	if _, _, r := Reserve(who, -1, 0, "plan/m1", now); r != nil {
 		t.Fatal("other models' calls spent it:", r)
 	}
 	for _, model := range []string{"models/m1", "m1:latest", "/M1"} {
@@ -188,7 +190,7 @@ func TestScopedLimitCountsEverySpelling(t *testing.T) {
 			Forget()
 		}
 		for _, model := range []string{"plan/m1", "plan/models/m1", "plan/m1:latest", "plan//m1", "plan/M1", "plan/m1:high", "plan/m1[1m]"} {
-			if _, _, r := Reserve(who, -1, model, now); r == nil {
+			if _, _, r := Reserve(who, -1, 0, model, now); r == nil {
 				t.Errorf("restart %v: %s was let in past the spent limit", restart, model)
 			}
 		}
@@ -197,7 +199,7 @@ func TestScopedLimitCountsEverySpelling(t *testing.T) {
 			t.Errorf("restart %v: %d tokens counted, want 1200", restart, st.Tokens)
 		}
 	}
-	if _, _, r := Reserve(who, -1, "plan/m2", now); r != nil {
+	if _, _, r := Reserve(who, -1, 0, "plan/m2", now); r != nil {
 		t.Error("another model refused:", r)
 	}
 }
@@ -205,7 +207,7 @@ func TestScopedLimitCountsEverySpelling(t *testing.T) {
 func TestScopedReservationReportsOnlyEarlierHolds(t *testing.T) {
 	who := scopedKey(t, access.Limit{Period: "day", Tokens: 100, Models: []string{"plan/m1"}})
 	now := time.Now()
-	release, spent, err := Reserve(who, 400, "plan/m1", now)
+	release, spent, err := Reserve(who, 400, 0, "plan/m1", now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +215,7 @@ func TestScopedReservationReportsOnlyEarlierHolds(t *testing.T) {
 	if len(spent) != 0 {
 		t.Fatalf("request excluded its own model: %+v", spent)
 	}
-	other, spent, err := Reserve(who, 4, "group/any", now)
+	other, spent, err := Reserve(who, 4, 0, "group/any", now)
 	if err != nil {
 		t.Fatal(err)
 	}

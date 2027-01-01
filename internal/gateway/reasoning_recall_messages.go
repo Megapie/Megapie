@@ -37,8 +37,7 @@ func (s *Server) recallsThinking(p provider.Provider, model string, body []byte)
 	if host == "api.anthropic.com" || anthropicModel.MatchString(model) || anthropicModel.MatchString(wire) {
 		return false
 	}
-	return anthropicReplaysThinking(host, model) || anthropicReplaysThinking(host, wire) ||
-		!s.fits(p.ID, thinkingBackNeeded(wire), provider.Anthropic)
+	return anthropicReplaysThinking(host, model) || anthropicReplaysThinking(host, wire)
 }
 
 // recallThinkingInto is body with the thinking remembered for an

@@ -19,11 +19,6 @@ func SetModelKind(ref, kind string) error {
 	return err
 }
 
-func SetModelProxy(ref, v string) error {
-	_, err := setModelProxy(ref, v)
-	return err
-}
-
 func SetModelUpstream(ref, slug string) error {
 	_, err := setModelUpstream(ref, slug)
 	return err

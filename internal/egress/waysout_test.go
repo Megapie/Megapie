@@ -26,11 +26,11 @@ func waysOut(t *testing.T, hold bool, ways ...string) {
 }
 
 // stale makes choice's last lookup older than Fresh.
-func stale(choice string) {
+func stale() {
 	mu.Lock()
-	r := results[choice]
+	r := result
 	r.At = time.Now().Add(-2 * Fresh)
-	results[choice] = r
+	result = r
 	mu.Unlock()
 }
 
@@ -40,7 +40,7 @@ func TestCheckReadsTheAddress(t *testing.T) {
 	var status atomic.Int32
 	loc.Store("US")
 	fakeTrace(t, &loc, &status)
-	if r := Check(context.Background(), ""); r.IP != "203.0.113.9" || r.Loc != "US" || r.State != OK || r.Mine {
+	if r := Check(context.Background()); r.IP != "203.0.113.9" || r.Loc != "US" || r.State != OK || r.Mine {
 		t.Fatalf("got %+v", r)
 	}
 }
@@ -90,16 +90,16 @@ func TestWaysOutChangedCountAtOnce(t *testing.T) {
 	var status atomic.Int32
 	loc.Store("US")
 	asked := fakeTrace(t, &loc, &status)
-	Check(context.Background(), "")
+	Check(context.Background())
 	waysOut(t, false, "JP")
-	if r := Of(""); r.State != Unsupported || !r.Mine || r.IP != "203.0.113.9" {
+	if r := Current(); r.State != Unsupported || !r.Mine || r.IP != "203.0.113.9" {
 		t.Fatalf("after JP alone: %+v", r)
 	}
-	if r := Worst([]string{""}); r.State != Unsupported {
-		t.Fatalf("Worst: %+v", r)
+	if r := Current(); r.State != Unsupported {
+		t.Fatalf("new region rules did not take effect: %+v", r)
 	}
 	waysOut(t, false)
-	if r := Of(""); r.State != OK || r.Mine {
+	if r := Current(); r.State != OK || r.Mine {
 		t.Fatalf("after the list was cleared: %+v", r)
 	}
 	if n := asked.Load(); n != 1 {
@@ -117,16 +117,16 @@ func TestHoldLooksAgainAfterANodeSwitch(t *testing.T) {
 	loc.Store("US")
 	asked := fakeTrace(t, &loc, &status)
 	waysOut(t, true, "US")
-	Check(context.Background(), "")
-	if err := Hold(context.Background(), ""); err != nil {
+	Check(context.Background())
+	if err := Hold(context.Background()); err != nil {
 		t.Fatalf("held in the US: %v", err)
 	}
 	if n := asked.Load(); n != 1 {
 		t.Fatalf("a fresh lookup was made again: %d", n)
 	}
 	loc.Store("JP") // the node switched; the proxy's address didn't
-	stale("")
-	err := Hold(context.Background(), "")
+	stale()
+	err := Hold(context.Background())
 	var he *HeldError
 	if !errors.As(err, &he) || !strings.Contains(err.Error(), "203.0.113.9 in region JP") || !strings.Contains(err.Error(), "allowed for Claude") {
 		t.Fatalf("not held after the switch: %v", err)
@@ -136,8 +136,8 @@ func TestHoldLooksAgainAfterANodeSwitch(t *testing.T) {
 	}
 	// with the hold off, nothing is looked up for a request
 	waysOut(t, false, "US")
-	stale("")
-	if err := Hold(context.Background(), ""); err != nil || asked.Load() != 2 {
+	stale()
+	if err := Hold(context.Background()); err != nil || asked.Load() != 2 {
 		t.Fatalf("hold off: %v, %d lookups", err, asked.Load())
 	}
 }
@@ -160,19 +160,19 @@ func TestHoldLooksAgainOnceForMany(t *testing.T) {
 	t.Cleanup(func() { TraceURL, Client = was, wasClient; Forget() })
 	Forget()
 	waysOut(t, true)
-	Check(context.Background(), "")
-	stale("")
+	Check(context.Background())
+	stale()
 	var wg sync.WaitGroup
 	held := make(chan error, 8)
 	for range 8 {
 		wg.Add(1)
-		go func() { defer wg.Done(); held <- Hold(context.Background(), "") }()
+		go func() { defer wg.Done(); held <- Hold(context.Background()) }()
 	}
 	// every request is waiting before the lookup answers
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		mu.Lock()
-		_, busy := checking[""]
+		busy := checking != nil
 		mu.Unlock()
 		if busy && asked.Load() == 2 || time.Now().After(deadline) {
 			break

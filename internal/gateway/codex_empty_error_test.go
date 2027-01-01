@@ -1,38 +1,25 @@
 package gateway
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
-	"strings"
+	"sync/atomic"
+
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// One of Codex's own models, failed by the ChatGPT backend with an error
-// status and nothing in its body, fails saying where it went and what to do:
-// relayed as it came, Codex said only "unexpected status 502 Bad Gateway:
-// Unknown error" (#409, Codex's app left on GPT-5.6 Terra while magpie's
-// Agents view had DeepSeek picked for it).
 func TestCodexOwnModelEmptyError(t *testing.T) {
 	setup(t, provider.Chat, &fake{t: t})
+	var calls atomic.Int32
 	chatgpt(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 	})
 	code, body := codexPost(t, `{"model":"gpt-5.6-terra","stream":true,"input":"今天几号"}`)
-	var e struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if code != 502 || json.Unmarshal([]byte(body), &e) != nil {
-		t.Fatalf("%d %q", code, body)
-	}
-	for _, want := range []string{"502 Bad Gateway", "gpt-5.6-terra is one of Codex's own models", "pick one of MegaPie's models"} {
-		if !strings.Contains(e.Error.Message, want) {
-			t.Errorf("no %q in %q", want, e.Error.Message)
-		}
+	if code != 502 || body != "" || calls.Load() != 1 {
+		t.Fatalf("got %d %q after %d calls", code, body, calls.Load())
 	}
 }
 
@@ -51,17 +38,11 @@ func TestCodexOwnModelErrorBodyKept(t *testing.T) {
 	}
 }
 
-// A magpie model whose vendor fails with an empty body is never relayed
-// empty: the agent is told the vendor and its status.
 func TestCodexMagpieModelEmptyError(t *testing.T) {
-	setup(t, provider.Responses, &fake{t: t, refuse: func([]byte) (int, string) { return http.StatusBadGateway, " " }})
+	f := &fake{t: t, refuse: func([]byte) (int, string) { return http.StatusBadGateway, " " }}
+	setup(t, provider.Responses, f)
 	code, body := codexPost(t, `{"model":"fake/m1","stream":true,"input":"hi"}`)
-	var e struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if code != 502 || json.Unmarshal([]byte(body), &e) != nil || !strings.Contains(e.Error.Message, "502") {
+	if code != 502 || body != " " || f.calls != 1 {
 		t.Fatalf("%d %q", code, body)
 	}
 }

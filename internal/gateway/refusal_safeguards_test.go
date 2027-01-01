@@ -1,13 +1,11 @@
 package gateway
 
 import (
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -56,31 +54,12 @@ func TestAnthropicSafeguardsPolicyRefusal(t *testing.T) {
 	// A 502 wrapping Anthropic's safeguards refusal must never look busy or
 	// passing (no in-place retries, no replan) and never rest any account.
 	raw := []byte(anthropicSafeguards502)
-	if readError(raw).busy(502) {
-		t.Fatalf("busy(502, safeguards) = true, want false")
-	}
-	if _, ok := readError(raw).passing(502, http.Header{}, 0); ok {
-		t.Fatalf("passing(502, safeguards) = true, want false")
-	}
-	fresh(t)
-	s := New()
-	c := candidate{p: provider.Provider{ID: "remote", Name: "Remote"}, model: "claude-opus-5-5"}
-	rest := s.restAfterMarked(c, 502, http.Header{}, readError(raw), false)
-	if rest.Why != failRefused || rest.By != "off" {
-		t.Fatalf("restAfterMarked(502, safeguards) = %+v, want failRefused/off", rest)
-	}
+	checkErrorOutput(t, 502, raw)
+	assertGroupError(t, 502, anthropicSafeguards502, false)
 }
 
-// A single-member provider (such as an inner nested Magpie) answering HTTP 502
-// with Anthropic's safeguards/AUP error must be asked exactly once — never
-// retried in place 7 times via passing() — and returned as 400 with the
-// safeguards text intact and no rest (#10216).
 func TestAnthropicSafeguards502NeverRetriesInPlace(t *testing.T) {
 	fresh(t)
-	was := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = was })
-
 	up := &scripted{replies: []reply{
 		{502, "application/json", anthropicSafeguards502},
 		{200, "text/event-stream", anthropicAnswer},
@@ -96,7 +75,7 @@ func TestAnthropicSafeguards502NeverRetriesInPlace(t *testing.T) {
 
 	s := New()
 	code, body := sendTo(s, "/v1/messages", `{"model":"remote/claude-opus-5-5","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 400 || !strings.Contains(body, "safeguards flagged this message") {
+	if code != 502 || body != anthropicSafeguards502 {
 		t.Fatalf("status %d: %s", code, body)
 	}
 	if up.n != 1 {
@@ -117,9 +96,6 @@ func TestAnthropicSafeguards502NeverRetriesInPlace(t *testing.T) {
 // 7x retry storm), never move to the spare Claude subscription account, and
 // keep the safeguards explanation.
 func TestClaudeSubscriptionSafeguardsPreGenerationStopsAtOne(t *testing.T) {
-	was := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = was })
 
 	lines := strings.Join([]string{
 		`{"error":"invalid_request","message":{"id":"syn_1","model":"<synthetic>","role":"assistant","stop_reason":"refusal","stop_sequence":"","type":"message","usage":{"input_tokens":0,"output_tokens":0},"content":[{"type":"text","text":"` + anthropicSafeguardsAUPMsg + `"}]},"type":"assistant"}`,
@@ -154,12 +130,7 @@ func TestClaudeSubscriptionSafeguardsPreGenerationStopsAtOne(t *testing.T) {
 	}
 }
 
-// On an Anthropic safeguards/AUP refusal, a pure Claude group spanning
-// multiple providers (direct Anthropic, remote magpie, Devin) stops after the
-// first try without touching any other Claude channel; a mixed group skips
-// every remaining Claude channel and still allows non-Claude vendors under
-// RefusalRetries (#10216).
-func TestAnthropicSafeguardsSkipsAllClaudeChannelsAllowsOtherVendors(t *testing.T) {
+func TestAnthropicSafeguardsPassThrough(t *testing.T) {
 	saveAnthropic := func(t *testing.T, id, model string, s *scripted) {
 		t.Helper()
 		up := httptest.NewServer(s)
@@ -180,11 +151,11 @@ func TestAnthropicSafeguardsSkipsAllClaudeChannelsAllowsOtherVendors(t *testing.
 		saveAnthropic(t, "local-claude", "claude-opus-5-5", a)
 		saveAnthropic(t, "remote-magpie", "claude-opus-5-5", b)
 		saveAnthropic(t, "devin-relay", "claude-opus-5-5", c)
-		refusalGroup(t, "local-claude/claude-opus-5-5", "remote-magpie/claude-opus-5-5", "devin-relay/claude-opus-5-5")
+		orderedTestGroup(t, "claude-opus-5-5", "local-claude/claude-opus-5-5", "remote-magpie/claude-opus-5-5", "devin-relay/claude-opus-5-5")
 
 		s := New()
-		code, body := sendTo(s, "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-		if code != 400 || !strings.Contains(body, "safeguards flagged this message") {
+		code, body := sendTo(s, "/v1/messages", `{"model":"auto/claude-opus-5-5","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		if code != 502 || body != anthropicSafeguards502 {
 			t.Fatalf("status %d: %s", code, body)
 		}
 		if a.n != 1 || b.n != 0 || c.n != 0 {
@@ -198,10 +169,10 @@ func TestAnthropicSafeguardsSkipsAllClaudeChannelsAllowsOtherVendors(t *testing.
 		other := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 		saveAnthropic(t, "devin-relay", "claude-opus-5-5", devin)
 		saveAnthropic(t, "remote-magpie", "claude-opus-5-5", other)
-		refusalGroup(t, "devin-relay/claude-opus-5-5", "remote-magpie/claude-opus-5-5")
+		orderedTestGroup(t, "claude-opus-5-5", "devin-relay/claude-opus-5-5", "remote-magpie/claude-opus-5-5")
 
 		s := New()
-		code, body := sendTo(s, "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		code, body := sendTo(s, "/v1/messages", `{"model":"auto/claude-opus-5-5","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 		if code != 400 || !strings.Contains(body, "refused by Anthropic") {
 			t.Fatalf("status %d: %s", code, body)
 		}
@@ -216,54 +187,15 @@ func TestAnthropicSafeguardsSkipsAllClaudeChannelsAllowsOtherVendors(t *testing.
 		other := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 		saveAnthropic(t, "remote-magpie", "claude-opus-5-5", nested)
 		saveAnthropic(t, "local-claude", "claude-opus-5-5", other)
-		refusalGroup(t, "remote-magpie/claude-opus-5-5", "local-claude/claude-opus-5-5")
+		orderedTestGroup(t, "claude-opus-5-5", "remote-magpie/claude-opus-5-5", "local-claude/claude-opus-5-5")
 
 		s := New()
-		code, body := sendTo(s, "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		code, body := sendTo(s, "/v1/messages", `{"model":"auto/claude-opus-5-5","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 		if code != 400 || !strings.Contains(body, "safeguards flagged this message") {
 			t.Fatalf("status %d: %s", code, body)
 		}
 		if nested.n != 1 || other.n != 0 {
 			t.Fatalf("hits = (nested=%d, other=%d), want (1, 0)", nested.n, other.n)
-		}
-	})
-
-	t.Run("mixed group skips other claude channels and falls back to non-claude vendor", func(t *testing.T) {
-		fresh(t)
-		a := &scripted{replies: []reply{{502, "application/json", anthropicSafeguards502}}}
-		devin := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
-		gpt := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
-		saveAnthropic(t, "local-claude", "claude-opus-5-5", a)
-		saveAnthropic(t, "devin-relay", "claude-opus-5-5", devin)
-		saveAnthropic(t, "openai", "gpt-5.5", gpt)
-		refusalGroup(t, "local-claude/claude-opus-5-5", "devin-relay/claude-opus-5-5", "openai/gpt-5.5")
-
-		s := New()
-		code, body := sendTo(s, "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "from b") {
-			t.Fatalf("status %d: %s", code, body)
-		}
-		if a.n != 1 || devin.n != 0 || gpt.n != 1 {
-			t.Fatalf("hits = (a=%d, devin=%d, gpt=%d), want (1, 0, 1)", a.n, devin.n, gpt.n)
-		}
-	})
-
-	t.Run("mixed group with RefusalRetries 0 stops immediately without asking non-claude vendor", func(t *testing.T) {
-		fresh(t)
-		refusalRetries(t, 0)
-		a := &scripted{replies: []reply{{502, "application/json", anthropicSafeguards502}}}
-		gpt := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
-		saveAnthropic(t, "local-claude", "claude-opus-5-5", a)
-		saveAnthropic(t, "openai", "gpt-5.5", gpt)
-		refusalGroup(t, "local-claude/claude-opus-5-5", "openai/gpt-5.5")
-
-		s := New()
-		code, body := sendTo(s, "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-		if code != 400 || !strings.Contains(body, "safeguards flagged this message") {
-			t.Fatalf("status %d: %s", code, body)
-		}
-		if a.n != 1 || gpt.n != 0 {
-			t.Fatalf("hits = (a=%d, gpt=%d), want (1, 0)", a.n, gpt.n)
 		}
 	})
 }

@@ -13,15 +13,6 @@ import (
 	"github.com/yetone/magpie/internal/usage"
 )
 
-// A Claude subscription run whose Claude Code exits after its reply
-// began, with no message_stop nor a result, is a failure the agent sees,
-// in every protocol a Claude subscription is served on, by -p and by the
-// interactive mode. It was a 200 with nothing, or the words so far, as a
-// reply that ended (#4822). Exited after its message_start alone, the
-// spare account answers, as for any failure before the answer. Exited
-// part way through the text, a stream already sent has the protocol's
-// error event and no end, and the account isn't asked again; a reply not
-// streamed has had nothing sent, and is a failure the spare answers.
 func TestClaudeSubscriptionRunExitedMidReplyFails(t *testing.T) {
 	start := `    echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1","model":"claude-sonnet-5","usage":{"input_tokens":3,"cache_creation_input_tokens":900}}}}'
 `
@@ -84,25 +75,24 @@ func TestClaudeSubscriptionRunExitedMidReplyFails(t *testing.T) {
 							}
 							return
 						}
-						// nothing has reached the client: the spare answers
-						if code != 200 || !strings.Contains(reply, "pong") || strings.Contains(reply, "half an ans") || runs != "own,tok-spare" {
+						if code != 502 || !strings.Contains(reply, "exited before it ended its reply") || strings.Contains(reply, "half an ans") || strings.Contains(reply, "pong") || runs != "own" {
 							t.Fatalf("status %d (runs %q):\n%s", code, runs, reply)
 						}
 						r := lastRoute(s)
-						if len(r.Tries) != 2 || r.Tries[0].Status < 500 || !strings.Contains(r.Tries[0].Error, "exited before it ended its reply") {
+						if len(r.Tries) != 1 || r.Tries[0].Status != 502 || !strings.Contains(r.Tries[0].Error, "exited before it ended its reply") {
 							t.Fatalf("tries: %+v", r.Tries)
 						}
 						// what the cut try billed keeps its row (d2a83de61)
-						var handed []usage.Record
-						for deadline := time.Now().Add(10 * time.Second); len(handed) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+						var rows []usage.Record
+						for deadline := time.Now().Add(10 * time.Second); len(rows) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
 							for _, u := range usage.Load(time.Time{}) {
-								if u.RouteID == r.ID && u.HandedOn {
-									handed = append(handed, u)
+								if u.RouteID == r.ID {
+									rows = append(rows, u)
 								}
 							}
 						}
-						if len(handed) != 1 || handed[0].ProviderAccount != "me@example.com" || handed[0].CacheWrite != 900 {
-							t.Fatalf("the cut try's row: %+v", handed)
+						if len(rows) != 1 || rows[0].HandedOn || rows[0].Status != 502 || rows[0].Tries != 0 || rows[0].ProviderAccount != "me@example.com" || rows[0].CacheWrite != 900 {
+							t.Fatalf("the cut try's row: %+v", rows)
 						}
 					})
 				}

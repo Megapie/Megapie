@@ -63,12 +63,7 @@ var refusing400 = func(w http.ResponseWriter) {
 	io.WriteString(w, bioPolicy)
 }
 
-// A Codex subscription with two accounts in order: the first's safety
-// filter refuses the turn — a 400 bio_policy, a stream failing with it, or
-// Responses' own error event — and the second is asked and answers, both
-// tries on the Routing page, neither account set aside (#248). Before, the
-// 400 went to Codex with the second account never asked.
-func TestPolicyRefusalMovesToNextAccount(t *testing.T) {
+func TestPolicyRefusalStaysOnFirstAccount(t *testing.T) {
 	for _, x := range []struct {
 		name   string
 		refuse func(w http.ResponseWriter)
@@ -94,15 +89,16 @@ func TestPolicyRefusalMovesToNextAccount(t *testing.T) {
 			chatgptRefusing(t, &tried, x.refuse)
 			s := New()
 			code, body := codexAskOn(s, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-			if code != 200 || !strings.Contains(body, "pong") || strings.Contains(body, "bio_policy") {
-				t.Fatalf("status %d: %s", code, body)
+			want := httptest.NewRecorder()
+			x.refuse(want)
+			if code != want.Code || body != want.Body.String() {
+				t.Fatalf("status %d: %s; want %d: %s", code, body, want.Code, want.Body.String())
 			}
-			if strings.Join(tried, ",") != "acct-1,acct-2" {
+			if strings.Join(tried, ",") != "acct-1" {
 				t.Fatalf("tried %v", tried)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[0].Status != 400 ||
-				!strings.Contains(r.Tries[0].Error, "bio_policy") || r.Tries[1].Status != 200 || r.Status != 200 {
+			if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[0].Status != r.Status || (x.name == "status 400" && r.Status != 400) {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 			for _, c := range []string{"codex", "codex@me@example.com", "codex@spare@example.com"} {
@@ -114,10 +110,7 @@ func TestPolicyRefusalMovesToNextAccount(t *testing.T) {
 	}
 }
 
-// With every account refusing, Codex is told the turn was refused, as a 400
-// naming the vendor's reason, once each was asked, every try on the
-// Routing page and none of them set aside.
-func TestPolicyRefusalNobodyLeft(t *testing.T) {
+func TestPolicyRefusalDoesNotProbeOtherAccounts(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	if err := provider.SetRouting("codex", provider.Ordered); err != nil {
 		t.Fatal(err)
@@ -126,11 +119,11 @@ func TestPolicyRefusalNobodyLeft(t *testing.T) {
 	chatgptRefusing(t, &tried, refusing400, "acct-2")
 	s := New()
 	code, body := codexAskOn(s, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-	if code != 400 || !strings.Contains(body, "refused this request") || !strings.Contains(body, "bio_policy") || strings.Join(tried, ",") != "acct-1,acct-2" {
+	if code != 400 || body != bioPolicy || strings.Join(tried, ",") != "acct-1" {
 		t.Fatalf("status %d: %s (tried %v)", code, body, tried)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Status != 400 {
+	if len(r.Tries) != 1 || r.Status != 400 {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 	for _, try := range r.Tries {
@@ -155,10 +148,7 @@ func TestPolicyRefusalOneAccountRelayed(t *testing.T) {
 	}
 }
 
-// Koohoko's own setup (#248): a routing group with a Codex model first; its
-// account's 400 bio_policy goes on to the group's next member, a Claude
-// model, rather than to Codex.
-func TestPolicyRefusalMovesToNextGroupMember(t *testing.T) {
+func TestPolicyRefusalStaysOnFirstGroupMember(t *testing.T) {
 	codexSignedIn(t)
 	sticks.Lock()
 	sticks.m = map[string]stick{}
@@ -166,23 +156,25 @@ func TestPolicyRefusalMovesToNextGroupMember(t *testing.T) {
 	var tried []string
 	chatgptRefusing(t, &tried, refusing400)
 	b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
-	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "codex/gpt-5.5", "b/m")
+	typeCodexModels(t, "gpt-5.5")
+	up := httptest.NewServer(b)
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "b", Name: "B", Key: "k", Models: []string{"gpt-5.5"}, Anthropic: up.URL}); err != nil {
+		t.Fatal(err)
+	}
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5", "b/gpt-5.5")
 	s := New()
-	code, body := codexAskOn(s, `{"model":"group/g","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || len(tried) != 1 || b.n != 1 {
+	code, body := codexAskOn(s, `{"model":"auto/gpt-5.5","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+	if code != 400 || body != bioPolicy || strings.Join(tried, ",") != "acct-1" || b.n != 0 {
 		t.Fatalf("status %d: %s (codex %v, b %d)", code, body, tried, b.n)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[1].Status != 200 {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 }
 
-// A keyed Anthropic provider with two keys in order, asked by Codex over a
-// stream: Claude's stop_reason "refusal" on the first key, with nothing
-// said, is answered by the second, both tries on the Routing page.
-func TestClaudeRefusalMovesToNextKey(t *testing.T) {
+func TestClaudeRefusalStopsAtFirstKey(t *testing.T) {
 	fresh(t)
 	var keys []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -203,16 +195,16 @@ func TestClaudeRefusalMovesToNextKey(t *testing.T) {
 	}
 	s := New()
 	code, body := sendTo(s, "/v1/responses", `{"model":"a/m","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || len(keys) != 2 {
+	if code != 200 || !strings.Contains(body, `"reason":"content_filter"`) || !strings.Contains(body, "response.incomplete") || strings.Contains(body, "from b") || len(keys) != 1 || !strings.Contains(keys[0], "k1") {
 		t.Fatalf("status %d: %s (keys %v)", code, body, keys)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[1].Status != 200 {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 	recs := usage.Load(time.Time{})
-	if len(recs) != 2 || recs[0].ProviderKeyID != provider.KeyID("k1") || recs[1].ProviderKeyID != provider.KeyID("k2") {
-		t.Fatalf("refusal and answer must keep their own keys: %+v", recs)
+	if len(recs) != 1 || recs[0].ProviderKeyID != provider.KeyID("k1") || recs[0].Output != 2 {
+		t.Fatalf("refusal must be charged once to k1: %+v", recs)
 	}
 }
 
@@ -293,11 +285,7 @@ done
 	return log
 }
 
-// A Claude subscription with two accounts, served through the claude CLI:
-// the first's run ends in stop_reason "refusal" with nothing said (then
-// Claude Code's own "unable to respond" result), and the spare answers —
-// streamed to Codex and to an Anthropic client, and not streamed.
-func TestClaudeSubscriptionRefusalMovesToNextAccount(t *testing.T) {
+func TestClaudeSubscriptionRefusalDoesNotSwitch(t *testing.T) {
 	log := claudeSubscriptionRefusing(t)
 	s := New()
 	for _, ask := range []struct{ path, body string }{
@@ -308,11 +296,15 @@ func TestClaudeSubscriptionRefusalMovesToNextAccount(t *testing.T) {
 		os.Remove(log)
 		code, body := sendTo(s, ask.path, ask.body)
 		b, _ := os.ReadFile(log)
-		if code != 200 || !strings.Contains(body, "pong") || strings.Join(strings.Fields(string(b)), ",") != "own,tok-spare" {
+		want := `"stop_reason":"refusal"`
+		if ask.path == "/v1/responses" {
+			want = `"reason":"content_filter"`
+		}
+		if code != 200 || strings.Contains(body, "pong") || !strings.Contains(body, want) || strings.Join(strings.Fields(string(b)), ",") != "own" {
 			t.Fatalf("%s: status %d: %s (runs %q)", ask.path, code, body, b)
 		}
 		r := lastRoute(s)
-		if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[1].Status != 200 {
+		if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 			t.Fatalf("%s: tries: %+v", ask.path, r.Tries)
 		}
 		// the classifier's category, on the try it refused (#1768)

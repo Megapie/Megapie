@@ -154,7 +154,7 @@ func TestDecisionsTestAsksWhereRequestsGo(t *testing.T) {
 	}
 	// and at OpenAI an emptied one is asked where chat is
 	none := ""
-	p := typed(provider.Provider{ID: "o", Key: "k", Chat: "https://api.openai.com/v1", Decisions: "https://dec.example/v1"}, provider.Provider{}, &none, nil, nil, nil)
+	p := typed(provider.Provider{ID: "o", Key: "k", Chat: "https://api.openai.com/v1", Decisions: "https://dec.example/v1"}, provider.Provider{}, &none, nil, nil)
 	if d, ok := p.OpenAIDecider(provider.OpenAIDecision); !ok || p.DecisionsBase() != "https://api.openai.com/v1" || d.Decide != p.DecisionsBase() {
 		t.Errorf("an emptied Decisions URL is asked under %q, %v %q", p.DecisionsBase(), ok, d.Decide)
 	}

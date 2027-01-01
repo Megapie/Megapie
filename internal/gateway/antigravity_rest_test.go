@@ -123,30 +123,18 @@ func turnOn(t *testing.T, s *Server, body string) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
-// A 429 that really is the plan used up — no such system prompt asking —
-// still rests the account, as it did (#147, #530).
-func TestAntigravityQuotaStillRests(t *testing.T) {
+func TestAntigravityModelLimitReturnsToCaller(t *testing.T) {
 	s, askedUsage := googleGroup(t, []string{"u@example.com"}, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 		io.WriteString(w, spentQuota)
 	})
 	code, out := turnOn(t, s, claudeTurn("m", "You are a helpful assistant."))
-	if code != 200 || !strings.Contains(out, "from the other") {
-		t.Fatalf("the turn: %d %s", code, out)
-	}
+	checkReply(t, code, out, 429, "Resource has been exhausted")
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Status != 429 || r.Tries[0].Fail != failQuota || r.Tries[0].Rest == nil {
-		t.Fatalf("the used-up try: %+v", r.Tries)
+	if len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil || *askedUsage != 0 {
+		t.Fatalf("tries %+v, %d usage probes", r.Tries, *askedUsage)
 	}
-	if d := time.Until(r.Tries[0].Rest.Until); d < 14*time.Minute || d > 15*time.Minute {
-		t.Fatalf("rests %v, not the 15 minutes a used-up plan takes", d)
-	}
-	if *askedUsage != 1 {
-		t.Fatalf("the account's usage was asked again %d times, once as it was", *askedUsage)
-	}
-	if _, ok := restOf("gemini@u@example.com"); !ok {
-		t.Fatal("gemini@u@example.com doesn't rest for a plan used up")
-	}
+	checkNoAccountPenalty(t, "gemini@u@example.com")
 }
 
 // rests is what rests now, to say it when nothing should.
@@ -173,13 +161,7 @@ func directTurn(system string, stream bool) string {
 	return `{"model":"gemini/m","max_tokens":100,"stream":` + fmt.Sprint(stream) + `,"system":` + quote(system) + `,"messages":[{"role":"user","content":"hi"}]}`
 }
 
-// Antigravity's 429 for a model's quota used up says when it is back,
-// "Your quota will reset after 3h19m30s.", and the account rests that long:
-// read as a quota that says nothing, it rested 15 minutes, and the account
-// first in order was asked again, and refused, every quarter of an hour
-// while the next ticked one had all its quota left (Dani Ariyanto on
-// Discord, 10-24: OpenCode on Gemini 3.8 Flash, seven accounts).
-func TestAntigravityQuotaRestsUntilItsReset(t *testing.T) {
+func TestAntigravityResetStaysInTheResponse(t *testing.T) {
 	var asked []string
 	s, _ := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
 		who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -198,21 +180,19 @@ func TestAntigravityQuotaRestsUntilItsReset(t *testing.T) {
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
 		return rec.Code, rec.Body.String()
 	}
-	if code, out := turn(1); code != 200 || !strings.Contains(out, "from u2") || !slices.Equal(asked, []string{"u1@example.com", "u2@example.com"}) {
-		t.Fatalf("the turn: %d %s, asked %v", code, out, asked)
-	}
-	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failQuota || r.Tries[0].Rest == nil {
-		t.Fatalf("the used-up try: %+v", r.Tries)
+	for i := 1; i <= 2; i++ {
+		asked = nil
+		code, out := turn(i)
+		checkReply(t, code, out, 429, "3h19m30s")
+		if !slices.Equal(asked, []string{"u1@example.com"}) {
+			t.Errorf("turn %d: asked %v", i, asked)
+		}
+		if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Rest != nil {
+			t.Fatalf("tries: %+v", r.Tries)
+		}
+		checkNoAccountPenalty(t, "gemini@u1@example.com", "gemini@u1@example.com/gemini-3.8-flash")
 	}
 	want := 3*time.Hour + 19*time.Minute + 30*time.Second
-	if d := time.Until(r.Tries[0].Rest.Until); r.Tries[0].Rest.By != "resets" || d < want-time.Minute || d > want {
-		t.Fatalf("u1 rests %v by %q, not the %v its quota resets after", d, r.Tries[0].Rest.By, want)
-	}
-	asked = nil
-	if code, _ := turn(2); code != 200 || !slices.Equal(asked, []string{"u2@example.com"}) {
-		t.Fatalf("the next turn: %d, asked %v", code, asked)
-	}
 
 	for _, c := range []struct {
 		body string

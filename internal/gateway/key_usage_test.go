@@ -57,8 +57,15 @@ func TestUsageNamesTheKeyThatAnswered(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := New()
-			if code, reply := sendTo(s, path, body); code != 200 || !strings.Contains(reply, "ok") {
-				t.Fatalf("reply: %d %s", code, reply)
+			if code, reply := sendTo(s, path, body); code != 429 || reply != `{"error":{"message":"rate limited"}}` || strings.Join(tried, ",") != "personal-secret" {
+				t.Fatalf("personal: %d %q tried %v", code, reply, tried)
+			}
+			req := httptest.NewRequest("POST", path, strings.NewReader(body))
+			req.Header.Set(AccountHeader, provider.KeyID("team-secret"))
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, req)
+			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
+				t.Fatalf("team: %d %q", rec.Code, rec.Body.String())
 			}
 			r := lastUsage(t)
 			if r.ProviderKeyID != provider.KeyID("team-secret") || r.ProviderKeyName != "Team" || r.Input != 20 || r.Output != 5 || r.CacheRead != 10 ||
@@ -75,9 +82,10 @@ func TestUsageNamesTheKeyThatAnswered(t *testing.T) {
 				t.Fatal(code)
 			}
 			recs, handedOn := answersOf(usage.Load(time.Time{}))
-			if len(handedOn) != 1 || handedOn[0].ProviderKeyName != "Personal" || handedOn[0].Status != 429 {
-				t.Fatalf("the limited key's try: %+v", handedOn)
+			if len(handedOn) != 0 || len(recs) != 3 || recs[0].ProviderKeyName != "Personal" || recs[0].ProviderKeyID != provider.KeyID("personal-secret") || recs[0].Status != 429 || recs[0].Input != 0 || recs[0].Output != 0 || strings.Join(tried, ",") != "personal-secret,team-secret,team-secret" {
+				t.Fatalf("usage for three explicit calls: %+v, handed on %+v, tried %v", recs, handedOn, tried)
 			}
+			recs = recs[1:]
 			if len(recs) != 2 || recs[0].ProviderKeyID != recs[1].ProviderKeyID || recs[1].ProviderKeyName != "Renamed team" {
 				t.Fatalf("after promotion and rename: %+v", recs)
 			}

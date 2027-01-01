@@ -99,8 +99,6 @@ func TestTrayUsageCells(t *testing.T) {
 	}
 }
 
-// Every rendered cell carries its own identity, even with logos disabled
-// or unreadable cards skipped. Browser links preserve unusual account IDs.
 func TestTrayCellsCards(t *testing.T) {
 	cards := uitest.TrayCards()
 	cards[0].User = "a\"b\\c@例子.test"
@@ -115,12 +113,14 @@ func TestTrayCellsCards(t *testing.T) {
 		if i > 0 {
 			at++
 		}
-		if cell.ID != provider.QuotaCardID(cards[at]) || plain[i].ID != cell.ID {
-			t.Fatalf("cell %d: %q, plain %q", i, cell.ID, plain[i].ID)
+		want, _, _ := TrayCardsView("en", cards[at:at+1], time.Now(), nil)
+		if len(want) != 1 || !slices.Equal(cell.Rows, want[0].Rows) || !slices.Equal(plain[i].Rows, cell.Rows) || !plain[i].Plain {
+			t.Fatalf("cell %d: %q, plain %q", i, cell.Rows, plain[i].Rows)
 		}
-		q, err := url.ParseQuery("view=" + QuotaView(cell.ID))
-		if err != nil || q.Get("provider") != cards[at].Provider || strings.Contains(cell.ID, "|") && q.Get("card") != cell.ID {
-			t.Fatalf("cell %q: %v, %v", cell.ID, q, err)
+		id := provider.QuotaCardID(cards[at])
+		q, err := url.ParseQuery("view=" + QuotaView(id))
+		if err != nil || q.Get("provider") != cards[at].Provider || strings.Contains(id, "|") && q.Get("card") != id {
+			t.Fatalf("cell %q: %v, %v", id, q, err)
 		}
 	}
 }

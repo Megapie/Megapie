@@ -33,7 +33,7 @@ func madeChatItem(r *rand.Rand) chatItem {
 	case 2:
 		return chatItem{role: "system", text: text()}
 	}
-	m := chatItem{role: "assistant", text: text(), prefill: []string{"", "", "partial", "prefix"}[r.IntN(4)]}
+	m := chatItem{role: "assistant", text: text()}
 	if r.IntN(2) == 0 {
 		m.reasoning = text()
 	}

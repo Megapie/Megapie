@@ -26,12 +26,12 @@ func TestSettingsToolsThroughGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"get_config", "list_settings", "set_setting", "list_models", "set_agent_model"} {
+	for _, name := range []string{"get_config", "list_settings", "list_models", "set_agent_model"} {
 		if !strings.Contains(out, name) {
 			t.Errorf("missing %s in %s", name, out)
 		}
 	}
-	for _, name := range []string{"generate_image", "generate_video", "analyze_image", "read_video", "memory_save", "list_channels"} {
+	for _, name := range []string{"set_setting", "generate_image", "generate_video", "analyze_image", "read_video", "memory_save", "list_channels"} {
 		if strings.Contains(out, name) {
 			t.Errorf("still listed %s", name)
 		}
@@ -39,15 +39,15 @@ func TestSettingsToolsThroughGateway(t *testing.T) {
 			t.Errorf("accepted %s", name)
 		}
 	}
-	if _, err := runOut(t, "tool", "set_setting", "--key", "retryAfterCap", "--value", "30"); err != nil || retryAfterCap() != 30 {
-		t.Fatalf("set_setting: %v, Retry-After cap %d", err, retryAfterCap())
+	if err := settings.Save(settings.Settings{Theme: "dark"}); err != nil {
+		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"set_setting", "--key", "imageGen", "--value", "off"}, {"set_setting", "--wrong", "x"}, {"set_setting", "--key", "retryAfterCap"}} {
+	for _, args := range [][]string{{"set_setting", "--key", "replyModel", "--value", "member"}, {"set_setting", "--key", "imageGen", "--value", "off"}, {"set_setting", "--wrong", "x"}, {"set_setting", "--key", "replyModel"}, {"set_setting", "--key", "keepHeldAfter", "--value", "3"}} {
 		if _, err := runOut(t, append([]string{"tool"}, args...)...); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
-	if retryAfterCap() != 30 {
+	if settings.Load().Theme != "dark" {
 		t.Fatal("rejected call changed settings")
 	}
 }
@@ -120,11 +120,3 @@ func TestToolSendsTheSharingKeyBeyondLoopback(t *testing.T) {
 type toolTrip func(*http.Request) (*http.Response, error)
 
 func (f toolTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-
-// retryAfterCap is the setting as saved, -1 when unset.
-func retryAfterCap() int {
-	if n := settings.Load().RetryAfterCap; n != nil {
-		return *n
-	}
-	return -1
-}

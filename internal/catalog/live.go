@@ -22,8 +22,10 @@ import (
 	"unicode"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/termsafe"
 	"github.com/yetone/magpie/internal/urlmemo"
 )
@@ -33,10 +35,11 @@ import (
 // it has a key, remembers the answer next to the models.dev cache, and lets
 // the catalog fill in display names and reasoning levels.
 
+// LiveDir is the folder the providers' fetched model lists are kept in.
+func LiveDir() string { return appdir.Join(filepath.Dir(CachePath()), "models") }
+
 // LivePath is where the fetched model list of one provider is kept.
-func LivePath(provider string) string {
-	return appdir.JoinFile(appdir.Join(filepath.Dir(CachePath()), "models"), provider, ".json")
-}
+func LivePath(provider string) string { return appdir.JoinFile(LiveDir(), provider, ".json") }
 
 type liveFile struct {
 	Fetched time.Time `json:"fetched"`
@@ -690,7 +693,13 @@ func saveLive(provider, base, asked string, models []Model, sides map[string][]M
 		Since: liveSince(provider, models, now), Asked: asked}
 	same := sameLive(p, f)
 	b, _ := json.MarshalIndent(f, "", "  ")
-	if err := os.WriteFile(p, b, 0o644); err != nil {
+	// only a list that changed is a new file in LiveDir, whose time tells
+	// another magpie of it (provider.Hold)
+	write := edit.WriteAtomic
+	if same {
+		write = func(p string, b []byte) error { return os.WriteFile(p, b, 0o644) }
+	}
+	if err := write(p, b); err != nil {
 		return err
 	}
 	if same {
@@ -1231,7 +1240,7 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 				return nil, nil, err
 			}
 		}
-		res, err := http.DefaultClient.Do(req)
+		res, err := netguard.Keyed(http.DefaultClient).Do(req)
 		if err != nil {
 			return nil, nil, err
 		}

@@ -19,7 +19,7 @@ type fakeSettings struct{ calls []string }
 func (f *fakeSettings) Tools() []any {
 	return []any{
 		map[string]any{"name": "get_config", "inputSchema": map[string]any{"type": "object"}},
-		map[string]any{"name": "set_setting", "inputSchema": map[string]any{"type": "object"}},
+		map[string]any{"name": "set_agent_model", "inputSchema": map[string]any{"type": "object"}},
 	}
 }
 
@@ -49,7 +49,7 @@ func TestSettingsMCPOnlyForAgentsHere(t *testing.T) {
 	if len(m.Result.Tools) != 2 || m.Result.Tools[0].Name != "get_config" {
 		t.Fatalf("tools: %+v", m.Result.Tools)
 	}
-	call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_setting","arguments":{"key":"vision","value":"off"}}}`
+	call := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_agent_model","arguments":{"agent":"codex","value":"fake/m1"}}}`
 	for _, c := range []struct {
 		name, addr string
 		hdr        []string
@@ -69,7 +69,7 @@ func TestSettingsMCPOnlyForAgentsHere(t *testing.T) {
 		t.Fatalf("called %v", f.calls)
 	}
 	m = readMCP(t, mcpPostTo(h, SettingsMCPPath, "127.0.0.1:50000", call))
-	if m.Error != nil || len(m.Result.Content) != 1 || m.Result.Content[0].Text != "said set_setting" || len(f.calls) != 1 {
+	if m.Error != nil || len(m.Result.Content) != 1 || m.Result.Content[0].Text != "said set_agent_model" || len(f.calls) != 1 {
 		t.Fatalf("%+v %v", m, f.calls)
 	}
 }

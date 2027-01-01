@@ -42,7 +42,7 @@ func (c *rowChunk) pack() *rowChunk {
 	}
 	next := *c
 	next.Count = len(c.Rows) // what rowsIn says of it
-	next.Rows, next.Strings, next.Shapes, next.dict, next.shapeIDs = nil, nil, nil, nil, nil
+	next.Rows, next.estimates, next.Strings, next.Shapes, next.dict, next.shapeIDs = nil, nil, nil, nil, nil, nil
 	next.Archive, next.Locations = encoded, locations
 	next.Bytes = int64(len(next.Archive)+len(locations)*8) + next.codexActors.bytes()
 	return &next
@@ -106,6 +106,16 @@ func (c *rowChunk) encode(keep func([]byte) bool) ([]byte, []*time.Location) {
 		}
 		if p.Flags&rowCredits != 0 {
 			put(math.Float64bits(p.Credits))
+		}
+	}
+	// written only where there is one: a block of rows without any, a
+	// session file's always, is the bytes it was
+	if len(c.estimates) > 0 {
+		put(uint64(len(c.estimates)))
+		for _, e := range c.estimates {
+			for _, n := range [...]int32{e.row, e.in, e.cached, e.out} {
+				put(uint64(n))
+			}
 		}
 	}
 	encoded := s2.Encode(scratch[1][:cap(scratch[1])], data)
@@ -206,7 +216,7 @@ func (c *rowChunk) unpackReusing(dst *rowChunk, into []packedRow, strs []string,
 		next = new(rowChunk)
 	}
 	*next = *c
-	next.Archive, next.Locations, next.mapped = nil, nil, nil
+	next.Archive, next.Locations, next.estimates, next.mapped = nil, nil, nil, nil
 	if uint64(cap(into)) >= rows {
 		next.Rows = into[:rows]
 	} else {
@@ -318,6 +328,17 @@ func (c *rowChunk) unpackReusing(dst *rowChunk, into []packedRow, strs []string,
 		if p.Flags&rowCredits != 0 {
 			p.Credits = math.Float64frombits(take())
 		}
+	}
+	if len(data) != 0 {
+		n := take()
+		if n > uint64(len(data)) {
+			return nil
+		}
+		next.estimates = make([]rowEstimate, n)
+		for i := range next.estimates {
+			next.estimates[i] = rowEstimate{int32(take()), int32(take()), int32(take()), int32(take())}
+		}
+		next.Bytes += int64(n) * int64(unsafe.Sizeof(rowEstimate{}))
 	}
 	if !valid || len(data) != 0 {
 		return nil

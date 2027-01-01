@@ -13,13 +13,8 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// #10957: a routing group whose first member rejects non-streaming requests
-// with a 400 (Chinese or English stream-required wording).
-//   - By default, passthrough marks the member stream-only and transparently
-//     asks it streamed, assembling a non-streaming JSON body for the client.
-//   - When the first member cannot be upgraded in place (e.g. StreamOff),
-//     the group falls back to the next member that accepts non-streaming
-//     requests without resting the first member.
+// A member that rejects a non-streaming request returns that 400. The
+// gateway does not replay it streamed, and the next member is not asked.
 func TestStreamOnlyGroupNonStreaming(t *testing.T) {
 	reset := func(t *testing.T) {
 		t.Helper()
@@ -30,7 +25,7 @@ func TestStreamOnlyGroupNonStreaming(t *testing.T) {
 		restingUntil.Unlock()
 	}
 
-	t.Run("fallback when stream-only member is held whole (StreamOff)", func(t *testing.T) {
+	t.Run("stream-only member held whole returns its 400", func(t *testing.T) {
 		reset(t)
 		var firstWhole, secondWhole atomic.Int32
 		first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,21 +57,15 @@ func TestStreamOnlyGroupNonStreaming(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := provider.SaveGroup(provider.Group{
-			ID: "g1", Name: "G1", Routing: "order",
-			Members: []string{"p1/gpt-6.3-astra", "p2/gpt-6.3-astra"},
-		}); err != nil {
-			t.Fatal(err)
-		}
+		orderedTestGroup(t, "gpt-6.3-astra", "p1/gpt-6.3-astra", "p2/gpt-6.3-astra")
 
 		s := New()
-		// 1. Non-streaming request gets 400 from p1 (StreamOff prevents local stream upgrade) and falls back to p2.
-		code, body := postTo(t, s, "/v1/chat/completions", `{"model":"group/g1","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
-		if code != http.StatusOK || !strings.Contains(body, "from-second-whole") {
-			t.Fatalf("stream=false fallback: %d %s", code, body)
+		code, body := postTo(t, s, "/v1/chat/completions", `{"model":"auto/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+		if code != http.StatusBadRequest || !strings.Contains(body, "当前渠道仅支持流式输出") || strings.Contains(body, "from-second-whole") {
+			t.Fatalf("stream=false: %d %s", code, body)
 		}
-		if firstWhole.Load() < 1 || secondWhole.Load() != 1 {
-			t.Fatalf("expected p1(whole)>=1 p2(whole)=1, got %d and %d", firstWhole.Load(), secondWhole.Load())
+		if firstWhole.Load() != 1 || secondWhole.Load() != 0 {
+			t.Fatalf("expected p1(whole)=1 p2(whole)=0, got %d and %d", firstWhole.Load(), secondWhole.Load())
 		}
 		// 2. p1 was NOT rested: restingUntil has no active rest for p1.
 		restingUntil.Lock()
@@ -87,7 +76,7 @@ func TestStreamOnlyGroupNonStreaming(t *testing.T) {
 		}
 	})
 
-	t.Run("default provider upgrades Chinese stream-only 400 to streamed", func(t *testing.T) {
+	t.Run("default provider returns the stream-only 400", func(t *testing.T) {
 		reset(t)
 		var wholeCalls, streamCalls atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -112,11 +101,11 @@ func TestStreamOnlyGroupNonStreaming(t *testing.T) {
 		}
 		s := New()
 		code, body := postTo(t, s, "/v1/chat/completions", `{"model":"p1/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
-		if code != http.StatusOK || !strings.Contains(body, "upgraded-ok") {
-			t.Fatalf("upgrade non-stream: %d %s", code, body)
+		if code != http.StatusBadRequest || !strings.Contains(body, "该供应商不支持非流式请求") || strings.Contains(body, "upgraded-ok") {
+			t.Fatalf("non-stream: %d %s", code, body)
 		}
-		if wholeCalls.Load() != 1 || streamCalls.Load() != 1 {
-			t.Fatalf("expected 1 whole + 1 stream, got %d and %d", wholeCalls.Load(), streamCalls.Load())
+		if wholeCalls.Load() != 1 || streamCalls.Load() != 0 {
+			t.Fatalf("expected 1 whole and no stream, got %d and %d", wholeCalls.Load(), streamCalls.Load())
 		}
 	})
 }

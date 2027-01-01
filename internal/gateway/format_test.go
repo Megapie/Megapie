@@ -205,21 +205,14 @@ func TestResponsesTextKeepsVerbosityBesideFormat(t *testing.T) {
 	}
 }
 
-// An upstream that turns a schema away but takes any JSON object
-// (DeepSeek: "This response_format type is unavailable now"; Xiaomi MiMo's
-// Token Plan, #2126) is asked again for an object, the schema in the
-// system prompt; one that turns the object away too, with the format in
-// the system prompt alone. Each from then on, rather than the client
-// getting a 400 for a field the model could have been told in words.
-func TestRefusedFormatToldInWords(t *testing.T) {
+func TestRefusedFormatDoesNotRewritePrompt(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		object bool // json_object turned away too
-		first  int  // requests on the first turn
-		want   any  // response_format once it is taken
+		want   string
 	}{
-		{"object taken", false, 2, map[string]any{"type": "json_object"}},
-		{"object refused too", true, 3, nil},
+		{"object taken", false, "text.format type 'json_schema' is not supported"},
+		{"object refused too", true, "This response_format type is unavailable now"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fresh(t)
@@ -233,20 +226,20 @@ func TestRefusedFormatToldInWords(t *testing.T) {
 			for i := range 2 {
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(strings.Replace(sdkResponsesParse, "%s", "ds/deepseek-chat", 1))))
-				if rec.Code != 200 {
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), c.want) {
 					t.Fatalf("turn %d: status %d: %s", i, rec.Code, rec.Body.String())
 				}
 				bodies := up.all()
 				sent := bodies[len(bodies)-1]
-				if jsonOf(sent["response_format"]) != jsonOf(c.want) {
-					t.Fatalf("turn %d: response_format %s, want %s", i, jsonOf(sent["response_format"]), jsonOf(c.want))
+				if !sameFormat(t, jsonOf(sent["response_format"]), `{"type":"json_schema","json_schema":{"name":"CalendarEvent","schema":`+calendarSchema+`,"strict":true}}`) {
+					t.Fatalf("turn %d: response_format %s", i, jsonOf(sent["response_format"]))
 				}
-				if m := jsonOf(sent["messages"]); !strings.Contains(m, "matching this JSON schema") || strings.Count(m, "Respond with a single JSON") != 1 {
-					t.Fatalf("turn %d: format not told in words once: %s", i, m)
+				if m := jsonOf(sent["messages"]); strings.Contains(m, "matching this JSON schema") || strings.Contains(m, "Respond with a single JSON") || !strings.Contains(m, "Extract the event information.") || !strings.Contains(m, "Alice and Bob are going to a science fair on Friday.") {
+					t.Fatalf("turn %d: prompt changed: %s", i, m)
 				}
 			}
-			if n := len(up.all()); n != c.first+1 {
-				t.Fatalf("%d requests, want %d: refused on the first turn, then remembered", n, c.first+1)
+			if n := len(up.all()); n != 2 {
+				t.Fatalf("%d requests for two turns", n)
 			}
 		})
 	}

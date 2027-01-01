@@ -106,7 +106,7 @@ func keySpendsShared(keyID string, start time.Time) ([]provider.Spend, bool) {
 			return v.calls, ok && v.seen == days && !v.start.After(start) && isFresh(v.at)
 		},
 		read: func() ([]provider.Spend, error) {
-			cost := NewCoster()
+			cost := lateCoster()
 			var calls []provider.Spend
 			for _, s := range srcs {
 				d, ok := readSharedDay(s.path)

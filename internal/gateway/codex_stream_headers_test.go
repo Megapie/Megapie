@@ -18,8 +18,7 @@ import (
 
 // TestCodexSocketStreamsWithoutHoldWriter: a single-account Codex turn over
 // the gateway's Responses WebSocket when codexUpstreamOn skips holdWriter
-// (RetryCount=0 with no fallback, or the final retry after an overload with
-// nothing sent yet). Both codexSocket (CodexTurnURL) and the ChatGPT backend
+// Both the upstream WebSocket and the ChatGPT backend can
 // omit Content-Type on a 200 stream; without text/event-stream set before
 // WriteHeader, socketTurnWriter buffered the whole SSE stream and answered
 // 502 "the reply was neither a stream nor a response" (WaiooT on X).
@@ -33,7 +32,7 @@ func TestCodexSocketStreamsWithoutHoldWriter(t *testing.T) {
 	turn := `{"type":"response.create","model":"gpt-5.5","stream":true,"store":false,"input":[` + userHi + `]}`
 	item := `{"type":"message","role":"assistant","content":[{"type":"output_text","text":"pong"}]}`
 
-	t.Run("upstream websocket with RetryCount 0", func(t *testing.T) {
+	t.Run("upstream websocket", func(t *testing.T) {
 		codexSignedIn(t)
 		socketOn(t)
 		retryRulesSet(t, 0, "", "")
@@ -83,10 +82,8 @@ func TestCodexSocketStreamsWithoutHoldWriter(t *testing.T) {
 		}
 	})
 
-	t.Run("final retry after 503 with empty Content-Type", func(t *testing.T) {
+	t.Run("503 then a client request with empty Content-Type", func(t *testing.T) {
 		codexSignedIn(t)
-		fastPauses(t)
-		retryRulesSet(t, 1, "", "")
 		var posts atomic.Int64
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.ReadAll(r.Body)
@@ -116,6 +113,15 @@ func TestCodexSocketStreamsWithoutHoldWriter(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := c.turn(turn)
+		errFrame := last(got)
+		if errFrame.Get("type").String() != "error" || errFrame.Get("status").Int() != 503 || errFrame.Get("error.code").String() != "server_is_overloaded" || posts.Load() != 1 {
+			t.Fatalf("first request returned %s after %d calls", errFrame.Raw, posts.Load())
+		}
+		c2, _, err := dialSock(t, ts, CodexPath+"/responses", hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = c2.turn(turn)
 		if last(got).Get("type").String() != "response.completed" {
 			t.Fatalf("got terminal frame %s (all: %v), want response.completed", last(got).Raw, got)
 		}

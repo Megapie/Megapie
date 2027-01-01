@@ -27,8 +27,6 @@ func setToFoundGroups() map[string]bool {
 	if !provider.AutoRefsOn() {
 		return nil
 	}
-	appliedMu.Lock()
-	defer appliedMu.Unlock()
 	var out map[string]bool
 	for id, ap := range appliedLoad() {
 		for _, v := range ap.Fields {

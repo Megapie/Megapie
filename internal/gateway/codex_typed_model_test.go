@@ -83,9 +83,7 @@ func codexPool(t *testing.T, accounts ...string) *chatgptPool {
 	t.Helper()
 	fresh(t)
 	home := os.Getenv("HOME")
-	lacking.Lock()
-	lacking.m, lacking.has = nil, nil
-	lacking.Unlock()
+
 	claims := func(m map[string]any) string {
 		b, _ := json.Marshal(m)
 		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
@@ -221,10 +219,7 @@ func TestCodexTypedModelListedAndServed(t *testing.T) {
 	}
 }
 
-// A model typed in that ChatGPT refuses is answered with ChatGPT's reason,
-// stays in the list, and rests alone: the account's other models are
-// served as before. Both wordings the backend has for it.
-func TestCodexTypedModelRefusedRestsItAlone(t *testing.T) {
+func TestCodexTypedModelRefusalDoesNotHideIt(t *testing.T) {
 	for name, tc := range map[string]struct {
 		refuse func(string) []string
 		says   string
@@ -239,12 +234,12 @@ func TestCodexTypedModelRefusedRestsItAlone(t *testing.T) {
 			s := New()
 			for i := range 4 {
 				rec := askCodex(s, "codex/gpt-5.5")
-				if rec.Code == 200 || !strings.Contains(rec.Body.String(), tc.says) {
+				if rec.Code != 400 || rec.Body.String() != tc.refuse("gpt-5.5")[1] || !strings.Contains(rec.Body.String(), tc.says) {
 					t.Fatalf("ask %d: status %d, want ChatGPT's reason: %s", i+1, rec.Code, rec.Body)
 				}
 			}
-			if got := f.tried(); got != "one:gpt-5.5,one:gpt-5.5" {
-				t.Errorf("four asks reached ChatGPT as %q, want the first and one to confirm it", got)
+			if got := f.tried(); got != "one:gpt-5.5,one:gpt-5.5,one:gpt-5.5,one:gpt-5.5" {
+				t.Errorf("four explicit requests: %s", got)
 			}
 			if rec := askCodex(s, "codex/gpt-6-sol"); rec.Code != 200 {
 				t.Errorf("gpt-6-sol after it: status %d, the account rests: %s", rec.Code, rec.Body)
@@ -261,25 +256,22 @@ func TestCodexTypedModelRefusedRestsItAlone(t *testing.T) {
 	}
 }
 
-// With several ChatGPT accounts, a refusal of a model none of them lists
-// goes for the others on its plan: they aren't each asked it, in one
-// request or over several. One on another plan is.
-func TestCodexTypedModelRefusalSpeaksForThePlan(t *testing.T) {
+func TestCodexTypedModelRefusalDoesNotSwitchPlans(t *testing.T) {
 	f := codexPool(t, "one plus", "two plus", "three plus", "four pro")
 	typeCodexModels(t, "gpt-5.5")
 	s := New()
 	rec := askCodex(s, "codex/gpt-5.5")
-	if got := f.tried(); got != "one:gpt-5.5,four:gpt-5.5" {
-		t.Errorf("the first request asked %q, want one Plus account and the Pro one", got)
+	if got := f.tried(); got != "one:gpt-5.5" {
+		t.Errorf("the first request asked %q", got)
 	}
-	if body := rec.Body.String(); rec.Code == 200 || !strings.Contains(body, "not supported when using Codex") {
+	if body := rec.Body.String(); rec.Code != 400 || !strings.Contains(body, "not supported when using Codex") {
 		t.Errorf("status %d: %s", rec.Code, body)
 	}
 	for range 5 {
-		askCodex(s, "codex/gpt-5.5")
-	}
-	if got := f.tried(); strings.Contains(got, "two") || strings.Contains(got, "three") {
-		t.Errorf("later requests asked %q: the Plus accounts are walked through one refusal", got)
+		rec := askCodex(s, "codex/gpt-5.5")
+		if got := f.tried(); rec.Code != 400 || got != "one:gpt-5.5" || rec.Body.String() != notWithChatGPT("gpt-5.5")[1] {
+			t.Fatalf("status %d from %s: %s", rec.Code, got, rec.Body)
+		}
 	}
 	// its other models go on, on the first account
 	if rec := askCodex(s, "codex/gpt-6-sol"); rec.Code != 200 || f.tried() != "one:gpt-6-sol" {
@@ -292,21 +284,19 @@ func TestCodexTypedModelRefusalSpeaksForThePlan(t *testing.T) {
 	}
 }
 
-// The Pro account serves what the Plus ones refuse: it answers, and is
-// asked first from then on, with no Plus account asked again.
-func TestCodexTypedModelGoesToThePlanThatServesIt(t *testing.T) {
+func TestCodexTypedModelCanExplicitlySelectAnotherPlan(t *testing.T) {
 	f := codexPool(t, "one plus", "two plus", "four pro")
 	f.set(func() { f.serves["four"]["gpt-5.6-sol"] = true })
 	typeCodexModels(t, "gpt-5.6-sol")
 	s := New()
-	if rec := askCodex(s, "codex/gpt-5.6-sol"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+	if rec := askCodex(s, "codex/gpt-5.6-sol"); rec.Code != 400 || rec.Body.String() != notWithChatGPT("gpt-5.6-sol")[1] {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
-	if got := f.tried(); got != "one:gpt-5.6-sol,four:gpt-5.6-sol" {
+	if got := f.tried(); got != "one:gpt-5.6-sol" {
 		t.Errorf("the first request asked %q", got)
 	}
 	for range 3 {
-		if rec := askCodex(s, "codex/gpt-5.6-sol"); rec.Code != 200 {
+		if rec := askCodex(s, "codex/gpt-5.6-sol", AccountHeader, "four@example.com"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body)
 		}
 	}
@@ -325,13 +315,16 @@ func TestCodexRefusalDoesNotSpeakForOneThatServedIt(t *testing.T) {
 	if rec := askCodex(s, "codex/gpt-5.6-sol", AccountHeader, "two@example.com"); rec.Code != 200 {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
-	f.tried()
+	if got := f.tried(); got != "two:gpt-5.6-sol" {
+		t.Fatal(got)
+	}
 	for range 2 {
-		if rec := askCodex(s, "codex/gpt-5.6-sol"); rec.Code != 200 {
-			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		rec := askCodex(s, "codex/gpt-5.6-sol")
+		if got := f.tried(); rec.Code != 400 || got != "one:gpt-5.6-sol" || rec.Body.String() != notWithChatGPT("gpt-5.6-sol")[1] {
+			t.Fatalf("got %d from %q: %s", rec.Code, got, rec.Body)
 		}
 	}
-	if got := f.tried(); !strings.HasSuffix(got, "two:gpt-5.6-sol") || strings.Count(got, "one:") > 1 {
-		t.Errorf("asked %q, want the account that answers it", got)
+	if rec := askCodex(s, "codex/gpt-5.6-sol", AccountHeader, "two@example.com"); rec.Code != 200 || f.tried() != "two:gpt-5.6-sol" {
+		t.Fatalf("selected account: %d %s", rec.Code, rec.Body)
 	}
 }

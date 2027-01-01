@@ -1,5 +1,5 @@
 // Settings' search, and what it finds on the other pages (canlee886 on X):
-// a routing group's strategy, a provider's proxy or an agent are set on
+// a routing group's strategy, a provider's endpoints or an agent are set on
 // their own pages, and a search for one in Settings said no setting
 // matched. Each page's places that match are listed after Settings' own
 // rows, under the page's name, and Open goes to that page and to the
@@ -24,8 +24,7 @@ const CONCEPTS = [
   "monitor metrics telemetry tracing trace logging grafana prometheus jaeger 监控 监测 遥测 指标 追踪 链路 日志 | observability|opentelemetry|otel|requests",
   "auto_model autoselect auto_select auto_switch model_routing smart_routing 自动选择 自动选模型 自动切换 自动路由 智能路由 模型路由 智能选择 | routing|smart|system one|busy models last",
   "startup launch_at autostart boot 开机 自启 启动 | open at login",
-  "vpn socks 代理 翻墙 梯子 科学上网 | proxy|proxies",
-  "sleep awake caffeinate 休眠 睡眠 待机 | prevent sleep",
+  "vpn socks 代理 翻墙 梯子 科学上网 | proxy",
   "language locale 语言 中文 英文 | language",
   "version 版本 | about",
   "backup export import restore 备份 导出 导入 恢复 | sync and backup|backup",
@@ -37,7 +36,6 @@ const CONCEPTS = [
   "web_search 联网 搜索引擎 | web search",
   "image_generat picture 生图 画图 图片 图像 | images",
   "context_length long_context 上下文 压缩 | longest context|context window|compact at|context",
-  "timeout latency 超时 延迟 | slow to start",
   "warmup warm-up 预热 重置 | warm up|resets",
   "memory ram usage performance battery 内存 性能 省电 耗电 卡顿 | lightweight mode",
   "retention retain disk_space storage forever 保留 永久 天数 磁盘 空间 占用 容量 | recorded gateway conversations",
@@ -227,7 +225,7 @@ const USE_TABS = [["usage", "Overview", "allowances quota"], ["requests", "Reque
 // what a provider's editor sets, and the words a reader may look for it by;
 // when says whether this provider's editor has it
 const PROV_FIELDS = [["Models", "model"], ["Accounts", "keys", (p) => p.account || p.keyList?.length], ["API key", "token", (p) => !p.account && !p.keyList?.length],
-  ["Endpoints", "base url address", (p) => !p.account], ["Proxy"], ["Fallback"], ["Context window"], ["Max output", "tokens", (p) => !p.account],
+  ["Endpoints", "base url address", (p) => !p.account], ["Context window"], ["Max output", "tokens", (p) => !p.account],
   ["Concurrency"], ["Requests per minute", "rpm rate limit"], ["Price rate"], ["Free for me"], ["Headers", "", (p) => !p.account], ["Extra body", "", (p) => !p.account]];
 
 // every place on the other pages: { page, key, name, sub, own, of, open }.

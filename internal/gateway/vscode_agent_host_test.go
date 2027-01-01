@@ -52,7 +52,7 @@ func TestVSCodeAgentHostIsCodex(t *testing.T) {
 // not 404 "magpie knows no model" (justruman on Discord: 7 of 23 calls
 // failed).
 func TestVSCodeAgentHostOwnModelGoesOnSignIn(t *testing.T) {
-	_, models := codexOwnOffMagpieSetup(t, false)
+	_, models := codexOwnOffMagpieSetup(t)
 	req := codexOnMagpieRequest("127.0.0.1:51000")
 	for k, v := range vscodeAgentHostHeader() {
 		req.Header[k] = v

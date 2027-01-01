@@ -43,10 +43,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tidwall/gjson"
-
 	"github.com/yetone/magpie/internal/edit"
-	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/steady"
 )
@@ -154,8 +151,6 @@ type Affinity struct {
 	// "credits" (a Codex account gone
 	// onto its credits answered it, set to spend them only after
 	// everything else, and one not on its credits leads: lastBehind),
-	// "busy" (its plugin says the model is busier than settings.BusyLoad
-	// and one that isn't leads, at a new turn: busyBehind),
 	// "strict" (Stays: Strict, kept whatever it is), "lead" (put with the
 	// key or account its session's main conversation is on: withSession),
 	// "share" (routed by weight, the one that answered it has run more
@@ -225,10 +220,6 @@ type stick struct {
 	// moved: another key or account answered it before the one that did
 	// last. Kept on disk too
 	moved bool
-	// mixed: moved as the file had it, by a magpie that ran before, so not
-	// all the conversation has sealed is that one's, nor known whose
-	// (attributeSeals)
-	mixed bool
 }
 
 // resummed says whether the agent compacted the conversation since st
@@ -455,7 +446,7 @@ func stickOf(key string) (stick, bool) {
 			continue
 		}
 		sticks.m[k] = stick{rest: v.Rest, who: v.Who, model: v.Model, effort: v.Effort, turn: v.Turn, at: v.At, cacheRead: v.CacheRead, cacheWrite: v.CacheWrite,
-			hour: hourCache{tokens: v.CacheHour, at: v.CacheHourAt}, stoodIn: v.StoodIn, pin: v.Pin, turnFor: v.TurnFor, summed: v.Summed, moved: v.Moved, mixed: v.Moved}
+			hour: hourCache{tokens: v.CacheHour, at: v.CacheHourAt}, stoodIn: v.StoodIn, pin: v.Pin, turnFor: v.TurnFor, summed: v.Summed, moved: v.Moved}
 	}
 	// read before the trim: the file's may be the oldest of them all, and
 	// it is what this request asked for
@@ -1101,20 +1092,6 @@ func strictOnly(cs []candidate, pl planned, at int) ([]candidate, planned) {
 	return out, pl
 }
 
-// notAmong is what of cs isn't in kept, in cs's order: the candidates
-// strictOnly left out.
-func notAmong(cs, kept []candidate) []candidate {
-	var out []candidate
-	for _, c := range cs {
-		if !someOf(kept, func(k *candidate) bool {
-			return k.who() == c.who() && k.model == c.model && k.effort == c.effort
-		}) {
-			out = append(out, c)
-		}
-	}
-	return out
-}
-
 // stickKey is the conversation a stick is kept for: scope's, by the
 // conversation's id, and a Claude Code subagent's apart from its lead's.
 // Claude Code sends its session's id with every request of the session,
@@ -1230,12 +1207,6 @@ func affineAt(key, scope, mode string, rotate, spread, inOrder bool, in http.Hea
 		// has cached, the conversation goes to one not on its credits,
 		// within a turn too, as that is what the credits would pay for
 		a.Why = "credits"
-	case !a.Within && busyBehind(pl.order, at):
-		// its plugin says the model is busy past the user's BusyLoad,
-		// and one that isn't leads: the next turn goes there rather than
-		// wait in the vendor's queue (axelburks on Discord). Within a
-		// turn it stays, on the reasoning it sealed for the tool loop
-		a.Why = "busy"
 	case !a.Within && backToMain(pl.order, at):
 		// a provider's fallback is its emergency path, not a place a
 		// conversation stays: once one of the provider's own keys or
@@ -1542,7 +1513,7 @@ func leastHeldAt(scope, key string, cs []candidate, pl planned, ready bool) ([]c
 	seat := func(c candidate) string { return seatOf(c.who(), c.model, c.effort) }
 	best := -1
 	for i, c := range cs {
-		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || busyBehind(pl.order, i) || behind[i] || ready && i > 0 && !readyForNew(pl.order, i) {
+		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || behind[i] || ready && i > 0 && !readyForNew(pl.order, i) {
 			continue
 		}
 		if best < 0 || held[seat(c)] < held[seat(cs[best])] {
@@ -1586,7 +1557,7 @@ func spendsOn(c *candidate) string {
 // of while one whose allowance is known leads (unreadBehind).
 func readyForNew(order []Weighed, i int) bool {
 	w := order[i]
-	return w.Rest == nil && !w.Aside && !standsIn(order, i) && !(w.Known && w.Used >= lowShare && !w.CreditsFirst && !(w.WeekLow && w.Used < usedShare)) && !lastBehind(order, i) && !busyBehind(order, i) && !unreadBehind(order, i)
+	return w.Rest == nil && !w.Aside && !standsIn(order, i) && !(w.Known && w.Used >= lowShare && !w.CreditsFirst && !(w.WeekLow && w.Used < usedShare)) && !lastBehind(order, i) && !unreadBehind(order, i)
 }
 
 // unreadBehind says whether order[i] is a key (a relay, an API key: no
@@ -1613,14 +1584,6 @@ func unreadBehind(order []Weighed, i int) bool {
 // (01huadalang on Discord, 10-31).
 func standsIn(order []Weighed, i int) bool {
 	return i < len(order) && order[i].Fallback && !order[0].Fallback
-}
-
-// busyBehind says whether order[i] is a model its plugin says is busy
-// (Weighed.Busy) while one that isn't leads: restLast put it behind the
-// ready ones, and spreading conversations or taking turns never brings
-// it forward past them.
-func busyBehind(order []Weighed, i int) bool {
-	return i > 0 && i < len(order) && order[i].Busy > 0 && order[0].Busy == 0
 }
 
 // spentBehind says, of each of cs, whether it has a window used up
@@ -1790,7 +1753,7 @@ func after(cs []candidate, pl planned, at int) ([]candidate, planned) {
 	behind := spentBehind(cs, time.Now())
 	for d := 1; d < len(cs); d++ {
 		i := (at + d) % len(cs)
-		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || busyBehind(pl.order, i) || behind[i] {
+		if pl.order[i].Rest != nil || pl.order[i].Aside || standsIn(pl.order, i) || lastBehind(pl.order, i) || behind[i] {
 			continue // a turn goes round the keys routed over only
 		}
 		if i > 0 {
@@ -1853,7 +1816,7 @@ func answeredStanding(key string, c *candidate, turn int, u Usage, stoodIn, with
 	}
 	hour = hour.after(u, now)
 	keepStick(key, stick{rest: c.rest, who: c.who(), model: c.model, effort: c.effort, turn: turn, at: now, cacheRead: cacheRead, cacheWrite: cacheWrite, hour: hour, stoodIn: stoodIn, pin: pinOf(c.p), turnFor: max(now.Sub(asked), 0), summed: summed,
-		moved: had && (st.moved || !c.sameVendor(st.who, st.model)), mixed: had && st.mixed}, now)
+		moved: had && (st.moved || !c.sameVendor(st.who, st.model))}, now)
 	delete(sticks.opening, key)
 	sticks.Unlock()
 	noteSticks()
@@ -1886,53 +1849,6 @@ func unanswered(key string, c *candidate) {
 	}
 }
 
-// foreignReasoning is how a vendor refuses reasoning another account (or
-// organization, or vendor) sealed: OpenAI's "The encrypted content for
-// item rs_… could not be verified", invalid_encrypted_content, and for a
-// web search another ChatGPT account ran "Encrypted content could not be
-// decrypted or parsed." (#3887); xAI's
-// (Grok's API and a SuperGrok account alike) "Could not decrypt the
-// provided encrypted_content. Ensure the value is the unmodified
-// encrypted_content from a previous response."; Azure's (through a relay
-// in front of a deployment, snowshadow) "invalid encrypted summary",
-// which names no item and spells it with spaces; xAI's compaction-blob
-// refusal, as a key relay that proxies Grok hands it back for the
-// reasoning item Codex writes with "content": null beside its
-// encrypted_content (zminds #4412) — "Could not decode the compaction
-// blob", which names no item and says nothing of encrypted content,
-// where the #3392 shaping (xaiBody's) never runs because the relay's
-// host isn't api.x.ai. Azure's next resource also says an item was created
-// under a different Azure OpenAI resource; masking may replace Azure with ***.
-// OpenAI-compatible Responses relays also reject foreign reasoning with
-// "invalid encrypted reasoning" (#10206) or "encrypted reasoning was created
-// for a different account or provider" (#10212). Mistral, which seals
-// none of its own, refuses every seal: "Reasoning items with
-// encrypted_content are not supported" (jtbbtnt54249 on X); its own API is
-// sent none (mistralPlainReasoning), a relay in front of it is asked again.
-var foreignReasoning = lazyre.New(`(?i)invalid_encrypted_content|reasoning[ _]items[ _]with[ _]encrypted[ _]content[ _]are[ _]not[ _]supported|invalid[ _]encrypted[ _](summary|content|reasoning)|encrypted[ _]content.{0,80}could not be (verified|decrypted)|could not (decrypt|verify).{0,40}encrypted[ _]content|encrypted[ _]reasoning.{0,80}created[ _]for[ _]a[ _]different[ _](account|provider|organization)|could not (decode|decrypt).{0,20}compaction[ _]blob|requested[ _]item.{0,80}created[ _]under[ _]a[ _]different[ _](azure|\*\*\*)[ _]openai[ _]resource`)
-
-// refusedSeals remembers, per conversation and the key or account that
-// refused it, what another one sealed: its reasoning, and the sealed copy
-// output token replay keeps of each message, call and web search (#3887).
-// Codex hands every earlier turn's items back on each request, so once a
-// conversation has moved, what was sealed before it moved is left out of
-// its later requests there up front, rather than refused and asked again
-// each turn. What the one it moved to sealed itself still goes along, for
-// its cache and its train of thought, and so does what it sealed before,
-// when the conversation comes back to it (sealedWho).
-var refusedSeals = struct {
-	sync.Mutex
-	m     map[string]sealsRefused // scope|conversation|who → what it refused
-	bound mapBound                // when m is trimmed (trimMap)
-}{m: map[string]sealsRefused{}}
-
-type sealsRefused struct {
-	at    time.Time
-	used  time.Time // when a request last went by it (lastUsed)
-	conv  string    // the conversation, whose turn under way keeps it (keepRefused)
-	seals map[[sha256.Size]byte]bool
-}
-
 // sealedItem is what's read of an input item to tell what it has sealed.
 type sealedItem struct {
 	Type    string          `json:"type"`
@@ -1940,392 +1856,7 @@ type sealedItem struct {
 	Content json.RawMessage `json:"content"`
 }
 
-// sealedKinds are the input items a vendor seals for itself: its
-// reasoning, and the compaction a conversation's earlier turns were
-// folded into (OpenAI's, when Codex compacts on its own models; magpie's
-// own is text by the time a request is sent). Refused, they go whole;
-// any other item loses its sealed copy alone (withoutItemSeal).
-var sealedKinds = map[string]bool{"reasoning": true, "compaction": true, "compaction_summary": true, "context_compaction": true}
-
 var compactionKinds = []string{"compaction", "compaction_summary"}
-
-// sealedCompactionKinds are the compactions Codex keeps a seal on
-// (keepsSeal), what withoutRefusedCompaction takes out.
-var sealedCompactionKinds = append(slices.Clone(compactionKinds), "context_compaction")
-
-// seals are what is sealed (encrypted_content) in a Responses request's
-// input, item by item (including sealed parts inside agent_message items).
-func seals(body []byte) [][sha256.Size]byte {
-	var q struct {
-		Input []sealedItem `json:"input"`
-	}
-	if decodeJSON(body, &q) != nil {
-		return nil
-	}
-	var out [][sha256.Size]byte
-	for _, it := range q.Input {
-		if it.Enc != "" {
-			out = append(out, sha256.Sum256([]byte(it.Enc)))
-		}
-		if it.Type == "agent_message" {
-			for _, content := range elementsOf(trimJSON(it.Content)) {
-				var part struct {
-					Type             string `json:"type"`
-					EncryptedContent string `json:"encrypted_content"`
-				}
-				if decodeJSON(content, &part) == nil && part.Type == "encrypted_content" && part.EncryptedContent != "" {
-					out = append(out, sha256.Sum256([]byte(part.EncryptedContent)))
-				}
-			}
-		}
-	}
-	return out
-}
-
-// refused notes, in the conversation key names, that who turned away the
-// seals taken out of sent, the request it refused, to make left, the one
-// asked in its place.
-func refused(key, who string, sent, left []byte) {
-	kept := map[[sha256.Size]byte]bool{}
-	for _, s := range seals(left) {
-		kept[s] = true
-	}
-	noteRefused(key, who, slices.DeleteFunc(seals(sent), func(s [sha256.Size]byte) bool { return kept[s] }))
-}
-
-// noteRefused notes that who turned away the sealed items of these hashes
-// in the conversation key.
-func noteRefused(key, who string, ss [][sha256.Size]byte) {
-	if len(ss) == 0 {
-		return
-	}
-	now := time.Now()
-	refusedSeals.Lock()
-	defer refusedSeals.Unlock()
-	k := key + "|" + who
-	r := refusedSeals.m[k]
-	if r.seals == nil {
-		r.seals = map[[sha256.Size]byte]bool{}
-	}
-	for _, s := range ss {
-		r.seals[s] = true
-	}
-	r.at, r.conv = now, key
-	keepRefused(k, r, now)
-}
-
-// withoutRefused takes out of a Responses request what who already
-// refused in this conversation: sealed reasoning and compactions whole,
-// any other item's sealed copy alone; the rest stays as it is.
-func withoutRefused(key, who string, body []byte) ([]byte, bool) {
-	k := key + "|" + who
-	refusedSeals.Lock()
-	r, ok := refusedSeals.m[k]
-	if ok && time.Since(r.at) > stickKeep {
-		delete(refusedSeals.m, k)
-		ok = false
-	}
-	if ok {
-		keepRefused(k, r, time.Now())
-	}
-	refusedSeals.Unlock()
-	if !ok {
-		return nil, false
-	}
-	return withoutTheseSeals(body, r.seals)
-}
-
-// withoutTheseSeals takes the items sealed as in gone out of a Responses
-// request, as withoutRefused does.
-func withoutTheseSeals(body []byte, gone map[[sha256.Size]byte]bool) ([]byte, bool) {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return nil, false
-	}
-	items, isList := inputList(q["input"])
-	if !isList {
-		return nil, false
-	}
-	kept, changed := items[:0:0], false
-	for _, it := range items {
-		var t sealedItem
-		if decodeJSONView(it, &t) == nil {
-			if t.Enc != "" && gone[sha256.Sum256([]byte(t.Enc))] {
-				if sealedKinds[t.Type] {
-					changed = true
-					continue
-				}
-				if b, ok := withoutItemSeal(it); ok {
-					it, changed = b, true
-				}
-			}
-			if t.Type == "agent_message" {
-				if b, ok := withoutSealedAgentMessage(it, func(c string) bool {
-					return gone[sha256.Sum256([]byte(c))]
-				}); ok {
-					it, changed = b, true
-				}
-			}
-		}
-		kept = append(kept, it)
-	}
-	if !changed {
-		return nil, false
-	}
-	q["input"], _ = json.Marshal(kept)
-	b, err := marshalJSON(q)
-	return b, err == nil
-}
-
-// sealedWho remembers who sealed each sealed item magpie has seen a
-// conversation carry: the key or account (candidate.vendor) whose reply
-// it came in. A conversation that moves comes back to an account with
-// that account's own seals in it beside another's, and only the other's
-// are what it refuses (@WestLinkin on X: Hermes on three ChatGPT
-// accounts in turn, its cache read from the opening alone each time a
-// conversation came back, as everything sealed was left out, the
-// account's own too). A carried seal is noted as its reply comes
-// (carryReasoning); a Responses client's, when the next request of the
-// conversation carries it, by who answered that conversation last
-// (attributeSeals). One not known is anybody's, so it goes when refused.
-var sealedWho = struct {
-	sync.Mutex
-	m map[[sha256.Size]byte]sealing
-}{m: map[[sha256.Size]byte]sealing{}}
-
-type sealing struct {
-	who string
-	at  time.Time
-}
-
-// sealedWhoMost bounds sealedWho: past it, those not seen for stickKeep go,
-// then any.
-const sealedWhoMost = 1 << 16
-
-// noteSealed notes that who sealed ss; a seal already known keeps its
-// sealer, and is seen again now.
-func noteSealed(who string, ss [][sha256.Size]byte) {
-	if who == "" || len(ss) == 0 {
-		return
-	}
-	now := time.Now()
-	sealedWho.Lock()
-	defer sealedWho.Unlock()
-	for _, h := range ss {
-		sg, ok := sealedWho.m[h]
-		if !ok {
-			sg.who = who
-		}
-		sg.at = now
-		sealedWho.m[h] = sg
-	}
-	if len(sealedWho.m) <= sealedWhoMost {
-		return
-	}
-	for h, sg := range sealedWho.m {
-		if now.Sub(sg.at) > stickKeep {
-			delete(sealedWho.m, h)
-		}
-	}
-	for h := range sealedWho.m {
-		if len(sealedWho.m) <= sealedWhoMost*3/4 {
-			break
-		}
-		delete(sealedWho.m, h)
-	}
-}
-
-// othersSeals is ss without what who is known to have sealed: what
-// another sealed, or nobody known.
-func othersSeals(who string, ss [][sha256.Size]byte) [][sha256.Size]byte {
-	sealedWho.Lock()
-	defer sealedWho.Unlock()
-	return slices.DeleteFunc(slices.Clone(ss), func(h [sha256.Size]byte) bool {
-		sg, ok := sealedWho.m[h]
-		return ok && sg.who == who
-	})
-}
-
-// attributeSeals notes, of a Responses request in the conversation key,
-// the seals not known yet as sealed by who answered the conversation
-// last, of cands: they came in its reply. Of one that moved before
-// magpie started (stick.mixed), those before that reply may be another's,
-// and stay unknown. Only a conversation more than one key or account may
-// answer is read for them.
-func attributeSeals(key string, cands []candidate, body []byte) {
-	if len(cands) < 2 || !bodyHas(body, "encrypted_content") {
-		return
-	}
-	sticks.Lock()
-	st, ok := stickOf(key)
-	sticks.Unlock()
-	if !ok {
-		return
-	}
-	i := indexOf(cands, func(c *candidate) bool { return c.who() == st.who && c.model == st.model })
-	if i < 0 {
-		i = indexOf(cands, func(c *candidate) bool { return c.who() == st.who })
-	}
-	if i < 0 {
-		return
-	}
-	if st.mixed {
-		body = lastReply(body)
-	}
-	noteSealed(cands[i].vendor(), seals(body))
-}
-
-// lastReply is a Responses request with no input but the reply it goes on
-// from: the items the model gave last, before what the agent answered them
-// with.
-func lastReply(body []byte) []byte {
-	given := func(it gjson.Result) bool {
-		switch kind := it.Get("type").String(); kind {
-		case "", "message":
-			return it.Get("role").String() == "assistant"
-		case "agent_message":
-			return false
-		default:
-			return !strings.HasSuffix(kind, "_output")
-		}
-	}
-	items := topGet(body, "input").Array()
-	end := len(items)
-	for end > 0 && !given(items[end-1]) {
-		end--
-	}
-	b := []byte(`{"input":[`)
-	start := end
-	for start > 0 && given(items[start-1]) {
-		start--
-	}
-	for i, it := range items[start:end] {
-		if i > 0 {
-			b = append(b, ',')
-		}
-		b = append(b, it.Raw...)
-	}
-	return append(b, "]}"...)
-}
-
-// refuseOthers notes, when who refused sent in the conversation key as
-// sealed elsewhere, what withoutSeals would take out of it that who
-// didn't seal itself, as refused there; true when there was any, for
-// sent to be asked again without it (withoutRefused) and the account's
-// own seals still in, for its cache and its train of thought; all, when
-// that was all withoutSeals takes out, so asking without every seal
-// would ask the same again.
-func refuseOthers(key, who string, sent []byte) (any, all bool) {
-	out := sealsOut(sent)
-	ss := othersSeals(who, out)
-	noteRefused(key, who, ss)
-	return len(ss) > 0, len(ss) > 0 && len(ss) == len(out)
-}
-
-// sealsOut are the seals withoutSeals would take out of sent.
-func sealsOut(sent []byte) [][sha256.Size]byte {
-	left, ok := withoutSeals(sent)
-	if !ok {
-		return nil
-	}
-	kept := map[[sha256.Size]byte]bool{}
-	for _, h := range seals(left) {
-		kept[h] = true
-	}
-	return slices.DeleteFunc(seals(sent), func(h [sha256.Size]byte) bool { return kept[h] })
-}
-
-// foreignSeals are the seals to leave out of sent, a request from a client
-// of from in the conversation key, when who turned it away without saying
-// why (unnamedRefusal): each that who isn't known to have sealed. There are
-// none unless the conversation is known to carry another's: one whose
-// sealer is known (sealedWho), or one of a conversation others answered
-// too before magpie started (stick.mixed).
-func foreignSeals(key, who string, from provider.Protocol, sent []byte) map[[sha256.Size]byte]bool {
-	ss := sealsOut
-	if from != provider.Responses {
-		ss = func(sent []byte) [][sha256.Size]byte { return carriedSeals(from, sent) }
-	}
-	out := map[[sha256.Size]byte]bool{}
-	for _, h := range othersSeals(who, ss(sent)) {
-		out[h] = true
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	sticks.Lock()
-	st, ok := stickOf(key)
-	sticks.Unlock()
-	if ok && st.mixed {
-		return out
-	}
-	sealedWho.Lock()
-	defer sealedWho.Unlock()
-	for h := range out {
-		if _, known := sealedWho.m[h]; known {
-			return out
-		}
-	}
-	return nil
-}
-
-// withoutSeals takes out of a Responses request's input what is sealed,
-// but a compaction, for one that can't read what another account sealed:
-// the sealed reasoning, the model's private notes to itself, the sealed
-// copy output token replay keeps of each item answered, a message, a call
-// or a web search (#3887, hheei: the reasoning alone went, and the web
-// search another ChatGPT account ran was refused again), and sealed
-// agent_message MESSAGE items (#7830, leaving NEW_TASK intact). What was
-// said and done stays.
-func withoutSeals(body []byte) ([]byte, bool) {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return nil, false
-	}
-	items, isList := inputList(q["input"])
-	if !isList {
-		return nil, false
-	}
-	kept, changed := items[:0:0], false
-	for _, it := range items {
-		var t struct {
-			Type string `json:"type"`
-		}
-		if decodeJSONView(it, &t) == nil && t.Type == "reasoning" {
-			changed = true
-			continue
-		}
-		if b, ok := withoutItemSeal(it); ok {
-			it, changed = b, true
-		}
-		if t.Type == "agent_message" {
-			if b, ok := withoutSealedAgentMessage(it, nil); ok {
-				it, changed = b, true
-			}
-		}
-		kept = append(kept, it)
-	}
-	if !changed {
-		return nil, false
-	}
-	q["input"], _ = json.Marshal(kept)
-	b, err := marshalJSON(q)
-	return b, err == nil
-}
-
-// withoutItemSeal is an input item without its sealed copy
-// (encrypted_content), every other byte as it came; false for one with
-// nothing sealed, and for reasoning and a compaction (keepsSeal), whose
-// seal is all there is of them.
-func withoutItemSeal(it []byte) ([]byte, bool) {
-	if keepsSeal[string(memberOrNil(it, "type"))] {
-		return nil, false
-	}
-	if s, ok := stringBytes(memberOrNil(it, "encrypted_content")); !ok || len(s) == 0 {
-		return nil, false
-	}
-	return withoutTopMember(it, "encrypted_content"), true
-}
 
 // withoutCompaction takes out of a Responses request's input the sealed
 // compaction of its earlier turns — OpenAI's, which no other vendor or
@@ -2334,14 +1865,6 @@ func withoutItemSeal(it []byte) ([]byte, bool) {
 // since said and did stays; the summary of those before goes.
 func withoutCompaction(body []byte) ([]byte, bool) {
 	return withoutCompactionOf(body, compactionKinds)
-}
-
-// withoutRefusedCompaction is withoutCompaction for a request refused
-// for what it has sealed: a context_compaction goes too, which
-// withoutSeals leaves as a compaction (keepsSeal), so a conversation
-// holding one was refused to the end (#3934).
-func withoutRefusedCompaction(body []byte) ([]byte, bool) {
-	return withoutCompactionOf(body, sealedCompactionKinds)
 }
 
 func withoutCompactionOf(body []byte, kinds []string) ([]byte, bool) {
@@ -2357,102 +1880,6 @@ func withoutCompactionOf(body []byte, kinds []string) ([]byte, bool) {
 		}
 	}
 	return nil, false
-}
-
-// overflowLearned remembers, per conversation and the provider's model
-// that refused it, how large the request was when the model answered it
-// too long (#3453: a rule sent every request of a conversation to a
-// member whose bridge refused it as too long; another member answered,
-// and the next request tried the first all over again — twice within one
-// turn). An overflow says nothing is wrong with the account — the
-// request was too long for the model — so nobody rests, and the memory
-// is the conversation's, not the member's: another conversation, or a
-// key or account of the model on it, goes to it as before. The next
-// request of the same conversation, grown or unchanged, is refused the
-// same way, the fallback each time spending the member's answer and the
-// agent's wait.
-var overflowLearned = struct {
-	sync.Mutex
-	m     map[string]map[string]refusedLong // conversation → provider\x00model → what it refused
-	bound mapBound                          // when m is trimmed (trimMap)
-}{m: map[string]map[string]refusedLong{}}
-
-// refusedLong is a request a conversation's member refused as too long:
-// its own bytes as they came, at the time it was refused. A conversation
-// only grows — so what is remembered holds — until its agent compacts
-// it, and one smaller than what was refused may hold now — so what is
-// remembered yields.
-type refusedLong struct {
-	at    time.Time
-	used  time.Time // when a request last went by it (keepOverflow)
-	bytes int
-}
-
-// noteOverflow remembers that c's model refused this conversation as too
-// long at size bytes.
-func noteOverflow(key string, c *candidate, size int) {
-	now := time.Now()
-	overflowLearned.Lock()
-	defer overflowLearned.Unlock()
-	m := overflowLearned.m[key]
-	if m == nil {
-		m = map[string]refusedLong{}
-	}
-	m[c.p.ID+"\x00"+c.model] = refusedLong{at: now, bytes: size}
-	keepOverflow(key, m, now)
-}
-
-// forgetOverflow drops what was remembered of c's model refusing this
-// conversation: it has just answered it, whatever its size — the bridge
-// that refused it a moment ago may take it now.
-func forgetOverflow(key string, c *candidate) {
-	overflowLearned.Lock()
-	defer overflowLearned.Unlock()
-	m := overflowLearned.m[key]
-	if m == nil {
-		return
-	}
-	delete(m, c.p.ID+"\x00"+c.model)
-	if len(m) == 0 {
-		delete(overflowLearned.m, key)
-	}
-}
-
-// behindOverflow puts, of cs, the members whose models refused this very
-// conversation as too long at no more than size — what it is now, or has
-// grown to since — behind the others, so the member that answered last
-// is asked first instead (#3453). The rule that sends the turn to one of
-// them has been heard (ruleOver has run); the member is still asked when
-// every other member has failed: it is put behind, not out, and when it
-// answers the memory of its refusal is dropped. A request smaller than
-// what was refused — the agent has compacted the conversation — leaves
-// the member where it was.
-func behindOverflow(key string, cs []candidate, pl planned, size int) ([]candidate, planned) {
-	if len(cs) < 2 || len(pl.order) != len(cs) {
-		return cs, pl
-	}
-	// the conversation's map is read under the lock: another request of
-	// the same conversation may be noting or forgetting in it at once
-	overflowLearned.Lock()
-	noted := overflowLearned.m[key]
-	var behind, ready []candidate
-	var behindW, readyW []Weighed
-	for i, c := range cs {
-		if r, ok := noted[c.p.ID+"\x00"+c.model]; ok && size >= r.bytes {
-			behind, behindW = append(behind, c), append(behindW, pl.order[i])
-			continue
-		}
-		ready, readyW = append(ready, c), append(readyW, pl.order[i])
-	}
-	if noted != nil {
-		keepOverflow(key, noted, time.Now())
-	}
-	overflowLearned.Unlock()
-	if len(behind) == 0 || len(ready) == 0 {
-		return cs, pl
-	}
-	pl.order = append(readyW, behindW...)
-	return append(ready, behind...), pl
 }
 
 // withoutKinds is a Responses request without its input items of these
@@ -2482,30 +1909,6 @@ func withoutKinds(body []byte, kinds ...string) ([]byte, bool) {
 	q["input"], _ = json.Marshal(kept)
 	b, err := marshalJSON(q)
 	return b, err == nil
-}
-
-// keptAgain says whether c, having failed through hw, is asked once more
-// after a moment before the request moves on, and how long that moment is:
-// c is the key or account (and model) the conversation was kept on for
-// what its vendor cached of it (aff.Kept: Stays Auto with a warm cache,
-// Session, or within a turn), not asked again so already (asked), and the
-// failure is one that may be gone a moment later (busy: overloaded, a 5xx
-// that says nothing of quota, timed out) and not a rate limit, which rests
-// and moves as before. Moved at once, the next one is sent the whole
-// conversation uncached, and within a turn may refuse the reasoning the
-// first sealed; a moment's wait costs far less. Strict needs none of it:
-// its one is the last left, asked again as the last one is.
-func keptAgain(aff *Affinity, c *candidate, r *routeResult, asked bool) (time.Duration, bool) {
-	if asked || aff == nil || !aff.Kept || aff.Why == "strict" || c.rest != aff.Last || c.retryInPlaceOff() {
-		return 0, false
-	}
-	if !r.busy || r.refused || r.status == http.StatusTooManyRequests {
-		return 0, false
-	}
-	// nor once the user's rules ask nothing again in place (#10287)
-	return r.rules.asksAgain(r.status, r.header, r.errorText, 0, func(n int) (time.Duration, bool) {
-		return r.passing(r.status, r.header, n)
-	})
 }
 
 // staysWithin keeps a tool-result request on the account holding its turn

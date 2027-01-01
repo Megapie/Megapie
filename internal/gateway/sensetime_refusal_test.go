@@ -106,12 +106,10 @@ func senseTimeGroup(t *testing.T, status int, ctype, body string) (*Server, *ato
 	if err := provider.Save(provider.Provider{ID: "raccoon", Name: "商汤小浣熊", Models: []string{"sn-glm-5-3"}, Chat: r.URL + "/v1", Key: "k1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Models: []string{"glm-5-3"}, Chat: o.URL + "/v1", Key: "k"}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Models: []string{"sn-glm-5-3"}, Chat: o.URL + "/v1", Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "China", Members: []string{"raccoon/sn-glm-5-3", "other/glm-5-3"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "sn-glm-5-3", "raccoon/sn-glm-5-3", "other/sn-glm-5-3")
 	return New(), &raccoon, &other
 }
 
@@ -119,19 +117,15 @@ func senseTimeGroup(t *testing.T, status int, ctype, body string) (*Server, *ato
 // protocol, whole and streamed: Chat relayed as it is, Anthropic's
 // messages (ZCode, QingLong-C's case) and Responses translated to Chat.
 var senseTimeAsks = []struct{ name, path, body string }{
-	{"chat", "/v1/chat/completions", `{"model":"group/china","messages":[{"role":"user","content":"hi"}]}`},
-	{"chat stream", "/v1/chat/completions", `{"model":"group/china","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
-	{"messages", "/v1/messages", `{"model":"group/china","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`},
-	{"messages stream", "/v1/messages", `{"model":"group/china","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
-	{"responses", "/v1/responses", `{"model":"group/china","input":"hi"}`},
-	{"responses stream", "/v1/responses", `{"model":"group/china","stream":true,"input":"hi"}`},
+	{"chat", "/v1/chat/completions", `{"model":"auto/sn-glm-5-3","messages":[{"role":"user","content":"hi"}]}`},
+	{"chat stream", "/v1/chat/completions", `{"model":"auto/sn-glm-5-3","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	{"messages", "/v1/messages", `{"model":"auto/sn-glm-5-3","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`},
+	{"messages stream", "/v1/messages", `{"model":"auto/sn-glm-5-3","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+	{"responses", "/v1/responses", `{"model":"auto/sn-glm-5-3","input":"hi"}`},
+	{"responses stream", "/v1/responses", `{"model":"auto/sn-glm-5-3","stream":true,"input":"hi"}`},
 }
 
-// SenseTime's refusal goes to the group's next member, on every client
-// protocol, whole and streamed, and from an HTTP 400 or a stream's error
-// frame; Raccoon is asked once and rests for nothing (#7050). Before, the
-// 400 went to the agent and the next member was never asked.
-func TestSenseTimeRefusalFailsOverEveryRoute(t *testing.T) {
+func TestSenseTimeRefusalReachesEveryClient(t *testing.T) {
 	sseFrame := "data: " + strings.Replace(senseTimeRefused, `,"raccoon_request_id":"..."`, "", 1) + "\n\n"
 	for _, from := range []struct {
 		name          string
@@ -142,7 +136,7 @@ func TestSenseTimeRefusalFailsOverEveryRoute(t *testing.T) {
 	}{
 		{"400", http.StatusBadRequest, "application/json", senseTimeRefused, false, http.StatusBadRequest},
 		{"400 named", http.StatusBadRequest, "application/json", strings.Replace(senseTimeRefused, `"Inappropriate`, `"商汤小浣熊: Inappropriate`, 1), false, http.StatusBadRequest},
-		{"error frame", http.StatusOK, "text/event-stream", sseFrame, true, 0},
+		{"error frame", http.StatusOK, "text/event-stream", sseFrame, true, http.StatusBadRequest},
 	} {
 		for _, ask := range senseTimeAsks {
 			if from.streamOnly && !strings.Contains(ask.body, `"stream":true`) && ask.path == "/v1/chat/completions" {
@@ -153,11 +147,17 @@ func TestSenseTimeRefusalFailsOverEveryRoute(t *testing.T) {
 			t.Run(from.name+"/"+ask.name, func(t *testing.T) {
 				s, raccoon, other := senseTimeGroup(t, from.status, from.ctype, from.body)
 				code, got := sendTo(s, ask.path, ask.body)
-				if code != http.StatusOK || !strings.Contains(got, "hello") || raccoon.Load() != 1 || other.Load() != 1 {
+				want, recorded := from.status, from.wantRefusedAs
+				if from.streamOnly && ask.path == "/v1/chat/completions" {
+					recorded = from.status
+				} else if from.streamOnly && !strings.Contains(ask.body, `"stream":true`) {
+					want = recorded
+				}
+				if code != want || !strings.Contains(got, "Inappropriate input/output rejected for security reasons") || strings.Contains(got, "hello") || raccoon.Load() != 1 || other.Load() != 0 {
 					t.Fatalf("status %d (raccoon %d, other %d): %s", code, raccoon.Load(), other.Load(), got)
 				}
 				route := lastRoute(s)
-				if len(route.Tries) != 2 || route.Tries[0].Fail != failRefused || route.Tries[0].Rest != nil || route.Status != http.StatusOK {
+				if len(route.Tries) != 1 || route.Tries[0].Fail != failRefused || route.Tries[0].Rest != nil || route.Status != recorded || route.Tries[0].Status != recorded || lastUsage(t).Status != recorded {
 					t.Fatalf("tries: %+v", route.Tries)
 				}
 				if s.resting("raccoon") {
@@ -168,20 +168,17 @@ func TestSenseTimeRefusalFailsOverEveryRoute(t *testing.T) {
 	}
 }
 
-// A plugin's fetch answering SenseTime's refusal (the raccoon and
-// sensenova plugins pass the vendor's 400 on as it came) goes to the
-// group's member on another provider, which answers.
 func TestSenseTimeRefusalThroughAPlugin(t *testing.T) {
 	s, plugin, other := mixedGroup(t, http.StatusBadRequest, senseTimeRefused)
 	status, got := sendTo(s, "/v1/chat/completions", mixedAsk)
-	if status != http.StatusOK || !strings.Contains(got, "from other") {
+	if status != 400 || got != senseTimeRefused {
 		t.Fatalf("status %d: %s", status, got)
 	}
-	if plugin.Load() != 1 || other.Load() != 1 {
-		t.Fatalf("the plugin was asked %d times, the other provider %d; want 1 and 1", plugin.Load(), other.Load())
+	if plugin.Load() != 1 || other.Load() != 0 {
+		t.Fatalf("the plugin was asked %d times, the other provider %d; want 1 and 0", plugin.Load(), other.Load())
 	}
 	route := lastRoute(s)
-	if len(route.Tries) != 2 || route.Tries[0].Fail != failRefused || route.Tries[0].Rest != nil {
+	if len(route.Tries) != 1 || route.Tries[0].Fail != failRefused || route.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", route.Tries)
 	}
 }

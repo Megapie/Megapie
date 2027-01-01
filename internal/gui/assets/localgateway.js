@@ -1,18 +1,3 @@
-// Settings › Models › Replies' Concise output (#8530): only the final answer
-// is asked to be shorter; model, route, reasoning and provider parameters
-// stay as the agent and user set them. The core Settings page draws the row
-// before ours, and app.js calls this wrapper after each redraw.
-const renderRepliesWithoutConcise = renderReplies;
-renderReplies = function (s, keep) {
-  renderRepliesWithoutConcise(s, keep);
-  const after = $("#replyModelRow");
-  if (!after) return;
-  after.after(segRow("conciseOutputRow", t("Concise output"),
-    t("Ask for a shorter final answer without changing the model, route, reasoning or provider settings"),
-    [["off", t("Off")], ["on", t("On")]], s.conciseOutput ? "on" : "off",
-    (v) => savePrefs({ ...keep, conciseOutput: v === "on" })));
-};
-
 function gatewayAddressRow(url, protocol, onProtocol, { picker, warning } = {}) {
   const row = el("div", "row pref lan-address-row");
   const who = el("div", "who");
@@ -123,99 +108,10 @@ function renderPort(s) {
 // X: a Docker magpie's client listed every model twice, and a gateway has
 // no Agents page to pick models on). Posted on its own; off by default.
 function renderBareIds(s) {
-  renderBusyLoad(s); // Models › Routing's row
-  renderContextCap(s);
   const now = !s.bareModelIDs ? "off" : s.bareModelIDsOnly ? "only" : "on";
   $("#bareIdsSegs").replaceChildren(segs([["off", t("Off")], ["on", t("On")], ["only", t("Only")]], now, (v) =>
     writingPrefs(api("settings/bare-ids", { on: v !== "off", only: v === "only" })).then((ns) => { prefs = state.settings = ns; renderSettings(); })
       .catch((e) => { status(t(e.message), "err"); renderSettings(); })));
-}
-
-// renderBusyLoad, in Settings › Models › Routing with the other rows on
-// where a request goes: the load past which a model its plugin says is busy
-// (magpie.load) goes behind the others (settings.BusyLoad, axelburks on
-// Discord). Custom… opens a field for any other number, 1 to 9999, which
-// is then shown as its own choice; Enter or Apply saves it, Escape closes
-let busyDraft = null;
-const BUSY_CUSTOM = -1;
-function renderBusyLoad(s) {
-  const at = s.busyLoad || 0, sub = $("#busyLoadRow .sub"), d = busyDraft;
-  const put = (n) => writingPrefs(api("settings/busy-load", { at: n })).then((ns) => { busyDraft = null; prefs = state.settings = ns; renderSettings(); })
-    .catch((e) => { status(t(e.message), "err"); renderSettings(); });
-  sub.dataset.en ??= sub.textContent; // its English, as translateStatic keeps it
-  sub.classList.toggle("err", !!d?.err);
-  sub.textContent = d ? d.err || t("A load is in percent, as the plugin reports it: 100 is all its vendor serves at once, and past 100 requests queue (200 is twice that). Type 1 to 9999") : t(sub.dataset.en);
-  if (d) {
-    const field = input(d.value, "150");
-    field.className = "words busy-load-at";
-    field.style.cssText = "width:84px;flex:none";
-    field.inputMode = "numeric";
-    field.setAttribute("aria-label", t("Busy models last"));
-    const save = el("button", "text", t("Apply")), no = el("button", "text", t("Cancel"));
-    const close = () => { busyDraft = null; renderBusyLoad(s); };
-    save.onclick = () => {
-      const v = field.value.trim(), n = Number(v);
-      if (!/^\d+$/.test(v) || n < 1 || n > 9999) { busyDraft = { value: field.value, err: t("Type a whole number from 1 to 9999") }; renderBusyLoad(s); return $("#busyLoadRow .busy-load-at").focus(NO_SCROLL); }
-      save.disabled = true;
-      put(n);
-    };
-    no.onclick = close;
-    field.oninput = () => { d.value = field.value; };
-    field.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") save.onclick(); if (e.key === "Escape") close(); };
-    const val = el("div", "val");
-    val.append(field, save, no);
-    return $("#busyLoadSegs").replaceChildren(val);
-  }
-  const opts = [0, 50, 70, 80, 90];
-  if (!opts.includes(at)) opts.push(at);
-  opts.sort((a, b) => a - b);
-  $("#busyLoadSegs").replaceChildren(segs([...opts.map((n) => [n, n ? t("Over {n}%", { n }) : t("Off")]), [BUSY_CUSTOM, t("Custom…")]], at, (n) => {
-    if (n !== BUSY_CUSTOM) return put(n);
-    busyDraft = { value: [0, 50, 70, 80, 90].includes(at) ? "" : String(at), err: "" };
-    renderBusyLoad(s);
-    $("#busyLoadRow .busy-load-at").focus(NO_SCROLL);
-  }));
-}
-
-// renderContextCap: one longest context for every model (settings.ContextCap,
-// WJaunita45604 on X). A window a model or its provider has set itself wins;
-// empty or "off" takes the cap away.
-function renderContextCap(s) {
-  const field = input(s.contextCap ? contextsText({ "*": s.contextCap }) : "", t("None"));
-  field.className = "words context-cap";
-  field.style.cssText = "width:96px;flex:none";
-  field.setAttribute("aria-label", t("Longest context"));
-  const save = () => {
-    const v = field.value.trim().toLowerCase();
-    let at = 0;
-    if (v && v !== "off") {
-      const r = parseContexts(v);
-      if (r.error || !r.map["*"]) { status(t("Longest context: {v} is not a number of tokens like 272k", { v: field.value }), "err"); return renderContextCap(s); }
-      at = r.map["*"];
-    }
-    if (at === (s.contextCap || 0)) return renderContextCap(s);
-    writingPrefs(api("settings/context-cap", { at })).then((ns) => { prefs = state.settings = ns; renderSettings(); })
-      .catch((e) => { status(t(e.message), "err"); renderSettings(); });
-  };
-  field.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") field.blur(); if (e.key === "Escape") { field.value = s.contextCap ? contextsText({ "*": s.contextCap }) : ""; field.blur(); } };
-  field.onchange = save;
-  // which windows it holds: only models with none of the user's own, or
-  // every model (the shorter of the two is told; settings.ContextCapAll)
-  const mode = el("button", "proto pick context-cap-mode");
-  mode.type = "button";
-  mode.setAttribute("aria-label", t("Longest context holds"));
-  mode.replaceChildren(el("span", "", t(s.contextCapAll ? "Every model" : "Models without their own")), svg(CHEV, 11, 1.6));
-  mode.onclick = (e) => {
-    e.stopPropagation();
-    if (mode.classList.contains("open")) return closeProtoMenu();
-    openProtoMenu(mode, [{ v: "own", name: t("Models without their own") }, { v: "all", name: t("Every model") }], s.contextCapAll ? "all" : "own",
-      (v) => { if ((v === "all") === !!s.contextCapAll) return; writingPrefs(api("settings/context-cap-mode", { all: v === "all" })).then((ns) => { prefs = state.settings = ns; renderSettings(); }).catch((er) => { status(t(er.message), "err"); renderSettings(); }); },
-      "Longest context holds", "context-cap-menu");
-  };
-  const box = el("div", "");
-  box.style.cssText = "display:flex;gap:8px;align-items:center;justify-content:flex-end";
-  box.append(mode, field);
-  $("#contextCapVal").replaceChildren(box);
 }
 
 function renderKeyHere(s) {
@@ -243,11 +139,7 @@ function renderWebPage(asked) {
   const head = $("#webPageHead"), box = $("#webPageList");
   if (!box) return;
   head.hidden = box.hidden = !desktop;
-  // in a browser on the page, its passkeys stand in its place (passkeys.js)
-  if (!desktop) {
-    if (!asked) window.renderPasskeys ? renderPasskeys() : import(new URL("passkeys.js", document.baseURI).href).then(() => renderPasskeys(), () => {});
-    return;
-  }
+  if (!desktop) return;
   if (!asked) api("web-page").then((r) => { webPageState = r; renderWebPage(true); }).catch(() => {});
   const s = webPageState;
   if (!s) return;

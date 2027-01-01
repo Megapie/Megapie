@@ -96,34 +96,19 @@ func codexToolsAt(model, effort string) string {
 	return strings.Replace(fmt.Sprintf(codexToolsBody, model), `"effort":"high"`, `"effort":"`+effort+`"`, 1)
 }
 
-// A relay with a Chat URL alone that refuses tools with reasoning (#176)
-// and refuses none too (#2670, JJ-Lin): the first request asks none once,
-// and isn't asked again at the model's lowest level, refused the same;
-// later ones aren't asked none again. Each gets the tools refusal, which
-// names the Responses URL the provider lacks, never the none refusal, and
-// on one Server, three in a row: before, the first went
-// [xhigh none low] and each after [high], the 400 the agent's.
 func TestToolsEffortNoneRefused(t *testing.T) {
 	fresh(t)
 	up := &toolsEffortChat{okEffort: "never", model: "gpt-6.1-sol"}
 	toolsEffortOn(t, "relay", "gpt-6.1-sol", up)
 	s := New()
-	for i, x := range []struct {
-		effort string
-		want   []string
-	}{
-		{"xhigh", []string{"xhigh", "none"}},
-		{"high", []string{"high"}},
-		{"high", []string{"high"}},
-	} {
-		code, body := postTo(t, s, "/v1/responses", codexToolsAt("relay/gpt-6.1-sol", x.effort))
+	for i, effort := range []string{"xhigh", "high", "high"} {
+		code, body := postTo(t, s, "/v1/responses", codexToolsAt("relay/gpt-6.1-sol", effort))
 		got := up.asked()
-		if code != 400 || !strings.Contains(body, "Function tools with reasoning_effort") || strings.Contains(body, "'none' is not supported") ||
-			!strings.Contains(body, "/v1/responses, which RELAY has no URL for") {
+		if code != 400 || !strings.Contains(body, "Function tools with reasoning_effort") || strings.Contains(body, "'none' is not supported") || strings.Contains(body, "which RELAY has no URL for") {
 			t.Fatalf("request %d: %d %s", i+1, code, body)
 		}
-		if !slices.Equal(got, x.want) {
-			t.Fatalf("request %d asked %v, want %v", i+1, got, x.want)
+		if !slices.Equal(got, []string{effort}) {
+			t.Fatalf("request %d asked %v, want %v", i+1, got, []string{effort})
 		}
 	}
 
@@ -132,7 +117,7 @@ func TestToolsEffortNoneRefused(t *testing.T) {
 	toolsEffortOn(t, "relay", "gpt-6.1-sol", up)
 	s = New()
 	up.asked()
-	for i, want := range [][]string{{"high", "none"}, {"high"}} {
+	for i, want := range [][]string{{"high"}, {"high"}} {
 		code, body := postTo(t, s, "/v1/chat/completions", fmt.Sprintf(chatToolsBody, "relay/gpt-6.1-sol"))
 		if got := up.asked(); code != 400 || !strings.Contains(body, "Function tools with reasoning_effort") || !slices.Equal(got, want) {
 			t.Fatalf("chat request %d: %d %s, asked %v", i+1, code, body, got)
@@ -140,17 +125,14 @@ func TestToolsEffortNoneRefused(t *testing.T) {
 	}
 }
 
-// Where the relay takes none (gpt-6-astra in #2670), every tools request
-// is asked again with it and answered, as #176 had it, and a request with
-// no tools goes as it came.
-func TestToolsEffortNoneTaken(t *testing.T) {
+func TestToolsEffortNeverChangedToNone(t *testing.T) {
 	fresh(t)
 	up := &toolsEffortChat{okEffort: "none", noneOK: true, model: "gpt-6-astra"}
 	toolsEffortOn(t, "relay", "gpt-6-astra", up)
 	s := New()
 	for i, effort := range []string{"xhigh", "high", "high"} {
 		code, body := postTo(t, s, "/v1/responses", codexToolsAt("relay/gpt-6-astra", effort))
-		if got := up.asked(); code != 200 || !strings.Contains(body, "ok from relay") || !slices.Equal(got, []string{effort, "none"}) {
+		if got := up.asked(); code != 400 || !strings.Contains(body, "Function tools with reasoning_effort") || !slices.Equal(got, []string{effort}) {
 			t.Fatalf("request %d: %d %s, asked %v", i+1, code, body, got)
 		}
 	}
@@ -165,53 +147,32 @@ func TestToolsEffortNoneTaken(t *testing.T) {
 	}
 }
 
-// A group whose first member is that relay asks the next member when the
-// relay can't serve tools in any way it has (#2670): before, its 400 was
-// the agent's, the next member never asked. The relay doesn't rest for
-// it, as it serves the model without tools.
-func TestGroupPassesOverToolsRefusedOnChat(t *testing.T) {
+func TestGroupReturnsToolsRefusedOnChat(t *testing.T) {
 	fresh(t)
 	relay := &toolsEffortChat{okEffort: "never", model: "gpt-6.1-sol"}
 	other := &toolsEffortChat{serves: true}
 	toolsEffortOn(t, "relay", "gpt-6.1-sol", relay)
 	toolsEffortOn(t, "other", "gpt-6.1-sol", other)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"relay/gpt-6.1-sol", "other/gpt-6.1-sol"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "gpt-6.1-sol", "relay/gpt-6.1-sol", "other/gpt-6.1-sol")
 	s := New()
-	for i, x := range []struct {
-		effort string
-		want   []string
-	}{
-		{"xhigh", []string{"xhigh", "none"}},
-		{"high", []string{"high"}},
-		{"high", []string{"high"}},
-	} {
-		code, body := postTo(t, s, "/v1/responses", codexToolsAt("group/g", x.effort))
-		if got := relay.asked(); code != 200 || !strings.Contains(body, "ok from relay") || !slices.Equal(got, x.want) {
+	for i, effort := range []string{"xhigh", "high", "high"} {
+		code, body := postTo(t, s, "/v1/responses", codexToolsAt("auto/gpt-6.1-sol", effort))
+		if got := relay.asked(); code != 400 || !strings.Contains(body, "Function tools with reasoning_effort") || !slices.Equal(got, []string{effort}) {
 			t.Fatalf("request %d: %d %s, relay asked %v", i+1, code, body, got)
 		}
-		if got := other.asked(); len(got) != 1 {
+		if got := other.asked(); len(got) != 0 {
 			t.Fatalf("request %d: other asked %v", i+1, got)
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
-		if len(r.Tries) != 2 || r.Tries[0].Status != 400 || r.Tries[0].Fail != failShape || r.Tries[0].Rest != nil {
+		if len(r.Tries) != 1 || r.Tries[0].Status != 400 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil {
 			t.Fatalf("request %d: tries %+v", i+1, r.Tries)
 		}
 	}
 	tools := []byte(`{"error":{"message":"Function tools with reasoning_effort are not supported for gpt-6.1-sol in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."}}`)
-	if !retryable(400, tools) || !shapeRefused(400, wordsOf(tools)) {
-		t.Fatal("the tools refusal isn't one a group passes over")
-	}
+	checkErrorOutput(t, 400, tools)
 }
 
-// OpenAI's newer refusal of tools with reasoning on Chat, "conflict with
-// the requested (or default) 'reasoning_effort'", takes the model to
-// Responses as the older one does, with the tools and the effort kept:
-// before, every request with tools got the 400 (skygunner on #2670;
-// MiniMax Code sends tools with each, @wonjder on X). It is remembered:
-// the next request isn't refused on Chat first.
-func TestToolsConflictGoesToResponses(t *testing.T) {
+func TestToolsConflictStaysOnChat(t *testing.T) {
 	messages := `{"model":"%s","stream":true,"max_tokens":512,"tools":[{"name":"shell","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"user","content":"hi"}]}`
 	for _, tc := range []struct{ name, path, body, effort string }{
 		{"requested", "/v1/chat/completions", chatToolsBody, "high"},
@@ -229,7 +190,7 @@ func TestToolsConflictGoesToResponses(t *testing.T) {
 			}
 			s := New()
 			for i := range 2 {
-				if code, reply := postTo(t, s, tc.path, fmt.Sprintf(tc.body, "relay/gpt-6-luna")); code != 200 || !strings.Contains(reply, "from responses") {
+				if code, reply := postTo(t, s, tc.path, fmt.Sprintf(tc.body, "relay/gpt-6-luna")); code != 400 || !strings.Contains(reply, "function tools conflict with the") {
 					t.Fatalf("request %d: %d %s", i+1, code, reply)
 				}
 			}
@@ -239,25 +200,21 @@ func TestToolsConflictGoesToResponses(t *testing.T) {
 			for _, c := range up.calls {
 				paths = append(paths, strings.TrimPrefix(c.path, "/openai/v1"))
 			}
-			if want := []string{"/chat/completions", "/responses", "/responses"}; !slices.Equal(paths, want) {
+			if want := []string{"/chat/completions", "/chat/completions"}; !slices.Equal(paths, want) {
 				t.Fatalf("asked %v, want %v", paths, want)
 			}
 			got := up.calls[1].body
 			tools, _ := got["tools"].([]any)
-			if len(tools) != 1 || tools[0].(map[string]any)["name"] != "shell" {
+			if len(tools) != 1 || tools[0].(map[string]any)["function"].(map[string]any)["name"] != "shell" {
 				t.Fatalf("lost the tools: %v", got["tools"])
 			}
-			if r, _ := got["reasoning"].(map[string]any); tc.effort != "" && r["effort"] != tc.effort {
-				t.Fatalf("lost the effort: %v", got["reasoning"])
+			if tc.effort != "" && got["reasoning_effort"] != tc.effort {
+				t.Fatalf("lost the effort: %v", got["reasoning_effort"])
 			}
 		})
 	}
 }
 
-// The newer words at a relay with a Chat URL alone do as the older ones:
-// none is asked, and answers where the relay takes it; refused too, the
-// tools refusal is the answer, saying which URL is missing, and a group's
-// next member is asked. Another 400 naming the effort is asked once.
 func TestToolsConflictOnChatAlone(t *testing.T) {
 	fresh(t)
 	takes := &toolsEffortChat{okEffort: "none", noneOK: true, model: "gpt-6-astra", newWords: true}
@@ -266,32 +223,24 @@ func TestToolsConflictOnChatAlone(t *testing.T) {
 	toolsEffortOn(t, "takes", "gpt-6-astra", takes)
 	toolsEffortOn(t, "never", "gpt-6.1-sol", never)
 	toolsEffortOn(t, "other", "gpt-6.1-sol", other)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"never/gpt-6.1-sol", "other/gpt-6.1-sol"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "gpt-6.1-sol", "never/gpt-6.1-sol", "other/gpt-6.1-sol")
 	s := New()
-	code, body := postTo(t, s, "/v1/responses", codexToolsAt("takes/gpt-6-astra", "high"))
-	if got := takes.asked(); code != 200 || !strings.Contains(body, "ok from relay") || !slices.Equal(got, []string{"high", "none"}) {
-		t.Fatalf("translated: %d %s, asked %v", code, body, got)
-	}
-	code, body = postTo(t, s, "/v1/chat/completions", fmt.Sprintf(chatToolsBody, "takes/gpt-6-astra"))
-	if got := takes.asked(); code != 200 || !strings.Contains(body, "ok from relay") || !slices.Equal(got, []string{"high", "none"}) {
-		t.Fatalf("relayed: %d %s, asked %v", code, body, got)
-	}
-	code, body = postTo(t, s, "/v1/responses", codexToolsAt("never/gpt-6.1-sol", "high"))
-	if got := never.asked(); code != 400 || !strings.Contains(body, "function tools conflict") || strings.Contains(body, "'none' is not supported") ||
-		!strings.Contains(body, "/v1/responses, which NEVER has no URL for") || !slices.Equal(got, []string{"high", "none"}) {
-		t.Fatalf("none refused: %d %s, asked %v", code, body, got)
-	}
-	code, body = postTo(t, s, "/v1/responses", codexToolsAt("group/g", "high"))
-	if got := never.asked(); code != 200 || !strings.Contains(body, "ok from relay") || !slices.Equal(got, []string{"high"}) || len(other.asked()) != 1 {
-		t.Fatalf("group: %d %s, asked %v", code, body, got)
-	}
-	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failShape || r.Tries[0].Rest != nil {
-		t.Fatalf("group: tries %+v", r.Tries)
-	}
-	if o := []byte(`{"error":{"message":"Invalid 'reasoning_effort' for this model in Chat Completions."}}`); wrongEndpoint(400, o) || toolsRefuseEffort(o) {
-		t.Fatal("another refusal of the effort read as the tools'")
+	for _, tt := range []struct {
+		path, ask string
+		relay     *toolsEffortChat
+	}{
+		{"/v1/responses", codexToolsAt("takes/gpt-6-astra", "high"), takes},
+		{"/v1/chat/completions", fmt.Sprintf(chatToolsBody, "takes/gpt-6-astra"), takes},
+		{"/v1/responses", codexToolsAt("never/gpt-6.1-sol", "high"), never},
+		{"/v1/responses", codexToolsAt("auto/gpt-6.1-sol", "high"), never},
+	} {
+		code, body := postTo(t, s, tt.path, tt.ask)
+		if got := tt.relay.asked(); code != 400 || !strings.Contains(body, "function tools conflict") || !slices.Equal(got, []string{"high"}) || len(other.asked()) != 0 {
+			t.Fatalf("%s: %d %s, asked %v", tt.ask, code, body, got)
+		}
+		r := s.trace.routes[len(s.trace.routes)-1]
+		if len(r.Tries) != 1 || r.Tries[0].Status != 400 || r.Tries[0].Rest != nil {
+			t.Fatalf("tries %+v", r.Tries)
+		}
 	}
 }

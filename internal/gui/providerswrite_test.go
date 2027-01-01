@@ -96,14 +96,12 @@ func providersWriteAllocChild() int {
 }
 
 // The sum writeProvidersJSON takes while writing is the one keepProviders
-// takes of what it keeps: rows with headers, a proxy or an extra body
+// takes of what it keeps: rows with headers or an extra body
 // summed without them, the gateway's calls and moved models left out.
 func TestProvidersWriteSumsWhatIsKept(t *testing.T) {
 	secret := bigProviders()
 	secret.Providers[0].Headers = map[string]string{"X-Key": "k"}
-	secret.Providers[1].Proxy = "socks5://127.0.0.1:1080"
-	secret.Providers[2].ExtraBody = provider.ExtraBody{"a": json.RawMessage(`1`)}
-	secret.Providers[3].AccountProxies = map[string]string{"a": "http://p"}
+	secret.Providers[1].ExtraBody = provider.ExtraBody{"a": json.RawMessage(`1`)}
 	secret.Gateway.Calls = []gateway.Call{{ID: 1}}
 	secret.Moved = []agent.Move{{Agent: "codex", Field: "model", From: "a", To: "b"}}
 	secret.Fetching, secret.Added = true, 2

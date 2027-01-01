@@ -29,13 +29,6 @@ func (s *Server) serveAgent(w http.ResponseWriter, r *http.Request, from provide
 		writePrevNotFound(w, id)
 		return
 	}
-	// a conversation going round one tool call has the model told so, and
-	// is answered here when it goes on after that, before anything of it
-	// is asked of a hook, a middleware or a provider
-	body, stopped := s.toolLoopGuard(w, r, from, body)
-	if stopped {
-		return
-	}
 	w, body, hooked := gatewayHooks(w, r, from, body)
 	defer hooked()
 	if !bytes.Equal(body, entering) {

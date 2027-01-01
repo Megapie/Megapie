@@ -69,7 +69,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], saved = [], checks = [];
       recordNavigationErrors(page, engine, errors); // a goto in WebKit can cut off a fetch (#1350)
       const egress = { now: { state: "unsupported", loc: "CN", via: "direct" } };
-      const settings = { lang, theme: "light", keepAwake: true, claudeNoExtraUsage: true };
+      const settings = { lang, theme: "light", signInLinkOnly: true, claudeNoExtraUsage: true };
       await page.route("**/*", serve(lang, w, egress, settings, saved, checks));
 
       // the hold, in the Claude editor: Off at first, On saved with the rest
@@ -95,7 +95,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(saved.length, 1, "saved once");
       assert.equal(saved[0].claudeRegionHold, true);
       assert.equal(saved[0].claudeNoExtraUsage, true, "the row beside it kept");
-      assert.equal(saved[0].keepAwake, true, "the rest kept");
+      assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
 
       // the line over the list
       await page.goto("http://magpie.test/?view=providers");

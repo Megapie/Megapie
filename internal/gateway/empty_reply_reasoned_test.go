@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -18,9 +17,6 @@ import (
 // usage counted, and what to do when trying again doesn't help, relayed
 // and translated alike; a reply that counted no output says what it did.
 func TestEmptyReplySaysWhatItSpent(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	role := `data: {"choices":[{"index":0,"delta":{"content":null,"role":"assistant"}}],"created":1795440000,"id":"c1","model":"gemini-4-hydrogen"}`
 	spent := `data: {"choices":[],"created":1795440000,"id":"c1","usage":{"completion_tokens":2359,"prompt_tokens":91000,"prompt_tokens_details":{"cached_tokens":0},"total_tokens":93359,"reasoning_tokens":2351},"model":"gemini-4-hydrogen"}`
 	nothing := `data: {"choices":[],"created":1795440000,"id":"c1","usage":{"completion_tokens":0,"prompt_tokens":91000,"total_tokens":91000},"model":"gemini-4-hydrogen"}`

@@ -17,8 +17,7 @@ import (
 // a LAN name was asked through the Mac's proxy, which answered 502 Bad
 // Gateway, and its model list never came). A proxy is for reaching
 // vendors; one elsewhere can't reach the user's network, and one on this
-// computer would only go there directly itself. A provider's own proxy
-// (With) is still taken as it is: that one was set for it. The plugin
+// computer would only go there directly itself. The plugin
 // host applies the same rule to plugins' requests (onLAN in
 // internal/plugin/host.js, #1572): a change here is made there too.
 

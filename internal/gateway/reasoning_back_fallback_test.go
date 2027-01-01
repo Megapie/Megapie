@@ -13,21 +13,16 @@ import (
 // OpenAI error shape the Provider API answers in.
 const beamReasoning400 = `{"error":{"message":"Missing required parameter: 'messages[1].reasoning_content'.","type":"invalid_request_error","param":"messages[1].reasoning_content","code":"missing_required_parameter"}}`
 
-// A model that wants an earlier reply's reasoning back the history doesn't
-// have is the model's demand, not a bad request: a group of Beam then
-// Glyph goes on to Glyph, on the Chat route and on Responses alike, and
-// Beam doesn't rest for it. Before, the 400 wasn't retryable and the route
-// ended at Beam.
-func TestGroupFailsOverAMissingReasoning(t *testing.T) {
+func TestGroupReturnsMissingReasoning(t *testing.T) {
 	second := []struct {
 		route string
 		post  func(*Server) (int, string)
 	}{
 		{"chat", func(s *Server) (int, string) {
-			return postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"Hello! How can I help?"},{"role":"user","content":"what model are you?"}]}`)
+			return postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"Hello! How can I help?"},{"role":"user","content":"what model are you?"}]}`)
 		}},
 		{"responses", func(s *Server) (int, string) {
-			return postResponses(t, s, `{"model":"group/g","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello! How can I help?"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"what model are you?"}]}]}`)
+			return postResponses(t, s, `{"model":"auto/m","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello! How can I help?"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"what model are you?"}]}]}`)
 		}},
 	}
 	for _, x := range second {
@@ -37,16 +32,14 @@ func TestGroupFailsOverAMissingReasoning(t *testing.T) {
 			b := &scripted{replies: []reply{{200, "text/event-stream", chatStreamOK}}}
 			scriptedOn(t, "beam", provider.Chat, a)
 			scriptedOn(t, "glyph", provider.Chat, b)
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"beam/m", "glyph/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "beam/m", "glyph/m")
 			s := New()
 			code, body := x.post(s)
-			if code != 200 || !strings.Contains(body, "from b") || a.n != 1 || b.n != 1 {
+			if code != 400 || !strings.Contains(body, "messages[1].reasoning_content") || !strings.Contains(body, "missing_required_parameter") || a.n != 1 || b.n != 0 {
 				t.Fatalf("%d %s (beam %d, glyph %d)", code, body, a.n, b.n)
 			}
 			r := s.trace.routes[len(s.trace.routes)-1]
-			if len(r.Tries) != 2 || r.Tries[0].Status != 400 || r.Tries[0].Fail != failShape || r.Tries[0].Rest != nil {
+			if len(r.Tries) != 1 || r.Tries[0].Status != 400 || r.Tries[0].Fail != failOther || !strings.Contains(r.Tries[0].Error, "reasoning_content") || lastUsage(t).Status != 400 || r.Tries[0].Rest != nil {
 				t.Fatalf("tries %+v", r.Tries)
 			}
 		})
@@ -62,39 +55,31 @@ func TestMissingReasoningIsNotABadRequest(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	if code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`); code != 400 || a.n != 1 || b.n != 0 {
+	if code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`); code != 400 || body != bad || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 
 	for _, x := range []struct {
 		status int
 		body   string
-		want   bool
 	}{
-		{400, beamReasoning400, true},
-		{400, `Command Code: Missing required parameter: 'messages[3].reasoning_content'.`, true},
+		{400, beamReasoning400},
+		{400, `Command Code: Missing required parameter: 'messages[3].reasoning_content'.`},
 		// DeepSeek's and Kimi's words for their thinking on a tool turn
-		{400, "{\"error\":{\"message\":\"The `reasoning_content` in the thinking mode must be passed back to the API.\",\"type\":\"invalid_request_error\"}}", true},
-		{400, "{\"error\":{\"message\":\"Missing `reasoning_content` field in the assistant message at message index 1.\",\"type\":\"invalid_request_error\"}}", true},
-		{400, `{"error":{"message":"thinking is enabled but reasoning_content is missing in assistant tool call message at index 2","type":"invalid_request_error"}}`, true},
-		{422, beamReasoning400, true},
-		{200, beamReasoning400, false},
-		{500, beamReasoning400, false},
+		{400, "{\"error\":{\"message\":\"The `reasoning_content` in the thinking mode must be passed back to the API.\",\"type\":\"invalid_request_error\"}}"},
+		{400, "{\"error\":{\"message\":\"Missing `reasoning_content` field in the assistant message at message index 1.\",\"type\":\"invalid_request_error\"}}"},
+		{400, `{"error":{"message":"thinking is enabled but reasoning_content is missing in assistant tool call message at index 2","type":"invalid_request_error"}}`},
+		{422, beamReasoning400},
+		{200, beamReasoning400},
+		{500, beamReasoning400},
 		// the request's own fault
-		{400, bad, false},
-		{400, `{"error":{"message":"Missing required parameter: 'model'.","type":"invalid_request_error"}}`, false},
-		{400, `{"error":{"message":"messages[1].content: field required"}}`, false},
+		{400, bad},
+		{400, `{"error":{"message":"Missing required parameter: 'model'.","type":"invalid_request_error"}}`},
+		{400, `{"error":{"message":"messages[1].content: field required"}}`},
 	} {
-		if got := shapeRefused(x.status, wordsOf([]byte(x.body))); got != x.want {
-			t.Errorf("shapeRefused(%d, %s) = %v", x.status, x.body, got)
-		}
 		// (a bare 'model' was retryable before, read as a model unserved)
-		if got := retryable(x.status, []byte(x.body)); x.want && !got {
-			t.Errorf("retryable(%d, %s) = %v", x.status, x.body, got)
-		}
+		checkErrorOutput(t, x.status, []byte(x.body))
 	}
 }

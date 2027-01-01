@@ -331,12 +331,7 @@ func TestOwnReasoningTextReplayedWholeReply(t *testing.T) {
 	}
 }
 
-// An upstream outside the seal-readers that refuses the text all the same
-// — a relay in front of OpenAI serving one of its models under another
-// host, the client having asked for no seals — is asked once more without
-// the item magpie gave text, and is not offered it again: the next turn
-// goes as it did before the offer.
-func TestOfferedReasoningTextWithdrawnWhereRefused(t *testing.T) {
+func TestOfferedReasoningTextErrorPasses(t *testing.T) {
 	fresh(t)
 	u := &openaiStrict{}
 	srv := httptest.NewServer(u)
@@ -353,23 +348,19 @@ func TestOfferedReasoningTextWithdrawnWhereRefused(t *testing.T) {
 		`{"type":"function_call_output","call_id":"call_1","output":"42"},` +
 		`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"42 lines"}]}]}`
 	rec := codexPostTo(s, body)
-	if rec.Code != 200 || strings.Contains(rec.Body.String(), "array too long") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "array too long") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	got := u.asked()
-	if len(got) != 2 || reasoningTexts(got[0]) != 1 {
+	if len(got) != 1 || reasoningTexts(got[0]) != 1 {
 		t.Fatalf("asked %d times, want the offered text once: %v", len(got), got)
 	}
-	if reasoningTexts(got[1]) != 0 {
-		t.Errorf("asked again with reasoning text: %v", got[1])
-	}
-	// the next turn is not offered it again
 	rec = codexPostTo(s, body)
-	if rec.Code != 200 || strings.Contains(rec.Body.String(), "array too long") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "array too long") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if got = u.asked(); len(got) != 3 || reasoningTexts(got[2]) != 0 {
-		t.Errorf("the offer was made again after the refusal: %d asks", len(got))
+	if got = u.asked(); len(got) != 2 || reasoningTexts(got[1]) != 1 {
+		t.Errorf("want an unchanged offer per request: %d asks", len(got))
 	}
 }
 

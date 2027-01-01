@@ -3,7 +3,7 @@ package gateway
 import "unsafe"
 
 // A dozen readers of a request go over its conversation element by element:
-// the loop guard for the last ones, the tool block checks, the parse. Each
+// the tool block checks and the parse among them. Each
 // found where an element ends by reading every byte of it, a megabyte a
 // reader. The check of a held body finds the same places (checkTalk), so they
 // are kept from it: those of the conversation's first part with what else is

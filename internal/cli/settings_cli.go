@@ -146,7 +146,7 @@ func settingsGet(key string, asJSON bool) error {
 }
 
 // settingsSet saves key as text says, or as its default when reset,
-// through settingsapi.Apply: every other setting stays as it is, and a
+// through settingsapi.Set: every other setting stays as it is, and a
 // value that doesn't check out writes nothing.
 func settingsSet(key, text string, reset bool) error {
 	if err := knownSetting(key); err != nil {
@@ -174,15 +174,7 @@ func settingsSet(key, text string, reset bool) error {
 		}
 		value = v
 	}
-	cur, err := settings.LoadChecked()
-	if err != nil {
-		return err
-	}
-	body, err := settingsapi.Body(cur, key, value)
-	if err != nil {
-		return err
-	}
-	if _, _, err := settingsapi.Apply(body, false); err != nil {
+	if err := settingsapi.Set(key, value); err != nil {
 		return fmt.Errorf("%w: nothing was changed", err)
 	}
 	// as saved, which the save may have put in its own form (06:00)

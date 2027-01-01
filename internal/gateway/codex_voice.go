@@ -206,7 +206,7 @@ func (s *Server) codexVoice(w http.ResponseWriter, r *http.Request) {
 	// handler returns
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	up, code, err := s.dialVoice(provider.ViaSignedIn(ctx, "codex"), voiceURL(r, id), h, realtimeSubprotocols(r.Header))
+	up, code, err := s.dialVoice(ctx, voiceURL(r, id), h, realtimeSubprotocols(r.Header))
 	if err != nil {
 		// as OpenAI said it, for Codex to act on: it asks again on a 404,
 		// for a call not there yet. No account is rested for it

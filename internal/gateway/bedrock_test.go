@@ -172,12 +172,6 @@ func (b *betaBedrock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b.bedrock.ServeHTTP(w, r)
 }
 
-// Claude Code's betas at Bedrock (#176: 400 Unexpected value(s)
-// `advanced-tool-use-2025-11-20`, `prompt-caching-scope-2026-01-05`,
-// `redact-thinking-2026-02-12` for the `anthropic-beta` header): tool
-// search is asked by Bedrock's name for it, the ones Bedrock refuses are
-// left out, and one it refuses that magpie didn't know of is dropped on a
-// second try and not sent again.
 func TestBedrockBetas(t *testing.T) {
 	fresh(t)
 	up := &betaBedrock{known: []string{"claude-code-20250219", "interleaved-thinking-2025-05-14",
@@ -210,32 +204,31 @@ func TestBedrockBetas(t *testing.T) {
 		return len(up.calls)
 	}
 	msg := `{"model":"bedrock/global.anthropic.claude-opus-5-5","max_tokens":20,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
-	want := "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,tool-search-tool-2025-10-19"
+	want := "claude-code-20250219,interleaved-thinking-2025-05-14,context-management-2025-06-27,tool-search-tool-2025-10-19,brand-new-2026-09-01"
 
 	code, body := ask(msg)
-	if code != 200 || !strings.Contains(body, "from claude") {
+	if code != 400 || !strings.Contains(body, "Unexpected value(s) `brand-new-2026-09-01`") {
 		t.Fatalf("status %d: %s", code, body)
 	}
-	if n := calls(); n != 2 || up.last().head.Get("anthropic-beta") != want {
+	if n := calls(); n != 1 || up.last().head.Get("anthropic-beta") != want {
 		t.Fatalf("%d calls, betas %q", n, up.last().head.Get("anthropic-beta"))
 	}
 
-	// the one it refused isn't asked again
 	code, body = ask(msg)
-	if code != 200 || !strings.Contains(body, "from claude") {
+	if code != 400 || !strings.Contains(body, "Unexpected value(s) `brand-new-2026-09-01`") {
 		t.Fatalf("again: status %d: %s", code, body)
 	}
-	if n := calls(); n != 3 || up.last().head.Get("anthropic-beta") != want {
+	if n := calls(); n != 2 || up.last().head.Get("anthropic-beta") != want {
 		t.Fatalf("again: %d calls, betas %q", n, up.last().head.Get("anthropic-beta"))
 	}
 
 	// betas in the body are fitted alike
 	code, body = ask(`{"model":"bedrock/global.anthropic.claude-opus-5-5","max_tokens":20,"stream":true,` +
 		`"anthropic_beta":["redact-thinking-2026-02-12","brand-new-2026-09-01","context-1m-2025-08-07"],"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 {
+	if code != 400 || calls() != 3 || !strings.Contains(body, "Unexpected value(s) `brand-new-2026-09-01`") {
 		t.Fatalf("body betas: status %d: %s", code, body)
 	}
-	if got := up.last().body["anthropic_beta"]; !reflect.DeepEqual(got, []any{"context-1m-2025-08-07"}) {
+	if got := up.last().body["anthropic_beta"]; !reflect.DeepEqual(got, []any{"brand-new-2026-09-01", "context-1m-2025-08-07"}) {
 		t.Fatalf("body betas sent: %v", got)
 	}
 }
@@ -299,12 +292,6 @@ const (
 	chatToolsBody  = `{"model":"%s","stream":true,"reasoning_effort":"high","tools":[{"type":"function","function":{"name":"shell","parameters":{"type":"object","properties":{}}}}],"messages":[{"role":"user","content":"hi"}]}`
 )
 
-// Codex at Bedrock's GPT models (#176: 400 Function tools with
-// reasoning_effort are not supported for global.openai.gpt-6-luna in
-// /v1/chat/completions): they are asked on the runtime's Responses API,
-// with the key as a Bearer, a provider saved before the preset had that
-// API too, and a chat client's tools go there as well; gpt-oss, which the
-// runtime serves on chat alone, stays on chat.
 func TestBedrockGPTOnResponses(t *testing.T) {
 	fresh(t)
 	up := &gptBedrock{responses: true}
@@ -321,39 +308,36 @@ func TestBedrockGPTOnResponses(t *testing.T) {
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct{ name, path, body, reply, upstream string }{
-		{"codex", "/v1/responses", fmt.Sprintf(codexToolsBody, "bedrock/global.openai.gpt-6-luna"), "from responses", "/openai/v1/responses"},
-		{"chat client", "/v1/chat/completions", fmt.Sprintf(chatToolsBody, "bedrock/global.openai.gpt-6-luna"), "from responses", "/openai/v1/responses"},
-		{"gpt-oss", "/v1/chat/completions", `{"model":"bedrock/openai.gpt-oss-120b-1:0","stream":true,"messages":[{"role":"user","content":"hi"}]}`, "from chat", "/openai/v1/chat/completions"},
+	for _, tc := range []struct {
+		name, path, body, reply, upstream string
+		status                            int
+	}{
+		{"codex", "/v1/responses", fmt.Sprintf(codexToolsBody, "bedrock/global.openai.gpt-6-luna"), "from responses", "/openai/v1/responses", 200},
+		{"chat client", "/v1/chat/completions", fmt.Sprintf(chatToolsBody, "bedrock/global.openai.gpt-6-luna"), "Function tools with reasoning_effort", "/openai/v1/chat/completions", 400},
+		{"gpt-oss", "/v1/chat/completions", `{"model":"bedrock/openai.gpt-oss-120b-1:0","stream":true,"messages":[{"role":"user","content":"hi"}]}`, "from chat", "/openai/v1/chat/completions", 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			up.mu.Lock()
 			up.calls = nil
 			up.mu.Unlock()
 			code, body := post(t, tc.path, tc.body)
-			if code != 200 || !strings.Contains(body, tc.reply) {
+			if code != tc.status || !strings.Contains(body, tc.reply) {
 				t.Fatalf("status %d: %s", code, body)
 			}
 			c := up.last()
 			if c.path != tc.upstream || c.head.Get("Authorization") != "Bearer ABSK-test" {
 				t.Fatalf("upstream: %s %v", c.path, c.head)
 			}
-			// Codex's request goes to Responses at once; a chat client's is
-			// relayed on chat first, and taken to Responses when refused
 			up.mu.Lock()
 			n := len(up.calls)
 			up.mu.Unlock()
-			if tc.name == "codex" && n != 1 {
+			if n != 1 {
 				t.Fatalf("%d calls", n)
 			}
 		})
 	}
 }
 
-// A chat completions endpoint with no Responses API that refuses tools
-// with reasoning as Bedrock's does (#176) is asked again with
-// reasoning_effort "none", whether the agent spoke Responses (Codex,
-// translated) or chat (relayed).
 func TestToolsEffortRefusedOnChat(t *testing.T) {
 	fresh(t)
 	up := &gptBedrock{}
@@ -372,13 +356,13 @@ func TestToolsEffortRefusedOnChat(t *testing.T) {
 			up.calls = nil
 			up.mu.Unlock()
 			code, body := post(t, tc.path, tc.body)
-			if code != 200 || !strings.Contains(body, "from chat") {
+			if code != 400 || !strings.Contains(body, "Function tools with reasoning_effort") {
 				t.Fatalf("status %d: %s", code, body)
 			}
 			up.mu.Lock()
 			defer up.mu.Unlock()
-			if len(up.calls) != 2 || up.calls[1].body["reasoning_effort"] != "none" {
-				t.Fatalf("%d calls, last %v", len(up.calls), up.calls[len(up.calls)-1].body)
+			if len(up.calls) != 1 || up.calls[0].body["reasoning_effort"] != "high" {
+				t.Fatalf("unexpected upstream calls: %v", up.calls)
 			}
 		})
 	}

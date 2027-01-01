@@ -155,9 +155,14 @@ func ollamaChatBody(req ollamaRequest, generate, stream bool) ([]byte, error) {
 			return nil, fmt.Errorf("invalid format: %s", f)
 		}
 	}
-	// the options a Chat Completions API takes; the rest (num_ctx, top_k,
-	// repeat_penalty, …) are the local runner's, and have no place there
+	// the options a Chat Completions API takes; the rest (num_ctx,
+	// repeat_penalty, …) are the local runner's, and have no place there.
+	// top_k, which Gemini and Messages have, stays Ollama's option: a Chat
+	// provider is never sent those (withoutOllamaOptions)
 	o := req.Options
+	if v, ok := o["top_k"]; ok {
+		out["options"] = map[string]any{"top_k": v}
+	}
 	for _, k := range []string{"temperature", "top_p", "seed", "presence_penalty", "frequency_penalty"} {
 		if v, ok := o[k]; ok && v != nil {
 			out[k] = v
@@ -260,6 +265,9 @@ func ollamaMessages(in []ollamaMessage) ([]map[string]any, error) {
 			out = append(out, map[string]any{"role": "user", "content": ollamaContent(m.Content, m.Images)})
 		case "assistant":
 			msg := map[string]any{"role": "assistant", "content": m.Content}
+			if len(m.Images) > 0 {
+				msg["images"] = ollamaContent("", m.Images)
+			}
 			if m.Thinking != "" {
 				msg["reasoning_content"] = m.Thinking
 			}
@@ -295,12 +303,10 @@ func ollamaMessages(in []ollamaMessage) ([]map[string]any, error) {
 			if id == "" {
 				return nil, fmt.Errorf("messages[%d]: a tool result with no tool call before it", i)
 			}
-			out = append(out, map[string]any{"role": "tool", "tool_call_id": id, "content": m.Content})
-			if len(m.Images) > 0 {
-				// a Chat tool message carries text alone: its images go
-				// in a user message after it
-				out = append(out, map[string]any{"role": "user", "content": ollamaContent("", m.Images)})
-			}
+			// its images in it, as Chat clients send a tool's: the gateway
+			// puts them where the provider's API holds them (toolOutput,
+			// toolImagesFollowToolMessages)
+			out = append(out, map[string]any{"role": "tool", "tool_call_id": id, "content": ollamaContent(m.Content, m.Images)})
 		default:
 			return nil, fmt.Errorf("messages[%d]: unknown role %q", i, m.Role)
 		}
@@ -363,6 +369,7 @@ type ollamaWriter struct {
 	done    bool
 
 	content, thinking strings.Builder
+	images            []string                 // base64, the pictures the model drew
 	calls             map[int]*ollamaCallSoFar // by the index the reply gives each
 	nextCall          int                      // the index of a call that comes without one
 	finishReason      string
@@ -458,7 +465,7 @@ func (o *ollamaWriter) chunk(c gjson.Result) {
 	if !d.Exists() {
 		d = ch.Get("message")
 	}
-	text := d.Get("content").String()
+	text := d.Get("content").String() + d.Get("refusal").String()
 	think := d.Get("reasoning_content").String()
 	if think == "" {
 		think = d.Get("reasoning").String()
@@ -490,7 +497,17 @@ func (o *ollamaWriter) chunk(c gjson.Result) {
 	if f := ch.Get("finish_reason").String(); f != "" {
 		o.finishReason = f
 	}
-	if text == "" && think == "" {
+	var images []string
+	for _, src := range imageSources(json.RawMessage(d.Get("images").Raw)) {
+		// a message holds pictures' bytes, /api/generate's reply one
+		// picture's: any other is told of
+		if p := imagePart(src); p.Data == "" || o.generate && len(o.images)+len(images) > 0 {
+			text += attachmentText(p)
+		} else {
+			images = append(images, p.Data)
+		}
+	}
+	if text == "" && think == "" && images == nil {
 		return
 	}
 	if o.firstToken.IsZero() {
@@ -498,23 +515,30 @@ func (o *ollamaWriter) chunk(c gjson.Result) {
 	}
 	o.content.WriteString(text)
 	o.thinking.WriteString(think)
+	o.images = append(o.images, images...)
 	if o.stream {
-		o.line(o.part(text, think, nil, false))
+		o.line(o.part(text, think, images, nil, false))
 	}
 }
 
 // part is one line of Ollama's reply.
-func (o *ollamaWriter) part(text, think string, calls []ollamaToolCall, done bool) map[string]any {
+func (o *ollamaWriter) part(text, think string, images []string, calls []ollamaToolCall, done bool) map[string]any {
 	out := map[string]any{"model": o.model, "created_at": ollamaNow(), "done": done}
 	if o.generate {
 		out["response"] = text
 		if think != "" {
 			out["thinking"] = think
 		}
+		if len(images) > 0 {
+			out["image"] = images[0]
+		}
 	} else {
 		msg := map[string]any{"role": "assistant", "content": text}
 		if think != "" {
 			msg["thinking"] = think
+		}
+		if len(images) > 0 {
+			msg["images"] = images
 		}
 		if len(calls) > 0 {
 			msg["tool_calls"] = calls
@@ -588,6 +612,11 @@ func (o *ollamaWriter) finish() {
 	if o.status == 0 {
 		o.status = http.StatusOK
 	}
+	if !o.sse && o.status < 300 {
+		if status, _, failed := errorReply(o.buf); failed {
+			o.status = status // an error its vendor said in a 200
+		}
+	}
 	if o.status >= 300 {
 		msg := topGet(o.buf, "error").Get("message").String()
 		if msg == "" {
@@ -619,12 +648,12 @@ func (o *ollamaWriter) finish() {
 	calls := o.toolCalls()
 	if o.stream {
 		if len(calls) > 0 {
-			o.line(o.part("", "", calls, false))
+			o.line(o.part("", "", nil, calls, false))
 		}
-		o.line(o.part("", "", nil, true))
+		o.line(o.part("", "", nil, nil, true))
 		return
 	}
-	writeJSON(o.w, 200, o.part(o.content.String(), o.thinking.String(), calls, true))
+	writeJSON(o.w, 200, o.part(o.content.String(), o.thinking.String(), o.images, calls, true))
 }
 
 // withoutOllamaOptions is a Chat body without its top-level options, the

@@ -57,11 +57,6 @@ func (b *betaRelay) last() []string {
 	return b.seen[len(b.seen)-1]
 }
 
-// PAMI on Discord: a provider's header.anthropic-beta replaced the betas
-// the agent asked (Claude Code's own, 1M context's) rather than adding to
-// them. They are now one list, the agent's first and then the user's, each
-// once; the user's are left out only when the provider refuses them, and
-// the agent's refused ones still go on the retry without them.
 func TestUserBetasMergeWithTheAgents(t *testing.T) {
 	fresh(t)
 	up := &betaRelay{refuses: []string{"redact-thinking-2026-02-12", "my-refused-2026-01-01"}}
@@ -73,45 +68,32 @@ func TestUserBetasMergeWithTheAgents(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	ask := func() int {
+	ask := func() {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/v1/messages?beta=true", strings.NewReader(
 			`{"model":"relay/claude-opus-5-5","max_tokens":20,"messages":[{"role":"user","content":"ping"}]}`))
 		req.Header.Set("User-Agent", "claude-cli/2.1.289 (external, cli)")
 		req.Header.Set("anthropic-beta", "claude-code-20250219,context-1m-2025-08-07,redact-thinking-2026-02-12")
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 {
-			t.Fatalf("status %d: %s", rec.Code, rec.Body)
-		}
-		return rec.Code
+		checkReply(t, rec.Code, rec.Body.String(), 400, "Unexpected value(s) `redact-thinking-2026-02-12`, `my-refused-2026-01-01`")
 	}
-	ask()
-	want := []string{"claude-code-20250219,context-1m-2025-08-07,fine-grained-tool-streaming-2025-05-14"}
-	if got := up.last(); !slices.Equal(got, want) {
-		t.Fatalf("betas sent %q, want %q", got, want)
-	}
-	up.mu.Lock()
-	first := up.seen[0]
-	up.mu.Unlock()
-	if want := []string{"claude-code-20250219,context-1m-2025-08-07,redact-thinking-2026-02-12,fine-grained-tool-streaming-2025-05-14,my-refused-2026-01-01"}; !slices.Equal(first, want) {
-		t.Fatalf("first ask sent %q, want %q", first, want)
-	}
-
-	// what it refused isn't asked again, the user's own included
-	n := len(up.seen)
-	ask()
-	if got := up.last(); len(up.seen) != n+1 || !slices.Equal(got, want) {
-		t.Fatalf("again: %d calls, betas %q", len(up.seen)-n, got)
+	want := []string{"claude-code-20250219,context-1m-2025-08-07,redact-thinking-2026-02-12,fine-grained-tool-streaming-2025-05-14,my-refused-2026-01-01"}
+	for i := 1; i <= 2; i++ {
+		ask()
+		up.check(t, i, want)
 	}
 }
 
-// bigcat1800 on Discord: Claude Desktop's Code tab, its tool search on,
-// asks tool-search-tool-2025-10-19, and Copilot turns the name away: 400
-// "Copilot: unsupported beta header(s): tool-search-tool-2025-10-19"
-// reached Claude Code. The gateway reads Copilot's wording as it reads
-// Bedrock's: asked again at once without the betas named, and not asked
-// them again.
-func TestCopilotUnsupportedBetasLeftOut(t *testing.T) {
+func (b *betaRelay) check(t *testing.T, n int, want []string) {
+	t.Helper()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.seen) != n || !slices.Equal(b.seen[n-1], want) {
+		t.Fatalf("after %d requests, got %q, want one call per request with %q", n, b.seen, want)
+	}
+}
+
+func TestCopilotUnsupportedBetasReachTheClient(t *testing.T) {
 	fresh(t)
 	up := &betaRelay{copilot: true, refuses: []string{"tool-search-tool-2025-10-19", "effort-2025-11-24"}}
 	srv := httptest.NewServer(up)
@@ -128,19 +110,12 @@ func TestCopilotUnsupportedBetasLeftOut(t *testing.T) {
 		req.Header.Set("User-Agent", "claude-cli/2.1.309 (external, claude-desktop-3p, agent-sdk/0.3.309)")
 		req.Header.Set("anthropic-beta", "claude-code-20250219,interleaved-thinking-2025-05-14,tool-search-tool-2025-10-19,effort-2025-11-24")
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 {
-			t.Fatalf("status %d: %s", rec.Code, rec.Body)
-		}
+		checkReply(t, rec.Code, rec.Body.String(), 400, "unsupported beta header(s): tool-search-tool-2025-10-19, effort-2025-11-24")
 	}
-	ask()
-	want := []string{"claude-code-20250219,interleaved-thinking-2025-05-14"}
-	if got := up.last(); !slices.Equal(got, want) {
-		t.Fatalf("betas sent %q, want %q", got, want)
-	}
-	n := len(up.seen)
-	ask()
-	if got := up.last(); len(up.seen) != n+1 || !slices.Equal(got, want) {
-		t.Fatalf("again: %d calls, betas %q", len(up.seen)-n, got)
+	want := []string{"claude-code-20250219,interleaved-thinking-2025-05-14,tool-search-tool-2025-10-19,effort-2025-11-24"}
+	for i := 1; i <= 2; i++ {
+		ask()
+		up.check(t, i, want)
 	}
 }
 

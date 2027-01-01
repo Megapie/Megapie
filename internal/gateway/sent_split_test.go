@@ -29,35 +29,23 @@ func (b *busyThenAnswers) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, chatStreamOK)
 }
 
-// #1532: a request answered on its second try, after the vendor held the
-// first for a long while and said 503, recorded that wait as magpie's own
-// time ("In magpie" 104 s) — what the detail showed the reporter as magpie
-// being slow. Magpie's own time is only its own; the try that failed first
-// is told apart.
-func TestSentTellsMagpieFromEarlierTries(t *testing.T) {
+func TestSentSeparatesServiceUnavailableFromGatewayTime(t *testing.T) {
 	fresh(t)
 	const hold = 1500 * time.Millisecond
 	up := &busyThenAnswers{hold: hold}
 	slowOn(t, "a", up)
 	s := New()
 	code, body := postTo(t, s, "/v1/responses", `{"model":"a/m","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || up.n.Load() != 2 {
+	if code != 503 || !strings.Contains(body, "Service Unavailable") || up.n.Load() != 1 {
 		t.Fatalf("%d %s (tries %d)", code, body, up.n.Load())
 	}
 	recs := usage.Load(time.Time{})
-	if len(recs) == 0 {
-		t.Fatal("no record")
+	if len(recs) != 1 {
+		t.Fatalf("records: %d", len(recs))
 	}
 	r := recs[len(recs)-1]
-	if r.Tries != 2 {
-		t.Fatalf("tries %d", r.Tries)
-	}
-	// the answering try went out after the failed one and its pause
-	if r.Sent < hold.Milliseconds() || r.Sent > r.TTFT {
-		t.Fatalf("sent %d, ttft %d", r.Sent, r.TTFT)
-	}
-	if r.Retried < hold.Milliseconds() || r.Retried > r.Sent {
-		t.Fatalf("earlier tries %d of sent %d", r.Retried, r.Sent)
+	if r.Tries != 0 || r.HandedOn || r.Status != 503 || r.Millis < hold.Milliseconds() || r.Sent >= hold.Milliseconds() || r.Retried != 0 {
+		t.Fatalf("status %d tries %d earlier %d sent %d duration %d", r.Status, r.Tries, r.Retried, r.Sent, r.Millis)
 	}
 	if r.Own < 0 || r.Own >= 500 || r.Queued != 0 || r.Own+r.Retried+r.Queued > r.Sent+1 {
 		t.Fatalf("MegaPie's own %d, earlier tries %d, queued %d, sent %d", r.Own, r.Retried, r.Queued, r.Sent)
@@ -106,15 +94,15 @@ func TestSplitSentAfterFallbackAndResend(t *testing.T) {
 	}
 }
 
-func TestSentTellsMagpieFromResend(t *testing.T) {
+func TestSentTellsGatewayFromRefusedParameter(t *testing.T) {
 	fresh(t)
 	const hold = 250 * time.Millisecond
 	var calls atomic.Int32
 	slowOn(t, "a", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		first := calls.Add(1) == 1
-		if strings.Contains(string(body), `"store"`) != first {
-			t.Errorf("expected store only on the first send: %s", body)
+		if !first || !strings.Contains(string(body), `"store":false`) {
+			t.Errorf("expected one send with store=false: %s", body)
 		}
 		if first {
 			time.Sleep(hold)
@@ -126,19 +114,19 @@ func TestSentTellsMagpieFromResend(t *testing.T) {
 	}))
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"a/m","stream":true,"store":false,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || calls.Load() != 2 {
+	if code != 400 || !strings.Contains(body, "The property 'store' is not supported") || calls.Load() != 1 {
 		t.Fatalf("%d %s (calls %d)", code, body, calls.Load())
 	}
 	tries := lastRoute(s).Tries
-	if len(tries) != 1 || tries[0].Net == nil || tries[0].Net.Asks != 2 {
-		t.Fatalf("want two sends in one try: %+v", tries)
+	if len(tries) != 1 || tries[0].Net == nil || tries[0].Net.Asks != 1 {
+		t.Fatalf("want one send in one try: %+v", tries)
 	}
 	recs := usage.Load(time.Time{})
 	if len(recs) != 1 {
 		t.Fatalf("got %d records", len(recs))
 	}
 	r := recs[0]
-	if r.Retried < 200 || r.Retried != int64(tries[0].Net.Before) || r.Own+r.Retried+r.Queued > r.Sent+1 || r.Sent > r.TTFT {
+	if r.Status != 400 || r.Tries != 0 || r.Millis < hold.Milliseconds() || r.Retried != 0 || tries[0].Net.Before != 0 || r.Own+r.Queued > r.Sent+1 || r.Sent >= hold.Milliseconds() {
 		t.Fatalf("own %d retried %d queued %d sent %d ttft %d", r.Own, r.Retried, r.Queued, r.Sent, r.TTFT)
 	}
 }

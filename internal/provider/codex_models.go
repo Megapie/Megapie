@@ -112,7 +112,6 @@ func CodexLiveList(ctx context.Context) ([]byte, error) {
 	if !ok || p.Account == nil || p.Account.sign == nil || p.Account.standIn {
 		return nil, errors.New("Codex is not signed in to ChatGPT")
 	}
-	ctx = ViaSignedIn(ctx, "codex")
 	u := CodexBase + "/models?client_version=" + url.QueryEscape(codexVersion())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -751,7 +750,7 @@ func codexFetchSaved(ctx context.Context) {
 		user := d.user
 		sign := codexSign(func(ctx context.Context) (string, string, error) { return savedLoginToken(ctx, "codex", user) })
 		// through the account's own proxy, if it has one
-		if l, err := codexModelsAsked(ViaLogin(ctx, "codex", user), sign); err == nil {
+		if l, err := codexModelsAsked(ctx, sign); err == nil {
 			l.save(user)
 		}
 	}
@@ -1055,19 +1054,19 @@ func CodexNativePicked() (map[string]bool, bool) {
 func CodexNativeWindow(restore bool) func(slug string, backendWindow, backendMost int) (n, most int, ok bool) {
 	p, _ := find(All(), "codex")
 	live, _, _ := catalog.Live("codex")
-	capped := settings.Shared()
-	full := capped.FullWindowChosen("codex")
+	s := settings.Ref()
+	full := s.FullWindowChosen("codex")
 	return func(slug string, backendWindow, backendMost int) (int, int, bool) {
 		n, most, ok, typed := 0, 0, false, false
 		if own := p.ContextOf(slug); own > 0 {
-			n, ok, typed = capped.CappedOwn(own), true, true
+			n, ok, typed = own, true, true
 		} else if restore {
 			for _, m := range live {
 				if m.ID == slug && m.Context > 0 {
 					// a list without the max (saved before magpie kept
 					// it) leaves the cache's own; Window still raises it
 					// to the window when it's below
-					n, most, ok = capped.Capped(m.Context), capped.Capped(m.MaxContext), true
+					n, most, ok = m.Context, m.MaxContext, true
 					// what Codex's cache has is what magpie handed it,
 					// the raised window among it: the list's own max is
 					// the one Full window goes by
@@ -1080,13 +1079,11 @@ func CodexNativeWindow(restore bool) func(slug string, backendWindow, backendMos
 			backendWindow = n
 		}
 		e := Entry{Provider: &p, ID: "codex/" + slug, Model: slug, Context: backendWindow, MaxContext: backendMost}
-		if override, set := agentWindow(capped.AgentContexts["codex"], e); set {
-			return capped.CappedOwn(override), 0, true
+		if override, set := agentWindow(s.AgentContexts["codex"], e); set {
+			return override, 0, true
 		}
-		if full && !typed && backendWindow > 0 {
-			if w := capped.Capped(backendMost); w > backendWindow {
-				return w, most, true
-			}
+		if full && !typed && backendWindow > 0 && backendMost > backendWindow {
+			return backendMost, most, true
 		}
 		return n, most, ok
 	}
@@ -1103,9 +1100,8 @@ func CodexNativeWindow(restore bool) func(slug string, backendWindow, backendMos
 // Codex Plus account.
 func CodexWindow(user, slug string) int {
 	p, _ := find(All(), "codex")
-	capped := settings.Shared()
 	if n := p.ContextOf(slug); n > 0 {
-		return capped.CappedOwn(n)
+		return n
 	}
 	var lists [][]catalog.Model
 	if user != "" {
@@ -1120,7 +1116,7 @@ func CodexWindow(user, slug string) int {
 	for _, ms := range lists {
 		for _, m := range ms {
 			if n := catalog.Window(m.Context); m.ID == slug && n > 0 {
-				return capped.Capped(n)
+				return n
 			}
 		}
 	}
@@ -1158,13 +1154,6 @@ func codexWindowsTag() []catalog.Model {
 		}
 	}
 	slices.SortFunc(out, func(a, b catalog.Model) int { return strings.Compare(a.ID, b.ID) })
-	if n := settings.Ref().ContextCap; n > 0 {
-		id := "~cap"
-		if settings.Ref().ContextCapAll {
-			id = "~capall"
-		}
-		out = append(out, catalog.Model{ID: id, Context: n})
-	}
 	for _, k := range slices.Sorted(maps.Keys(p.Contexts)) {
 		out = append(out, catalog.Model{ID: "=" + k, Context: p.Contexts[k]})
 	}

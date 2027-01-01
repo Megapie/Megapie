@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -35,13 +34,6 @@ exit 1
 `)
 }
 
-// YaCo on Discord: a Claude sign-in through a saved proxy, 美国, reached
-// the callback, and Claude Code's token exchange ended "Proxy connection
-// ended before receiving CONNECT response": the proxy hung up on
-// platform.claude.com. The card said only that. Now it says which proxy
-// hung up on which host, and what to do. The same sign-in through a
-// proxy that carries the exchange, over HTTP CONNECT or SOCKS5 (through
-// magpie's bridge), signs in; nothing in it reaches past the proxies.
 func TestClaudeSignInSaysWhichProxyHungUp(t *testing.T) {
 	vendor := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	t.Cleanup(vendor.Close)
@@ -50,13 +42,11 @@ func TestClaudeSignInSaysWhichProxyHungUp(t *testing.T) {
 		name  string
 		socks bool
 		to    map[string]string
-		saved string
 		done  bool
 	}{
-		{"HTTP proxy carrying it", false, carries, "", true},
-		{"SOCKS5 proxy carrying it", true, carries, "", true},
-		{"HTTP proxy hanging up", false, nil, "", false},
-		{"saved proxy hanging up", false, nil, "美国", false},
+		{"HTTP proxy carrying it", false, carries, true},
+		{"SOCKS5 proxy carrying it", true, carries, true},
+		{"HTTP proxy hanging up", false, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			claudeHome(t)
@@ -65,16 +55,8 @@ func TestClaudeSignInSaysWhichProxyHungUp(t *testing.T) {
 			exe := fakeClaudeLogin(t, fakeClaudeAccount{email: "y@example.com", name: "Y", plan: "max", refresh: "sk-ant-ort01-y"}, "", true)
 			claudeExchange(t, exe)
 			proxy, asked := testenv.VendorProxy(t, c.socks, c.to)
-			choice, shown := proxy, proxy
-			if c.saved != "" {
-				cur := settings.Load()
-				cur.Proxies = append(cur.Proxies, settings.NamedProxy{ID: "us", Name: c.saved, URL: proxy})
-				if err := settings.Save(cur); err != nil {
-					t.Fatal(err)
-				}
-				choice, shown = settings.ProxyRef("us"), c.saved
-			}
-			setProxies(t, "claude", choice, nil)
+			shown := proxy
+			useSystemProxy(t, proxy)
 			st, err := StartSignIn("claude")
 			if err != nil {
 				t.Fatal(err)
@@ -93,7 +75,7 @@ func TestClaudeSignInSaysWhichProxyHungUp(t *testing.T) {
 				}
 				return
 			}
-			want := ccProxyEnded + " — the proxy " + shown + " hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Test it, or sign in through another proxy"
+			want := ccProxyEnded + " — the proxy " + shown + " hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Check your system proxy settings before signing in again"
 			if st.State != "failed" || st.Error != want {
 				t.Fatalf("failed with %q (%s), want %q", st.Error, st.State, want)
 			}
@@ -107,18 +89,19 @@ func TestClaudeProxySaid(t *testing.T) {
 	claudeHome(t)
 	const p = "http://u:secret@10.0.0.1:7890"
 	for _, c := range []struct{ line, choice, want string }{
-		{ccProxyEnded, p, ccProxyEnded + " — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Test it, or sign in through another proxy"},
-		{"Couldn't log in: read ECONNRESET", p, "Couldn't log in: read ECONNRESET — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Test it, or sign in through another proxy"},
-		{"Login failed: Socket is closed", p, "Login failed: Socket is closed — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Test it, or sign in through another proxy"},
-		{"Couldn't log in: The socket connection was closed unexpectedly", p, "Couldn't log in: The socket connection was closed unexpectedly — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Test it, or sign in through another proxy"},
-		{"Couldn't log in: proxy refused the connection", p, "Couldn't log in: proxy refused the connection — the proxy http://10.0.0.1:7890 refused to connect to platform.claude.com: it may block that site or need a login. Test it, or sign in through another proxy"},
+		{ccProxyEnded, p, ccProxyEnded + " — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Check your system proxy settings before signing in again"},
+		{"Couldn't log in: read ECONNRESET", p, "Couldn't log in: read ECONNRESET — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Check your system proxy settings before signing in again"},
+		{"Login failed: Socket is closed", p, "Login failed: Socket is closed — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Check your system proxy settings before signing in again"},
+		{"Couldn't log in: The socket connection was closed unexpectedly", p, "Couldn't log in: The socket connection was closed unexpectedly — the proxy http://10.0.0.1:7890 hung up when asked for platform.claude.com: it may block that site, need a login, or not be an HTTP proxy. Check your system proxy settings before signing in again"},
+		{"Couldn't log in: proxy refused the connection", p, "Couldn't log in: proxy refused the connection — the proxy http://10.0.0.1:7890 refused to connect to platform.claude.com: it may block that site or need a login. Check your system proxy settings before signing in again"},
 		{"Couldn't log in: Request failed with status code 400", p, "Couldn't log in: Request failed with status code 400"},
 		{ccProxyEnded, "direct", ccProxyEnded},
 	} {
-		if got := claudeProxySaid(c.line, c.choice); got != c.want {
+		useSystemProxy(t, c.choice)
+		if got := claudeProxySaid(c.line); got != c.want {
 			t.Errorf("%q via %q:\n got %q\nwant %q", c.line, c.choice, got, c.want)
 		}
-		if strings.Contains(claudeProxySaid(c.line, c.choice), "secret") {
+		if strings.Contains(claudeProxySaid(c.line), "secret") {
 			t.Errorf("%q: the proxy's password is shown", c.line)
 		}
 	}

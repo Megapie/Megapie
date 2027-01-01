@@ -70,18 +70,16 @@ func TestRecentCallHeadersBothWays(t *testing.T) {
 	}
 }
 
-// Each upstream try is kept in the order it went, a retry on the next key
-// too.
-func TestRecentCallHeadersEachTry(t *testing.T) {
+func TestRecentCallHeadersSingleRefusal(t *testing.T) {
 	fresh(t)
 	k := &keyed{fail: map[string]int{"ka-first-secret": 429}}
 	serveOn(t, "fake", "ka-first-secret", []string{"m1"}, k, "kb-second-secret")
 	s := New()
-	if code, body := postAs(t, s, "", `{"model":"fake/m1","messages":[{"role":"user","content":"hi"}]}`); code != 200 {
+	if code, body := postAs(t, s, "", `{"model":"fake/m1","messages":[{"role":"user","content":"hi"}]}`); code != 429 || !strings.Contains(body, "slow down") {
 		t.Fatalf("%d %s", code, body)
 	}
 	h := s.Recent()[0].Headers()
-	if h == nil || len(h.Upstream) != 2 || h.Upstream[0].Status != 429 || h.Upstream[1].Status != 200 {
+	if h == nil || len(h.Upstream) != 1 || h.Upstream[0].Status != 429 || len(k.tried) != 1 || k.tried[0] != "ka-first-secret" {
 		t.Fatalf("tries %+v (vendor saw %v)", h, k.tried)
 	}
 	data, _ := json.Marshal(h)

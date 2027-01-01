@@ -1,9 +1,8 @@
 // Run with Node's test runner and Playwright. A subscription with 400
 // ChatGPT accounts (zaizai on Discord): its editor's Accounts box has a
 // search and a plan menu, the app's own (no <select>), narrowing the rows
-// to the accounts found; the lists with a line per account (Resets, Warm
-// up, Proxy) are folded under their count, opened by a click that leaves
-// the editor where it was, and narrowed by the same search. Eight
+// to the accounts found. The reset list is folded under its count,
+// opens without scrolling and follows the same search. Eight
 // accounts have neither; nine are folded, and searched from ten, as
 // Select's search shows.
 const assert = require("node:assert/strict");
@@ -33,7 +32,7 @@ function serve(lang, n) {
     }],
     presets: [], excluded: [], plugins: [], onPlugins: [], gateway: { running: true, window: true },
   };
-  const settings = { lang, theme: "light", codexUsers: users, codexWarmAt: "06:00", codexWarmAts: ["06:00"] };
+  const settings = { lang, theme: "light", codexUsers: users };
   return async (route) => {
     const url = new URL(route.request().url());
     const json = (data) => route.fulfill({ json: data });
@@ -68,7 +67,7 @@ async function open(browser, t, engine, lang, width, n) {
   return { page, errors };
 }
 
-// counted in the page: Playwright's own query over 1,200 lines just shown
+// counted in the page: Playwright's own query over 800 lines just shown
 // took WebKit minutes, where the page lays them out in under a second
 const shown = (page, sel) => page.evaluate((sel) => [...document.querySelectorAll(sel)].filter((e) => e.getClientRects().length).length, sel);
 
@@ -119,38 +118,27 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           // u330 to u339, all Team
           assert.equal(await shown(page, rows), 10);
 
-          // the folds: their count narrowed by the search, shut until clicked
-          for (const [sel, line] of [['.editor .acct-fold[data-fold="codexReset"] button', ".editor .ar-own"],
-            ['.editor .acct-fold[data-fold="codexWarm"] button', ".editor .warm-own"],
-            ['.editor .acct-fold[data-fold="proxy"]', ".editor .acct-proxy"]]) {
-            const fold = page.locator(sel);
-            // the reader's wheel: the app puts a code scroll back
-            await inEditor(page, fold);
-            assert.equal(await fold.getAttribute("aria-expanded"), "false", sel);
-            assert.match(await fold.textContent(), /10\D[\s\S]*400|400\D[\s\S]*10/, sel);
-            assert.equal(await shown(page, line), 0, sel);
-            const body = page.locator(".editor .ebody");
-            const top = await body.evaluate((b) => b.scrollTop);
-            await fold.click();
-            assert.equal(await fold.getAttribute("aria-expanded"), "true", sel);
-            assert.equal(await shown(page, line), 10, sel);
-            assert.equal(await body.evaluate((b) => b.scrollTop), top, "a click never moves the editor");
-          }
-          // widening the search widens the open folds; the search is back
+          const fold = page.locator('.editor .acct-fold[data-fold="codexReset"] button');
+          await inEditor(page, fold);
+          assert.equal(await fold.getAttribute("aria-expanded"), "false");
+          assert.match(await fold.textContent(), /10\D[\s\S]*400|400\D[\s\S]*10/);
+          assert.equal(await shown(page, ".editor .ar-own"), 0);
+          const body = page.locator(".editor .ebody");
+          const top = await body.evaluate((b) => b.scrollTop);
+          await fold.click();
+          assert.equal(await fold.getAttribute("aria-expanded"), "true");
+          assert.equal(await shown(page, ".editor .ar-own"), 10);
+          assert.equal(await body.evaluate((b) => b.scrollTop), top, "a click never moves the editor");
+          // widening the search widens the open fold; the search is back
           // in sight first, as a reader scrolls up to it (WebKit's fill
           // waits on a field thousands of pixels above the editor's view)
           await inEditor(page, q);
           await q.fill("");
           assert.equal(await shown(page, ".editor .ar-own"), 80);
-          assert.match(await page.locator('.editor .acct-fold[data-fold="codexReset"] button').textContent(), /80\D[\s\S]*400|400\D[\s\S]*80/);
-          // shut again before all 400 are let through: 1,200 lines in sight
-          // make every frame of WebKit's slow, on main too (#10629)
-          for (const sel of ['.editor .acct-fold[data-fold="codexReset"] button', '.editor .acct-fold[data-fold="codexWarm"] button', '.editor .acct-fold[data-fold="proxy"]']) {
-            const fold = page.locator(sel);
-            await inEditor(page, fold);
-            await fold.click();
-            assert.equal(await fold.getAttribute("aria-expanded"), "false", sel);
-          }
+          assert.match(await fold.textContent(), /80\D[\s\S]*400|400\D[\s\S]*80/);
+          await inEditor(page, fold);
+          await fold.click();
+          assert.equal(await fold.getAttribute("aria-expanded"), "false");
           assert.equal(await shown(page, ".editor .ar-own"), 0);
           // in sight first, by the reader's wheel: a scroll closes a menu
           await inEditor(page, plan);
@@ -162,7 +150,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
           assert.equal(await shown(page, '.editor .accts[data-provider="codex"] .acc[data-account-id]'), 400);
           assert.equal(await shown(page, ".editor .ar-own"), 0);
-          assert.match(await page.locator('.editor .acct-fold[data-fold="codexReset"] button').textContent(), /^\D*400\D*$/);
+          assert.match(await fold.textContent(), /^\D*400\D*$/);
           // no line runs past the editor at this width
           const over = await page.evaluate(() => [...document.querySelectorAll(".editor .acct-find, .editor .acct-fold")].filter((e) => {
             const r = e.getBoundingClientRect(), ed = e.closest(".ebody").getBoundingClientRect();
@@ -187,7 +175,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await t.test("nine accounts: folds, no search yet", async (t) => {
       const { page, errors } = await open(browser, t, engine, "en", 420, 9);
       assert.equal(await page.locator(".editor .acct-find").count(), 0);
-      assert.equal(await page.locator(".editor .acct-fold").count(), 3);
+      assert.equal(await page.locator(".editor .acct-fold").count(), 1);
+      assert.equal(await page.locator('.editor .acct-fold[data-fold="codexReset"]').count(), 1);
       assert.equal(await shown(page, ".editor .ar-own"), 0);
       assert.deepEqual(errors, []);
     });

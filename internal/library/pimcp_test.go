@@ -2,6 +2,7 @@ package library
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -136,7 +137,8 @@ func TestPiMCPAdapterListed(t *testing.T) {
 }
 
 // With pi-mcp-extension too, both files get the servers, each keeping the
-// user's fields, and the extension's mcp.json is left where it is.
+// user's fields, and the extension's mcp.json is left where it is. The
+// server the user had in mcp.json by the name is back with the Library's gone.
 func TestPiMCPBoth(t *testing.T) {
 	h := sandbox(t)
 	d := filepath.Join(h, ".pi/agent")
@@ -168,8 +170,12 @@ func TestPiMCPBoth(t *testing.T) {
 		t.Error("mcp.json not written again")
 	}
 	ok(t)(RemoveServer("ev"))
-	if piServers(t, old)["ev"] != nil || piServers(t, adapter)["ev"] != nil {
-		t.Error("ev left behind")
+	if piServers(t, adapter)["ev"] != nil {
+		t.Error("ev left behind in mcp-adapter.json")
+	}
+	own := map[string]any{"transport": "sse", "url": "https://example.com/old", "lifecycle": "eager"}
+	if got := piServers(t, old)["ev"]; !maps.Equal(got, own) {
+		t.Errorf("mcp.json has %v, not its own ev again", got)
 	}
 }
 

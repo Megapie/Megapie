@@ -136,7 +136,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     test(`${engine} ${lang}: 300 keys' rates are each reached by scrolling`, async (t) => {
       const { page, errors, posts } = await open(t, "Hundreds");
       await unfold(page);
-      const more = page.locator(".editor .key-rates > .acct-proxy-more");
+      const more = page.locator(".editor .key-rates > .key-rates-more");
       await more.click();
       const box = page.locator(".editor .key-rates > .keys-scroll");
       await box.waitFor();

@@ -62,14 +62,14 @@ func keptProviders(s providersJSON) providersFile {
 
 // keptProvider is what is kept of a provider's row.
 func keptProvider(p providerJSON) providerJSON {
-	p.Headers, p.ExtraBody, p.Proxy, p.AccountProxies = nil, nil, "", nil
+	p.Headers, p.ExtraBody = nil, nil
 	return p
 }
 
 // keepsAllOf reports whether p is kept as it is: keptProvider leaves it
 // the same.
 func keepsAllOf(p *providerJSON) bool {
-	return p.Headers == nil && p.ExtraBody == nil && p.Proxy == "" && p.AccountProxies == nil
+	return p.Headers == nil && p.ExtraBody == nil
 }
 
 // keepProvidersSummed is keepProviders with the encodedSum of what is kept

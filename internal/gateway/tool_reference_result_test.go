@@ -214,23 +214,3 @@ func TestRefsOnlyToolResultRefusedGetsText(t *testing.T) {
 		t.Fatalf("a provider that takes the references was sent %q", got)
 	}
 }
-
-// A tool_result that already has text beside its references, or no
-// references, is sent as it was, and so is a body without any.
-func TestRefsSaidLeavesOtherResults(t *testing.T) {
-	for _, body := range []string{
-		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"text","text":"x"},{"type":"tool_reference","tool_name":"check"}]}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"done"}]}]}`,
-		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[]}]}]}`,
-		`{"messages":[{"role":"user","content":"hi"}]}`,
-	} {
-		if got := string(withRefsSaid([]byte(body))); got != body {
-			t.Errorf("%s\nwent as %s", body, got)
-		}
-	}
-	two := `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":[{"type":"tool_reference","tool_name":"WebFetch"},{"type":"tool_reference","tool_name":"WebSearch"}]}]}]}`
-	if got := string(withRefsSaid([]byte(two))); !strings.Contains(got, `"text":"Tool WebFetch is loaded and can be called now.\nTool WebSearch is loaded and can be called now."`) ||
-		!strings.Contains(got, `{"type":"tool_reference","tool_name":"WebFetch"},{"type":"tool_reference","tool_name":"WebSearch"}`) {
-		t.Errorf("two references went as %s", got)
-	}
-}

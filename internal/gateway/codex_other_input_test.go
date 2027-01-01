@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -50,35 +49,6 @@ func TestCodexOtherItemsNotSentToVendors(t *testing.T) {
 	}
 }
 
-func TestCopilotInputEnumRefusalIsNarrow(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status int
-		body   string
-		err    error
-		want   bool
-	}{
-		{"bad request", 400, copilotInputEnumRefusal, nil, true},
-		{"unprocessable", 422, copilotInputEnumRefusal, nil, true},
-		{"remote MegaPie", 502, "Remote MegaPie: " + copilotInputEnumRefusal, nil, true},
-		{"stream", 200, copilotInputEnumRefusal, errors.New("stream refused"), true},
-		{"successful text", 200, copilotInputEnumRefusal, nil, false},
-		{"unauthorized", 401, copilotInputEnumRefusal, nil, false},
-		{"forbidden", 403, copilotInputEnumRefusal, nil, false},
-		{"rate limit", 429, copilotInputEnumRefusal, nil, false},
-		{"effort enum", 400, `{"error":{"message":"Invalid value: 'ultra'. Supported values are: 'low', 'medium', 'high'."}}`, nil, false},
-		{"message outside enum", 400, `{"error":{"message":"Invalid value: 'ultra'. Supported values are: 'low', 'high'. The 'message' field is valid."}}`, nil, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			rec := &recorder{status: tc.status}
-			rec.body.WriteString(tc.body)
-			if got := inputKindRefused(rec, tc.err); got != tc.want {
-				t.Errorf("input kind refusal = %t, want %t: %s", got, tc.want, tc.body)
-			}
-		})
-	}
-}
-
 func TestCodexOtherHistoryReachesVendorOnFirstTry(t *testing.T) {
 	f := &fake{t: t, reply: wholeSummary(provider.Responses)}
 	f.refuse = func(b []byte) (int, string) {
@@ -94,7 +64,7 @@ func TestCodexOtherHistoryReachesVendorOnFirstTry(t *testing.T) {
 	}
 }
 
-func TestCodexCompactCopilotEnumAsksAgainAsText(t *testing.T) {
+func TestCodexCompactCopilotEnumRefusal(t *testing.T) {
 	f := &fake{t: t}
 	f.refuse = func(b []byte) (int, string) {
 		f.reply = wholeSummary(provider.Responses)
@@ -105,13 +75,7 @@ func TestCodexCompactCopilotEnumAsksAgainAsText(t *testing.T) {
 	}
 	setup(t, provider.Responses, f)
 	code, body := codexPost(t, compactSubagentRequest)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	if got := compactedText(t, body); got != "SUMMARY" {
-		t.Errorf("summary %q, want the model's summary", got)
-	}
-	if f.calls != 2 || !strings.Contains(string(f.got), "Compare Vault secret rotation") {
-		t.Errorf("calls %d, summary request %s", f.calls, f.got)
+	if code != 400 || body != copilotInputEnumRefusal || f.calls != 1 || !strings.Contains(string(f.got), "Compare Vault secret rotation") {
+		t.Errorf("status %d after %d calls: %s, request %s", code, f.calls, body, f.got)
 	}
 }

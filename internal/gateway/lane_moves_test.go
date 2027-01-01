@@ -228,6 +228,42 @@ func TestWaitingRequestTakesSlotGivenBackElsewhere(t *testing.T) {
 	}
 }
 
+// One waiting elsewhere is given an account near its usage cap with its one
+// turn: no other is given it meanwhile, and what it doesn't use all comes
+// back.
+func TestWaitMateTakesTheTurnNearTheCap(t *testing.T) {
+	codexSignedIn(t, "spare@example.com")
+	if err := provider.SetAccountCap("codex", "spare@example.com", 90); err != nil {
+		t.Fatal(err)
+	}
+	nearAt(t, map[string]float64{"me@example.com": 20, "spare@example.com": 86})
+	p, err := provider.Find("codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cs []candidate
+	for _, user := range []string{"me@example.com", "spare@example.com"} {
+		c := candidate{p: *p, rest: "codex@" + user, model: "gpt-5.5"}
+		c.p.Account = &provider.Account{Agent: "codex", User: user}
+		cs = append(cs, c)
+	}
+	s := New()
+	take := func() (*candidate, attemptSeat) {
+		mate, there, _ := s.waitMate(nil, cs, 0, false, nil, nil, true)
+		return mate, there
+	}
+	for range 2 {
+		mate, there := take()
+		if mate == nil || mate.who() != cs[1].who() {
+			t.Fatalf("given %v, want the account near its cap", mate)
+		}
+		if mate, _ := take(); mate != nil {
+			t.Fatal("two turns at once near the cap")
+		}
+		there.discard()
+	}
+}
+
 func TestWaitMateKeepsAccountAndModelDistinct(t *testing.T) {
 	fresh(t)
 	s := New()
@@ -235,9 +271,7 @@ func TestWaitMateKeepsAccountAndModelDistinct(t *testing.T) {
 		return candidate{p: provider.Provider{ID: "relay", Account: &provider.Account{Agent: "claude", User: user}}, rest: "relay@" + user, model: model}
 	}
 	cs := []candidate{makeCandidate("team", "vision|long"), makeCandidate("team|vision", "long")}
-	var back backAsker
-	defer back.let()
-	mate, release, _ := s.waitMate(nil, cs, 0, true, nil, nil, &back)
+	mate, release, _ := s.waitMate(nil, cs, 0, true, nil, nil, false)
 	defer release.discard()
 	if mate == nil || mate.who() != cs[1].who() || mate.model != cs[1].model {
 		t.Fatal("a free account was mistaken for the route already tried")
@@ -266,8 +300,7 @@ func TestWaitMateUsesFirstAvailableMinute(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer seat.release.discard()
-		defer seat.minute.discard()
+		defer seat.discard()
 		if waited := time.Since(now); c.p.ID != "b" || waited != time.Second {
 			t.Fatalf("got %s after %s, want b at its first free second", c.p.ID, waited)
 		}
@@ -296,9 +329,7 @@ func TestWaitMateRespectsWaitingOrderWhenLimitChanges(t *testing.T) {
 				}
 			}()
 			waitFor(t, "second request waiting", func() bool { return s.Lanes()["b"].Waiting == 1 })
-			var back backAsker
-			defer back.let()
-			mate, rel, _ := s.waitMate(nil, cs, 0, true, nil, nil, &back)
+			mate, rel, _ := s.waitMate(nil, cs, 0, true, nil, nil, false)
 			defer rel.discard()
 			if q := s.Lanes()["b"].Waiting; q != 0 {
 				t.Errorf("limit %d: %d earlier requests still waiting", n, q)
@@ -323,15 +354,13 @@ func BenchmarkWaitMate(b *testing.B) {
 					key := fmt.Sprintf("key%d", i)
 					cs[i] = candidate{p: provider.Provider{ID: "pool", Key: key, MaxAccounts: &maxAccounts, MaxConcurrency: &limit}, model: "m", rank: i, rest: "pool#" + provider.KeyID(key)}
 				}
-				var back backAsker
-				defer back.let()
 				b.ReportAllocs()
 				for b.Loop() {
-					mate, release, _ := s.waitMate(nil, cs, 0, false, nil, cs, &back)
+					mate, release, _ := s.waitMate(nil, cs, 0, false, nil, cs, false)
 					if mate == nil || mate.rank != 1 {
 						b.Fatal("did not find the next free account")
 					}
-					release.finish()
+					release.discard()
 				}
 			})
 		}

@@ -6,15 +6,10 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/codexsummary"
+	"github.com/yetone/magpie/internal/provider"
 )
 
-// A local summary keeps what the user said and the summaries before it,
-// not the context Codex put in as the user: Codex puts its AGENTS.md and
-// environment back after every compaction, as its own local compaction
-// leaves them out (collect_user_messages), so a summary holding them
-// carries them twice. A large AGENTS.md also took the room the user's
-// messages had and left their first ask out (plugins#1414).
-func TestLocalSummaryLeavesOutCodexContext(t *testing.T) {
+func TestFailedCompactionDoesNotReturnLocalContext(t *testing.T) {
 	agents := "# AGENTS.md instructions for C:\\work\n\n<INSTRUCTIONS>\n" + strings.Repeat("always run the linter. ", 4000) + "\n</INSTRUCTIONS>"
 	env := "<environment_context>\n  <cwd>C:\\work</cwd>\n  <shell>powershell</shell>\n</environment_context>"
 	part := func(text string) map[string]any { return map[string]any{"type": "input_text", "text": text} }
@@ -30,19 +25,20 @@ func TestLocalSummaryLeavesOutCodexContext(t *testing.T) {
 		user(part("<turn_aborted>\nThe user interrupted.\n</turn_aborted>")),
 		user(part("<system-reminder>be brief</system-reminder>\nnow add a test")),
 	}
-	body, _ := json.Marshal(map[string]any{"model": "fake/m1", "input": input})
-	got := localSummary(body, "test")
+	input = append(input, map[string]any{"type": "compaction_trigger"})
+	body, err := json.Marshal(map[string]any{"model": "fake/m1", "stream": true, "input": input})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fake{t: t, code: 404, ctype: "application/json", reply: relay404}
+	setup(t, provider.Responses, f)
+	rec := codexPostTo(New(), string(body))
 	for _, want := range []string{"earlier: the parser was split in two", "fix the login bug", "now add a test", "I fixed main.go"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("local summary lacks %q", want)
+		if !strings.Contains(string(f.got), want) {
+			t.Errorf("upstream missed %q", want)
 		}
 	}
-	for _, not := range []string{"always run the linter", "<environment_context>", "<turn_aborted>", "be brief"} {
-		if strings.Contains(got, not) {
-			t.Errorf("local summary holds Codex's %q", not)
-		}
-	}
-	if strings.Contains(got, "the latest") {
-		t.Errorf("a message of the user's was left out:\n%.600s", got)
+	if f.calls != 1 || rec.Code != 404 || rec.Body.String() != relay404 || strings.Contains(rec.Body.String(), "encrypted_content") {
+		t.Fatalf("%d requests, %d %.200s", f.calls, rec.Code, rec.Body)
 	}
 }

@@ -93,18 +93,21 @@ func TestUnsignedHistoryElsewhereAsItCame(t *testing.T) {
 	}
 }
 
-// A request OpenRouter's schema still turns away is asked of the group's
-// next member, another vendor, and OpenRouter doesn't rest for it.
-func TestOpenRouterSchemaRefusalAsksTheNext(t *testing.T) {
+// A request OpenRouter's schema turns away goes to the client. The next
+// member is not asked, and OpenRouter doesn't rest for it.
+func TestOpenRouterSchemaRefusalGoesToTheClient(t *testing.T) {
 	refused := `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid Anthropic Messages API request","metadata":{"raw":[{"path":["messages",1,"content"],"message":"Invalid input"}]}}}`
 	next := &fake{t: t, ctype: "application/json", reply: anthropicWholeOK}
-	setup(t, provider.Anthropic, next)
+	up := setup(t, provider.Anthropic, next)
 	or := &fake{t: t, ctype: "application/json", refuse: func([]byte) (int, string) { return 400, refused }}
 	s := openRouterMessagesAt(t, or, "z-ai/glm-5.3")
-	refusalGroup(t, "openrouter/z-ai/glm-5.3", "fake/m1")
+	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"z-ai/glm-5.3"}, Anthropic: up.URL}); err != nil {
+		t.Fatal(err)
+	}
+	orderedTestGroup(t, "z-ai/glm-5.3", "openrouter/z-ai/glm-5.3", "fake/z-ai/glm-5.3")
 	for i := 1; i <= 2; i++ {
-		code, body := postTo(t, s, "/v1/messages", `{"model":"group/g","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || or.calls != i || next.calls != i {
+		code, body := postTo(t, s, "/v1/messages", `{"model":"auto/z-ai/glm-5.3","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
+		if code != 400 || !strings.Contains(body, "Invalid Anthropic Messages API request") || or.calls != i || next.calls != 0 {
 			t.Fatalf("turn %d: %d, OpenRouter asked %d times, the next %d: %s", i, code, or.calls, next.calls, body)
 		}
 	}

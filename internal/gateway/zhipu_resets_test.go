@@ -4,7 +4,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,11 +108,7 @@ func TestHeldClock(t *testing.T) {
 	}
 }
 
-// Player on Discord: a Z.ai key refused with 1308, which names 20:12 in
-// Beijing's time, rested a quarter of an hour, and the refusal given again
-// said "not asked again before 17:12", a time of no zone the vendor never
-// named. It rests until the time Z.ai named, and says it with its offset.
-func TestZhipuRestsUntilItsReset(t *testing.T) {
+func TestZhipuWrittenResetDoesNotDelayNewRequests(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
@@ -126,10 +122,10 @@ func TestZhipuRestsUntilItsReset(t *testing.T) {
 	// three hours on, to the second, as Z.ai writes it
 	reset := time.Now().Add(3 * time.Hour).Truncate(time.Second)
 	said := "Usage limit reached for 5 hour. Your limit will reset at " + reset.In(zhipuZone).Format("2006-01-02 15:04:05")
-	asked := 0
+	var asked atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
-		asked++
+		asked.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusTooManyRequests)
 		io.WriteString(w, `{"error":{"code":"1308","message":"`+said+`"}}`)
@@ -147,33 +143,21 @@ func TestZhipuRestsUntilItsReset(t *testing.T) {
 		srv.Handler().ServeHTTP(rec, req)
 		return rec
 	}
-	want := int(time.Until(reset) / time.Second)
 	for i := range 2 {
 		rec := post()
 		if rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body)
 		}
-		if ra, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || ra < want-10 || ra > want+1 {
-			t.Errorf("request %d: Retry-After %q, want about %d (Z.ai's own time)", i, rec.Header().Get("Retry-After"), want)
-		}
-		if i == 1 {
-			if !strings.Contains(rec.Body.String(), "not asked again before "+heldClock(reset, time.Now())) {
-				t.Errorf("held refusal doesn't name Z.ai's time with its offset: %s", rec.Body)
-			}
+		if rec.Header().Get("Retry-After") != "" || rec.Body.String() != `{"error":{"code":"1308","message":"`+said+`"}}` {
+			t.Fatalf("request %d: %v %s", i, rec.Header(), rec.Body)
 		}
 	}
-	if asked != 1 {
-		t.Errorf("Z.ai asked %d times, want once: the second is held until its reset", asked)
+	if asked.Load() != 2 || len(liveRests()) != 0 {
+		t.Errorf("Z.ai: %d requests, rests %v", asked.Load(), liveRests())
 	}
 }
 
-// shaco-4, plugins#2668: WorkBuddy AI's limit was back at 16:23:19, and
-// nine requests from 16:22:53 to 16:23:11 were each a 429 "not asked again
-// before 16:23", read as the account asked again before its reset. They
-// were the refusal given again, WorkBuddy not asked: the time they say has
-// its seconds now, and is what Retry-After counts to. The first refusal's
-// Retry-After was a second short: 39 with 39.87s left.
-func TestNearResetHeldAndSaidToTheSecond(t *testing.T) {
+func TestNearResetStaysInTheBody(t *testing.T) {
 	fresh(t)
 	reset := time.Now().Add(40 * time.Second).Truncate(time.Second)
 	said := "usage exceeds frequency limit, but don't worry, your usage will reset at " + reset.In(time.FixedZone("", 8*3600)).Format("2006-01-02 15:04:05") + " UTC+8, alternatively, you can switch to the other models to continue using it."
@@ -195,19 +179,15 @@ func TestNearResetHeldAndSaidToTheSecond(t *testing.T) {
 		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"mockwb/m","messages":[{"role":"user","content":"hi"}]}`))
 		req.Header.Set("Content-Type", "application/json")
 		srv.Handler().ServeHTTP(rec, req)
-		left := time.Until(reset)
 		if rec.Code != http.StatusTooManyRequests {
 			t.Fatalf("request %d: %d %s", i, rec.Code, rec.Body)
 		}
-		if ra, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || time.Duration(ra)*time.Second < left || ra > 41 {
-			t.Errorf("request %d: Retry-After %q with %v left", i, rec.Header().Get("Retry-After"), left)
-		}
-		if want := "not asked again before " + reset.In(time.Local).Format("15:04:05") + " UTC"; i > 0 && !strings.Contains(rec.Body.String(), want) {
-			t.Errorf("request %d doesn't say %q: %s", i, want, rec.Body)
+		if rec.Header().Get("Retry-After") != "" || rec.Body.String() != `{"error":{"message":"`+said+`"}}` {
+			t.Fatalf("request %d: %v %s", i, rec.Header(), rec.Body)
 		}
 	}
-	if n := asked.Load(); n != 1 {
-		t.Errorf("WorkBuddy asked %d times, want once until its reset", n)
+	if n := asked.Load(); n != 4 || len(liveRests()) != 0 {
+		t.Errorf("WorkBuddy asked %d times, want once for each of 4 client requests", n)
 	}
 }
 

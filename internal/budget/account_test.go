@@ -83,7 +83,7 @@ func TestAccountWindowLimit(t *testing.T) {
 	refused := func(at time.Time) *Refusal {
 		t.Helper()
 		Forget() // counted afresh from the ledger, as after a restart
-		_, _, r := Reserve(who, -1, "", at)
+		_, _, r := Reserve(who, -1, 0, "", at)
 		return r
 	}
 

@@ -144,9 +144,8 @@ func TestDeepSeekWebToolsPassthroughSwap(t *testing.T) {
 	const msgs = `"messages":[{"role":"user","content":"read https://example.com/page"}]`
 
 	cases := []struct {
-		name      string
-		body      string
-		markThink bool
+		name string
+		body string
 	}{
 		{
 			name: "flash thinking enabled without client tools",
@@ -160,23 +159,10 @@ func TestDeepSeekWebToolsPassthroughSwap(t *testing.T) {
 			name: "flash thinking adaptive without client tools",
 			body: `{"model":"ds/deepseek-flash","max_tokens":4096,"stream":true,"thinking":{"type":"adaptive"},"tools":[` + wsTool + `],` + msgs + `}`,
 		},
-		{
-			name:      "flash thinking enabled by MegaPie thinkingNeeded without client tools",
-			body:      `{"model":"ds/deepseek-flash","max_tokens":4096,"stream":true,"thinking":{"type":"disabled"},"tools":[` + wsTool + `],` + msgs + `}`,
-			markThink: true,
-		},
 	}
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if c.markThink {
-				s.markUnfit("ds", thinkingNeeded("deepseek-flash"), provider.Anthropic)
-				t.Cleanup(func() {
-					s.mu.Lock()
-					delete(s.unfit, "ds\x00"+thinkingNeeded("deepseek-flash")+"\x00"+string(provider.Anthropic))
-					s.mu.Unlock()
-				})
-			}
 			f.got = nil
 			code, reply := postTo(t, s, "/v1/messages", c.body)
 			if code != 200 {
@@ -1187,7 +1173,7 @@ func TestDeepSeekWebToolsAnthropicTranslatedDomainScope(t *testing.T) {
 	})
 }
 
-func TestDeepSeekWebToolsRefusalFallback(t *testing.T) {
+func TestDeepSeekWebToolsRefusalReachesTheClient(t *testing.T) {
 	const wsTool = `{"type":"web_search_20250305","name":"web_search","max_uses":5}`
 	const anthBody = `{"model":"ds/deepseek-flash","max_tokens":16384,"stream":true,"thinking":{"type":"enabled","budget_tokens":8192},"output_config":{"effort":"max"},"tools":[` + wsTool + `],"messages":[{"role":"user","content":"search"}]}`
 
@@ -1247,29 +1233,15 @@ func TestDeepSeekWebToolsRefusalFallback(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				io.WriteString(w, deepSeekWebToolsStream)
 			})
-			// Request 1: swapped -> 400 -> retries unswapped -> 200.
-			if code, reply := postTo(t, s, "/v1/messages", anthBody); code != 200 {
-				t.Fatalf("req1 status=%d reply=%s", code, reply)
-			}
-			if len(seen) != 2 {
-				t.Fatalf("req1 upstream calls = %d, want 2", len(seen))
-			}
-			assertSwappedDeepSeekTools(t, seen[0])
-			if bytes.Contains(seen[1], []byte("deepseek_web_search")) || !bytes.Contains(seen[1], []byte("web_search_20250305")) {
-				t.Fatalf("retry did not fall back to web_search_20250305: %s", seen[1])
-			}
-			if got := gjson.GetBytes(seen[1], "output_config.effort").String(); got != "max" {
-				t.Fatalf("retry did not restore output_config.effort=max: %s", seen[1])
-			}
-			// Request 2: remembered unfit -> skips swap immediately (1 upstream call).
-			if code, reply := postTo(t, s, "/v1/messages", anthBody); code != 200 {
-				t.Fatalf("req2 status=%d reply=%s", code, reply)
-			}
-			if len(seen) != 3 {
-				t.Fatalf("req2 upstream calls = %d total, want 3", len(seen))
-			}
-			if bytes.Contains(seen[2], []byte("deepseek_web_search")) || !bytes.Contains(seen[2], []byte("web_search_20250305")) {
-				t.Fatalf("req2 still swapped after markUnfit: %s", seen[2])
+			for i := 1; i <= 2; i++ {
+				code, reply := postTo(t, s, "/v1/messages", anthBody)
+				if i == 1 && (code != 400 || reply != tc.errBody) || i == 2 && code != 200 || len(seen) != i {
+					t.Fatalf("request %d: %d calls, status %d: %s", i, len(seen), code, reply)
+				}
+				assertSwappedDeepSeekTools(t, seen[i-1])
+				if got := gjson.GetBytes(seen[i-1], "output_config.effort").String(); got != "max" {
+					t.Fatalf("effort = %s", got)
+				}
 			}
 		})
 	}
@@ -1326,7 +1298,7 @@ func TestDeepSeekWebToolsRefusalFallback(t *testing.T) {
 		assertSwappedDeepSeekTools(t, seen[1])
 	})
 
-	t.Run("passthrough/retry also 400 does not poison markUnfit", func(t *testing.T) {
+	t.Run("passthrough/repeated refusals preserve tools", func(t *testing.T) {
 		var seen [][]byte
 		s := newStub(t, func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
@@ -1340,17 +1312,13 @@ func TestDeepSeekWebToolsRefusalFallback(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			io.WriteString(w, deepSeekWebToolsStream)
 		})
-		if code, _ := postTo(t, s, "/v1/messages", anthBody); code != 400 {
-			t.Fatalf("req1 status=%d, want 400", code)
+		for i, want := range []int{400, 400, 200} {
+			code, reply := postTo(t, s, "/v1/messages", anthBody)
+			if code != want || len(seen) != i+1 || want == 400 && !strings.Contains(reply, "client tools can only be used together") {
+				t.Fatalf("request %d: %d calls, status %d: %s", i+1, len(seen), code, reply)
+			}
+			assertSwappedDeepSeekTools(t, seen[i])
 		}
-		if len(seen) != 2 {
-			t.Fatalf("req1 upstream calls = %d, want 2", len(seen))
-		}
-		// Because retry also failed with 400, markUnfit must NOT have been set.
-		if code, reply := postTo(t, s, "/v1/messages", anthBody); code != 200 {
-			t.Fatalf("req2 status=%d reply=%s", code, reply)
-		}
-		assertSwappedDeepSeekTools(t, seen[2])
 	})
 
 	t.Run("translated/chat generic tools: 400 does not retry or markUnfit", func(t *testing.T) {
@@ -1380,7 +1348,7 @@ func TestDeepSeekWebToolsRefusalFallback(t *testing.T) {
 		assertSwappedDeepSeekTools(t, seen[1])
 	})
 
-	t.Run("translated/chat refusal retries unswapped and remembers unfit", func(t *testing.T) {
+	t.Run("translated/chat refusal preserves tools and effort", func(t *testing.T) {
 		var seen [][]byte
 		s := newStub(t, func(w http.ResponseWriter, r *http.Request) {
 			b, _ := io.ReadAll(r.Body)
@@ -1395,27 +1363,15 @@ func TestDeepSeekWebToolsRefusalFallback(t *testing.T) {
 			io.WriteString(w, deepSeekWebToolsStream)
 		})
 		chatBody := `{"model":"ds/deepseek-flash","stream":true,"reasoning_effort":"high","web_search_options":{},"messages":[{"role":"user","content":"search"}]}`
-		if code, reply := postTo(t, s, "/v1/chat/completions", chatBody); code != 200 {
-			t.Fatalf("req1 status=%d reply=%s", code, reply)
-		}
-		if len(seen) != 2 {
-			t.Fatalf("req1 upstream calls = %d, want 2", len(seen))
-		}
-		assertSwappedDeepSeekTools(t, seen[0])
-		if bytes.Contains(seen[1], []byte("deepseek_web_search")) || !bytes.Contains(seen[1], []byte("web_search_20250305")) {
-			t.Fatalf("translated retry did not fall back: %s", seen[1])
-		}
-		if got := gjson.GetBytes(seen[1], "output_config.effort").String(); got != "high" {
-			t.Fatalf("translated retry lost output_config.effort=high: %s", seen[1])
-		}
-		if code, reply := postTo(t, s, "/v1/chat/completions", chatBody); code != 200 {
-			t.Fatalf("req2 status=%d reply=%s", code, reply)
-		}
-		if len(seen) != 3 {
-			t.Fatalf("req2 upstream calls = %d total, want 3", len(seen))
-		}
-		if bytes.Contains(seen[2], []byte("deepseek_web_search")) || !bytes.Contains(seen[2], []byte("web_search_20250305")) {
-			t.Fatalf("translated req2 still swapped after markUnfit: %s", seen[2])
+		for i, want := range []int{400, 200} {
+			code, reply := postTo(t, s, "/v1/chat/completions", chatBody)
+			if code != want || len(seen) != i+1 || want == 400 && !strings.Contains(reply, "server-side tool calls (deepseek_web_search, deepseek_read_url) are unavailable") {
+				t.Fatalf("request %d: %d calls, status %d: %s", i+1, len(seen), code, reply)
+			}
+			assertSwappedDeepSeekTools(t, seen[i])
+			if got := gjson.GetBytes(seen[i], "output_config.effort").String(); got != "high" {
+				t.Fatalf("effort = %s", got)
+			}
 		}
 	})
 }

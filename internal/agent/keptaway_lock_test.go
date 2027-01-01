@@ -31,7 +31,7 @@ func TestOwnWritesDuringASyncWithALinkedConfig(t *testing.T) {
 	s.Port = 3593
 	// an address on another machine and keys in settings.json: what the
 	// filter would weigh, with the LAN key, were it not magpie's own
-	s.PluginProxy = "http://proxy.example:8080"
+	s.Proxy = "direct"
 	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
@@ -43,8 +43,8 @@ func TestOwnWritesDuringASyncWithALinkedConfig(t *testing.T) {
 			return settings.Save(s)
 		}})
 	})
-	if got := settings.Load(); !slices.Equal(got.TrayUsages, want) || got.PluginProxy != "http://proxy.example:8080" {
-		t.Errorf("settings as written: tray cards %v, plugin proxy %q", got.TrayUsages, got.PluginProxy)
+	if got := settings.Load(); !slices.Equal(got.TrayUsages, want) || got.Proxy != "direct" {
+		t.Errorf("settings as written: tray cards %v, proxy %q", got.TrayUsages, got.Proxy)
 	}
 }
 

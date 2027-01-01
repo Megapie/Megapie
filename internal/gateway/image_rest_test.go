@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"net/http"
 	"testing"
 	"time"
 
@@ -37,8 +36,14 @@ func TestCodexImageRowIsTheRefusalsResetTime(t *testing.T) {
 	}
 	none("before any refusal")
 	at := time.Now().Add(3 * time.Hour).Truncate(time.Second)
-	body := []byte(`{"error":{"type":"usage_limit_reached","resets_at":` + itoa(int(at.Unix())) + `}}`)
-	restDrawer(&c, http.StatusTooManyRequests, readError(body))
+	remember := func(c *candidate) {
+		id := c.restID()
+		restingUntil.Lock()
+		restingUntil.m[id] = at
+		restingUntil.note[id] = Rest{Key: id, Model: c.model, Until: at, By: "resets", Why: failQuota, agent: c.p.Account.Agent, user: c.p.Account.User}
+		restingUntil.Unlock()
+	}
+	remember(&c)
 	w := row(card())
 	if w.Lane != provider.ImageLane || !w.Aside || w.ResetsAt == nil || w.ResetsAt.Sub(at).Abs() > 2*time.Second || w.Display != "Used up" || w.Used != 0 || !w.Text {
 		t.Fatalf("after the refusal the row = %+v, want used up until %v and no share", w, at)
@@ -46,12 +51,12 @@ func TestCodexImageRowIsTheRefusalsResetTime(t *testing.T) {
 	// another account's refusal is not this one's
 	other := candidate{p: provider.Provider{ID: "codex", Account: &provider.Account{Agent: "codex", User: "other@example.com"}}, model: codexDrawer}
 	t.Cleanup(func() { clearRest(other.restID()) })
-	restDrawer(&other, http.StatusTooManyRequests, readError(body))
+	remember(&other)
 	clearRest(c.restID())
 	none("with the rest lifted")
 	// a chat model's rest on the account is not the image allowance
 	chat := candidate{p: c.p, model: "gpt-5"}
 	t.Cleanup(func() { clearRest(chat.restID()) })
-	restDrawer(&chat, http.StatusTooManyRequests, readError(body))
+	remember(&chat)
 	none("after a chat model's rest")
 }

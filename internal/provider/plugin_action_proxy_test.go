@@ -6,18 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
-// A card's button (auth.action) is run as its account, so it goes
-// through the proxy that account's requests go through: its own, else
-// its provider's, never the global one past them (chen on Discord: each
-// account given a proxy of its own so they don't share one address). A
-// card the plugin names differently from the sign-in is still its
-// account's.
-func TestPluginCardActionGoesThroughItsProxy(t *testing.T) {
+func TestPluginCardActionUsesItsAccount(t *testing.T) {
 	bun := testenv.Bun(t)
 	home := claudeHome(t)
 	t.Setenv("MAGPIE_BUN", bun)
@@ -51,36 +44,26 @@ func TestPluginCardActionGoesThroughItsProxy(t *testing.T) {
 	if keys["a@fake"] == "" || keys["full@fake"] == "" {
 		t.Fatalf("the accounts: %v", keys)
 	}
-	const own, prov = "http://10.0.0.7:3128", "socks5://10.0.0.8:1080"
-	setProxies(t, PluginID("fakeco"), prov, map[string]string{"a@fake": own})
 
 	was := pluginAccountAction
 	t.Cleanup(func() { pluginAccountAction = was })
-	via := map[string]string{}
+	var calls []string
 	pluginAccountAction = func(ctx context.Context, provider, account, id string) (plugin.ActionResult, error) {
-		via[account] = netproxy.Choice(ctx)
+		calls = append(calls, account)
 		return plugin.ActionResult{Message: "done"}, nil
 	}
-	press := func(user string) string {
+	press := func(user, key string) {
 		t.Helper()
-		clear(via)
+		calls = nil
 		if _, err := RunPluginAction(ctx, "fakeco", user, "top-up"); err != nil {
 			t.Fatalf("%s: %v", user, err)
 		}
-		if len(via) != 1 {
-			t.Fatalf("%s: ran %v", user, via)
+		if len(calls) != 1 || calls[0] != key {
+			t.Fatalf("%s: got %v, want only %q", user, calls, key)
 		}
-		for _, v := range via {
-			return v
-		}
-		return ""
 	}
-	if v := press("a@fake"); v != own || via[keys["a@fake"]] != own {
-		t.Errorf("the account with its own proxy: through %q (%v), want %q", v, via, own)
-	}
-	if v := press("Full@Fake"); v != prov || via[keys["full@fake"]] != prov {
-		t.Errorf("the account following its provider: through %q (%v), want %q", v, via, prov)
-	}
+	press("a@fake", keys["a@fake"])
+	press("Full@Fake", keys["full@fake"])
 	// the plugin's own name for a@fake on its card
 	notePluginCardKey(PluginID("fakeco"), "Team A owner", keys["a@fake"])
 	t.Cleanup(func() {
@@ -88,7 +71,5 @@ func TestPluginCardActionGoesThroughItsProxy(t *testing.T) {
 		delete(pluginCardKeys.m, PluginID("fakeco")+"\x00team a owner")
 		pluginCardKeys.Unlock()
 	})
-	if v := press("Team A owner"); v != own || via[keys["a@fake"]] != own {
-		t.Errorf("a card named by the plugin: through %q (%v), want a@fake's %q", v, via, own)
-	}
+	press("Team A owner", keys["a@fake"])
 }

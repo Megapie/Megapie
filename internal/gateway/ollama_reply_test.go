@@ -6,7 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // A model that makes two calls at once may write their arguments by turns.
@@ -67,5 +72,33 @@ func TestOllamaReplyCallsInOrder(t *testing.T) {
 	want := []string{"0call_0 b{}", `1call_1 c{"x":1}`, "2call_2 d{}"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
+// Many OpenAI-compatible vendors say an account is out of credit in a 200. An
+// Ollama client is told so, as Ollama tells an error, and as every other
+// client of the vendor is: it was given an empty answer that ended well.
+func TestOllamaClientIsToldAnErrorSaidInA200(t *testing.T) {
+	for said, reply := range map[string]string{
+		"an object": `{"error":{"message":"insufficient quota, please recharge","type":"insufficient_quota"}}`,
+		"words":     `{"error":"insufficient quota, please recharge"}`,
+	} {
+		for path, ask := range map[string]string{
+			"/api/chat":     `{"model":"up/m1","stream":%v,"messages":[{"role":"user","content":"hello"}]}`,
+			"/api/generate": `{"model":"up/m1","stream":%v,"prompt":"hello"}`,
+		} {
+			for _, stream := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s, %s, stream %v", said, path, stream), func(t *testing.T) {
+					wholeVendor(t, provider.Chat, func(w http.ResponseWriter, _ int32) {
+						w.Header().Set("Content-Type", "application/json")
+						io.WriteString(w, reply)
+					})
+					code, body := post(t, path, fmt.Sprintf(ask, stream))
+					if code < 400 || !strings.Contains(gjson.Get(body, "error").String(), "insufficient quota") || strings.Contains(body, `"done"`) {
+						t.Errorf("the client got %d: %s", code, body)
+					}
+				})
+			}
+		}
 	}
 }

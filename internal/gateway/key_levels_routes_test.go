@@ -222,8 +222,7 @@ func TestKeyLevelsHoldGroupsAndFallbacks(t *testing.T) {
 	}
 }
 
-// A provider's own Fallback is held as the model asked is.
-func TestKeyLevelsHoldAProvidersFallback(t *testing.T) {
+func TestKeyLevelsHoldEachExplicitRequest(t *testing.T) {
 	plan, spare := &fake{t: t, code: 429, reply: `{"error":{"message":"slow down"}}`}, &fake{t: t, reply: `{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`}
 	twoProviders(t, plan, spare)
 	for _, m := range []string{"plan/m1", "spare/m2"} {
@@ -234,8 +233,12 @@ func TestKeyLevelsHoldAProvidersFallback(t *testing.T) {
 	keys, secrets := newCaller(t, "Held")
 	holdLevels(t, keys[0].ID, "", "medium")
 	w := keyDo(New().Handler(), secrets[0], "POST", "/v1/chat/completions", levelBody(levelClients[0].body, "plan/m1", "high"))
-	if w.Code != 200 || gjson.GetBytes(plan.got, "reasoning_effort").String() != "medium" || gjson.GetBytes(spare.got, "reasoning_effort").String() != "medium" {
+	if w.Code != 429 || w.Body.String() != plan.reply || plan.calls != 1 || gjson.GetBytes(plan.got, "reasoning_effort").String() != "medium" || spare.calls != 0 {
 		t.Fatalf("%d %s: %s, then %s", w.Code, w.Body, plan.got, spare.got)
+	}
+	w = keyDo(New().Handler(), secrets[0], "POST", "/v1/chat/completions", levelBody(levelClients[0].body, "spare/m2", "high"))
+	if w.Code != 200 || plan.calls != 1 || spare.calls != 1 || gjson.GetBytes(spare.got, "reasoning_effort").String() != "medium" {
+		t.Fatalf("explicit request: %d %s, upstream %s", w.Code, w.Body, spare.got)
 	}
 }
 

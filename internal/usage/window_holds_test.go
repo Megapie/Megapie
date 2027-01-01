@@ -588,10 +588,12 @@ func TestHoldsPriceTheModelTheReplyNamed(t *testing.T) {
 	if pr := priceOf(swapped); pr == nil || pr.Input != 1.25 {
 		t.Fatalf("a call answered by another model wasn't priced as that one: %+v", pr)
 	}
+	// and so is one the user lists by another model's id: the vendor was
+	// asked for gpt-5.5
 	alias := swapped
 	alias.Wire = alias.Served
-	if pr := priceOf(alias); pr == nil || pr.Input != 5 {
-		t.Fatalf("a call sent by its upstream name lost its own API price: %+v", pr)
+	if pr := priceOf(alias); pr == nil || pr.Input != 1.25 {
+		t.Fatalf("a call sent as gpt-5.5 wasn't at its API price: %+v", pr)
 	}
 	// one with no price leaves the asked model's own standing
 	own := Record{Provider: "relay", Model: "claude-opus-4-7", Served: "house-model-x"}

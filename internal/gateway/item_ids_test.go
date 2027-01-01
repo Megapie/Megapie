@@ -166,10 +166,7 @@ func TestCopilotTakesAnotherVendorsItemIDs(t *testing.T) {
 	checkSent(t, asked[0])
 }
 
-// A relay in front of OpenAI, which magpie can't tell from any other
-// upstream, refuses the ids as OpenAI does: asked once more with ids it
-// takes, and from then on asked that way at once.
-func TestRelayRefusingItemIDsAskedAgain(t *testing.T) {
+func TestRelayPassesItemIDRefusal(t *testing.T) {
 	fresh(t)
 	up := &idChecker{check: true}
 	srv := httptest.NewServer(up)
@@ -180,16 +177,22 @@ func TestRelayRefusingItemIDsAskedAgain(t *testing.T) {
 	s := New()
 	for turn := range 2 {
 		rec := codexPostTo(s, `{"model":"relay/gpt-6.1","stream":true,"store":false,"input":[`+museConversation+`]}`)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "DONE") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "invalid_value") || !strings.Contains(rec.Body.String(), "input[1].id") {
 			t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
 		}
 	}
 	asked := up.asked()
-	if len(asked) != 3 {
-		t.Fatalf("asked the relay %d times, want 2 for the first turn and 1 for the second", len(asked))
+	if len(asked) != 2 {
+		t.Fatalf("relay got %d calls for two turns", len(asked))
 	}
-	checkSent(t, asked[1])
-	checkSent(t, asked[2])
+	for i, input := range asked {
+		b, _ := json.Marshal(input)
+		for _, want := range []string{museReasoningID, "muse-sealed", "call_muse_1", "I fixed main.go", "fix the login bug"} {
+			if !strings.Contains(string(b), want) {
+				t.Errorf("turn %d omitted %q: %s", i+1, want, b)
+			}
+		}
+	}
 }
 
 // OpenCode, where Muse made them, gets Muse's items as Codex sent them:
@@ -750,10 +753,7 @@ var copilotOwnID = "msg_" + strings.Repeat("a", 424) // 428 characters
 var copilotOwnTurn = `{"type":"message","id":"` + copilotOwnID + `","role":"assistant","content":[{"type":"output_text","text":"I fixed main.go"}]},
   {"type":"message","role":"user","content":[{"type":"input_text","text":"now add a test"}]}`
 
-// A relay in front of OpenAI, which magpie can't tell from any other
-// upstream, turns the too-long id away as OpenAI words it: asked once
-// more with ids it takes, and from then on asked that way at once.
-func TestRelayRefusingOverlongItemIDsAskedAgain(t *testing.T) {
+func TestRelayPassesOverlongItemIDRefusal(t *testing.T) {
 	fresh(t)
 	up := &idChecker{check: true}
 	srv := httptest.NewServer(up)
@@ -764,36 +764,25 @@ func TestRelayRefusingOverlongItemIDsAskedAgain(t *testing.T) {
 	s := New()
 	for turn := range 2 {
 		rec := codexPostTo(s, `{"model":"relay/gpt-6.1","stream":true,"store":false,"input":[`+copilotOwnTurn+`]}`)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "DONE") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "string_too_long") || !strings.Contains(rec.Body.String(), "input[0].id") {
 			t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
 		}
 	}
 	asked := up.asked()
-	if len(asked) != 3 {
-		t.Fatalf("asked the relay %d times, want 2 for the first turn and 1 for the second", len(asked))
+	if len(asked) != 2 {
+		t.Fatalf("relay got %d calls for two turns", len(asked))
 	}
-	b, _ := json.Marshal(asked[0])
-	if !strings.Contains(string(b), `"`+copilotOwnID+`"`) {
-		t.Errorf("the first ask went without the id it was refused over: %s", b)
-	}
-	for i, input := range asked[1:] {
-		for _, it := range input {
-			if id, ok := it["id"].(string); ok && (len(id) > 64 || !openaiItemID.MatchString(id)) {
-				t.Errorf("ask %d: item id %q sent", i+2, id)
-			}
+	for i, input := range asked {
+		if len(input) != 2 || input[0]["id"] != copilotOwnID {
+			t.Errorf("turn %d lost its id: %v", i+1, input)
 		}
 		if b, _ := json.Marshal(input); !strings.Contains(string(b), "I fixed main.go") || !strings.Contains(string(b), "now add a test") {
-			t.Errorf("ask %d: the items' words not kept: %s", i+2, b)
+			t.Errorf("ask %d: the items' words not kept: %s", i+1, b)
 		}
 	}
 }
 
-// A Chat client's turn that carries a Responses upstream's sealed
-// reasoning in its call's id (reasoning_carry, #4798) goes to another
-// Responses upstream, a relay that checks ids as OpenAI does: the sealed
-// item goes back with its id bound, as the relayed request's would be,
-// and not every turn of the session refused the same way (#5812).
-func TestChatCarriedSealedAskedWithPlainIDs(t *testing.T) {
+func TestChatCarriedSealedKeepsID(t *testing.T) {
 	fresh(t)
 	up := &idChecker{check: true}
 	srv := httptest.NewServer(up)
@@ -813,28 +802,19 @@ func TestChatCarriedSealedAskedWithPlainIDs(t *testing.T) {
 	s := New()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(ask)))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "DONE") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "string too long") || !strings.Contains(rec.Body.String(), "input[1].id") {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	asked := up.asked()
-	if len(asked) != 2 {
-		t.Fatalf("asked the relay %d times, want the refusal and the ask again", len(asked))
+	if len(asked) != 1 {
+		t.Fatalf("asked the relay %d times, want one refusal", len(asked))
 	}
 	b, _ := json.Marshal(asked[0])
 	if !strings.Contains(string(b), `"encrypted_content":"copilot-sealed"`) {
 		t.Errorf("the first ask went without the seal it was refused over: %s", b)
 	}
-	var overlong bool
-	for _, it := range asked[1] {
-		if id, ok := it["id"].(string); ok && (len(id) > 64 || !openaiItemID.MatchString(id)) {
-			overlong = true
-			t.Errorf("item id %q sent", id)
-		}
-	}
-	if !overlong {
-		if b, _ := json.Marshal(asked[1]); !strings.Contains(string(b), `"encrypted_content":"copilot-sealed"`) {
-			t.Errorf("the ask again went without the seal: %s", b)
-		}
+	if !strings.Contains(string(b), "rs_"+strings.Repeat("a", 425)) || !strings.Contains(string(b), "call_copilot_1") {
+		t.Errorf("changed item: %s", b)
 	}
 }
 
@@ -865,12 +845,6 @@ func (u *liteLLMAzure) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, `{"error":{"message":`+string(msg)+`,"type":null,"param":null,"code":"400"}}`)
 }
 
-// et84121's case (#5812): a Pi session on the OpenAI Responses API, its
-// saved reasoning at input[58] with an id of 484 characters, sent to a
-// LiteLLM route to Azure. magpie can't tell LiteLLM checks ids, so the
-// first ask goes as it came; the refusal LiteLLM passes on is read, the
-// turn is asked once more with ids Azure takes, and the next turn goes
-// that way at once instead of failing like the one before.
 func TestLiteLLMAzureRefusingOverlongReasoningID(t *testing.T) {
 	fresh(t)
 	up := &liteLLMAzure{idChecker{check: true}}
@@ -893,28 +867,26 @@ func TestLiteLLMAzureRefusingOverlongReasoningID(t *testing.T) {
 	for turn := range 2 {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(ask)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "DONE") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "litellm.BadRequestError") || !strings.Contains(rec.Body.String(), "input[58].id") || !strings.Contains(rec.Body.String(), "484") {
 			t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
 		}
 	}
 	asked := up.asked()
-	if len(asked) != 3 {
-		t.Fatalf("asked LiteLLM %d times, want 2 for the first turn and 1 for the second", len(asked))
+	if len(asked) != 2 {
+		t.Fatalf("asked LiteLLM %d times, want one per turn", len(asked))
 	}
 	if id, _ := asked[0][58]["id"].(string); id != rsID {
 		t.Errorf("the first ask's input[58] id is %d characters, want the 484 it came with", len(id))
 	}
-	for i, input := range asked[1:] {
+	for i, input := range asked {
 		if len(input) != len(items) {
-			t.Errorf("ask %d: %d items, want %d", i+2, len(input), len(items))
+			t.Fatalf("ask %d: %d items, want %d", i+1, len(input), len(items))
 		}
-		for _, it := range input {
-			if id, ok := it["id"].(string); ok && (len(id) > 64 || !openaiItemID.MatchString(id)) {
-				t.Errorf("ask %d: item id of %d characters sent", i+2, len(id))
-			}
+		if input[58]["id"] != rsID {
+			t.Errorf("turn %d lost original id", i+1)
 		}
 		if b, _ := json.Marshal(input); !strings.Contains(string(b), `"encrypted_content":"copilot-sealed"`) {
-			t.Errorf("ask %d: the reasoning's seal not kept", i+2)
+			t.Errorf("ask %d: the reasoning's seal not kept", i+1)
 		}
 	}
 }

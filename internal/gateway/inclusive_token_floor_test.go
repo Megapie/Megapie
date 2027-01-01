@@ -29,10 +29,7 @@ func TestInclusiveTokenFloorWords(t *testing.T) {
 	}
 }
 
-// The report's model-switch probe asked for one output token. Read the
-// vendor's inclusive floor and retry once with exactly that many tokens,
-// through the Responses upstream used by all three client protocols.
-func TestInclusiveTokenFloorRetriesAtTheStatedMinimum(t *testing.T) {
+func TestInclusiveTokenFloorIsReturnedToTheCaller(t *testing.T) {
 	for _, client := range []struct {
 		path string
 		body string
@@ -79,11 +76,13 @@ func TestInclusiveTokenFloorRetriesAtTheStatedMinimum(t *testing.T) {
 				asked = nil
 				rec := httptest.NewRecorder()
 				s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, client.path, strings.NewReader(fmt.Sprintf(client.body, tokens))))
-				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "ok") {
-					t.Fatalf("probe for %d tokens: status %d: %s", tokens, rec.Code, rec.Body.String())
-				}
-				if tokens == 1 && (len(asked) != 2 || asked[0] != 1 || asked[1] != 16) {
-					t.Errorf("the probe asked for %v tokens, want [1 16]", asked)
+				if tokens == 1 {
+					checkReply(t, rec.Code, rec.Body.String(), 400, "greater than or equal to 16")
+					if len(asked) != 1 || asked[0] != 1 {
+						t.Fatalf("probe sent %v, want [1]", asked)
+					}
+				} else {
+					checkReply(t, rec.Code, rec.Body.String(), 200, "ok")
 				}
 				if tokens == 32 && (len(asked) != 1 || asked[0] != 32) {
 					t.Errorf("the client's larger limit became %v, want [32]", asked)
@@ -92,8 +91,8 @@ func TestInclusiveTokenFloorRetriesAtTheStatedMinimum(t *testing.T) {
 			asked, stubborn = nil, true
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, client.path, strings.NewReader(fmt.Sprintf(client.body, 1))))
-			if rec.Code != http.StatusBadRequest || len(asked) != 2 || asked[0] != 1 || asked[1] != 16 {
-				t.Errorf("a stubborn vendor got status %d after %v tokens, want 400 after [1 16]", rec.Code, asked)
+			if rec.Code != http.StatusBadRequest || len(asked) != 1 || asked[0] != 1 || !strings.Contains(rec.Body.String(), "greater than or equal to 16") {
+				t.Errorf("a stubborn vendor got status %d after %v tokens, want 400 after [1]", rec.Code, asked)
 			}
 		})
 	}

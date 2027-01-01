@@ -11,12 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A turn refused with usage_limit_reached on the account Codex is signed
-// in to has that account read again at once (provider.CodexMayBeUsedUp),
-// for magpie to become Codex's provider before the next five-minute look:
-// the Codex app greys its Send on the account meanwhile (MasterYi on
-// Discord).
-func TestCodexUsedUpReplyAsksAtOnce(t *testing.T) {
+func TestCodexUsedUpDoesNotSwitchSignIn(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	var tried, models []string
 	usedUp(t, &tried, &models)
@@ -27,23 +22,17 @@ func TestCodexUsedUpReplyAsksAtOnce(t *testing.T) {
 	t.Cleanup(func() { codexMayBeUsedUp = old })
 
 	code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-	if code != 200 || !strings.Contains(body, "pong") {
+	if code != 429 || body != backendOut || strings.Join(tried, ",") != "acct-1" {
 		t.Fatalf("status %d: %s", code, body)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(asked, ",") != "me@example.com" {
-		t.Fatalf("asked %v, want me@example.com", asked)
+	if len(asked) != 0 {
+		t.Fatalf("triggered usage check for %v", asked)
 	}
 }
 
-// The same refusal with Codex's sign-in the only account: the turn is
-// relayed to ChatGPT as Codex sent it, and still has the account read
-// again at once. Only the next look, minutes on, made magpie Codex's
-// provider before, and the Codex app kept Send greyed until it was
-// restarted (unsplashz on Discord). A request signed by a ChatGPT account
-// magpie doesn't have (a Codex in WSL) asks nothing.
-func TestCodexUsedUpRelayedAsksAtOnce(t *testing.T) {
+func TestCodexRelayedQuotaDoesNotSwitchSignIn(t *testing.T) {
 	codexSignedIn(t)
 	var tried, models []string
 	usedUp(t, &tried, &models)
@@ -61,8 +50,8 @@ func TestCodexUsedUpRelayedAsksAtOnce(t *testing.T) {
 	got := strings.Join(asked, ",")
 	asked = nil
 	mu.Unlock()
-	if got != "me@example.com" {
-		t.Fatalf("asked %q, want me@example.com", got)
+	if got != "" {
+		t.Fatalf("triggered usage check for %s", got)
 	}
 
 	rec := httptest.NewRecorder()
@@ -150,13 +139,10 @@ func TestCodexHeldSignInServedWithoutRestart(t *testing.T) {
 		t.Fatalf("another sign-in routed as %s", id)
 	}
 
-	// end to end: the turn goes through routing, which answers in its own
-	// words (the vendor named) where the relay hands ChatGPT's on as they
-	// came
 	var tried, models []string
 	usedUp(t, &tried, &models)
 	code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-	if code != 429 || strings.Join(tried, ",") != "acct-1" || !strings.Contains(body, "ChatGPT: The usage limit") {
+	if code != 429 || strings.Join(tried, ",") != "acct-1" || body != backendOut {
 		t.Fatalf("not served through routing: %d %s tried %v", code, body, tried)
 	}
 }

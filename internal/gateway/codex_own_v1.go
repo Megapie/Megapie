@@ -29,7 +29,7 @@ var codexSignInToken = provider.CodexSignInAsKept
 // Discord). nil when that isn't the case: a model magpie serves, switched
 // off or a group; a model not OpenAI's; a request from another
 // computer or held by its gateway key. Codex's sign-in not to be had
-// (subscription accounts off in magpie, signed out, expired), why is what
+// (signed out or expired), why is what
 // the request is answered instead of the bare 404: what sends it here and
 // what to do.
 func codexOwnOffMagpie(r *http.Request, body []byte, model string) (to *http.Request, why string) {

@@ -179,8 +179,7 @@ func ownRows(since, until time.Time) ([]Row, *LogFault) {
 		return nil, f
 	}
 	rows, _, _, _ := ledgerWithShared(since, until, Filter{}, recs, nil, nil)
-	held := legacyImports().held
-	return slices.DeleteFunc(rows, func(r Row) bool { return r.Via != "" || held.holds(&r.Record) }), nil
+	return slices.DeleteFunc(rows, func(r Row) bool { return r.Via != "" }), nil
 }
 
 func remoteCallOf(r *Row) RemoteCall {

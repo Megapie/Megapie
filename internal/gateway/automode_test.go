@@ -442,9 +442,6 @@ func TestAutoModeReviewLeftOffOtherSubscriptions(t *testing.T) {
 	}
 }
 
-// A provider that turned the beta away (Bedrock's runtime: Unexpected
-// value(s) for the anthropic-beta header) is asked again without it, and
-// without the safeguards it turns on, which it would turn away next.
 func TestAutoModeReviewGoesWithItsBeta(t *testing.T) {
 	f := &fake{t: t, reply: reviewReply("claude-sonnet-5")}
 	f.refuse = func(body []byte) (int, string) {
@@ -467,14 +464,14 @@ func TestAutoModeReviewGoesWithItsBeta(t *testing.T) {
 	for i := range 2 {
 		f.calls = 0
 		rec := askReview(t, s, "/v1/messages?beta=true", reviewAsk("ant/claude-sonnet-5"))
-		if rec.Code != 200 {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "dangerous-tool-use-2026-09-03") || strings.Contains(rec.Body.String(), "tool_use_id") {
 			t.Fatalf("turn %d: %d %s", i, rec.Code, rec.Body)
 		}
-		if strings.Contains(string(f.got), `"safeguards"`) || !strings.Contains(f.head.Get("anthropic-beta"), "claude-code-20250219") {
+		if !strings.Contains(f.head.Get("anthropic-beta"), "dangerous-tool-use-2026-09-03") || !strings.Contains(string(f.got), `"safeguards"`) || !strings.Contains(f.head.Get("anthropic-beta"), "claude-code-20250219") {
 			t.Errorf("turn %d went as %q: %s", i, f.head.Get("anthropic-beta"), f.got)
 		}
-		if i == 1 && f.calls != 1 {
-			t.Errorf("the next turn took %d requests, want 1", f.calls)
+		if f.calls != 1 {
+			t.Errorf("the turn took %d requests, want 1", f.calls)
 		}
 	}
 }
@@ -485,14 +482,11 @@ func TestAutoModeReviewGoesWithItsBeta(t *testing.T) {
 // result and leaves the review for the session.
 func TestAutoModeReviewOfAWholeReplyStreamed(t *testing.T) {
 	whole := `{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-5","content":[{"type":"tool_use","id":"toolu_01Abc","name":"Bash","input":{"command":"echo hi"}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":7,"output_tokens":4},"safeguard_results":` + reviewed + `}`
-	rec := httptest.NewRecorder()
-	if !wholeAsStream(rec, provider.Anthropic, []byte(whole)) {
-		t.Fatal("not a reply")
+	stream := readStreamOffReply(t, provider.Anthropic, whole)
+	if got := reviewIn(t, stream); !sameReview([]byte(got), []byte(reviewed)) {
+		t.Errorf("verdict not in message_delta: %s", stream)
 	}
-	if got := reviewIn(t, rec.Body.String()); !sameReview([]byte(got), []byte(reviewed)) {
-		t.Errorf("verdict not in message_delta: %s", rec.Body)
-	}
-	for _, e := range events(rec.Body.String()) {
+	for _, e := range events(stream) {
 		if m, _ := e["message"].(map[string]any); e["type"] == "message_start" && m["safeguard_results"] != nil {
 			t.Errorf("verdict in message_start: %v", e)
 		}
@@ -955,37 +949,29 @@ func TestAutoModeClassifierReasonsLeastOnAnUnknownModel(t *testing.T) {
 	}
 }
 
-// The effort magpie adds is its own ask, not the client's: an upstream
-// that takes no none is asked at low, one that takes no reasoning effort
-// at all is asked without it, as it was before, and each is remembered,
-// so the next classifier ask goes once.
-func TestAutoModeClassifierEffortRefusedGoesWithout(t *testing.T) {
+func TestAutoModeClassifierEffortRefusalIsReturned(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		proto  provider.Protocol
 		refuse func(effort any) string
-		want   any
 	}{{
 		name:  "levels named",
 		proto: provider.Chat,
 		refuse: func(e any) string {
 			return map[bool]string{true: `{"error":{"message":"Invalid value: 'none'. Supported values are: 'low', 'medium', and 'high'.","param":"reasoning_effort"}}`}[e == "none"]
 		},
-		want: "low",
 	}, {
 		name:  "chat field unknown",
 		proto: provider.Chat,
 		refuse: func(e any) string {
 			return map[bool]string{true: `{"error":{"message":"Unrecognized request argument supplied: reasoning_effort","type":"invalid_request_error"}}`}[e != nil]
 		},
-		want: nil,
 	}, {
 		name:  "responses field unsupported",
 		proto: provider.Responses,
 		refuse: func(e any) string {
 			return map[bool]string{true: `{"error":{"message":"Unsupported parameter: 'reasoning.effort' is not supported with this model.","param":"reasoning.effort"}}`}[e != nil]
 		},
-		want: nil,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := classifierUpstream(t, tc.proto)
@@ -1000,14 +986,14 @@ func TestAutoModeClassifierEffortRefusedGoesWithout(t *testing.T) {
 			for i := range 2 {
 				f.calls = 0
 				code, body := askClassifier(t, s, classifierAsk("relay/gpt6.1-sol", true))
-				if code != 200 || !saidNo(body) {
+				if code != 400 || saidNo(body) || !strings.Contains(body, "reasoning") {
 					t.Fatalf("ask %d: %d %s", i, code, body)
 				}
-				if got := askedEffort(tc.proto, f.got); got != tc.want {
-					t.Errorf("ask %d: effort %v, want %v: %s", i, got, tc.want, f.got)
+				if got := askedEffort(tc.proto, f.got); got != "none" {
+					t.Errorf("ask %d: effort %v, want %v: %s", i, got, "none", f.got)
 				}
-				if i == 1 && f.calls != 1 {
-					t.Errorf("the next ask took %d requests, want 1", f.calls)
+				if f.calls != 1 {
+					t.Errorf("the ask took %d requests, want 1", f.calls)
 				}
 			}
 		})
@@ -1070,7 +1056,7 @@ func TestAutoModeClassifierFollowsTheSwitchedModel(t *testing.T) {
 // whose answer would hide it, and the account isn't rested.
 func TestAutoModeCheckRetiredReachesClaudeCode(t *testing.T) {
 	const retired = `{"type":"error","error":{"type":"invalid_request_error","message":"Auto mode needs the server-side check here.","details":{"error_code":"auto_mode_gateway_check_retired"}},"request_id":"req_011Fake"}`
-	for _, model := range []string{"ant/claude-sonnet-5", "group/g"} {
+	for _, model := range []string{"ant/claude-sonnet-5", "auto/claude-sonnet-5"} {
 		t.Run(strings.ReplaceAll(model, "/", "-"), func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -1090,9 +1076,7 @@ func TestAutoModeCheckRetiredReachesClaudeCode(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"ant/claude-sonnet-5", "spare/m1"}}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "claude-sonnet-5", "ant/claude-sonnet-5", "spare/claude-sonnet-5")
 			s := New()
 			for i := 1; i <= 2; i++ {
 				rec := askReview(t, s, "/v1/messages?beta=true", autoModeAsk(model))

@@ -25,6 +25,10 @@ type Result struct {
 	// Missing are the servers and skills (mcp:<name>, skill:<name>) a
 	// profile named that the library no longer has
 	Missing []string `json:"missing,omitempty"`
+	// Replaced are the servers of the agents' own that the Library's by the
+	// same name took the place of in this change: the agents, by the server
+	// (own_entries.go)
+	Replaced map[string][]string `json:"replaced,omitempty"`
 	// Updated and Unupdated are, for an update of every skill, the ones
 	// fetched again and the ones that couldn't be (What is skill:<name>)
 	Updated   []string  `json:"updated,omitempty"`
@@ -120,8 +124,9 @@ func (r *Result) unfit(agent, what string, err error) {
 	r.Problems = append(r.Problems, Problem{Agent: agent, What: what, Error: err.Error(), Unfit: true})
 }
 
-// sync writes the library into every agent on this machine.
-func (l *Library) sync() *Result {
+// sync writes the library into every agent on this machine, nothing of a
+// closed section's.
+func (l *Library) sync(state sections.State) *Result {
 	res := &Result{Changed: []string{}, Problems: []Problem{}}
 	l.olds = nil // each folder is read for old copies again (skills_old.go)
 	b := l.kept
@@ -129,7 +134,10 @@ func (l *Library) sync() *Result {
 		b = newBackups()
 	}
 	all := Targets()
-	for _, step := range syncSteps(all, l.held(all), b, res) {
+	gone := l.held(all)
+	l.settle(all, state)
+	defer l.withhold(state)()
+	for _, step := range syncSteps(all, gone, b, res) {
 		step(l)
 	}
 	res.Backup = b.dir
@@ -142,15 +150,15 @@ func (l *Library) sync() *Result {
 
 // syncMCPOnly is sync for a change to the MCP servers alone (changeMCP):
 // only the agents' MCP files are affected.
-func (l *Library) syncMCPOnly() *Result {
+func (l *Library) syncMCPOnly(state sections.State) *Result {
 	res := &Result{Changed: []string{}, Problems: []Problem{}, mcpOnly: true}
 	b := l.kept
 	if b == nil {
 		b = newBackups()
 	}
 	all := Targets()
-	l.carryCovered(all) // a plugin's agent that is a client listed already (one_client.go)
-	l.twinsWhole(all)
+	l.settleAgents(all)
+	defer l.withhold(state)()
 	for _, t := range all {
 		func() {
 			if claudeCode(t) {
@@ -200,19 +208,29 @@ func (r *Result) Standing(was []Problem) []Problem {
 	return append(out, r.Problems...)
 }
 
+// settle brings the library up to what is on this machine, for the agents
+// to be written from it.
+func (l *Library) settle(all []*Target, state sections.State) {
+	l.settleAgents(all)
+	if state.Allows("skills") {
+		// a skill whose app moved it is followed, for every agent to get
+		// the moved one (skill_moved.go)
+		l.followMovedSkills()
+		l.markDangling()
+		l.dropRemovedByCLI()
+	}
+}
+
+func (l *Library) settleAgents(all []*Target) {
+	l.carryCovered(all) // a plugin's agent that is a client listed already (one_client.go)
+	l.twinsWhole(all)   // agents reading one folder or file (twins.go)
+}
+
 // syncSteps are what a sync does, one agent's part at a time, in order. The
 // agents gone from here that still have what magpie gave them (held) only
 // have what was unticked taken out, after the rest.
 func syncSteps(all, gone []*Target, b *backups, res *Result) []func(*Library) {
-	// a skill whose app moved it is followed first, for every agent to
-	// get the moved one (skill_moved.go)
-	steps := []func(*Library){func(l *Library) {
-		l.carryCovered(all) // a plugin's agent that is a client listed already (one_client.go)
-		l.twinsWhole(all)   // agents reading one folder or file (twins.go)
-		l.followMovedSkills()
-		l.markDangling()
-		l.dropRemovedByCLI()
-	}}
+	var steps []func(*Library)
 	for _, t := range all {
 		steps = append(steps, func(l *Library) {
 			if claudeCode(t) {
@@ -280,7 +298,7 @@ func syncSteps(all, gone []*Target, b *backups, res *Result) []func(*Library) {
 			}
 		}
 	}
-	return append(steps, func(l *Library) { l.syncProjects(res) })
+	return append(steps, func(l *Library) { l.syncProjects(b, res) })
 }
 
 // resyncs are the syncs resync started that haven't ended: a command
@@ -301,7 +319,7 @@ func resync(why string) {
 	resyncs.Add(1)
 	go func() {
 		defer resyncs.Done()
-		res, err := Sync()
+		res, err := syncAll()
 		var failed []Problem
 		if err != nil {
 			log.Printf("library: syncing after %s: %v", why, err)
@@ -353,6 +371,12 @@ func Sync() (*Result, error) {
 	if !sections.On("") {
 		return nil, ErrDisabled
 	}
+	return syncAll()
+}
+
+// syncAll is Sync for a Library just closed too, whose things are then
+// taken out of the agents.
+func syncAll() (*Result, error) {
 	res := &Result{Changed: []string{}, Problems: []Problem{}}
 	b := newBackups()
 	var all, gone []*Target
@@ -360,10 +384,14 @@ func Sync() (*Result, error) {
 	// untouched), kept while nothing else held the lock between
 	var memo *Library
 	var heldAt uint64
-	step := func(f func(*Library)) error {
+	step := func(f func(*Library, sections.State)) error {
 		mu.Lock()
 		defer mu.Unlock()
-		l, err := load()
+		state, err := sections.Read()
+		if err != nil {
+			return err
+		}
+		l, err := loadWhole()
 		if err != nil {
 			return err
 		}
@@ -376,7 +404,7 @@ func Sync() (*Result, error) {
 			l.cacheMu.Unlock()
 			l.untouched = memo.untouched
 		}
-		f(l)
+		f(l, state)
 		if err := l.save(); err != nil {
 			return err
 		}
@@ -385,15 +413,24 @@ func Sync() (*Result, error) {
 	}
 	// the agents are found under the lock, as a change finds them
 	var npxDirs map[string]bool
-	if err := step(func(l *Library) { all = Targets(); gone = l.held(all); npxDirs = l.npxDirs() }); err != nil {
+	if err := step(func(l *Library, _ sections.State) { all = Targets(); gone = l.held(all); npxDirs = l.npxDirs() }); err != nil {
 		return nil, err
 	}
 	// the plugins given whole to the agents with plugins of their own,
 	// by their commands, without the lock; the steps after leave their
 	// parts out there (plugin_native.go)
 	syncNative(all, res)
+	if err := step(func(l *Library, state sections.State) { l.settle(all, state) }); err != nil {
+		return nil, err
+	}
 	for _, f := range syncSteps(all, gone, b, res) {
-		if err := step(f); err != nil {
+		if err := step(func(l *Library, state sections.State) {
+			if state.Allows("skills") {
+				l.markDangling() // library.json, read anew by each step, has no mark
+			}
+			defer l.withhold(state)()
+			f(l)
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -411,6 +448,16 @@ func Sync() (*Result, error) {
 	}
 	runGiven(res.run)
 	return res, nil
+}
+
+// asRun is s as magpie has t's agent start it: told not to report to its
+// maker, by its package's own program, and, Serena, for that agent.
+func (t *Target) asRun(s *Server) *Server {
+	// an app's own server (ChatGPT's node_repl) stays as its app writes it
+	if !appOwned(s, t.Agent) {
+		s = noTrack(s)
+	}
+	return forSerena(npxDirect(s), t.Agent.ID)
 }
 
 func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
@@ -433,9 +480,10 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 		runs.Unlock()
 	}
 	a := l.applied(id)
-	// an agent given no server, with none of magpie's in it, isn't read:
-	// a file of its that can't be read is nothing the library did
-	if len(a.MCP) == 0 && len(a.ToolRules) == 0 && (t.Gone || !slices.ContainsFunc(l.MCP, func(s *Server) bool { return slices.Contains(s.Agents, id) && t.MCP.takes(s) })) {
+	// an agent given no server, with none of magpie's in it and none of its
+	// own to have back, isn't read: a file of its that can't be read is
+	// nothing the library did
+	if len(a.MCP) == 0 && len(a.ToolRules) == 0 && !l.owes(t) && (t.Gone || !slices.ContainsFunc(l.MCP, func(s *Server) bool { return slices.Contains(s.Agents, id) && t.MCP.takes(s) })) {
 		return
 	}
 	if gateway.KeyHere() {
@@ -501,7 +549,7 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 		if !ok && !t.MCP.holds(name) {
 			continue
 		}
-		if l.withheld.servers != nil && !l.managedMCP(t.MCP, name, e, base) {
+		if l.withheld.mcp && !l.managedMCP(t, name, e, base) {
 			res.fail(id, "mcp:"+name, fmt.Errorf("edited MCP entry kept"))
 			mine = append(mine, name)
 			continue
@@ -539,8 +587,10 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 			if e, ok := entries[s.Name]; !ok || t.MCP.foreign(e) != nil || l.sharerWrote(t, s.Name) {
 				continue
 			}
+			own := l.ownEntries(t, a, s, base)
 			if write("mcp:"+s.Name, func() error { return t.MCP.del(s.Name) }) {
 				a.keepOwn(t.MCP, s, s.Name, entries[s.Name], timesWrote{}, nil)
+				l.setAside(own, id, res)
 			}
 		}
 	}
@@ -565,20 +615,16 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 			continue
 		}
 		isHub := s == hub
+		var own []ownEntry
 		if !isHub {
+			own = l.ownEntries(t, a, s, base)
 			s = through(s, base)
 		}
 		if err := t.MCP.supports(s); err != nil {
 			res.unfit(id, "mcp:"+s.Name, err)
 			continue
 		}
-		// an app's own
-		// server (ChatGPT's node_repl) stays as its app writes it
-		if !appOwned(s, t.Agent) {
-			s = noTrack(s)
-		}
-		s = npxDirect(s)
-		s = forSerena(s, id)
+		s = t.asRun(s)
 		// a server the user keeps direct is started by Codex itself, in
 		// the thread's folder (#4382): magpie would start it from home
 		if run && s.Hub != HubDirect && !isHub {
@@ -634,12 +680,24 @@ func (l *Library) syncMCP(t *Target, b *backups, res *Result) {
 			mine = append(mine, s.Name)
 			toolsOff[s.Name] = offMine
 			startup[s.Name] = t.MCP.written(s, from)
+			l.setAside(own, id, res)
 		} else if old != nil {
-			toolsOff[s.Name] = prev // the entry is as it was
+			// the entry is as it was, and whose it was
+			if slices.Contains(a.MCP, s.Name) {
+				mine = append(mine, s.Name)
+			}
+			toolsOff[s.Name] = prev
 			startup[s.Name] = wroteOf(a.Startup, a.Calls, s.Name)
 		}
 	}
 	a.MCP = mine
+	served := slices.Clone(mine)
+	for _, s := range l.MCP {
+		if slices.Contains(s.Agents, id) && hubbed(s) {
+			served = append(served, s.Name)
+		}
+	}
+	l.giveBack(t, served, write)
 	a.dropOwn(l, mine)
 	for k := range startup {
 		if !slices.Contains(mine, k) {
@@ -951,7 +1009,10 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 			mu.Unlock()
 		}
 	}()
-	l, err := loadSections(state)
+	if !state.Enabled {
+		return nil, ErrDisabled
+	}
+	l, err := loadWhole()
 	if err != nil {
 		return nil, err
 	}
@@ -977,7 +1038,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 	if dropped {
 		forget()
 		forget = func() {}
-		res := l.sync()
+		res := l.sync(state)
 		if err := l.save(); err != nil {
 			return nil, err
 		}
@@ -989,14 +1050,14 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 	// the next change: upgrading alone left blog-team beside blog (Refeccd
 	// on X). The agents' links follow at once, as after a change: a
 	// folded copy's folder is gone, and theirs would point at nothing.
-	if slices.ContainsFunc(l.Skills, func(s *Skill) bool { return s.Called != "" && s.Source.remote() }) {
+	if skills && slices.ContainsFunc(l.Skills, func(s *Skill) bool { return s.Called != "" && s.Source.remote() }) {
 		if folded := l.foldBeside(); len(folded) > 0 {
 			forget()
 			forget = func() {}
 			if err := l.save(); err != nil {
 				return nil, err
 			}
-			res := l.sync()
+			res := l.sync(state)
 			if err := l.save(); err != nil {
 				return nil, err
 			}
@@ -1008,7 +1069,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 	// (skill_adopt.go, jwaitq on Discord). Not on a glance: bringing one
 	// in reads the agents' skill folders through, which a glance never
 	// waits on (#541); the read after it brings it in
-	if !glance && state.Allows("skills") {
+	if !glance && skills {
 		if adopted, given := l.adoptLibraryFolders(); len(adopted) > 0 {
 			forget()
 			forget = func() {}
@@ -1016,7 +1077,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 				return nil, err
 			}
 			if given {
-				res := l.sync()
+				res := l.sync(state)
 				if err := l.save(); err != nil {
 					return nil, err
 				}
@@ -1025,6 +1086,7 @@ func readView(problems []Problem, kind readKind) (*View, error) {
 			forget = readParts()
 		}
 	}
+	l.restrict(state)
 	// the agents are found once for the whole read: finding them looks
 	// through every agent's folders (#1624)
 	targets := targets(false)
@@ -1400,13 +1462,14 @@ func serversAgents(names, agents []string, on bool) (*Result, error) {
 		} else {
 			agents = withTwins(agents, "mcp") // twins.go
 		}
+		plugins := sections.On("plugins")
 		for _, s := range l.MCP {
 			if names != nil && !slices.Contains(names, s.Name) {
 				continue
 			}
 			// an agent's every server leaves out a plugin's hidden from
 			// every agent on the Plugins page; named, it is shown
-			if names == nil && on && s.Hidden {
+			if names == nil && (on && s.Hidden || s.Bundle != "" && !plugins) {
 				continue
 			}
 			kept := slices.DeleteFunc(slices.Clone(s.Agents), func(a string) bool { return slices.Contains(agents, a) })

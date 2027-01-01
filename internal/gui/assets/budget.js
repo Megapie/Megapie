@@ -57,7 +57,7 @@ const budgetNote = (b) => b?.tokens
   ? t(b.cacheReads ? "Counted from MegaPie's usage: every call to this provider, from any agent or key, its uncached input, output, cache writes and cache reads" : "Counted from MegaPie's usage: every call to this provider, from any agent or key, its uncached input, output and cache writes")
   : t("A local estimate: what this computer sent the provider, at the Usage page's prices. The vendor's bill may differ");
 function budgetTip(b) {
-  const lines = [b.unknown ? t("MegaPie's usage can't be read right now, so the provider is held rather than spend past its budget") : b.held ? t(b.tokens ? "Used up: MegaPie passes this provider over, to a group's other providers and the fallbacks, until the budget renews" : "Spent: MegaPie passes this provider over, to a group's other providers and the fallbacks, until the budget renews") : ""];
+  const lines = [b.unknown ? t("MegaPie's usage can't be read right now, so the provider is held rather than spend past its budget") : b.held ? t(b.tokens ? "Token budget reached. MegaPie skips this provider until the budget resets." : "Spend budget reached. MegaPie skips this provider until the budget resets.") : ""];
   if (b.unreadFile) lines.push(logUnreadTip(b.unreadFile));
   if (b.reset && !b.unknown) lines.push(resetTip(new Date(b.reset)));
   return lines.filter(Boolean).concat(budgetNote(b)).join("\n");

@@ -3,6 +3,7 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"log"
 	"net/http"
 	"slices"
 	"sync"
@@ -54,6 +55,7 @@ type Activity struct {
 // inflight is a request counted for Busy, kept on its context so routing
 // can tell it its route and its phase.
 type inflight struct {
+	cancel  context.CancelCauseFunc
 	id      int64
 	agent   string
 	codex   bool
@@ -85,14 +87,22 @@ type inflights struct {
 	// reads them, added as each leaves m (under mu, so a read sees a
 	// reply's tokens once, in flight or ended)
 	ended int64
+	// closed when the last handler leaves after a forced shutdown
+	drained chan struct{}
 }
 
 // add counts r in and answers it with its inflight on its context, and the
-// func that counts it out.
+// func that counts it out. Both are nil after a forced shutdown.
 func (l *inflights) add(r *http.Request) (*http.Request, func()) {
 	agent := callerFrom(r).agent
-	f := &inflight{agent: agent, codex: agent == "codex" || fromCodex(r.Header), session: sessionOf(r.Header), start: time.Now()}
+	ctx, cancel := context.WithCancelCause(r.Context())
+	f := &inflight{cancel: cancel, agent: agent, codex: agent == "codex" || fromCodex(r.Header), session: sessionOf(r.Header), start: time.Now()}
 	l.mu.Lock()
+	if l.drained != nil {
+		l.mu.Unlock()
+		cancel(nil)
+		return nil, nil
+	}
 	if l.m == nil {
 		l.m = map[int64]*inflight{}
 	}
@@ -100,12 +110,53 @@ func (l *inflights) add(r *http.Request) (*http.Request, func()) {
 	f.id = l.seq
 	l.m[f.id] = f
 	l.mu.Unlock()
-	return r.WithContext(context.WithValue(r.Context(), inflightKey{}, f)), func() {
+	return r.WithContext(context.WithValue(ctx, inflightKey{}, f)), func() {
+		cancel(nil)
 		tok := f.live.Load().tokens()
 		l.mu.Lock()
 		delete(l.m, f.id)
+		f.cancel = nil
 		l.ended += tok
+		if l.drained != nil && len(l.m) == 0 {
+			close(l.drained)
+		}
 		l.mu.Unlock()
+	}
+}
+
+// cut cancels requests before their connections are closed, so the
+// ledger can distinguish shutdown from an agent leaving.
+func (l *inflights) cut() {
+	l.mu.Lock()
+	if l.drained == nil {
+		l.drained = make(chan struct{})
+		if len(l.m) == 0 {
+			close(l.drained)
+		}
+	}
+	pending := make([]context.CancelCauseFunc, 0, len(l.m))
+	for _, f := range l.m {
+		pending = append(pending, f.cancel)
+	}
+	l.mu.Unlock()
+	for _, cancel := range pending {
+		cancel(errGatewayShutdown)
+	}
+}
+
+func (l *inflights) waitForCut() {
+	l.mu.Lock()
+	drained := l.drained
+	l.mu.Unlock()
+	if drained == nil {
+		return
+	}
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-drained:
+	case <-timer.C:
+		log.Print("gateway: timed out waiting for interrupted requests to finish recording usage")
 	}
 }
 

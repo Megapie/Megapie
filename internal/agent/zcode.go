@@ -177,7 +177,7 @@ func zcodeProviderJSON(path string, keep bool) any {
 	for _, m := range sharedModels("zcode") {
 		window := m.Context
 		if window == 0 {
-			window = unknownWindow(200000)
+			window = 200000
 		}
 		in := zcodeInputs(m, format)
 		limit := map[string]any{"context": window}

@@ -7,6 +7,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -78,12 +79,14 @@ type Part struct {
 	IsError    bool
 	Images     []Part         // the images the tool returned beside its text
 	Standalone map[string]any // native Responses notification with no call ID
-	// Audio is the recordings the tool returned (a Chat tool message's
-	// input_audio parts), as File parts with an audio/* type: a Gemini
-	// upstream is given them inline after the response, as its images;
-	// every other upstream is told of them in the result's text, which
-	// toolOutput already ends with a note for each
-	Audio []Part
+	// Files is what else the tool returned, as File parts: recordings (a
+	// Chat tool message's input_audio parts) and documents (a PDF in
+	// Anthropic's tool_result or in a function_call_output). A Gemini
+	// upstream is given them after the response, as its images; Messages
+	// and Responses, whose results hold a PDF, are given that; every
+	// upstream is told of them in the result's text, which toolOutput
+	// already ends with a note for each
+	Files []Part
 	// Loads are the tools a tool's result loads, by name: Claude Code's
 	// ToolSearch answers with tool_reference blocks naming the deferred
 	// tools it found (#2660)
@@ -153,11 +156,23 @@ type Hit struct {
 // attachmentText is the fallback when a protocol cannot carry a Gemini file.
 // Inline data has no URL to show and must not be relabeled as an image.
 func attachmentText(p Part) string {
-	if p.URL != "" {
-		return "[attachment " + p.MediaType + ": " + p.URL + "]"
+	kind := p.MediaType
+	if kind == "" && p.Kind == Image {
+		kind = "image"
 	}
-	return "[attachment " + p.MediaType + "]"
+	if p.URL != "" {
+		return "[attachment " + kind + ": " + p.URL + "]"
+	}
+	return "[attachment " + kind + "]"
 }
+
+// drawn is what a KImage event holds, as a part of the reply.
+func (ev Event) drawn() Part { return Part{Kind: Image, MediaType: ev.Name, Data: ev.Text} }
+
+// isPicture is whether p, a file the model made, is a picture, which a Chat
+// and a Responses reply hold; any other (the audio/L16 of a Gemini voice) is
+// told of there (attachmentText), as every one is in a Messages reply.
+func isPicture(p Part) bool { return strings.HasPrefix(p.MediaType, "image/") }
 
 // Message is one turn.
 type Message struct {
@@ -299,6 +314,9 @@ type Request struct {
 	// which of the reply's counts are estimates, and that its vendor counts
 	// no cache. Both are set by who asked (toldTo).
 	startAlone, marked bool
+	// usageUnasked: a Chat client that didn't ask for its stream's usage,
+	// and is given none (chat_usage_asked.go).
+	usageUnasked bool
 	// branch, for the Claude bridge, is the session of the run whose
 	// reply made the calls this request answers after another request
 	// did: its run branches off it there (subscriptionBridge.branch).
@@ -430,8 +448,7 @@ type Request struct {
 	draws bool
 	// hideThoughts marks a Gemini client that didn't ask includeThoughts:
 	// its whole reply goes without thought parts, as Google's does
-	// (render). A stream still carries them: the loop guard reads a
-	// stream as the client is sent it, and would miss a loop it isn't sent.
+	// (render). Streaming replies keep their thought parts.
 	hideThoughts bool
 	// A streaming Chat client asking Gemini for argument fragments (#9072).
 	streamFunctionCallArguments bool
@@ -455,10 +472,15 @@ type Request struct {
 	MaxTokens  int
 	Temp       *float64
 	TopP       *float64
-	Stop       []string
-	Stream     bool
-	Effort     string // low | medium | high | xhigh | max, when the client asked
-	Thinking   bool   // the client asked for visible reasoning
+	// Sampling is what else the client asked of how the model samples, a
+	// number as it wrote it by Chat's and Messages' name for the field:
+	// seed, top_k and the two penalties (sampled). Each goes on to the APIs
+	// that have it.
+	Sampling map[string]json.RawMessage
+	Stop     []string
+	Stream   bool
+	Effort   string // low | medium | high | xhigh | max, when the client asked
+	Thinking bool   // the client asked for visible reasoning
 	// ThinkOff is the client turning reasoning off: effort "none" (which
 	// Effort reads as low, for vendors with no way to turn it off) or an
 	// Anthropic request with thinking disabled.
@@ -552,8 +574,8 @@ type Request struct {
 	// model's default size (#3820). No other API is known to take it.
 	ImageConfig json.RawMessage
 	// GenConfig holds a Gemini client's generationConfig keys magpie
-	// doesn't read or write itself — topK, seed, the penalties, responseModalities, mediaResolution, speechConfig,
-	// responseFormat — which go on as they were sent when the request is
+	// doesn't read or write itself — responseModalities, mediaResolution,
+	// speechConfig, responseFormat — which go on as they were sent when the request is
 	// built again for an upstream that speaks Gemini's own API (the Gemini
 	// one and Vertex AI, geminiRequest): left out, everything else the
 	// client asked was dropped (#3937). Code Assist's and Antigravity's
@@ -578,21 +600,11 @@ type Request struct {
 	// (AI Studio's, or a proxy in front of it on this machine or the LAN),
 	// which gives the model's thoughts only when asked in thinking_config.
 	GeminiCompat bool
-	// googleRefused is a Gemini-looking Chat route (geminiCompat) whose
-	// backend said it takes no google field (googleFieldsRefused: Poe
-	// behind OmniRoute, #7821): its tool calls go without
-	// extra_content.google (#7935).
-	googleRefused bool
 	// OffLevel is the level such an API is asked to think at when the
 	// client turned reasoning off: Gemini 3 can't stop thinking, and thinks
 	// least at minimal, or at its lowest level where it has no minimal or
 	// turned minimal away (geminiLevels). "" is minimal.
 	OffLevel string
-	// Resume is set on a request built to go on with a reply the client
-	// already has part of (continuation.go): its last message is that
-	// part, an assistant message the model goes on from, not a turn
-	// answered.
-	Resume bool
 	// LastIsTurn is set on a request from a client whose API reads a
 	// conversation ending with the assistant's message as a turn already
 	// said, to answer after (OpenAI's Chat and Responses), not one to go
@@ -646,7 +658,7 @@ const (
 	KUsage                      // Usage
 	KError                      // Text
 	KSearch                     // Text (the query), Hits: a web search run for the model
-	KImage                      // Name (media type), Text (base64): an image the model made
+	KImage                      // Name (media type), Text (base64): an image, or another file, the model made
 	// KThinkStart: a new block of reasoning begins (Anthropic's thinking
 	// block, a Responses reasoning item, ID its id): what follows is not
 	// the one before's, even with nothing between them
@@ -784,7 +796,8 @@ type Usage struct {
 	// Stop is why the upstream said its reply ended, in its own words
 	// (stop_reason, finish_reason, a Responses status): "" when it said
 	// none, as a stream that just stops does (upstreamStop)
-	Stop string `json:"stop,omitempty"`
+	Stop    string `json:"stop,omitempty"`
+	refusal string
 	// Tier is the service tier the reply says it ran at (upstreamTier),
 	// "" when it says none
 	Tier string `json:"tier,omitempty"`
@@ -1152,7 +1165,7 @@ func (c *collector) add(ev Event) {
 		c.res.Parts = append(c.res.Parts, Part{Kind: Search, Text: ev.Text, Hits: ev.Hits})
 	case KImage:
 		c.closeTool()
-		c.res.Parts = append(c.res.Parts, Part{Kind: Image, MediaType: ev.Name, Data: ev.Text})
+		c.res.Parts = append(c.res.Parts, ev.drawn())
 	case KAdvice:
 		c.closeTool()
 		c.res.Parts = append(c.res.Parts, Part{Kind: Advice, ID: ev.ID, Text: ev.Text, Name: ev.Code})
@@ -1193,20 +1206,6 @@ func saidAnything(parts []Part) bool {
 		if p.Kind != Thinking {
 			return true
 		}
-	}
-	return false
-}
-
-// saidSomething is saidAnything with text that says nothing (blankText)
-// left out: a reply of a lone space that then failed in its stream
-// (aixjjxjfjffj on X) is the failure, told as one and asked again, as a
-// streamed one is (eventBlank), not a finished answer of a space.
-func saidSomething(parts []Part) bool {
-	for _, p := range parts {
-		if p.Kind == Thinking || p.Kind == Text && strings.TrimSpace(p.Text) == "" {
-			continue
-		}
-		return true
 	}
 	return false
 }
@@ -1267,42 +1266,47 @@ func stringOrText(raw json.RawMessage) string {
 	if decodeJSON(raw, &blocks) == nil {
 		var b strings.Builder
 		for _, x := range blocks {
-			switch x.Type {
-			case "text", "input_text", "output_text":
-				b.WriteString(x.Text)
-			case "tool_reference":
-				// Claude Code's ToolSearch loads a deferred tool by naming
-				// it; every tool is already offered to a model elsewhere, so
-				// it is told the tool is there, not handed an empty result
-				if b.Len() > 0 {
-					b.WriteString("\n")
-				}
-				b.WriteString(toolLoadedText(x.ToolName))
-			}
+			writeBlockText(&b, x.Type, x.Text, x.ToolName)
 		}
 		return b.String()
 	}
 	return ""
 }
 
+// writeBlockText adds to b what a text or a tool_reference block says.
+func writeBlockText(b *strings.Builder, typ, text, tool string) {
+	switch typ {
+	case "text", "input_text", "output_text":
+		b.WriteString(text)
+	case "tool_reference":
+		// Claude Code's ToolSearch loads a deferred tool by naming
+		// it; every tool is already offered to a model elsewhere, so
+		// it is told the tool is there, not handed an empty result
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(toolLoadedText(tool))
+	}
+}
+
 // toolOutput reads a tool's result: its text, as stringOrText reads it,
-// the images in it and the recordings. Anthropic's tool_result holds image
-// blocks, a Responses function_call_output input_image parts and a Chat
-// tool message, from clients that send them, image_url and input_audio
-// parts. An image named only by a vendor's file id has nothing to carry and
-// is left out. Each recording is also told of at the end of the text
-// ("[attachment audio/wav]", as a Chat user's input_audio is told of to an
-// upstream that can't hear it), so an upstream given the text alone knows
-// the tool returned one; a Gemini upstream is given the recording too.
+// the images in it and the files. Anthropic's tool_result holds image,
+// search_result and document blocks, a Responses function_call_output
+// input_image and input_file parts and a Chat tool message, from clients
+// that send them, image_url, input_audio and file parts. An image named only
+// by a vendor's file id has nothing to carry and is left out. Each file is
+// also told of at the end of the text ("[attachment audio/wav]", as a Chat
+// user's input_audio is told of to an upstream that can't hear it), so an
+// upstream given the text alone knows the tool returned one.
 func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
-	text := stringOrText(raw)
 	var blocks []struct {
-		Type   string `json:"type"`
-		Source *struct {
-			MediaType string `json:"media_type"`
-			Data      string `json:"data"`
-			URL       string `json:"url"`
-		} `json:"source"`
+		Type       string          `json:"type"`
+		Text       string          `json:"text"`
+		ToolName   string          `json:"tool_name"`
+		Title      string          `json:"title"`
+		Context    string          `json:"context"`
+		Source     viewRaw         `json:"source"`
+		Content    viewRaw         `json:"content"`
 		ImageURL   json.RawMessage `json:"image_url"`
 		Detail     string          `json:"detail"` // a Responses input_image's
 		InputAudio struct {
@@ -1310,18 +1314,40 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			Format string `json:"format"`
 		} `json:"input_audio"`
 		AudioURL string `json:"audio_url"` // Codex's
+		FileData string `json:"file_data"`
+		FileURL  string `json:"file_url"`
+		FileID   string `json:"file_id"`
+		Filename string `json:"filename"`
+		File     struct {
+			FileData string `json:"file_data"`
+			FileID   string `json:"file_id"`
+			Filename string `json:"filename"`
+		} `json:"file"`
 	}
 	if len(raw) == 0 || raw[0] != '[' || decodeJSON(raw, &blocks) != nil {
-		return text, nil, nil
+		return stringOrText(raw), nil, nil
 	}
-	var images, audio []Part
+	var said strings.Builder
+	var images, files []Part
 	for _, b := range blocks {
 		switch b.Type {
 		case "image":
-			if s := b.Source; s != nil && s.Data != "" {
-				images = append(images, Part{Kind: Image, MediaType: s.MediaType, Data: s.Data})
-			} else if s != nil && s.URL != "" {
-				images = append(images, Part{Kind: Image, URL: s.URL})
+			held := aBlock{Type: b.Type, From: b.Source}
+			held.readSource(copyAll)
+			if im, ok := held.picture(); ok {
+				images = append(images, im)
+			}
+		case "document", "search_result":
+			held := aBlock{Type: b.Type, Title: b.Title, Context: b.Context, From: b.Source, Content: json.RawMessage(b.Content)}
+			held.readSource(copyAll)
+			words, in := held.quoted()
+			said.WriteString(words)
+			for _, p := range in {
+				if p.Kind == Image {
+					images = append(images, p)
+				} else {
+					files = append(files, p)
+				}
 			}
 		case "input_image", "image_url":
 			var u string
@@ -1344,17 +1370,23 @@ func toolOutput(raw json.RawMessage) (string, []Part, []Part) {
 			// (chatParts): left out before, so Gemini answered without
 			// it (Parlevent_ on X)
 			if a, ok := audioPart(b.AudioURL, b.InputAudio.Data, b.InputAudio.Format); ok {
-				audio = append(audio, a)
+				files = append(files, a)
 			}
+		case "input_file", "file":
+			if f, ok := filePart(cmp.Or(b.FileData, b.FileURL, b.File.FileData), cmp.Or(b.FileID, b.File.FileID), cmp.Or(b.Filename, b.File.Filename)); ok {
+				files = append(files, f)
+			}
+		default:
+			writeBlockText(&said, b.Type, b.Text, b.ToolName)
 		}
 	}
-	for _, a := range audio {
-		if text != "" {
-			text += "\n"
+	for _, f := range files {
+		if said.Len() > 0 {
+			said.WriteString("\n")
 		}
-		text += attachmentText(a)
+		said.WriteString(attachmentText(f))
 	}
-	return text, images, audio
+	return said.String(), images, files
 }
 
 // effortOf normalises the reasoning effort names the APIs use.

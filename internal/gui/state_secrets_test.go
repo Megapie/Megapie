@@ -1,7 +1,9 @@
 package gui
 
 import (
+	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -9,7 +11,7 @@ import (
 )
 
 // /api/state's settings, polled after nearly every click, carry none of
-// the credentials /api/settings keeps on disk: a saved proxy's password,
+// the credentials /api/settings keeps on disk: a legacy proxy password,
 // the LAN key and the GitHub token.
 func TestStateSendsNoCredentials(t *testing.T) {
 	sandboxHome(t)
@@ -24,13 +26,25 @@ func TestStateSendsNoCredentials(t *testing.T) {
 		}
 		return rec.Body.String()
 	}
-	call("POST", "/api/proxies/save", `{"name":"Office","url":"http://10.0.0.1:8080","user":"me","pass":"`+pass+`"}`)
 	s := settings.Load()
-	if len(s.Proxies) != 1 || s.Proxies[0].Pass != pass {
-		t.Fatalf("the proxy wasn't saved: %+v", s.Proxies)
-	}
 	s.LANKey, s.GitHubToken = lan, gh
 	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(settings.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &data); err != nil {
+		t.Fatal(err)
+	}
+	data["proxies"] = json.RawMessage(`[{"name":"Office","url":"http://10.0.0.1:8080","user":"me","pass":"` + pass + `"}]`)
+	raw, err = json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.Path(), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"/api/state", "/api/state?panel=1", "/api/state?last=1"} {
@@ -44,7 +58,7 @@ func TestStateSendsNoCredentials(t *testing.T) {
 			}
 		}
 	}
-	if s := settings.Load(); s.Proxies[0].Pass != pass || s.LANKey != lan || s.GitHubToken != gh {
+	if s := settings.Load(); s.LANKey != lan || s.GitHubToken != gh {
 		t.Fatal("the credentials on disk were changed")
 	}
 }

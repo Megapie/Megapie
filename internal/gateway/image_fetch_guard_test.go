@@ -147,10 +147,9 @@ func TestPublicHTTPSProxyUsesName(t *testing.T) {
 		t.Fatalf("named CONNECT response: %q, %v", body, err)
 	}
 
-	// Also works when the proxy comes from env rather than settings (ALL_PROXY
-	// avoids http.ProxyFromEnvironment's process-wide sync.Once in tests).
+	// Check the lowercase environment name on a fresh request as well.
 	useProxy(t, "")
-	t.Setenv("ALL_PROXY", proxy.URL)
+	t.Setenv("all_proxy", proxy.URL)
 	req, err = http.NewRequest("GET", "https://example.com/", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -162,7 +161,7 @@ func TestPublicHTTPSProxyUsesName(t *testing.T) {
 	body, err = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil || string(body) != "through named CONNECT" {
-		t.Fatalf("env ALL_PROXY named CONNECT response: %q, %v", body, err)
+		t.Fatalf("env all_proxy named CONNECT response: %q, %v", body, err)
 	}
 
 	mu.Lock()
@@ -244,11 +243,7 @@ func TestEditImageURLThroughProxyIsPinnedAndRedirectsChecked(t *testing.T) {
 		}
 	}))
 	t.Cleanup(proxy.Close)
-	st := settings.Load()
-	st.Proxy = proxy.URL
-	if err := settings.Save(st); err != nil {
-		t.Fatal(err)
-	}
+	useProxy(t, proxy.URL)
 	resolveTo(t, map[string]string{"pics.test": "93.184.216.34", "inside.test": "192.168.1.10"})
 
 	code, raw := editFrom(t, s, "http://pics.test/img.png", nil)

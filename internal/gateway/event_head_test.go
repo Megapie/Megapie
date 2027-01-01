@@ -239,19 +239,14 @@ func eventsOf(t *testing.T, b []byte) (out []string) {
 // delta it reads in place what it makes of one it reads whole, with what
 // it holds of a delta its own once the reader's buffer is written again.
 func TestPlainDeltasReadAsOthers(t *testing.T) {
-	names := map[string]bool{"Read": true}
 	type stage interface {
 		write([]byte) []byte
 		flush() []byte
 	}
 	stages := map[provider.Protocol]map[string]func() stage{
 		provider.Responses: {
-			"calls in text": func() stage { return &responsesTextCalls{names: names, seq: -1} },
-			"item ids":      func() stage { return &idTidy{} },
-			"unended":       func() stage { return &unendedTidy{} },
-		},
-		provider.Anthropic: {
-			"calls in text": func() stage { return &anthropicTextCalls{names: names} },
+			"item ids": func() stage { return &idTidy{} },
+			"unended":  func() stage { return &unendedTidy{} },
 		},
 	}
 	for proto, all := range stages {
@@ -322,9 +317,8 @@ func TestPlainDeltasReadAsOthers(t *testing.T) {
 				}
 				said := func(evs []string) (at []string) {
 					for _, ev := range evs {
-						think, text, args, raw := eventSays([]byte(ev))
 						content, spoke, reasoning, hidden, n := timingParts([]byte(ev))
-						at = append(at, fmt.Sprintf("%q %q %q %v, %v %v %v %v %d", think, text, args, raw, content, spoke, reasoning, hidden, n))
+						at = append(at, fmt.Sprintf("%v %v %v %v %d", content, spoke, reasoning, hidden, n))
 					}
 					return at
 				}
@@ -336,8 +330,6 @@ func TestPlainDeltasReadAsOthers(t *testing.T) {
 	}
 }
 
-// TestBrokenDeltaSaysNothing: an event cut short says nothing, to the loop
-// guard and to the first word's time.
 func TestBrokenDeltaSaysNothing(t *testing.T) {
 	for _, data := range []string{
 		`{"type":"response.output_text.delta","delta":"a"`,
@@ -345,125 +337,8 @@ func TestBrokenDeltaSaysNothing(t *testing.T) {
 		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"a"}`,
 	} {
 		ev := []byte("data: " + data + "\n\n")
-		if think, text, args, raw := eventSays(ev); think != "" || text != "" || args != "" || raw {
-			t.Errorf("%s says %q %q %q", data, think, text, args)
-		}
 		if content, spoke, reasoning, hidden, n := timingParts(ev); content || spoke || reasoning || hidden || n != 0 {
 			t.Errorf("%s is timed as %v %v %v %v %d", data, content, spoke, reasoning, hidden, n)
-		}
-	}
-}
-
-// TestCallComesAfterPlainDeltas: a call written in the text of a reply whose
-// deltas alone say the text's place goes after the text. The start of its
-// tag is kept over the events between it and the rest.
-func TestCallComesAfterPlainDeltas(t *testing.T) {
-	tidy := &responsesTextCalls{names: map[string]bool{"Read": true}, seq: -1}
-	var out []byte
-	between := []byte("data: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"" + strings.Repeat("x", 400) + "\"}}\n\n")
-	for _, s := range []string{"I read", " it <", "tool_call>{\"name\":\"Read\",\"arguments\":{\"path\":\"a\"}}", "</tool_call>"} {
-		for range 3 {
-			out = append(out, tidy.write(between)...)
-		}
-		b, _ := marshalPlain(s)
-		out = append(out, tidy.write(fmt.Appendf(nil, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_4\",\"output_index\":4,\"content_index\":0,\"delta\":%s}\n\n", b))...)
-	}
-	for _, ev := range []string{
-		`{"type":"response.output_item.done","item":{"id":"msg_4","type":"message","role":"assistant","content":[{"type":"output_text","text":"I read it"}]}}`,
-		`{"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[]}}`,
-	} {
-		out = append(out, tidy.write([]byte("data: "+ev+"\n\n"))...)
-	}
-	out = append(out, tidy.flush()...)
-	at := -1
-	for len(out) > 0 {
-		n := eventEnd(out)
-		if data := eventData(out[:n]); topGet(data, "item").Get("type").String() == "function_call" {
-			at = int(topGet(data, "output_index").Int())
-		}
-		out = out[n:]
-	}
-	if at != 5 {
-		t.Errorf("the call is item %d, want 5, after the text's 4", at)
-	}
-}
-
-// TestDeltaSaidTwiceGoesOnAsRead: of a delta named twice in one event, the
-// client gets the one looked through for a call written as text.
-func TestDeltaSaidTwiceGoesOnAsRead(t *testing.T) {
-	tidy := &responsesTextCalls{names: map[string]bool{"Read": true}, seq: -1}
-	got := string(tidy.write([]byte(`event: response.output_text.delta
-data: {"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"a","delta":"<tool_call>"}
-
-`)))
-	if !strings.Contains(got, `"delta":"a"`) || strings.Contains(got, "tool_call") {
-		t.Errorf("given on: %s", got)
-	}
-}
-
-// TestPlainDeltaGoesOnAsItCame: a delta with nothing to change goes to the
-// client byte for byte, its number too until magpie has said an event of
-// its own.
-func TestPlainDeltaGoesOnAsItCame(t *testing.T) {
-	ev := func(n int, s string) string {
-		return fmt.Sprintf("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":%d,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":%s,\"logprobs\":[],\"obfuscation\":\"aB\"}\n\n", n, s)
-	}
-	tidy := &responsesTextCalls{names: map[string]bool{"Read": true}, seq: -1}
-	stream := ev(4, `"a \u003cb\u003e"`) + ev(5, `" caf\u00e9"`) + ev(9, `" end"`)
-	var got []byte
-	for i := 0; i < len(stream); i += 7 {
-		got = append(got, tidy.write([]byte(stream[i:min(i+7, len(stream))]))...)
-	}
-	if string(got) != stream {
-		t.Errorf("changed:\n%s\nwant:\n%s", got, stream)
-	}
-	// numbers that went back go on from the last one sent
-	if got := string(tidy.write([]byte(ev(9, `"x"`)))); !strings.Contains(got, `"sequence_number":10`) {
-		t.Errorf("numbered twice: %s", got)
-	}
-	// so does one whose data came over two lines, each still a data line
-	two := strings.Replace(ev(9, `"x"`), `"item_id"`, "\ndata: \"item_id\"", 1)
-	want := strings.Replace(two, `"sequence_number":9`, `"sequence_number":11`, 1)
-	if got := string(tidy.write([]byte(two))); got != want {
-		t.Errorf("data over two lines:\n%q\nwant:\n%q", got, want)
-	}
-}
-
-// TestPlainDeltaCost: a delta read in place is not decoded. A reply is
-// hundreds of them, each reaching magpie alone, with its caches cold.
-func TestPlainDeltaCost(t *testing.T) {
-	if raceOn {
-		t.Skip("-race allocates its own")
-	}
-	names := map[string]bool{"Read": true}
-	cx := func(n int) []byte {
-		return fmt.Appendf(nil, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":%d,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\" word\",\"logprobs\":[],\"obfuscation\":\"aB\"}\n\n", n)
-	}
-	cc := func(int) []byte {
-		return []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" word\"}}\n\n")
-	}
-	begin := []byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
-	item := []byte("event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"sequence_number\":0,\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[]}}\n\n")
-	relay := func(write func([]byte) []byte) func([]byte) { return func(b []byte) { write(b) } }
-	for name, c := range map[string]struct {
-		write func([]byte)
-		first []byte
-		ev    func(int) []byte
-	}{
-		"calls in text, Responses": {relay((&responsesTextCalls{names: names, seq: -1}).write), item, cx},
-		"calls in text, Messages":  {relay((&anthropicTextCalls{names: names}).write), begin, cc},
-	} {
-		c.write(c.first)
-		evs := make([][]byte, 400)
-		for i := range evs {
-			evs[i] = c.ev(i + 1)
-		}
-		for _, ev := range evs[:100] {
-			c.write(ev)
-		}
-		i := 100
-		if n := testing.AllocsPerRun(200, func() { c.write(evs[i]); i++ }); n > 1 {
-			t.Errorf("%s: %v allocations a delta", name, n)
 		}
 	}
 }

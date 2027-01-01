@@ -124,13 +124,22 @@ func TestMediaReplyHeadersBelongToFinalProvider(t *testing.T) {
 			if media == "video" {
 				model, path = "vid-1", "/v1/videos"
 			}
-			if err := provider.SaveGroup(provider.Group{ID: "media", Name: "Media", Members: []string{"first/" + model, "second/" + model}, Routing: "order"}); err != nil {
-				t.Fatal(err)
+			orderedTestGroup(t, model, "first/"+model, "second/"+model)
+			s := New()
+			ask := func() *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"group/`+provider.AutoGroupID(model)+`","prompt":"a blue bird"}`))
+				r.Header.Set("Content-Type", "application/json")
+				s.Handler().ServeHTTP(w, r)
+				return w
 			}
-			w := httptest.NewRecorder()
-			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"group/media","prompt":"a blue bird"}`))
-			r.Header.Set("Content-Type", "application/json")
-			New().Handler().ServeHTTP(w, r)
+			first := ask()
+			if first.Code != 502 || first.Body.String() != `{"error":{"type":"invalid_request_error","message":"vendor rejected this request"}}` || len(lastRoute(s).Tries) != 1 {
+				t.Fatalf("first: %d %s", first.Code, first.Body)
+			}
+			checkPassed(t, first.Header(), "first")
+			orderedTestGroup(t, model, "second/"+model, "first/"+model)
+			w := ask()
 			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "second/") {
 				t.Fatalf("second provider did not answer: %d %s", w.Code, w.Body.String())
 			}
@@ -168,10 +177,8 @@ func TestMediaReplyHeadersForgetKeyWithoutReply(t *testing.T) {
 			fresh(t)
 			model, path := "gpt-image-1", "/v1/images/generations"
 			kind := provider.KindImage
-			wantPaths := "/v1/images/generations,/v1/chat/completions,/v1/images/generations"
 			if media == "video" {
 				model, path, kind = "vid-1", "/v1/videos", provider.KindVideo
-				wantPaths = "/v1/videos,/v1/videos"
 			}
 			p := provider.Provider{ID: "media", Name: "Media", Chat: "https://media-headers.invalid/v1", Key: "first", Keys: []provider.KeyAccount{{Key: "second"}}, Routing: provider.Ordered, Models: []string{model}, ReplyHeaders: []string{"X-Trace-Token"}}
 			if err := provider.Save(p); err != nil {
@@ -198,8 +205,18 @@ func TestMediaReplyHeadersForgetKeyWithoutReply(t *testing.T) {
 			r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"media/`+model+`","prompt":"a blue bird"}`))
 			r.Header.Set("Content-Type", "application/json")
 			s.Handler().ServeHTTP(w, r)
-			if w.Code != http.StatusBadGateway || strings.Join(paths, ",") != wantPaths {
-				t.Fatalf("failed key retry: %d through %v, want %s: %s", w.Code, paths, wantPaths, w.Body.String())
+			if w.Code != 404 || strings.Join(paths, ",") != path || !strings.Contains(w.Body.String(), "Model is not supported") {
+				t.Fatalf("first key: %d via %v: %s", w.Code, paths, w.Body)
+			}
+			checkPassed(t, w.Header(), "first")
+			paths = nil
+			w = httptest.NewRecorder()
+			r = httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"media/`+model+`","prompt":"a blue bird"}`))
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set(AccountHeader, provider.KeyID("second"))
+			s.Handler().ServeHTTP(w, r)
+			if w.Code != 502 || strings.Join(paths, ",") != path || !strings.Contains(w.Body.String(), "fixture connection failed") {
+				t.Fatalf("explicit second key: %d through %v: %s", w.Code, paths, w.Body)
 			}
 			for _, key := range []string{"X-Request-Id", "X-Oneapi-Request-Id", "X-Trace-Token"} {
 				if got := w.Header().Get(key); got != "" {

@@ -7,7 +7,7 @@ import (
 
 // A provider's settings are everything about it but its keys and its
 // place in the list: which models are ticked, routing, limits and rests,
-// headers, the proxy, prices, balances, per-account caps, whether it is
+// headers, prices, balances, per-account caps, whether it is
 // on. Sync can keep them to each computer (davsync's
 // Config.ProviderSettingsHere; StudyingPython on X: "只希望同步供应商的key
 // 和列表，不希望同步供应商设置"), while the list and each provider's keys
@@ -43,7 +43,7 @@ var settingFields = []string{
 	"UpstreamProviders", "PassErrors", "StreamOff", "StreamOnly",
 	"Socket", "NativeCompaction", "MagpieUserAgent", "PinUpstream", "ReplayReasoning",
 	// the connection
-	"InsecureTLS", "HTTP1", "Resolve", "Proxy", "AccountProxies",
+	"InsecureTLS", "HTTP1", "Resolve",
 }
 
 var settingIndex = sync.OnceValue(func() [][]int {

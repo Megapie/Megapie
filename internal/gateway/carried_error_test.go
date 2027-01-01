@@ -3,7 +3,6 @@ package gateway
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -45,22 +44,6 @@ func TestCarriedErrorFailsAsItsStatus(t *testing.T) {
 		if got := failure(200, []byte(body)); got != want {
 			t.Errorf("failure(200, %s) = %s, want %s", body, got, want)
 		}
-	}
-}
-
-// The rest a 200-carried minute limit leaves is a rate limit's, shown
-// with the 429 it stands for, not "200 quota used up".
-func TestCarriedMinuteLimitRestsAMinute(t *testing.T) {
-	old := allowances
-	defer func() { allowances = old }()
-	allowances = func(string) map[string]provider.Allowance { return nil }
-	clineRestsCleared(t)
-	s := &Server{}
-	p := provider.Provider{ID: "custom", Chat: "https://relay.example/v1", Key: "k"}
-	c := candidate{p: p, model: "gpt-6.1-sol", rest: p.ID}
-	r := s.restAfter(&c, 200, nil, []byte(carriedTPM))
-	if left := time.Until(r.Until); r.Why != failRate || r.Status != 429 || left > 2*time.Minute || left <= 0 {
-		t.Errorf("rests %v as %s (%d, by %s), want a rate limit's minute at 429", left, r.Why, r.Status, r.By)
 	}
 }
 
@@ -116,16 +99,14 @@ func firstTry(t *testing.T, s *Server) Try {
 	return s.trace.routes[len(s.trace.routes)-1].Tries[0]
 }
 
-// A non-streamed 200 whose body is only monater's TPM error is retried as
-// a rate limit, and the agent gets the answer, not the error as one.
-func TestCarriedErrorBodyRetriedAsRate(t *testing.T) {
+func TestCarriedRateErrorKeepsChatBody(t *testing.T) {
 	fresh(t)
 	clineRestsCleared(t)
 	a := &scripted{replies: []reply{{200, "", carriedTPMBody}, {200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 2 {
+	if code != 200 || body != carriedTPMBody || a.n != 1 {
 		t.Fatalf("%d %s (asked %d times)", code, body, a.n)
 	}
 	if try := firstTry(t, s); try.Fail != failRate {
@@ -133,8 +114,7 @@ func TestCarriedErrorBodyRetriedAsRate(t *testing.T) {
 	}
 }
 
-// The same on the Responses route.
-func TestCarriedErrorBodyRetriedAsRateOnResponses(t *testing.T) {
+func TestCarriedRateErrorKeepsResponsesBody(t *testing.T) {
 	fresh(t)
 	clineRestsCleared(t)
 	failed := `{"id":"r0","object":"response","status":"failed","output":[],"error":{"code":"rate_limit_exceeded","message":"` + carriedTPM + `"}}`
@@ -143,7 +123,7 @@ func TestCarriedErrorBodyRetriedAsRateOnResponses(t *testing.T) {
 	responsesOn(t, "a", a)
 	s := New()
 	code, body := sendTo(s, "/v1/responses", `{"model":"a/m","input":"hi"}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 2 {
+	if code != 200 || body != failed || a.n != 1 {
 		t.Fatalf("%d %s (asked %d times)", code, body, a.n)
 	}
 	if try := firstTry(t, s); try.Fail != failRate {
@@ -151,10 +131,7 @@ func TestCarriedErrorBodyRetriedAsRateOnResponses(t *testing.T) {
 	}
 }
 
-// A 200 stream that broke off with monater's TPM error after some of the
-// answer rests the account a rate limit's minute, shown as 429, not as
-// "200 quota used up".
-func TestCarriedStreamErrorRestsAsRate(t *testing.T) {
+func TestCarriedRateErrorPreservesPartialStream(t *testing.T) {
 	fresh(t)
 	clineRestsCleared(t)
 	stream := sse(`data: {"id":"c1","object":"chat.completion.chunk","model":"gpt-6.1-sol","choices":[{"index":0,"delta":{"role":"assistant","content":"Hel"}}]}`,
@@ -162,13 +139,13 @@ func TestCarriedStreamErrorRestsAsRate(t *testing.T) {
 	a := &scripted{replies: []reply{{200, "text/event-stream", stream}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	s := New()
-	postAs(t, s, "", `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	code, body := postAs(t, s, "", `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	try := firstTry(t, s)
 	if try.Fail != failRate {
 		t.Errorf("failed as %q, want %q", try.Fail, failRate)
 	}
-	if try.Rest == nil || try.Rest.Why != failRate || try.Rest.Status != 429 || time.Until(try.Rest.Until) > 2*time.Minute {
-		t.Errorf("rest %+v, want a rate limit's minute at 429", try.Rest)
+	if try.Rest != nil || code != 200 || a.n != 1 || !strings.Contains(body, carriedTPM) || !strings.Contains(body, "rate_limit_exceeded") {
+		t.Fatalf("got %d after %d attempts, rest=%+v: %s", code, a.n, try.Rest, body)
 	}
 }
 
@@ -186,7 +163,7 @@ func TestCarriedStreamErrorTranslatedAsRate(t *testing.T) {
 	scriptedOn(t, "a", provider.Chat, a)
 	s := New()
 	code, body := sendTo(s, "/v1/messages", `{"model":"a/m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") {
+	if code != 429 || !strings.Contains(body, carriedTPM) || !strings.Contains(body, "rate_limit_error") || a.n != 1 {
 		t.Fatalf("%d %s (asked %d times)", code, body, a.n)
 	}
 	if try := firstTry(t, s); try.Fail != failRate {

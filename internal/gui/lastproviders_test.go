@@ -20,13 +20,13 @@ func forgetLastProviders() {
 // #1519 (fatkun): the Providers page draws the list kept from the last
 // read at once (?last=1), this run's or the run before's, and the fresh
 // one after; none kept is null. What can hold a secret (a header's value,
-// a proxy's password, the raw key) never reaches the file.
+// an extra body, the raw key) never reaches the file.
 func TestLastKnownProviders(t *testing.T) {
 	sandboxHome(t)
 	forgetLastProviders()
 	t.Cleanup(forgetLastProviders)
 	if _, err := provider.Add(provider.Provider{ID: "own", Name: "Own", Chat: "http://127.0.0.1:1/v1", Key: "sk-raw-key-1519",
-		Models: []string{"m1"}, Headers: map[string]string{"X-Token": "hdr-secret-1519"}, Proxy: "http://u:proxy-secret-1519@127.0.0.1:2"}); err != nil {
+		Models: []string{"m1"}, Headers: map[string]string{"X-Token": "hdr-secret-1519"}, ExtraBody: provider.ExtraBody{"private": json.RawMessage(`"extra-secret-1519"`)}}); err != nil {
 		t.Fatal(err)
 	}
 	srv := Handler(nil, nil)
@@ -66,7 +66,7 @@ func TestLastKnownProviders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("the read was not kept: %v", err)
 	}
-	for _, s := range []string{"sk-raw-key-1519", "hdr-secret-1519", "proxy-secret-1519"} {
+	for _, s := range []string{"sk-raw-key-1519", "hdr-secret-1519", "extra-secret-1519"} {
 		if strings.Contains(string(file), s) {
 			t.Errorf("the kept list holds %s", s)
 		}

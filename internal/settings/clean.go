@@ -23,10 +23,10 @@ func Clean() error {
 	}
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &raw); err != nil {
-		return err
+		return fmt.Errorf("%s: %w", Path(), err)
 	}
 	if raw == nil {
-		return errors.New("settings must be an object")
+		return fmt.Errorf("%s: settings must be an object", Path())
 	}
 	changed, err := cleanFields(raw)
 	if err != nil || !changed {

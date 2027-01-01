@@ -75,12 +75,7 @@ func (u *minicodeUp) took() []string {
 	return out
 }
 
-// The relay's 400 for a level it doesn't take is asked again once at the
-// nearest it lists, and the model goes at those from then on: from a
-// Responses, Chat or Messages client, to a relay on either API, whether
-// the model's levels in magpie are models.dev's (low, high, max) or not
-// known. No rest, and the agent sees the answer, not the 400.
-func TestEffortClampedToTheLevelsListed(t *testing.T) {
+func TestEffortRefusalDoesNotOverrideTheInitialLevel(t *testing.T) {
 	clients := []struct{ name, path, body, asks string }{
 		{"responses", "/v1/responses", `{"model":"minicode-free/deepseek-v4.1-flash","input":"ping","stream":true,"reasoning":{"effort":"xhigh"}}`, "xhigh"},
 		{"chat", "/v1/chat/completions", `{"model":"minicode-free/deepseek-v4.1-flash","messages":[{"role":"user","content":"ping"}],"reasoning_effort":"xhigh"}`, "xhigh"},
@@ -109,17 +104,15 @@ func TestEffortClampedToTheLevelsListed(t *testing.T) {
 						}
 					}
 					s := New()
-					code, body := postTo(t, s, c.path, c.body)
-					asked := up.took()
-					if code != 200 || !strings.Contains(body, "pong") {
-						t.Fatalf("first: %d %s (asked %v)", code, body, asked)
+					want := c.asks
+					if levels != nil {
+						want = "max"
 					}
-					if len(asked) != 2 || asked[0] == "high" || asked[1] != "high" {
-						t.Fatalf("first asked %v, want the level sent and then high", asked)
-					}
-					code, body = postTo(t, s, c.path, c.body)
-					if asked := up.took(); code != 200 || len(asked) != 1 || asked[0] != "high" {
-						t.Fatalf("next: %d asked %v, want high at once: %s", code, asked, body)
+					for turn := range 2 {
+						code, body := postTo(t, s, c.path, c.body)
+						if asked := up.took(); code != 400 || !strings.Contains(body, "reasoning.effort") || !strings.Contains(body, "'"+want+"'") || len(asked) != 1 || asked[0] != want {
+							t.Fatalf("turn %d: %d asked %v, want %s once: %s", turn, code, asked, want, body)
+						}
 					}
 					if r := restingNow(t); len(r) > 0 {
 						t.Fatalf("rested for a level: %v", r)
@@ -159,21 +152,5 @@ func TestEffortNotClampedForOtherRefusals(t *testing.T) {
 			t.Errorf("%d after %d tries, want the 400 once: %s", code, n, refusal)
 		}
 		mu.Unlock()
-	}
-}
-
-// A relay's Chat API turning max away on gpt-6.1-sol in these words, with
-// the levels it takes, is asked again at the nearest, xhigh, and so from
-// then on (JJ-Lin's relay, #2822).
-func TestEffortClampReadsReasoningEffortDoesNotSupport(t *testing.T) {
-	fresh(t)
-	s := New()
-	p := provider.Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "https://relay.example/v1"}
-	refusal := `{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'max' with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value"}}`
-	if e, ok := s.effortClamp(p, "gpt-6.1-sol", "max", 400, []byte(refusal)); !ok || e != "xhigh" {
-		t.Fatalf("asked again at %q, %v; want xhigh", e, ok)
-	}
-	if e := s.fitTaken(p, "gpt-6.1-sol", "max"); e != "xhigh" {
-		t.Fatalf("the next request goes at %q, want xhigh", e)
 	}
 }

@@ -120,15 +120,16 @@ func TestInstalledPluginSaysWhatOnlyClaudeCodeRuns(t *testing.T) {
 	ok(t)(InstallPlugins(ownPlugin(t), nil, []string{"claude"}))
 	patch(t, path(), func(m map[string]any) {
 		m["plugins"].([]any)[0].(map[string]any)["left"] = []any{
-			map[string]any{"what": "lspServers", "why": noAgentReads},
+			map[string]any{"what": "lspServers", "why": "no agent magpie writes to reads it"},
 			map[string]any{"what": "Stop hook", "why": "a hook of type http isn't a command: agents take commands only"},
 			map[string]any{"what": "BrandNewEvent hook", "why": "Claude Code has no event called BrandNewEvent"},
+			map[string]any{"what": "MCP server odd", "why": "a server of type ws isn't one agents take"},
 			map[string]any{"what": "skill gone", "why": "it has no SKILL.md"},
 		}
 	})
 	v := View0(t).Plugins[0]
 	samePartsSaid(t, "an old install", v.ClaudeOnly, ownParts)
-	if len(v.Left) != 1 || v.Left[0].What != "skill gone" {
+	if !slices.Equal(whats(v.Left), []string{"MCP server odd", "skill gone"}) {
 		t.Errorf("left: %+v", v.Left)
 	}
 }

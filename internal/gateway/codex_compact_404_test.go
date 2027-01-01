@@ -38,11 +38,7 @@ const compact404Request = `{"model":"fake/m1","stream":true,"store":false,"inclu
 
 const relay404 = `{"error":{"message":"Upstream request failed","type":"upstream_error"}}`
 
-// #866: a relay that answers a magpie model's summary request 404
-// ("flyapi: Upstream request failed") left Codex's compaction aborted and
-// reconnecting. magpie asks again with the conversation as text, and when
-// that fails too compacts without a model, so Codex goes on.
-func TestCodexCompact404AsksAgainAsText(t *testing.T) {
+func TestCodexCompact404PreservesHistory(t *testing.T) {
 	f := &fake{t: t, reply: sse(
 		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"SUMMARY"}]}}`,
 		`data: {"type":"response.completed","response":{"id":"resp_p","status":"completed","output":[]}}`)}
@@ -55,44 +51,22 @@ func TestCodexCompact404AsksAgainAsText(t *testing.T) {
 	}
 	setup(t, provider.Responses, f)
 	code, body := codexPost(t, compact404Request)
-	if code != 200 {
-		t.Fatalf("%d %s", code, body)
+	if code != 404 || body != relay404 || f.calls != 1 {
+		t.Fatalf("%d after %d requests: %s", code, f.calls, body)
 	}
-	if got := compactedText(t, body); got != "SUMMARY" {
-		t.Errorf("summary %q", got)
-	}
-	for _, want := range []string{"fix the login bug", "now add a test", "I fixed main.go", "shell", "main.go", "CONTEXT CHECKPOINT COMPACTION"} {
+	for _, want := range []string{"rs_1", "fc_1", "fix the login bug", "now add a test", "I fixed main.go", "shell", "main.go", "CONTEXT CHECKPOINT COMPACTION"} {
 		if !strings.Contains(string(f.got), want) {
-			t.Errorf("plain request lacks %q: %s", want, f.got)
+			t.Errorf("summary request lacks %q: %s", want, f.got)
 		}
 	}
 }
 
-func TestCodexCompact404CompactsLocally(t *testing.T) {
-	f := &fake{t: t, refuse: func([]byte) (int, string) { return 404, relay404 }}
-	setup(t, provider.Responses, f)
-	code, body := codexPost(t, compact404Request)
-	if code != 200 {
-		t.Fatalf("%d %s", code, body)
-	}
-	got := compactedText(t, body)
-	for _, want := range []string{"fix the login bug", "now add a test", "I fixed main.go", "Upstream request failed", "404"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("local summary lacks %q:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "CONTEXT CHECKPOINT COMPACTION") {
-		t.Errorf("local summary has the prompt:\n%s", got)
-	}
-}
-
-// Other failures go back to Codex as they came.
 func TestCodexCompactOtherFailuresStay(t *testing.T) {
 	for _, status := range []int{401, 429} {
 		f := &fake{t: t, refuse: func([]byte) (int, string) { return status, `{"error":{"message":"nope"}}` }}
 		setup(t, provider.Responses, f)
 		code, body := codexPost(t, compact404Request)
-		if code == 200 || f.calls > 1 && strings.Contains(string(f.got), "This is the conversation so far") {
+		if code != status || body != `{"error":{"message":"nope"}}` || f.calls != 1 {
 			t.Errorf("%d: %d %s (calls %d)", status, code, body, f.calls)
 		}
 	}
@@ -104,7 +78,7 @@ func TestCodexCompactOtherFailuresStay(t *testing.T) {
 // compacted. The reporter's body, as it came.
 const relayApex400 = `{"error":{"code":null,"message":"apex: Upstream request failed","param":null,"type":"invalid_request_error"}}`
 
-func TestCodexCompactUpstreamFailed400AsksAgainAsText(t *testing.T) {
+func TestCodexCompactUpstreamFailed400PreservesInput(t *testing.T) {
 	f := &fake{t: t, reply: sse(
 		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"SUMMARY"}]}}`,
 		`data: {"type":"response.completed","response":{"id":"resp_p","status":"completed","output":[]}}`)}
@@ -116,30 +90,18 @@ func TestCodexCompactUpstreamFailed400AsksAgainAsText(t *testing.T) {
 	}
 	setup(t, provider.Responses, f)
 	code, body := codexPost(t, compact404Request)
-	if code != 200 {
-		t.Fatalf("%d %s", code, body)
-	}
-	if got := compactedText(t, body); got != "SUMMARY" {
-		t.Errorf("summary %q", got)
-	}
-	if f.calls != 2 || !strings.Contains(string(f.got), "fix the login bug") {
-		t.Errorf("asked again (calls %d) with: %s", f.calls, f.got)
+	if code != 400 || body != relayApex400 || f.calls != 1 || !strings.Contains(string(f.got), "fix the login bug") {
+		t.Errorf("%d after %d calls: %s, input %s", code, f.calls, body, f.got)
 	}
 }
 
-func TestCodexCompactUpstreamFailed400CompactsLocally(t *testing.T) {
+func TestCodexCompactUpstreamFailed400AcrossProtocols(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Responses, provider.Chat} {
 		f := &fake{t: t, refuse: func([]byte) (int, string) { return 400, relayApex400 }}
 		setup(t, proto, f)
 		code, body := codexPost(t, compact404Request)
-		if code != 200 {
-			t.Fatalf("%v: %d %s", proto, code, body)
-		}
-		got := compactedText(t, body)
-		for _, want := range []string{"fix the login bug", "now add a test", "apex: Upstream request failed", "400"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("%v: local summary lacks %q:\n%s", proto, want, got)
-			}
+		if code != 400 || !strings.Contains(body, "apex: Upstream request failed") || f.calls != 1 {
+			t.Errorf("%s: %d after %d requests: %s", proto, code, f.calls, body)
 		}
 	}
 }
@@ -150,8 +112,52 @@ func TestCodexCompactUpstreamFailedAccountStays(t *testing.T) {
 		f := &fake{t: t, refuse: func([]byte) (int, string) { return status, relayApex400 }}
 		setup(t, provider.Responses, f)
 		code, body := codexPost(t, compact404Request)
-		if code == 200 || strings.Contains(string(f.got), "This is the conversation so far") {
+		if code != status || body != relayApex400 || f.calls != 1 {
 			t.Errorf("%d: %d %s (calls %d)", status, code, body, f.calls)
 		}
+	}
+}
+
+func TestCompactionReturnsRefusalWithoutRewritingHistory(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		name, body string
+	}{
+		{404, "endpoint", relay404},
+		{400, "role", `{"error":{"type":"invalid_request_error","message":"system messages are not allowed"}}`},
+		{400, "relay", relay404},
+		{413, "length", `{"error":{"message":"request too large"}}`},
+		{429, "quota", backendOut},
+		{500, "server", backend500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fake{t: t, code: tc.status, ctype: "application/json", reply: tc.body}
+			setup(t, provider.Responses, f)
+			s := New()
+			for turn := 1; turn <= 4; turn++ {
+				r := codexPostTo(s, compact404Request)
+				if f.calls != turn || r.Code != tc.status || r.Body.String() != tc.body {
+					t.Fatalf("client request %d sent %d times: %d %.270s", turn, f.calls, r.Code, r.Body)
+				}
+			}
+		})
+	}
+}
+
+func TestCompactionDoesNotInventSummary(t *testing.T) {
+	for name, reply := range map[string]string{
+		"cut":        sse(`data: {"type":"response.created","response":{"id":"r0","status":"in_progress"}}`),
+		"tool":       sse(`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"function_call","name":"shell","call_id":"c1","arguments":"{}"}]}}`),
+		"empty":      sse(`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}`),
+		"incomplete": sse(`data: {"type":"response.completed","response":{"id":"r1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := &fake{t: t, reply: reply}
+			setup(t, provider.Responses, f)
+			r := codexPostTo(New(), compact404Request)
+			if f.calls != 1 || r.Code != 502 || !strings.Contains(r.Body.String(), "error") || strings.Contains(r.Body.String(), "encrypted_content") {
+				t.Fatalf("summary sent %d times: %d %.270s", f.calls, r.Code, r.Body)
+			}
+		})
 	}
 }

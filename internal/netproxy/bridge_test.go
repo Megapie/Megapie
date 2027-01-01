@@ -281,14 +281,11 @@ func TestEnvForBunBridgesSystemSOCKS(t *testing.T) {
 	}
 }
 
-// #2651: a Bun-built CLI run on a provider's behalf (Claude Code) is given
-// the bridge in front of the provider's SOCKS proxy, the bridge carrying
-// to it. Where the bridge can't start, it is an error at once, never socks5:// handed on
-// for the CLI to fail with on every try.
-func TestEnvForBunWithBridgesTheProvidersSOCKS(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+func TestClaudeEnvBridgesSystemSOCKS(t *testing.T) {
+	clearProxyEnv(t)
 	socks, n := fakeSOCKS(t, "", "")
-	env, err := EnvForBunWith(socks.String(), []string{"PATH=/bin", "HTTPS_PROXY=http://old:1"})
+	sysCache.p = Proxy{URL: socks.String()}
+	env, err := ClaudeEnv([]string{"PATH=/bin"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,18 +316,17 @@ func TestEnvForBunWithBridgesTheProvidersSOCKS(t *testing.T) {
 		t.Fatalf("through the bridge: %q, the SOCKS proxy carried %d", b, n.Load())
 	}
 
-	// an http:// proxy, and "direct", are EnvWith's as they are
-	for _, c := range []string{"http://127.0.0.1:7890", "direct"} {
-		got, err := EnvForBunWith(c, []string{"PATH=/bin"})
-		if want := EnvWith(c, []string{"PATH=/bin"}); err != nil || strings.Join(got, "\n") != strings.Join(want, "\n") {
+	for _, c := range []string{"http://127.0.0.1:7890", ""} {
+		sysCache.p = Proxy{URL: c}
+		got, err := ClaudeEnv([]string{"PATH=/bin"})
+		if want := Env([]string{"PATH=/bin"}); err != nil || !slices.Equal(got, want) {
 			t.Fatalf("%s: %q %v, want %q", c, got, err, want)
 		}
 	}
-
 	old := listenLoopback
 	listenLoopback = func() (net.Listener, error) { return nil, io.ErrClosedPipe }
 	t.Cleanup(func() { listenLoopback = old })
-	if _, err := EnvForBunWith("socks5://10.0.0.3:1080", []string{"PATH=/bin"}); err == nil || !strings.Contains(err.Error(), "didn't start") {
+	if _, err := ClaudeEnv([]string{"PATH=/bin", "HTTPS_PROXY=socks5://10.0.0.3:1080"}); err == nil || !strings.Contains(err.Error(), "didn't start") {
 		t.Fatalf("no bridge: %v", err)
 	}
 }

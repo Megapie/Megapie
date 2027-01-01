@@ -74,7 +74,6 @@ func holdingStages() map[string]func() holdingStage {
 	kept := func(s stage, buf *stageBuf) holdingStage {
 		return holdingStage{func(b []byte) { s.write(b) }, func() []byte { return buf.b[buf.gone:] }}
 	}
-	names := map[string]bool{"get_weather": true}
 	return map[string]func() holdingStage{
 		"ids": func() holdingStage { s := &idTidy{}; return kept(s, &s.buf) },
 		"phases": func() holdingStage {
@@ -84,22 +83,6 @@ func holdingStages() map[string]func() holdingStage {
 		"enum": func() holdingStage { s := &responsesEnumTidy{}; return kept(s, &s.buf) },
 		"tool ids": func() holdingStage {
 			s := &toolUseIDs{}
-			return kept(s, &s.buf)
-		},
-		"calls in text, Messages": func() holdingStage {
-			s := &anthropicTextCalls{names: names}
-			return kept(s, &s.buf)
-		},
-		"calls in text, Responses": func() holdingStage {
-			s := &responsesTextCalls{names: names, seq: -1}
-			return kept(s, &s.buf)
-		},
-		"calls in text, Gemini": func() holdingStage {
-			s := &geminiTextCalls{names: names}
-			return kept(s, &s.buf)
-		},
-		"calls in text, Chat": func() holdingStage {
-			s := &textCallTidy{names: names}
 			return kept(s, &s.buf)
 		},
 		"reasoning": func() holdingStage {
@@ -136,12 +119,6 @@ func holdingStages() map[string]func() holdingStage {
 		"free objects": func() holdingStage {
 			s := &freeTidy{proto: provider.Responses}
 			return kept(s, &s.buf)
-		},
-		"the hold": func() holdingStage {
-			s := newHoldWriter(httptest.NewRecorder(), true)
-			s.header.Set("Content-Type", "text/event-stream")
-			s.wantWhole = true
-			return holdingStage{func(b []byte) { s.Write(b) }, func() []byte { return s.held.Bytes()[s.scanned:] }}
 		},
 	}
 }
@@ -356,7 +333,7 @@ func TestRelayUnchangedToolStream(t *testing.T) {
 	in := []byte(strings.Repeat(": keep-alive\r\n\r\n", 8192) + "data: [DONE]\r\n\r\n")
 	for name, stage := range map[string]relayStage{
 		"namespaces": &nsTidy{}, "search": &searchTidy{},
-		"Gemini": &geminiTextCalls{}, "objects": &freeTidy{proto: provider.Chat},
+		"objects": &freeTidy{proto: provider.Chat},
 	} {
 		t.Run(name, func(t *testing.T) {
 			n := allocBytes(func() {

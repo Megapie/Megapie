@@ -20,7 +20,7 @@ func TestWarmNowAPISaysWhy(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
-	t.Setenv("MAGPIE_NO_ACCOUNTS", "1") // no sign-in read, the Keychain's included
+	t.Setenv("MAGPIE_NO_KEYCHAIN", "1")
 	h := Handler(nil, nil)
 	provider.EnableClaudeWarmup(true)
 	t.Cleanup(func() { provider.EnableClaudeWarmup(false) })

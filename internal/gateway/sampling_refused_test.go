@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -21,48 +20,6 @@ import (
 // Copilot's API gives an error in.
 const copilotTemperatureRefusal = `{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model."}}`
 
-func TestRefusedSamplingNamesTheField(t *testing.T) {
-	request := []byte(`{"model":"gpt-5-mini","temperature":0.2,"top_p":0.9,"store":false}`)
-	for _, tt := range []struct {
-		name, reply string
-		status      int
-		body        []byte
-		want        []string
-	}{
-		{"copilot-auto", copilotTemperatureRefusal, 400, request, []string{"temperature"}},
-		{"openai-coded", `{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model.","type":"invalid_request_error","param":"temperature","code":"unsupported_parameter"}}`, 400, request, []string{"temperature"}},
-		{"top-p", `{"error":{"message":"Unsupported parameter: 'top_p' is not supported with this model."}}`, 400, request, []string{"top_p"}},
-		// a value's refusal names the field but takes it: it goes back as it came
-		{"value", `{"error":{"message":"Unsupported value: 'temperature' does not support 0.2 with this model.","type":"invalid_request_error","param":"temperature","code":"unsupported_value"}}`, 400, request, nil},
-		// unless the default is the one value it takes: without the
-		// field the model runs at it (#7867)
-		{"only-default", `{"error":{"message":"Unsupported value: 'temperature' does not support 0.2 with this model. Only the default (1) value is supported.","type":"invalid_request_error","param":"temperature","code":"unsupported_value"}}`, 400, request, []string{"temperature"}},
-		{"not-sent", copilotTemperatureRefusal, 400, []byte(`{"model":"gpt-5-mini"}`), nil},
-		{"rate-limit", copilotTemperatureRefusal, 429, request, nil},
-		{"optional-field", `{"error":{"message":"Unsupported parameter: 'store' is not supported with this model."}}`, 400, request, nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := refusedSampling(tt.status, []byte(tt.reply), tt.body); !slices.Equal(got, tt.want) {
-				t.Errorf("refused %v, want %v", got, tt.want)
-			}
-			// never remembered for the provider as an optional field is
-			if got := refusedOptional(tt.status, []byte(tt.reply), tt.body); slices.Contains(got, "temperature") || slices.Contains(got, "top_p") {
-				t.Errorf("optional fields %v name a sampling field", got)
-			}
-		})
-	}
-}
-
-// plugins#2053 (AlanWu-lab): Copilot's Auto picked a model that turns
-// temperature away, and every request of nowledge-mem's carrying it was
-// a 400 "Unsupported parameter: 'temperature' is not supported with this
-// model.", 21 of them. The request is asked again once without the field,
-// and the model the pick named is sent none from then on, whichever API
-// the client speaks: relayed on Chat or Responses, or translated from
-// Claude's. Another model of Copilot's, its Claude, which takes
-// temperature, keeps it. The model can turn reasoning off (none), so a
-// turn naming no effort isn't known to reason and goes as asked until the
-// refusal (openAIReasoningSampling).
 func TestCopilotAutoTemperatureRefused(t *testing.T) {
 	const models = `{"data":[
 	  {"id":"gpt-5-mini","name":"GPT-5 mini","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions","/responses"],"capabilities":{"type":"chat","supports":{"reasoning_effort":["none","low","medium","high"]}}},
@@ -139,23 +96,16 @@ func TestCopilotAutoTemperatureRefused(t *testing.T) {
 				asked = nil
 				return out
 			}
-			code, reply := ask(tt.path, tt.body)
-			if code != 200 || !strings.Contains(reply, "hello") {
-				t.Fatalf("first request: %d %s (Copilot was asked %q)", code, reply, took())
-			}
-			if got := strings.Join(took(), "|"); got != "gpt-5-mini temperature|gpt-5-mini none" {
-				t.Errorf("first request asked Copilot %q, want the refusal and once more without temperature", got)
-			}
-			code, reply = ask(tt.path, tt.body)
-			if code != 200 {
-				t.Fatalf("second request: %d %s", code, reply)
-			}
-			if got := strings.Join(took(), "|"); got != "gpt-5-mini none" {
-				t.Errorf("second request asked Copilot %q, want once, without temperature", got)
+			for turn := range 2 {
+				code, reply := ask(tt.path, tt.body)
+				checkReply(t, code, reply, 400, "temperature")
+				if got := strings.Join(took(), "|"); got != "gpt-5-mini temperature" {
+					t.Fatalf("turn %d: Copilot got %q", turn+1, got)
+				}
 			}
 			// the provider's other models still take it
 			claude := strings.Replace(tt.body, "copilot/auto", "copilot/claude-sonnet-4.5", 1)
-			code, reply = ask(tt.path, claude)
+			code, reply := ask(tt.path, claude)
 			if code != 200 {
 				t.Fatalf("Claude: %d %s", code, reply)
 			}
@@ -166,32 +116,6 @@ func TestCopilotAutoTemperatureRefused(t *testing.T) {
 	}
 }
 
-// The same refusal to a request relayed on Claude's API is asked once more
-// without the sampling parameters (samplingDeprecated), as Claude's own
-// "is deprecated for this model" is.
-func TestSamplingNotSupportedWithThisModel(t *testing.T) {
-	for _, msg := range []string{
-		"Unsupported parameter: 'temperature' is not supported with this model.",
-		"`temperature` is deprecated for this model.",
-		"`top_p` is not supported for this model.",
-	} {
-		if !samplingDeprecated.MatchString(msg) {
-			t.Errorf("%q not read as a sampling refusal", msg)
-		}
-	}
-	for _, msg := range []string{
-		"Unsupported value: 'temperature' does not support 0.2 with this model.",
-		"The model 'temperature-1' is not supported.",
-	} {
-		if samplingDeprecated.MatchString(msg) {
-			t.Errorf("%q read as a sampling refusal", msg)
-		}
-	}
-}
-
-// A plugin's provider shares the path: its model that turns temperature
-// away by name is asked again without it, and from then on, while the
-// plugin's other model keeps it.
 func TestPluginModelTurnsTemperatureAwayByName(t *testing.T) {
 	t.Setenv("FAKE_OFF", "1")
 	var mu sync.Mutex
@@ -233,19 +157,18 @@ func TestPluginModelTurnsTemperatureAwayByName(t *testing.T) {
 		return out
 	}
 	chat := `{"model":"` + pid + `/fake-1","stream":true,"temperature":0.2,"messages":[{"role":"user","content":"hi"}]}`
-	if code, reply := ask("/v1/chat/completions", chat); code != 200 {
+	if code, reply := ask("/v1/chat/completions", chat); code != 400 || reply != copilotTemperatureRefusal {
 		t.Fatalf("first request: %d %s (asked %q)", code, reply, took())
 	}
-	if got := strings.Join(took(), "|"); got != "fake-1 temperature|fake-1 none" {
-		t.Errorf("first request asked %q, want the refusal and once more without temperature", got)
+	if got := strings.Join(took(), "|"); got != "fake-1 temperature" {
+		t.Errorf("first request asked %q, want once with temperature", got)
 	}
-	// remembered, on Claude's API too (translated)
 	msgs := `{"model":"` + pid + `/fake-1","max_tokens":100,"stream":true,"temperature":0.2,"messages":[{"role":"user","content":"hi"}]}`
-	if code, reply := ask("/v1/messages", msgs); code != 200 {
+	if code, reply := ask("/v1/messages", msgs); code != 400 || !strings.Contains(reply, "temperature") {
 		t.Fatalf("translated request: %d %s", code, reply)
 	}
-	if got := strings.Join(took(), "|"); got != "fake-1 none" {
-		t.Errorf("translated request asked %q, want once, without temperature", got)
+	if got := strings.Join(took(), "|"); got != "fake-1 temperature" {
+		t.Errorf("translated request asked %q, want once with temperature", got)
 	}
 	other := strings.Replace(chat, "/fake-1", "/fake-on", 1)
 	if code, reply := ask("/v1/chat/completions", other); code != 200 {

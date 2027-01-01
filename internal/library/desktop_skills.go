@@ -103,12 +103,6 @@ func isFile(p string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
-// desktopCopy puts a copy of the library's skill at p, its mark keeping
-// the hash of what was copied (markCopy).
-func desktopCopy(p, name string) error {
-	return copyIn(p, name)
-}
-
 // desktopEdited is whether magpie's copy at p was changed since it was
 // made: its files are no longer what its mark says were copied.
 func desktopEdited(p string) bool {
@@ -286,14 +280,7 @@ func (l *Library) syncDesktopSkills(t *Target, res *Result) {
 			if !ours(p, name) {
 				continue
 			}
-			var err error
-			if desktopEdited(p) {
-				// changed in Desktop: kept with the backups, not lost
-				_, err = setAside(id, p)
-			} else {
-				err = unlink(p)
-			}
-			if err != nil {
+			if err := dropEntry(id, p, name); err != nil {
 				res.fail(id, "skill:"+name, err)
 				keep(name)
 				continue
@@ -319,7 +306,7 @@ func (l *Library) syncDesktopSkills(t *Target, res *Result) {
 				}
 				switch {
 				case linked(p) || !current && !desktopEdited(p):
-					if err := desktopCopy(p, s.Name); err != nil {
+					if err := copyIn(id, p, s.Name); err != nil {
 						res.fail(id, "skill:"+s.Name, err)
 						continue
 					}
@@ -346,7 +333,7 @@ func (l *Library) syncDesktopSkills(t *Target, res *Result) {
 					Error: fmt.Sprintf("Claude Desktop already has a skill of its own called %s", s.Name)})
 				continue
 			}
-			if err := desktopCopy(p, s.Name); err != nil {
+			if err := copyIn(id, p, s.Name); err != nil {
 				res.fail(id, "skill:"+s.Name, err)
 				continue
 			}

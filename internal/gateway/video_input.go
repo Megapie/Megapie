@@ -46,6 +46,10 @@ func isPDF(p Part) bool {
 	return mt == "application/pdf"
 }
 
+// inlinePDF is a PDF given whole, which Messages and Responses take as a
+// file, in a tool's result too.
+func inlinePDF(p Part) bool { return isPDF(p) && p.Data != "" }
+
 func modelInputs(id, model string) []string {
 	if e := provider.ServedModels().Lookup(id, model); e != nil {
 		return e.Inputs

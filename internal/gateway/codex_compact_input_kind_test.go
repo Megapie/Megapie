@@ -47,14 +47,7 @@ func commandCodeTakes(t *testing.T, body []byte) bool {
 	return true
 }
 
-// #5181, #5259: Command Code turned a Codex compaction away for an input
-// item it doesn't take, and magpie passed the 400 to Codex, three times,
-// until the guard held the conversation for 5 minutes. Refused so — as
-// the 400 itself, through another magpie in front of it (as a 400 or its
-// 502), or in the summary's stream — the summary is asked again with the
-// conversation as text, which Command Code takes, and the subagent's task
-// is in it.
-func TestCodexCompactUnsupportedInputItemAsksAgainAsText(t *testing.T) {
+func TestCodexCompactUnsupportedInputItemIsReturned(t *testing.T) {
 	// Mistral Responses API refusal for custom_tool_call items (#10313).
 	const mistralInputRefusal = `{"error":{"message":"input: Value error, Input items of type 'custom_tool_call' are not supported.","type":"invalid_request_error","code":"3051"}}`
 	remote := `{"error":{"message":` + quote("Remote MegaPie: Command Code: "+commandCodeInputRefusal) + `,"type":"invalid_request_error"}}`
@@ -84,18 +77,18 @@ func TestCodexCompactUnsupportedInputItemAsksAgainAsText(t *testing.T) {
 			}
 			setup(t, provider.Responses, f)
 			s := New()
-			// more than the guard's count: none of them is held
-			for i := range compactFailsMost + 1 {
+			for i := range 4 {
 				rec := codexPostTo(s, compactSubagentRequest)
-				if rec.Code != 200 {
-					t.Fatalf("try %d: %d %s", i, rec.Code, rec.Body)
+				if tc.status == 200 {
+					if rec.Code != 502 || !strings.Contains(rec.Body.String(), "input items may be messages") {
+						t.Fatalf("error event: %d %s", rec.Code, rec.Body)
+					}
+				} else if rec.Code != tc.status || rec.Body.String() != tc.body {
+					t.Fatalf("upstream error: %d %s", rec.Code, rec.Body)
 				}
-				if got := compactedText(t, rec.Body.String()); got != "SUMMARY" {
-					t.Fatalf("try %d: summary %q, want the model's", i, got)
+				if f.calls != i+1 || commandCodeTakes(t, f.got) {
+					t.Fatalf("request %d sent %d times, last %s", i+1, f.calls, f.got)
 				}
-			}
-			if !commandCodeTakes(t, f.got) {
-				t.Errorf("asked again with what Command Code refuses: %s", f.got)
 			}
 			for _, want := range []string{"Compare Vault secret rotation", "Keep the observed event order", "The rotation results are in notes.md"} {
 				if !strings.Contains(string(f.got), want) {
@@ -106,23 +99,12 @@ func TestCodexCompactUnsupportedInputItemAsksAgainAsText(t *testing.T) {
 	}
 }
 
-// Refused as text too, the summary is magpie's own, the subagent's task
-// and follow-up in it as what was asked, and Codex goes on.
-func TestCodexCompactUnsupportedInputItemCompactsLocally(t *testing.T) {
+func TestCodexCompactUnsupportedInputItemDoesNotInventSummary(t *testing.T) {
 	f := &fake{t: t, refuse: func([]byte) (int, string) { return 400, commandCodeInputRefusal }}
 	setup(t, provider.Responses, f)
 	code, body := codexPost(t, compactSubagentRequest)
-	if code != 200 {
-		t.Fatalf("%d %s", code, body)
-	}
-	got := compactedText(t, body)
-	for _, want := range []string{"without a model", "input items may be messages", "Compare Vault secret rotation", "Keep the observed event order", "The rotation results are in notes.md."} {
-		if !strings.Contains(got, want) {
-			t.Errorf("local summary lacks %q: %s", want, got)
-		}
-	}
-	if f.calls != 2 {
-		t.Errorf("asked %d times, want the request and its text", f.calls)
+	if code != 400 || body != commandCodeInputRefusal || f.calls != 1 {
+		t.Errorf("HTTP %d after %d calls: %s", code, f.calls, body)
 	}
 }
 
@@ -134,7 +116,7 @@ func TestCodexCompactUnsupportedInputWordsOnAnAccountFailureStay(t *testing.T) {
 		f := &fake{t: t, refuse: func([]byte) (int, string) { return status, commandCodeInputRefusal }}
 		setup(t, provider.Responses, f)
 		code, body := codexPost(t, compactSubagentRequest)
-		if code != status || strings.Contains(string(f.got), "This is the conversation so far") {
+		if code != status || body != commandCodeInputRefusal || f.calls != 1 {
 			t.Errorf("%d: %d %s (last asked %s)", status, code, body, f.got)
 		}
 	}
@@ -180,16 +162,7 @@ func hy4Takes(t *testing.T, body []byte) bool {
 	return true
 }
 
-// #8008: hy4-openai turned a compaction away for the custom_tool_call
-// items its input whitelist leaves out — "input[261].type must be one
-// of: …", another code, no param, a wording none of magpie's refusal
-// readers knew — and the 400 went back to Codex, so every later turn
-// asked the same compaction and failed the same way. Refused so — as the
-// 400 itself, through another magpie in front of it, or in the summary's
-// stream — the summary is asked again with the conversation as text,
-// which the whitelist takes, the patch call among it, and never counts
-// toward the guard's three.
-func TestCodexCompactInputTypeWhitelistRefusalAsksAgainAsText(t *testing.T) {
+func TestCodexCompactInputTypeWhitelistRefusalIsReturned(t *testing.T) {
 	remote := `{"error":{"message":` + quote("Remote MegaPie: fake: "+hy4InputTypeRefusal) + `,"type":"invalid_input"}}`
 	for _, tc := range []struct {
 		name   string
@@ -214,18 +187,18 @@ func TestCodexCompactInputTypeWhitelistRefusalAsksAgainAsText(t *testing.T) {
 			}
 			setup(t, provider.Responses, f)
 			s := New()
-			// more than the guard's count: none of them is held
-			for i := range compactFailsMost + 1 {
+			for i := range 4 {
 				rec := codexPostTo(s, compactApplyPatchRequest)
-				if rec.Code != 200 {
-					t.Fatalf("try %d: %d %s", i, rec.Code, rec.Body)
+				if tc.status == 200 {
+					if rec.Code != 502 || !strings.Contains(rec.Body.String(), "input[261].type") {
+						t.Fatalf("error event: %d %s", rec.Code, rec.Body)
+					}
+				} else if rec.Code != tc.status || rec.Body.String() != tc.body {
+					t.Fatalf("upstream error: %d %s", rec.Code, rec.Body)
 				}
-				if got := compactedText(t, rec.Body.String()); got != "SUMMARY" {
-					t.Fatalf("try %d: summary %q, want the model's", i, got)
+				if f.calls != i+1 || hy4Takes(t, f.got) {
+					t.Fatalf("request %d sent %d times, last %s", i+1, f.calls, f.got)
 				}
-			}
-			if !hy4Takes(t, f.got) {
-				t.Errorf("asked again with what the whitelist refuses: %s", f.got)
 			}
 			for _, want := range []string{"Split the retry helper", "apply_patch", "Begin Patch", "The retry helper is in place"} {
 				if !strings.Contains(string(f.got), want) {
@@ -236,22 +209,11 @@ func TestCodexCompactInputTypeWhitelistRefusalAsksAgainAsText(t *testing.T) {
 	}
 }
 
-// Refused as text too, the summary is magpie's own, what was asked and
-// the last reply in it, and Codex goes on.
-func TestCodexCompactInputTypeWhitelistRefusalCompactsLocally(t *testing.T) {
+func TestCodexCompactInputTypeWhitelistRefusalDoesNotInventSummary(t *testing.T) {
 	f := &fake{t: t, refuse: func([]byte) (int, string) { return 400, hy4InputTypeRefusal }}
 	setup(t, provider.Responses, f)
 	code, body := codexPost(t, compactApplyPatchRequest)
-	if code != 200 {
-		t.Fatalf("%d %s", code, body)
-	}
-	got := compactedText(t, body)
-	for _, want := range []string{"without a model", "input[261].type must be one of", "Split the retry helper", "The retry helper is in place."} {
-		if !strings.Contains(got, want) {
-			t.Errorf("local summary lacks %q: %s", want, got)
-		}
-	}
-	if f.calls != 2 {
-		t.Errorf("asked %d times, want the request and its text", f.calls)
+	if code != 400 || body != hy4InputTypeRefusal || f.calls != 1 {
+		t.Errorf("HTTP %d after %d calls: %s", code, f.calls, body)
 	}
 }

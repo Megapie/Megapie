@@ -27,9 +27,7 @@ func TestClaudeTUIRefusalIsNoAccountsFault(t *testing.T) {
 	if code != 400 || !strings.Contains(msg, "couldn't fetch the image") {
 		t.Fatalf("%d %.300s", code, msg)
 	}
-	if retryable(code, rec.Body.Bytes()) {
-		t.Fatalf("the refusal is asked of the next account: %s", rec.Body.String())
-	}
+	checkErrorOutput(t, code, rec.Body.Bytes())
 }
 
 // tuiThirdPartyRefusal is the 400 an interactive Claude Code answers a
@@ -210,9 +208,7 @@ fi
 	if runs := len(h.runs()); runs != 2 {
 		t.Fatalf("%d runs, want two: the interactive mode's, then claude -p", runs)
 	}
-	if retryable(code, []byte(body)) {
-		t.Fatalf("the refusal is asked of the next account: %s", body)
-	}
+	checkErrorOutput(t, code, []byte(body))
 	switch f := failure(code, []byte(body)); f {
 	case failCredit, failQuota, failRate, failAuth:
 		t.Fatalf("the refusal reads as the account's (%s): %s", f, body)

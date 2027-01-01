@@ -67,13 +67,7 @@ func prevSandbox(t *testing.T, p provider.Provider) *Server {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	old := prevResponses
 	prevResponses = newPrevStore(prevCap, prevTTL)
-	clearNoDelta := func() {
-		prevNoDeltaMu.Lock()
-		clear(prevNoDelta)
-		prevNoDeltaMu.Unlock()
-	}
-	clearNoDelta()
-	t.Cleanup(func() { prevResponses = old; clearNoDelta() })
+	t.Cleanup(func() { prevResponses = old })
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}
@@ -218,13 +212,15 @@ func TestPreviousResponseKeptUpstreamSentNewInputOnly(t *testing.T) {
 	if q["previous_response_id"] != "resp_up1" || strings.Contains(string(in), "QUFB") || !strings.Contains(string(in), "and now?") || sent > 2000 {
 		t.Fatalf("sent %d bytes: prev %v input %s", sent, q["previous_response_id"], in)
 	}
-	// the upstream lost it: asked again with the conversation whole
 	forget.Store(true)
-	responseID(t, askResponses(t, s, "", `{"model":"fake/m1","previous_response_id":"resp_up2","input":"once more"}`))
+	rec = askResponses(t, s, "", `{"model":"fake/m1","previous_response_id":"resp_up2","input":"once more"}`)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "previous_response_not_found") || up.calls() != 3 {
+		t.Fatalf("lost previous: %d %s calls %d", rec.Code, rec.Body, up.calls())
+	}
 	q = up.last()
 	in, _ = json.Marshal(q["input"])
-	if _, has := q["previous_response_id"]; has || !strings.Contains(string(in), "QUFB") || !strings.Contains(string(in), "answer 1") || !strings.Contains(string(in), "and now?") || !strings.Contains(string(in), "once more") {
-		t.Fatalf("whole: prev %v input %.300s", q["previous_response_id"], in)
+	if q["previous_response_id"] != "resp_up2" || strings.Contains(string(in), "QUFB") || strings.Contains(string(in), "answer 1") || strings.Contains(string(in), "and now?") || !strings.Contains(string(in), "once more") {
+		t.Fatalf("delta: prev %v input %.300s", q["previous_response_id"], in)
 	}
 }
 
@@ -258,13 +254,7 @@ func TestPrevStoreBounded(t *testing.T) {
 func TestKeptTurnOwnsItsInput(t *testing.T) {
 	old := prevResponses
 	prevResponses = newPrevStore(prevCap, prevTTL)
-	clearNoDelta := func() {
-		prevNoDeltaMu.Lock()
-		clear(prevNoDelta)
-		prevNoDeltaMu.Unlock()
-	}
-	clearNoDelta()
-	t.Cleanup(func() { prevResponses = old; clearNoDelta() })
+	t.Cleanup(func() { prevResponses = old })
 	body := []byte(`{"model":"m","instructions":"` + strings.Repeat("rules ", 1000) + `","input":[{"type":"message","role":"user","content":"hi"}]}`)
 	r := httptest.NewRequest("POST", "/v1/responses", nil)
 	r.RemoteAddr = "127.0.0.1:5555"
@@ -323,11 +313,7 @@ func wholeWithoutIDs(t *testing.T, q map[string]any) {
 	}
 }
 
-// An upstream that keeps responses, behind which another resource
-// answers: the delta naming the earlier response is turned away as
-// another resource's, and the conversation goes whole, its items naming
-// nothing, rather than the 400 reaching the client.
-func TestPreviousResponseOtherResourceDeltaSentWhole(t *testing.T) {
+func TestPreviousResponseOtherResourceReturnsDeltaRefusal(t *testing.T) {
 	defer func(old func(provider.Provider) bool) { prevKeptBy = old }(prevKeptBy)
 	prevKeptBy = func(p provider.Provider) bool { return p.ID == "fake" }
 	var foreign atomic.Bool
@@ -336,20 +322,12 @@ func TestPreviousResponseOtherResourceDeltaSentWhole(t *testing.T) {
 	id := responseID(t, askResponses(t, s, "", `{"model":"fake/m1","input":"first turn"}`))
 	foreign.Store(true)
 	rec := askResponses(t, s, "", `{"model":"fake/m1","previous_response_id":"`+id+`","input":"second turn"}`)
-	if rec.Code != 200 {
-		t.Fatalf("client given %d: %s", rec.Code, rec.Body.String())
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "different Azure OpenAI resource") || up.calls() != 2 || up.last()["previous_response_id"] != id {
+		t.Fatalf("status %d: %s calls %d upstream %v", rec.Code, rec.Body, up.calls(), up.last())
 	}
-	if n := up.calls(); n != 3 {
-		t.Fatalf("%d upstream calls, want the delta and the whole once", n)
-	}
-	wholeWithoutIDs(t, up.last())
 }
 
-// The same behind a provider that doesn't keep responses, sent the whole
-// each turn: the items magpie brought back are what is turned away, and
-// they go once more without their ids. A refusal with nothing left to
-// take out is passed on, not asked again as it was.
-func TestPreviousResponseOtherResourceWholeSentWithoutIDs(t *testing.T) {
+func TestPreviousResponseOtherResourceKeepsItemIDs(t *testing.T) {
 	defer func(old func(provider.Provider) bool) { prevKeptBy = old }(prevKeptBy)
 	prevKeptBy = func(provider.Provider) bool { return false }
 	var foreign atomic.Bool
@@ -358,27 +336,19 @@ func TestPreviousResponseOtherResourceWholeSentWithoutIDs(t *testing.T) {
 	id := responseID(t, askResponses(t, s, "", `{"model":"fake/m1","input":"first turn"}`))
 	foreign.Store(true)
 	rec := askResponses(t, s, "", `{"model":"fake/m1","previous_response_id":"`+id+`","input":"second turn"}`)
-	if rec.Code != 200 {
-		t.Fatalf("client given %d: %s", rec.Code, rec.Body.String())
+	in, _ := json.Marshal(up.last()["input"])
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "different Azure OpenAI resource") || up.calls() != 2 || !strings.Contains(string(in), `"id":"msg_1"`) || !strings.Contains(string(in), "sealed1") {
+		t.Fatalf("status %d: %s calls %d upstream %v", rec.Code, rec.Body, up.calls(), up.last())
 	}
-	if n := up.calls(); n != 3 {
-		t.Fatalf("%d upstream calls, want the whole and the whole without ids", n)
-	}
-	wholeWithoutIDs(t, up.last())
 
 	// the client's own item with an id: nothing of magpie's to take out
 	rec = askResponses(t, s, "", `{"model":"fake/m1","input":[{"type":"message","id":"msg_mine","role":"user","content":"hi"}]}`)
-	if rec.Code != 400 || up.calls() != 4 {
-		t.Fatalf("client given %d after %d calls, want the 400 after one", rec.Code, up.calls()-3)
+	if rec.Code != 400 || up.calls() != 3 {
+		t.Fatalf("client given %d after %d calls, want the 400 after one", rec.Code, up.calls()-2)
 	}
 }
 
-// A client that replays its whole conversation itself, store false and no
-// previous_response_id (Codex's store-off history), meets the same
-// cross-resource refusal of the ids it echoes back: the ids that can go
-// without one go, the conversation and its call pairing kept, asked again
-// once (#6320).
-func TestClientWholeReplayForeignIDsAskedWithoutThem(t *testing.T) {
+func TestClientWholeReplayForeignIDsRefusal(t *testing.T) {
 	var foreign atomic.Bool
 	up := foreignUp(t, &foreign)
 	s := prevSandbox(t, provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}, Responses: up.srv.URL + "/v1"})
@@ -391,20 +361,17 @@ func TestClientWholeReplayForeignIDsAskedWithoutThem(t *testing.T) {
 		`{"type":"function_call_output","id":"fco_1","call_id":"call_1","output":"47"},` +
 		`{"role":"user","content":"What was the number?"}]}`
 	rec := askResponses(t, s, "", replay)
-	if rec.Code != 200 {
-		t.Fatalf("client given %d: %s", rec.Code, rec.Body.String())
-	}
-	if n := up.calls(); n != 2 {
-		t.Fatalf("%d upstream calls, want the refusal and the replay without ids", n)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "different Azure OpenAI resource") || up.calls() != 1 {
+		t.Fatalf("status %d: %s calls %d", rec.Code, rec.Body, up.calls())
 	}
 	in, _ := json.Marshal(up.last()["input"])
 	sent := string(in)
 	if _, has := up.last()["previous_response_id"]; has {
 		t.Fatalf("previous_response_id still sent: %.400s", sent)
 	}
-	for _, gone := range []string{`"id":"msg_1"`, `"id":"rs_9"`, `"id":"fc_1"`, `"id":"fco_1"`} {
-		if strings.Contains(sent, gone) {
-			t.Fatalf("%s still sent: %.500s", gone, sent)
+	for _, id := range []string{`"id":"msg_1"`, `"id":"rs_9"`, `"id":"fc_1"`, `"id":"fco_1"`} {
+		if !strings.Contains(sent, id) {
+			t.Fatalf("%s missing: %.500s", id, sent)
 		}
 	}
 	for _, want := range []string{"Remember 47.", "sealed9", "Remembered.", `"call_id":"call_1"`, "What was the number?"} {
@@ -435,6 +402,8 @@ func TestClientWholeSingleIDedItemStaysAsItCame(t *testing.T) {
 // it holds goes without that reply's ids at once: the other never made
 // them. The same provider and key is sent them as before.
 func TestPreviousResponseToAnotherProviderSentWithoutIDs(t *testing.T) {
+	defer func(old func(provider.Provider) bool) { prevKeptBy = old }(prevKeptBy)
+	prevKeptBy = func(provider.Provider) bool { return false }
 	var foreign atomic.Bool
 	up := foreignUp(t, &foreign)
 	other := foreignUp(t, &foreign)
@@ -499,12 +468,7 @@ func TestRelayKeptUpstreamSentNewInputOnly(t *testing.T) {
 	}
 }
 
-// A relay that drops previous_response_id (DeepSeek's Responses API,
-// tried 11-21) answers the new input alone with a 200 that has lost the
-// conversation and names no previous response. That reply never reaches
-// the client: the turn is asked again whole, and the relay's next turns
-// go whole without a delta tried.
-func TestRelayDeltaDroppedGoesWhole(t *testing.T) {
+func TestRelayDeltaDroppedReturnsError(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		t.Run(fmt.Sprint("stream ", stream), func(t *testing.T) {
 			up := newPrevUp(t, func(n int, body []byte) (int, string, string) {
@@ -522,31 +486,18 @@ func TestRelayDeltaDroppedGoesWhole(t *testing.T) {
 			}
 			askResponses(t, s, "", `{"model":"relay/m1",`+st+`"input":"first turn"}`)
 			rec := askResponses(t, s, "", `{"model":"relay/m1",`+st+`"previous_response_id":"resp_up1","input":"second turn"}`)
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "answer 3") || strings.Contains(rec.Body.String(), "answer 2") {
-				t.Fatalf("client given %d: %s; want the whole turn's reply alone", rec.Code, rec.Body.String())
+			if rec.Code != 502 || !strings.Contains(rec.Body.String(), "previous_response_id") || strings.Contains(rec.Body.String(), "answer 2") {
+				t.Fatalf("client got an answer without the requested history: %d %.280s", rec.Code, rec.Body)
 			}
-			up.mu.Lock()
-			tried := string(up.got[1])
-			up.mu.Unlock()
 			q := up.last()
-			in, _ := json.Marshal(q["input"])
-			if up.calls() != 3 || !strings.Contains(tried, `"previous_response_id":"resp_up1"`) {
-				t.Fatalf("%d calls, the second %s; want the delta tried, then the whole", up.calls(), tried)
-			}
-			if _, has := q["previous_response_id"]; has || !strings.Contains(string(in), "first turn") || !strings.Contains(string(in), "second turn") {
-				t.Fatalf("whole: prev %v input %s", q["previous_response_id"], in)
-			}
-			askResponses(t, s, "", `{"model":"relay/m1",`+st+`"previous_response_id":"resp_up3","input":"third turn"}`)
-			if q := up.last(); up.calls() != 4 || q["previous_response_id"] != nil {
-				t.Fatalf("%d calls, prev %v; want the next turn whole at once", up.calls(), q["previous_response_id"])
+			if up.calls() != 2 || q["previous_response_id"] != "resp_up1" {
+				t.Fatalf("%d calls, previous id %v", up.calls(), q["previous_response_id"])
 			}
 		})
 	}
 }
 
-// A relay that turns the field away is sent the whole, and its next
-// turns too, not a delta and a refusal each turn.
-func TestRelayDeltaRefusedGoesWhole(t *testing.T) {
+func TestRelayDeltaRefusalReachesClient(t *testing.T) {
 	up := newPrevUp(t, func(n int, body []byte) (int, string, string) {
 		if gjson.GetBytes(body, "previous_response_id").Exists() {
 			return 400, "application/json", `{"error":{"message":"Unsupported parameter: previous_response_id","type":"invalid_request_error"}}`
@@ -555,13 +506,9 @@ func TestRelayDeltaRefusedGoesWhole(t *testing.T) {
 	})
 	s := prevSandbox(t, provider.Provider{ID: "relay", Name: "Relay", Key: "k", Models: []string{"m1"}, Responses: up.srv.URL + "/v1"})
 	askResponses(t, s, "", `{"model":"relay/m1","input":"first turn"}`)
-	responseID(t, askResponses(t, s, "", `{"model":"relay/m1","previous_response_id":"resp_up1","input":"second turn"}`))
-	if up.calls() != 3 {
-		t.Fatalf("%d calls; want the delta refused, then the whole", up.calls())
-	}
-	responseID(t, askResponses(t, s, "", `{"model":"relay/m1","previous_response_id":"resp_up3","input":"third turn"}`))
-	if q := up.last(); up.calls() != 4 || q["previous_response_id"] != nil {
-		t.Fatalf("%d calls, prev %v; want the next turn whole at once", up.calls(), q["previous_response_id"])
+	r := askResponses(t, s, "", `{"model":"relay/m1","previous_response_id":"resp_up1","input":"second turn"}`)
+	if r.Code != 400 || !strings.Contains(r.Body.String(), "Unsupported parameter: previous_response_id") || up.calls() != 2 {
+		t.Fatalf("%d calls, %d %s", up.calls(), r.Code, r.Body)
 	}
 }
 

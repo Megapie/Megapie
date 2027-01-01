@@ -819,16 +819,20 @@ func TestLedgerPricesASwappedCallAsTheModelThatServed(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(map[string]float64{"luna": 33, "nobody": 2, "kimi-k3": 5})
-	question := priceAsk{ID: "relay", Model: "sol", Served: "luna"}
+	// answered by a model with no price, a call is at the price of the one it
+	// went out as: sol, or luna where the vendor was asked for that
+	question := priceAsk{ID: "relay", Model: "sol", Served: "nobody"}
 	swapped, ok := answerAsk(settings.Load(), question.ask())
 	question.Wire = "luna"
 	mapped, known := answerAsk(settings.Load(), question.ask())
 	if !ok || !known || mapped == swapped {
 		t.Fatalf("replayed prices for a swap and an upstream name: %q and %q", swapped, mapped)
 	}
+	// sol asked for by the vendor's name luna is luna: 1M in and 1M out at
+	// $3 and $30, as while sol is listed for it
 	alias := Record{Provider: "relay", Model: "sol", Wire: "luna", Served: "luna", Input: 1000000, Output: 1000000}
-	if cost, ok := NewCoster()(alias); !ok || cost != 10 {
-		t.Fatalf("sent as luna: priced=%v cost=%v, want 10", ok, cost)
+	if cost, ok := NewCoster()(alias); !ok || cost != 33 {
+		t.Fatalf("sent as luna: priced=%v cost=%v, want 33", ok, cost)
 	}
 }
 

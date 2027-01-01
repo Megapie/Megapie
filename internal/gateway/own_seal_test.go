@@ -14,14 +14,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A Codex conversation on two ChatGPT accounts in turn (Rotate, which
-// gives each new turn to the next): it comes back to the first carrying
-// what the first sealed beside what the second did. The first refuses the
-// second's, and is asked again with only those left out, its own seals
-// kept, for its cache to read on past its own earlier turns (@WestLinkin
-// on X: three accounts in turn, every return refused and asked again
-// with everything sealed left out, the account's own too, so its cache
-// read from the opening alone).
 func TestOwnSealsGoBackToTheirAccount(t *testing.T) {
 	for _, on := range codexAccountRoutes {
 		for _, refusal := range sealRefusals {
@@ -32,11 +24,7 @@ func TestOwnSealsGoBackToTheirAccount(t *testing.T) {
 				}
 				up := &accountSealer{stream: refusal.stream}
 				up.on(t)
-				if on.model == "group/g" {
-					if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"codex/gpt-5.5"}, Routing: provider.Rotate}); err != nil {
-						t.Fatal(err)
-					}
-				}
+				sealerGroup(t, on.model, provider.Rotate)
 				s := New()
 				ask := func(want string, items ...string) {
 					t.Helper()
@@ -51,31 +39,16 @@ func TestOwnSealsGoBackToTheirAccount(t *testing.T) {
 
 				// the next turn goes to acct-2, which refuses acct-1's seals
 				turn = append(turn, replayedTurn("acct-1", "1"), codexUser("明天呢"))
-				ask("acct-2", turn...)
-				if got := up.took(); len(got) != 2 || got[1] != (sealedAsk{"acct-2", "message user, " + replayedHeld("acct-1", "1", false) + ", message user"}) {
-					t.Fatalf("acct-2 was asked %q", got)
+				code, body := askThread(s, on.path, on.model, "acct-1", turn...)
+				checkSealRefusal(t, refusal.stream, code, body)
+				want := "message user, " + replayedHeld("acct-1", "1", true) + ", message user"
+				if got := up.took(); len(got) != 1 || got[0] != (sealedAsk{"acct-2", want}) {
+					t.Fatalf("asked %q", got)
 				}
-
-				// back on acct-1: acct-2's seals go, acct-1's own stay
-				turn = append(turn, replayedTurn("acct-2", "2"), codexUser("后天呢"))
-				ask("acct-1", turn...)
-				want := "message user, " + replayedHeld("acct-1", "1", true) + ", message user, " + replayedHeld("acct-2", "2", false) + ", message user"
-				if got := up.took(); len(got) != 2 || got[0].acct != "acct-1" || got[1] != (sealedAsk{"acct-1", want}) {
-					t.Fatalf("back on acct-1, asked %q\nwant the second %q", got, want)
-				}
-				if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failForeign || r.Tries[1].Status != 200 {
-					t.Fatalf("tries: %+v", r.Tries)
-				}
-
-				// and on acct-2 again: what it refused before is left out up
-				// front, acct-1's newer seals are refused and left out, and
-				// its own go along
-				turn = append(turn, replayedTurn("acct-1", "3"), codexUser("谢谢"))
-				ask("acct-2", turn...)
-				want = "message user, " + replayedHeld("acct-1", "1", false) + ", message user, " + replayedHeld("acct-2", "2", true) +
-					", message user, " + replayedHeld("acct-1", "3", false) + ", message user"
-				if got := up.took(); len(got) != 2 || got[1] != (sealedAsk{"acct-2", want}) {
-					t.Fatalf("back on acct-2, asked %q\nwant the second %q", got, want)
+				code, body = askThreadAs(s, on.path, on.model, "acct-1", "me@example.com", turn...)
+				checkReply(t, code, body, 200, "from acct-1")
+				if got := up.took(); len(got) != 1 || got[0] != (sealedAsk{"acct-1", want}) {
+					t.Fatalf("back on acct-1: %q", got)
 				}
 			})
 		}

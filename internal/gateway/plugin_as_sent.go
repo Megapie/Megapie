@@ -139,9 +139,7 @@ func asSentQuery(raw string) string {
 
 // relayAsSent is passthrough for a plugin's provider that wants the
 // agent's request as sent (a): sent so, and its reply written as it came.
-// An error goes as passthrough's does, and one another member answers
-// leaves the request to it (done false).
-func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.Provider, proto provider.Protocol, model string, a *agentRequest, u *Usage) (status int, msg string, done bool) {
+func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.Provider, proto provider.Protocol, model string, a *agentRequest, u *Usage) (status int, msg string) {
 	r = r.WithContext(provider.WithModel(r.Context(), p.ID, model))
 	// as sent, but at a level the calling key may use (key_levels.go)
 	asked := s.withinKeyLevels(r.Context(), proto, a.body, p, model)
@@ -162,35 +160,13 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 	ctx := context.WithValue(r.Context(), sendingAsSentKey{}, true)
 	res, err := s.forward(ctx, p, proto, model, path, upstreamBody{data: body}, r.Header)
 	if err != nil {
-		return writeForwardDone(w, proto, p, err)
+		return writeForwardError(w, proto, p, err)
 	}
 	defer res.Body.Close()
 	u.RequestID = requestID(res.Header)
-	if p.PassesStatus(res.StatusCode) {
-		status, msg := passError(w, p, proto, proto, res, u)
-		return status, msg, true
-	}
 	if res.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-		text := readError(b)
-		msg := text.explained(p, model, res)
-		if s.noChannelElsewhere(p, model, proto, res.StatusCode, b) {
-			s.markNoChannel(p.ID, model, proto)
-			u.RequestID = ""
-			return res.StatusCode, msg, false
-		}
-		if wrongEndpoint(res.StatusCode, b) {
-			s.markUnfit(p.ID, model, proto)
-			s.markAPI(p.ID, proto, res.StatusCode, b)
-			if len(s.usable(p, model)) > 0 {
-				u.RequestID = ""
-				return res.StatusCode, msg, false
-			}
-			msg += wrongAPINote(p, model, res, b)
-		}
-		text.keepRetry(w.Header(), res.Header)
-		u.ErrType = provider.ErrorType(b)
-		return text.writeVendorErrorFrom(w, proto, proto, p, res, msg), msg, true
+		status, msg := passError(w, p, proto, proto, res, u)
+		return status, msg
 	}
 	rd, sse := eventStream(res)
 	h := w.Header()
@@ -203,13 +179,24 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 		h.Set("Cache-Control", "no-cache")
 		h.Set("X-Accel-Buffering", "no")
 	}
-	w.WriteHeader(res.StatusCode)
-	f, _ := w.(http.Flusher)
 	sniff := newSniffer(proto, res.Header.Get("Content-Type"))
 	defer func() { u.add(sniff.usage().advisedAs(advisor)) }()
+	if !sse {
+		b, err := io.ReadAll(rd)
+		if err := wholeCut(b, err); err != nil && r.Context().Err() == nil {
+			msg := cutMidReply(p.Name, err)
+			return writeError(w, proto, 502, msg), msg
+		}
+		sniff.write(b)
+		w.WriteHeader(res.StatusCode)
+		w.Write(b)
+		return res.StatusCode, ""
+	}
+	w.WriteHeader(res.StatusCode)
+	f, _ := w.(http.Flusher)
 	// a message_start that counts no prompt tells the request's estimate
 	// to a client that reads the prompt from it alone (start_usage.go)
-	fill := startFillFor(r, proto, sse, body)
+	fill := startFillFor(r, proto, true, body)
 	buf := make([]byte, 32<<10)
 	var rerr error
 	for {
@@ -221,9 +208,9 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 				out = fill.write(out)
 			}
 			if _, werr := w.Write(out); werr != nil {
-				return res.StatusCode, "", true
+				return res.StatusCode, ""
 			}
-			if sse && f != nil {
+			if f != nil {
 				f.Flush()
 			}
 		}
@@ -235,7 +222,7 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 	if fill != nil {
 		w.Write(fill.flush())
 	}
-	if sse && rerr != io.EOF && r.Context().Err() == nil {
+	if rerr != io.EOF && r.Context().Err() == nil {
 		// the upstream died mid-reply: said in the stream, after what
 		// came, rather than ended as if whole (#370)
 		failed := cutMidReply(p.Name, rerr)
@@ -245,9 +232,9 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 		if f != nil {
 			f.Flush()
 		}
-		return res.StatusCode, failed, true
+		return res.StatusCode, failed
 	}
-	return res.StatusCode, sniff.failed, true
+	return res.StatusCode, sniff.failed
 }
 
 // forwardAsSent is forwardOnce for a plugin's provider that wants the
@@ -277,9 +264,7 @@ func (s *Server) forwardAsSent(ctx context.Context, p provider.Provider, to prov
 	tellPluginSession(ctx, req.Header, in, body)
 	tellWorkPlace(ctx, req.Header, to, body)
 	tellCaller(ctx, req.Header)
-	if hasFallback(ctx) {
-		req.Header.Set(provider.FallbackHeader, "1")
-	}
+	req.Header.Del(provider.FallbackHeader)
 	if err := p.Sign(ctx, req, to, body); err != nil {
 		return nil, err
 	}

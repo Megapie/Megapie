@@ -62,12 +62,7 @@ func requiredNullSchemas(q map[string]any) map[string]map[string]any {
 	return out
 }
 
-// A relay that validates tool schemas turns every Claude turn away for
-// the required: null Claude Code's own no-argument tools carry:
-// it is asked again with every object node's required filled, and the
-// next turn goes filled at once. A relay that takes the null still gets
-// it as sent.
-func TestRequiredNullFilledWhereRefused(t *testing.T) {
+func TestRequiredNullRefusalPreservesSchema(t *testing.T) {
 	messages := `{"model":"%s","stream":false,"max_tokens":64,"tools":[
 		{"name":"CronList","description":"List cron jobs","input_schema":{"type":"object","properties":{},"required":null}},
 		{"name":"Bash","description":"Run a command","input_schema":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}},
@@ -112,30 +107,24 @@ func TestRequiredNullFilledWhereRefused(t *testing.T) {
 				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", ask.path, strings.NewReader(strings.Replace(ask.body, "%s", model, 1))))
 				return rec
 			}
-			rec := askWith("relay/m1")
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
-				t.Fatalf("relay: %d %s", rec.Code, rec.Body)
-			}
-			if len(refusing) != 2 {
-				t.Fatalf("relay was asked %d times", len(refusing))
-			}
-			ps := requiredNullSchemas(refusing[1])
-			if got, _ := json.Marshal(ps["CronList"]["required"]); string(got) != "[]" {
-				t.Fatalf("asked again with %v", ps["CronList"])
-			}
-			if got, _ := json.Marshal(ps["Bash"]["required"]); string(got) != `["command"]` {
-				t.Fatalf("a real required changed: %v", ps["Bash"])
-			}
-			nested, _ := ps["Nested"]["properties"].(map[string]any)
-			opts, _ := nested["opts"].(map[string]any)
-			if got, _ := json.Marshal(opts["required"]); string(got) != "[]" {
-				t.Fatalf("a nested required left null: %v", ps["Nested"])
-			}
-			if rec = askWith("relay/m1"); rec.Code != 200 || len(refusing) != 3 || bytes.Contains([]byte(mustJSON(refusing[2])), []byte(`"required":null`)) {
-				t.Fatalf("next turn: %d, asked %d times, with %s", rec.Code, len(refusing), mustJSON(refusing[2]))
-			}
-			if s.fillsRequired(provider.Provider{ID: "relay", Chat: strict.URL}, provider.Chat) != true {
-				t.Fatal("the relay's refusals were not remembered")
+			var rec *httptest.ResponseRecorder
+			for turn := range 2 {
+				rec = askWith("relay/m1")
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), "null is not of type") || len(refusing) != turn+1 {
+					t.Fatalf("turn %d: %d %s calls %d", turn, rec.Code, rec.Body, len(refusing))
+				}
+				ps := requiredNullSchemas(refusing[turn])
+				if _, ok := ps["CronList"]["required"]; !ok || ps["CronList"]["required"] != nil {
+					t.Fatalf("changed required field in %v", ps["CronList"])
+				}
+				if got, _ := json.Marshal(ps["Bash"]["required"]); string(got) != `["command"]` {
+					t.Fatalf("a real required changed: %v", ps["Bash"])
+				}
+				nested, _ := ps["Nested"]["properties"].(map[string]any)
+				opts, _ := nested["opts"].(map[string]any)
+				if _, ok := opts["required"]; !ok || opts["required"] != nil {
+					t.Fatalf("a nested required changed: %v", ps["Nested"])
+				}
 			}
 			if rec = askWith("lax/m1"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
 				t.Fatalf("lax: %d %s", rec.Code, rec.Body)
@@ -144,68 +133,5 @@ func TestRequiredNullFilledWhereRefused(t *testing.T) {
 				t.Fatalf("lax was asked %d times, with %v", len(taking), taking)
 			}
 		})
-	}
-}
-
-// Only a required refused for its null is a required refusal; another
-// complaint about a tool's schema is a different fault.
-func TestRequiredNullRefusalWordings(t *testing.T) {
-	for _, body := range []string{
-		requiredNullRefusalBody,
-		`{"error":{"message":"Invalid schema for function 'ListAgents': at '/required': null is not of type \"array\"","type":"invalid_request_error"}}`,
-		`{"error":"Invalid request content: Schema validation failed: [standard_violation] /required: null is not of type \"array\""}`,
-	} {
-		if !requiredNullRefusal.MatchString(body) {
-			t.Errorf("not a required refusal: %s", body)
-		}
-	}
-	for _, body := range []string{
-		`{"error":{"message":"Invalid schema for function 'read': In context=('properties', 'path'), 'format' is not permitted.","type":"invalid_request_error"}}`,
-		`{"error":{"message":"Invalid 'tools[0].name': string does not match pattern."}}`,
-		`{"error":{"message":"This model's maximum context length is 131072 tokens."}}`,
-	} {
-		if requiredNullRefusal.MatchString(body) {
-			t.Errorf("taken for a required refusal: %s", body)
-		}
-	}
-}
-
-// A translated request's tool schemas get the same fill as a body's, and
-// an upstream takes one from the start only once it refused one.
-func TestRequiredFilledReqAndGate(t *testing.T) {
-	req := &Request{Tools: []Tool{
-		{Name: "CronList", Schema: []byte(`{"type":"object","properties":{},"required":null}`)},
-		{Name: "Bash", Schema: []byte(`{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}`)},
-		{Name: "Nested", Schema: []byte(`{"type":"object","properties":{"opts":{"type":"object","properties":{"a":{"type":"string"}}}}}`)},
-		{Name: "Server", Schema: nil},
-	}}
-	got, changed := requiredFilledReq(req)
-	if !changed || string(got.Tools[0].Schema) != `{"type":"object","properties":{},"required":[]}` {
-		t.Fatalf("root: changed %v, %s", changed, got.Tools[0].Schema)
-	}
-	if string(got.Tools[1].Schema) != string(req.Tools[1].Schema) {
-		t.Fatalf("a real required changed: %s", got.Tools[1].Schema)
-	}
-	if !bytes.Contains(got.Tools[2].Schema, []byte(`"required":[]`)) {
-		t.Fatalf("a left out required stayed out: %s", got.Tools[2].Schema)
-	}
-	if got.Tools[3].Schema != nil || req.Tools[3].Schema != nil {
-		t.Fatal("a server tool's nil schema changed")
-	}
-	if again, changed := requiredFilledReq(got); changed || string(again.Tools[0].Schema) != string(got.Tools[0].Schema) {
-		t.Fatalf("a filled request changed again: %s", again.Tools[0].Schema)
-	}
-	s := New()
-	relay := provider.Provider{ID: "relay", Chat: "https://relay.example.com/v1"}
-	if s.fillsRequired(relay, provider.Chat) {
-		t.Fatal("filled before any refusal")
-	}
-	s.markUnfit(relay.ID, requiredNullRefused, provider.Chat)
-	if !s.fillsRequired(relay, provider.Chat) || s.fillsRequired(relay, provider.Anthropic) {
-		t.Fatal("the refusal was not remembered for one API")
-	}
-	xai := provider.Provider{ID: "xai", Chat: "https://api.x.ai/v1"}
-	if s.fillsRequired(xai, provider.Chat) {
-		t.Fatal("xAI's API filled here, not in xaiBody")
 	}
 }

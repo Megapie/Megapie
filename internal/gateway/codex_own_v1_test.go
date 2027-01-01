@@ -15,15 +15,11 @@ import (
 
 // codexOwnOffMagpieSetup: Codex signed in to ChatGPT, its models cache
 // listing gpt-6.1-sol, and no ChatGPT account in magpie serving it: the
-// sign-in removed from magpie's Providers (hidden), or with discoveryOff
-// subscription accounts turned off. The ChatGPT backend stands in and
-// notes what it was sent.
-func codexOwnOffMagpieSetup(t *testing.T, discoveryOff bool) (got *http.Header, models *[]string) {
+// sign-in hidden from Providers.
+func codexOwnOffMagpieSetup(t *testing.T) (got *http.Header, models *[]string) {
 	t.Helper()
 	codexSignedIn(t)
-	if discoveryOff {
-		t.Setenv("MAGPIE_NO_ACCOUNTS", "1")
-	} else if err := provider.Delete("codex"); err != nil {
+	if err := provider.Delete("codex"); err != nil {
 		t.Fatal(err)
 	}
 	provider.ForgetAccounts()
@@ -67,7 +63,7 @@ func codexOnMagpieRequest(from string) *http.Request {
 // header left behind, where it was answered 404 "magpie knows no model
 // \"gpt-6.1-sol\"" (iuengei on Discord).
 func TestCodexOwnModelOnMagpieThreadGoesOnSignIn(t *testing.T) {
-	got, models := codexOwnOffMagpieSetup(t, false)
+	got, models := codexOwnOffMagpieSetup(t)
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, codexOnMagpieRequest("127.0.0.1:51000"))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
@@ -93,7 +89,7 @@ func TestCodexOwnModelOnMagpieThreadGoesOnSignIn(t *testing.T) {
 // nothing sent on Codex's sign-in.
 func TestCodexOwnModelOnMagpieThreadStaysHere(t *testing.T) {
 	t.Run("another computer", func(t *testing.T) {
-		_, models := codexOwnOffMagpieSetup(t, false)
+		_, models := codexOwnOffMagpieSetup(t)
 		rec := httptest.NewRecorder()
 		New().Handler().ServeHTTP(rec, codexOnMagpieRequest("192.0.2.7:51000"))
 		if len(*models) != 0 {
@@ -101,7 +97,7 @@ func TestCodexOwnModelOnMagpieThreadStaysHere(t *testing.T) {
 		}
 	})
 	t.Run("held key", func(t *testing.T) {
-		_, models := codexOwnOffMagpieSetup(t, false)
+		_, models := codexOwnOffMagpieSetup(t)
 		req := codexOnMagpieRequest("127.0.0.1:51000")
 		req = req.WithContext(access.WithIdentity(req.Context(), access.Identity{KeyID: "k1", Models: []string{"fake/*"}}))
 		rec := httptest.NewRecorder()
@@ -111,7 +107,7 @@ func TestCodexOwnModelOnMagpieThreadStaysHere(t *testing.T) {
 		}
 	})
 	t.Run("not OpenAI's", func(t *testing.T) {
-		_, models := codexOwnOffMagpieSetup(t, false)
+		_, models := codexOwnOffMagpieSetup(t)
 		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"no-such-model-xyz","input":"hi"}`))
 		req.RemoteAddr = "127.0.0.1:51000"
 		req.Header = codexOnMagpieRequest("127.0.0.1:51000").Header
@@ -123,26 +119,8 @@ func TestCodexOwnModelOnMagpieThreadStaysHere(t *testing.T) {
 	})
 }
 
-// With subscription accounts off, magpie reads no sign-in, Codex's
-// neither: the request is answered why it can't be served and what to do,
-// not with the bare "magpie knows no model".
-func TestCodexOwnModelOnMagpieThreadSaysWhy(t *testing.T) {
-	_, models := codexOwnOffMagpieSetup(t, true)
-	rec := httptest.NewRecorder()
-	New().Handler().ServeHTTP(rec, codexOnMagpieRequest("127.0.0.1:51000"))
-	body := rec.Body.String()
-	if rec.Code != 404 || len(*models) != 0 {
-		t.Fatalf("got %d %s, sent %v", rec.Code, body, *models)
-	}
-	for _, want := range []string{"one of Codex's own models", "started while MegaPie was Codex's model provider", "subscription accounts are off", "Start a new thread"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("answer lacks %q: %s", want, body)
-		}
-	}
-}
-
 func TestCodexSideCallOnOwnModelGoesOnSignIn(t *testing.T) {
-	_, models := codexOwnOffMagpieSetup(t, false)
+	_, models := codexOwnOffMagpieSetup(t)
 	for _, kind := range []string{"thread_title", "thread_description", "thread_summary", "composer_predictions"} {
 		*models = nil
 		req := codexOnMagpieRequest("127.0.0.1:51000")

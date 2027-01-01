@@ -123,8 +123,7 @@ func qoderOn(at place, b qoderBuild, dir, path string) *Agent {
 		return edit.SetJSON(path, kvs...)
 	}
 	onMagpie := func() bool {
-		_, ok := cutMagpie(get("model.name"))
-		return ok && qoderKeyed(get(slot+".apiKey"), b.id)
+		return prefixed(get("model.name")) && qoderKeyed(get(slot+".apiKey"), b.id)
 	}
 	a := &Agent{
 		ID: b.id, Name: b.name, Icon: "qoder", Aliases: b.aliases, Spelled: prefixed,

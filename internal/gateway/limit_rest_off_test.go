@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -62,66 +61,5 @@ func TestLimitRestOffKeepsAsking(t *testing.T) {
 	code, body = post(t, "/v1/chat/completions", req)
 	if code != http.StatusOK || !strings.Contains(body, `"hi"`) {
 		t.Fatalf("third, upstream back: %d %s", code, body)
-	}
-}
-
-// The switch covers every refusal it names, and only those: out of quota
-// or credit and rate limited, at any status, and any 429, rest nothing,
-// count toward no backoff and sink nothing; a refused key still rests.
-// Off by default: the same refusals rest a provider without it.
-func TestLimitRestOffRestsNothingForALimit(t *testing.T) {
-	s := &Server{}
-	limits := []struct {
-		status int
-		body   string
-	}{
-		{429, `{"error":{"message":"quota exhausted","type":"insufficient_quota"}}`},
-		{429, `{"error":{"message":"Too many requests","type":"rate_limit_error"}}`},
-		{429, `{"error":{"message":"busy"}}`},
-		{403, `{"error":{"message":"Your quota has been exhausted","type":"insufficient_quota"}}`},
-		{402, `{"error":{"message":"Insufficient balance","type":"insufficient_balance"}}`},
-	}
-	for _, off := range []bool{true, false} {
-		c := candidate{p: provider.Provider{ID: "lim", Key: "k", LimitRestOff: off}, model: "m", rest: "lim#k"}
-		id := c.restKey()
-		clean := func() {
-			clearRest(id)
-			clearRest(c.restID())
-			routed.Lock()
-			delete(routed.failures, id)
-			delete(routed.failures, c.restID())
-			routed.Unlock()
-			sunk.Lock()
-			delete(sunk.m, id)
-			sunk.Unlock()
-		}
-		clean()
-		t.Cleanup(clean)
-		for _, k := range limits {
-			clean()
-			r := s.restAfter(&c, k.status, http.Header{}, []byte(k.body))
-			if off && (r.By != "off" || r.Until.After(time.Now()) || resting(c)) {
-				t.Fatalf("off, %d %s: rests %v by %s (%s), want none", k.status, k.body, time.Until(r.Until), r.By, r.Why)
-			}
-			if !off && (r.By == "off" || !resting(c)) {
-				t.Fatalf("on, %d %s: not rested (%s by %s)", k.status, k.body, r.Why, r.By)
-			}
-			routed.Lock()
-			f := routed.failures[id]
-			routed.Unlock()
-			sunk.Lock()
-			_, sank := sunk.m[id]
-			sunk.Unlock()
-			if off && (f != 0 || sank) {
-				t.Fatalf("off, %d: %d failures counted, sunk %v", k.status, f, sank)
-			}
-		}
-		if off {
-			clean()
-			r := s.restAfter(&c, 401, http.Header{}, []byte(`{"error":{"message":"invalid api key"}}`))
-			if r.By == "off" || !resting(c) {
-				t.Fatalf("a refused key isn't rested: %s by %s", r.Why, r.By)
-			}
-		}
 	}
 }

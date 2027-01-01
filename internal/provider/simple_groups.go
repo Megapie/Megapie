@@ -122,7 +122,7 @@ func memberModel(entries []Entry, id string) (pid, key string, ok bool) {
 // be asked is passed over (membersFound), and the group goes on with the rest.
 func sameModelGroups(entries []Entry, saved []Group) []Group {
 	entries, hidden := groupCatalog(entries)
-	found := autoGroupsOf(entries, nil, 2)
+	found := autoGroups(entries, nil)
 	byID := make(map[string]Entry, len(entries))
 	for _, e := range entries {
 		byID[e.ID] = e
@@ -198,7 +198,7 @@ func sameModelGroups(entries []Entry, saved []Group) []Group {
 		if len(hidden) > 0 && slices.ContainsFunc(g.Members, unticked) {
 			g.Members = slices.DeleteFunc(g.Members, unticked)
 			g.Off = slices.DeleteFunc(g.Off, unticked)
-			if len(g.Members) < 2 {
+			if len(g.Members) == 0 || len(g.Members) == 1 && !accountGroup(byID[g.Members[0]]) {
 				continue
 			}
 		}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -122,6 +123,20 @@ func (tc *gThinking) effort() string {
 	return ""
 }
 
+// geminiV1 reads a call to the Gemini API under /v1 as the same call under
+// /v1beta, the one spelling every guard and route knows. Google's JS SDK
+// sends /v1 unless it is told a version (GOOGLE_AI_API_DEFAULT_VERSION,
+// js-genai src/_api_default_version.ts). GET /v1/models is OpenAI's.
+func geminiV1(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/v1/"); ok && r.Method == http.MethodPost &&
+			(strings.HasPrefix(rest, "models/") || rest == "interactions" || strings.HasPrefix(rest, "interactions:")) {
+			r = withPath(r, "/v1beta/"+rest)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 // geminiBodyEffort is the reasoning a Gemini request's generationConfig
 // asks for through its thinkingConfig, as parseGemini reads it (#4529):
 // the level it names, else its budget as the level it is nearest. ""
@@ -164,16 +179,20 @@ func geminiRequest(r *Request, model, agent string) map[string]any {
 			}
 		}
 	}
-	// the rest of what a Gemini client asked, as it sent it (#3937): the
+	// the rest of what the client asked of sampling, and of what a Gemini
+	// client asked, as it sent it (#3937): the
 	// Gemini API and Vertex AI speak the request's own shape, so their
 	// generationConfig carries what magpie doesn't read beside what it
 	// rebuilt — magpie's word for a field it sets stands (a draw model's
 	// responseModalities).
-	if len(r.GenConfig) > 0 {
+	if len(r.GenConfig)+len(r.Sampling) > 0 {
 		gen, ok := req["generationConfig"].(map[string]any)
 		if !ok {
 			gen = map[string]any{}
 			req["generationConfig"] = gen
+		}
+		for f, v := range r.Sampling {
+			gen[geminiSampling[f]] = geminiSample(f, v)
 		}
 		for k, v := range r.GenConfig {
 			if _, set := gen[k]; !set {
@@ -317,6 +336,12 @@ func parseGemini(body []byte) (*Request, error) {
 			GenerationConfig map[string]json.RawMessage `json:"generationConfig"`
 		}
 		if decodeJSON(body, &raw) == nil {
+			for f, k := range geminiSampling {
+				if !genReadOrBuilt[k] {
+					r.sampled(f, raw.GenerationConfig[k])
+					delete(raw.GenerationConfig, k)
+				}
+			}
 			for k, v := range raw.GenerationConfig {
 				if !genReadOrBuilt[k] && len(v) > 0 && string(v) != "null" {
 					if r.GenConfig == nil {
@@ -370,6 +395,11 @@ func parseGemini(body []byte) (*Request, error) {
 			role = "assistant"
 		}
 		msg := Message{Role: role}
+		if n := len(r.Messages); n > 0 && role == "assistant" && r.Messages[n-1].Role == role {
+			// Google's SDKs keep each chunk of a streamed reply as a content
+			// of its own (@google/genai's ai.chats): it is one message
+			msg, r.Messages = r.Messages[n-1], r.Messages[:n-1]
+		}
 		responseTurn := false
 		// a function's result is the user's side of the turn whatever role
 		// it came under: Antigravity CLI sends its tools' results as
@@ -450,6 +480,11 @@ func parseGemini(body []byte) (*Request, error) {
 		}
 		if len(msg.Parts) > 0 {
 			r.Messages = append(r.Messages, msg)
+		}
+	}
+	for i := range r.Messages {
+		if m := &r.Messages[i]; m.Role == "assistant" {
+			m.Parts = wholeTexts(m.Parts)
 		}
 	}
 	// ANY and VALIDATED can limit declarations to named functions. Keep
@@ -611,6 +646,30 @@ func functionResponseParts(parts []gPart, text *string) (images, files []Part) {
 		}
 	}
 	return images, files
+}
+
+// wholeTexts is what the model said with the pieces its text and its
+// thoughts were streamed in, cut anywhere, joined. A signed part stays the
+// one Gemini signed.
+func wholeTexts(parts []Part) []Part {
+	piece := func(p Part) bool { return (p.Kind == Text || p.Kind == Thinking) && p.Signature == "" }
+	out := parts[:0]
+	for i := 0; i < len(parts); {
+		p, n := parts[i], 1
+		for piece(p) && i+n < len(parts) && parts[i+n].Kind == p.Kind && piece(parts[i+n]) {
+			n++
+		}
+		if n > 1 {
+			var b strings.Builder
+			for _, q := range parts[i : i+n] {
+				b.WriteString(q.Text)
+			}
+			p.Text = b.String()
+		}
+		out = append(out, p)
+		i += n
+	}
+	return out
 }
 
 // functionResponseText is what a tool said, as the other APIs carry it:
@@ -791,7 +850,7 @@ func geminiParts(parts []Part) []map[string]any {
 			if id == "" {
 				id = "call_" + newID()
 			}
-			part := map[string]any{"functionCall": map[string]any{"id": id, "name": p.Name, "args": argsOf(p)}}
+			part := map[string]any{"functionCall": map[string]any{"id": id, "name": p.Name, "args": parseArgs(bytesStr(p.Args))}}
 			if sig != "" {
 				part["thoughtSignature"] = sig
 			}
@@ -800,6 +859,8 @@ func geminiParts(parts []Part) []map[string]any {
 	}
 	return out
 }
+
+const geminiRetryInfo = "type.googleapis.com/google.rpc.RetryInfo"
 
 // geminiEncoder writes events as a Gemini streamGenerateContent stream.
 type geminiEncoder struct {
@@ -878,7 +939,7 @@ func (e *geminiEncoder) flushTool() {
 	if e.tool == nil {
 		return
 	}
-	e.tool.Args = parseArgs(e.args.String())
+	e.tool.Args = json.RawMessage(e.args.String())
 	e.chunk(geminiParts([]Part{*e.tool}), "", nil)
 	e.tool = nil
 	e.args.Reset()
@@ -903,7 +964,7 @@ func (e *geminiEncoder) event(ev Event) {
 		e.chunk([]map[string]any{{"text": "", "thoughtSignature": ev.Text}}, "", nil)
 	case KImage:
 		e.flushTool()
-		e.chunk(geminiParts([]Part{{Kind: Image, MediaType: ev.Name, Data: ev.Text}}), "", nil)
+		e.chunk(geminiParts([]Part{ev.drawn()}), "", nil)
 	case KToolStart:
 		e.flushTool()
 		e.tool = &Part{Kind: ToolCall, ID: ev.ID, Name: ev.Name}
@@ -935,8 +996,7 @@ func (e *geminiEncoder) event(ev Event) {
 		if !e.w.begun && code >= 400 && code < 600 {
 			// nothing of the reply sent: the error is the answer's own
 			// status, as Google answers one before its stream, with the
-			// wait as Retry-After (a far one said as RetryInfo, the
-			// turn ending, by retryCapped)
+			// wait as Retry-After.
 			if len(details) > 0 {
 				failed["details"] = details
 			}
@@ -1034,4 +1094,15 @@ func grounding(parts []Part) map[string]any {
 func geminiModel(id, name, description string) map[string]any {
 	return map[string]any{"name": "models/" + id, "displayName": name, "description": description,
 		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent", "countTokens"}}
+}
+
+// geminiSampling are the sampling fields as Gemini's generationConfig
+// names them.
+var geminiSampling = map[string]string{
+	"temperature":       "temperature",
+	"top_p":             "topP",
+	"top_k":             "topK",
+	"presence_penalty":  "presencePenalty",
+	"frequency_penalty": "frequencyPenalty",
+	"seed":              "seed",
 }

@@ -1,13 +1,10 @@
 package gateway
 
 import (
-	"bufio"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -40,9 +37,7 @@ func TestShortResetIsARateLimit(t *testing.T) {
 		if got := failure(429, []byte(body)); got != want {
 			t.Errorf("%s: %s, want %s", body, got, want)
 		}
-		if got := readError([]byte(body)).busy(429); got != (want == failRate) {
-			t.Errorf("%s: busy %v, want %v", body, got, want == failRate)
-		}
+		checkErrorOutput(t, 429, []byte(body))
 	}
 	// a 403 saying the same isn't a rate limit
 	if got := failure(403, []byte(frequencyLimited)); got == failRate {
@@ -50,85 +45,25 @@ func TestShortResetIsARateLimit(t *testing.T) {
 	}
 }
 
-// The reporter's 429 rests its provider about the minute it says, not
-// the quarter hour of a plan used up.
-func TestShortResetRestsWhatItSays(t *testing.T) {
-	old := allowances
-	defer func() { allowances = old }()
-	allowances = func(string) map[string]provider.Allowance { return nil }
-	s := &Server{}
-	c := candidate{p: provider.Provider{ID: "lan"}, model: "m", rest: "lan#k"}
-	clearRest(c.restKey())
-	t.Cleanup(func() { clearRest(c.restKey()) })
-	r := s.restAfter(&c, 429, http.Header{}, []byte(`{"error":{"message":"`+frequencyLimited+`"}}`))
-	if d := time.Until(r.Until); r.Why != failRate || d > time.Minute || d < 50*time.Second {
-		t.Fatalf("rests %v by %s (%s), want about a minute as a rate limit", d, r.By, r.Why)
-	}
+func TestLongRateLimitIsClientDecision(t *testing.T) {
+	checkErrorOutput(t, 429, []byte(`{"error":{"message":"`+frequencyLimited+`"}}`))
 }
 
-// The reporter's 429, with the Retry-After magpie gives it from its words
-// (keepRetry), is waited out within the minute a lone provider waits by
-// default (singlePatience), and asked again when the vendor said: the
-// vendor's whole minute is not a hair past the budget. A time a second and
-// more past it is still given up on.
-func TestReporterResetFitsTheDefaultPatience(t *testing.T) {
-	h := http.Header{}
-	readError([]byte(`{"error":{"message":"`+frequencyLimited+`"}}`)).keepRetry(h, http.Header{})
-	if h.Get("Retry-After") != "60" {
-		t.Fatalf("Retry-After %q, want the minute it says", h.Get("Retry-After"))
-	}
-	c := candidate{p: provider.Provider{ID: "lan"}, model: "m"}
-	waitFrom := time.Now()
-	list := noteBusy(nil, &c, &routeResult{status: 429, header: h, rules: rulesOf(c.p)})
-	next, wait, ok := replan(list, 0, waitFrom, singlePatience)
-	if !ok || len(next) != 1 || wait < 59*time.Second || wait > time.Minute {
-		t.Fatalf("replan %v %v %v: want the one asked again after its minute", next, wait, ok)
-	}
-	for _, past := range []time.Duration{1500 * time.Millisecond, time.Hour} {
-		list := []busyTry{{c: c, ready: waitFrom.Add(singlePatience + past)}}
-		if _, _, ok := replan(list, 0, waitFrom, singlePatience); ok {
-			t.Errorf("back %v past the budget: asked again", past)
-		}
-	}
-}
-
-// A request to one provider whose vendor answers the reporter's 429 is
-// asked again when it says and answered, not handed the 429. Its minute
-// is two seconds here, the rest of its words as they were.
-func TestSingleProviderWaitsOutAFrequencyLimit(t *testing.T) {
-	said := strings.Replace(frequencyLimited, "reset in 1 minutes", "reset in 2 seconds", 1)
-	u := &busyUpstream{replies: []busyReply{
-		{code: 429, body: `{"type":"error","error":{"type":"rate_limit_error","message":"` + said + `"}}`},
-		{code: 200, body: anthropicAnswer},
-	}}
+func checkRateLimit(t *testing.T, body string) {
+	t.Helper()
+	u := &busyUpstream{replies: []busyReply{{code: 429, body: body}, {code: 200, body: anthropicAnswer}}}
 	s := busyProvider(t, u)
-	scaled(t, 5*time.Second)
-	gw := httptest.NewServer(s.Handler())
-	t.Cleanup(gw.Close)
-	start := time.Now()
-	res, err := http.Post(gw.URL+"/v1/messages", "application/json", strings.NewReader(singleAsk(true)))
-	if err != nil {
-		t.Fatal(err)
+	rec := keysCall(s.Handler(), "POST", "/v1/messages", fromHere, "", singleAsk(true))
+	if rec.Code != 429 || rec.Body.String() != body || u.asked() != 1 {
+		t.Fatalf("agent got %d %q, upstream asked %d times", rec.Code, rec.Body, u.asked())
 	}
-	defer res.Body.Close()
-	var body strings.Builder
-	rd := bufio.NewReader(res.Body)
-	for {
-		line, err := rd.ReadString('\n')
-		body.WriteString(line)
-		if err != nil {
-			break
-		}
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Fail != failRate || r.Tries[0].Again != 0 || r.Tries[0].Rest != nil {
+		t.Fatalf("rate limit must go directly to the client: %+v", r.Tries)
 	}
-	if res.StatusCode != 200 || !strings.Contains(body.String(), "message_stop") || u.asked() != 2 {
-		t.Fatalf("agent got %d %q, upstream asked %d times; want the answer on the second ask; %+v", res.StatusCode, body.String(), u.asked(), lastRoute(s).Tries)
-	}
-	if took := time.Since(start); took < 2*time.Second {
-		t.Errorf("asked again after %v, before the 2s it said", took)
-	}
-	if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRate || r.Tries[0].Again < 1900 {
-		t.Errorf("tries %+v: want the first asked again as a rate limit after its 2s", r.Tries)
-	}
+}
+func TestClientOwnsFrequencyLimitWait(t *testing.T) {
+	said := strings.Replace(frequencyLimited, "reset in 1 minutes", "reset in 2 seconds", 1)
+	checkRateLimit(t, `{"type":"error","error":{"type":"rate_limit_error","message":"`+said+`"}}`)
 }
 
 // The #7274 reporter's 429 from OpenAI, the body as it came with only the
@@ -141,61 +76,24 @@ const tpmWithPaymentAdvice = `{
   "code": "rate_limit_exceeded"
 }`
 
-// A limit per minute is a rate limit its billing advice doesn't make
-// money: the same one is asked again, and patience waits for it (#7274).
-// A 429 that says the money is spent, or names no rate per minute beside
-// its billing words, is still not waited for.
-func TestRateLimitWithBillingAdviceIsWaitedFor(t *testing.T) {
+func TestRateLimitWithBillingAdviceIsStillRateLimited(t *testing.T) {
 	body := []byte(tpmWithPaymentAdvice)
 	if got := failure(429, body); got != failRate {
 		t.Fatalf("failure %s, want %s", got, failRate)
 	}
-	if !readError(body).busy(429) {
-		t.Error("busy false: patience won't wait for a TPM limit with billing advice")
-	}
-	if _, ok := readError(body).passing(429, http.Header{}, 0); !ok {
-		t.Error("passing false: the same one isn't asked again")
-	}
+	checkErrorOutput(t, 429, body)
 	for _, b := range []string{
 		`{"error":{"code":"credit_balance_exhausted","message":"Credits exhausted. Requested 40000 above your TPM limit."}}`,
 		`{"error":{"message":"Insufficient balance. Please try again in 30 seconds"}}`,
 		`{"error":{"message":"Rate limit reached. Please add a payment method to continue."}}`,
 		`{"error":{"message":"Too many requests: your account is suspended for billing."}}`,
 	} {
-		if readError([]byte(b)).busy(429) {
-			t.Errorf("%s: busy", b)
-		}
-		if _, ok := readError([]byte(b)).passing(429, http.Header{}, 0); ok {
-			t.Errorf("%s: passing", b)
-		}
+		checkErrorOutput(t, 429, []byte(b))
 	}
 }
 
-// The reporter's case through the gateway: one provider whose vendor
-// answers the TPM 429 and then the answer gets the answer, not the 429.
-// The wait it names is shortened to keep the test quick.
-func TestTPMWithBillingAdviceAskedAgain(t *testing.T) {
-	said := strings.Replace(tpmWithPaymentAdvice, "8.259s", "0.5s", 1)
-	u := &busyUpstream{replies: []busyReply{
-		{code: 429, body: said},
-		{code: 200, body: anthropicAnswer},
-	}}
-	s := busyProvider(t, u)
-	scaled(t, 5*time.Second)
-	gw := httptest.NewServer(s.Handler())
-	t.Cleanup(gw.Close)
-	res, err := http.Post(gw.URL+"/v1/messages", "application/json", strings.NewReader(singleAsk(true)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	b, _ := io.ReadAll(res.Body)
-	if res.StatusCode != 200 || !strings.Contains(string(b), "message_stop") || u.asked() != 2 {
-		t.Fatalf("agent got %d %q, upstream asked %d times; want the answer on the second ask; %+v", res.StatusCode, b, u.asked(), lastRoute(s).Tries)
-	}
-	if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRate {
-		t.Errorf("tries %+v: want the first a rate limit, asked again", r.Tries)
-	}
+func TestClientOwnsTPMWithBillingAdvice(t *testing.T) {
+	checkRateLimit(t, tpmWithPaymentAdvice)
 }
 
 // #10845: SenseTime Raccoon's 429 [200113] "短时间内使用量较高，请稍后再试"
@@ -216,57 +114,18 @@ func TestShortBurstUsageIsRateLimit(t *testing.T) {
 		if got := failure(429, []byte(body)); got != want {
 			t.Errorf("%s: failure = %s, want %s", body, got, want)
 		}
-		if got := readError([]byte(body)).busy(429); got != (want == failRate) {
-			t.Errorf("%s: busy = %v, want %v", body, got, want == failRate)
-		}
-		if _, ok := readError([]byte(body)).passing(429, http.Header{}, 0); ok != (want == failRate) {
-			t.Errorf("%s: passing = %v, want %v", body, ok, want == failRate)
-		}
+		checkErrorOutput(t, 429, []byte(body))
 	}
 	// a 403 saying the same is not a 429 rate limit
 	if got := failure(403, []byte(raccoonShortBurst429)); got == failRate {
 		t.Errorf("403: failure = %s, want non-rate", got)
 	}
 	// rests as a rate limit (~1m), not a 15m quota rest
-	old := allowances
-	defer func() { allowances = old }()
-	allowances = func(string) map[string]provider.Allowance { return nil }
-	s := &Server{}
-	c := candidate{p: provider.PluginAccountForTest("raccoon", "raccoon", "raccoon"), model: "sn-deepseek-v4-1-flash-1214", rest: "raccoon#a"}
-	clearRest(c.restKey())
-	t.Cleanup(func() { clearRest(c.restKey()) })
-	r := s.restAfter(&c, 429, http.Header{}, []byte(raccoonShortBurst429))
-	if d := time.Until(r.Until); r.Why != failRate || r.By != "cooldown" || d > fallbackCooldown || d < fallbackCooldown-5*time.Second {
-		t.Fatalf("rests %v by %s (%s), want cooldown (rate) ~%v", d, r.By, r.Why, fallbackCooldown)
-	}
+
 }
 
-func TestShortBurst429RetriesInPlaceAndFailsOver(t *testing.T) {
-	// single provider: retries in place after the short-burst 429
-	u := &busyUpstream{replies: []busyReply{
-		{code: 429, body: raccoonShortBurst429},
-		{code: 200, body: anthropicAnswer},
-	}}
-	s := busyProvider(t, u)
-	was := retryPause
-	retryPause = 10 * time.Millisecond
-	t.Cleanup(func() { retryPause = was })
-	gw := httptest.NewServer(s.Handler())
-	t.Cleanup(gw.Close)
-	res, err := http.Post(gw.URL+"/v1/messages", "application/json", strings.NewReader(singleAsk(true)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := io.ReadAll(res.Body)
-	res.Body.Close()
-	if res.StatusCode != 200 || !strings.Contains(string(b), "message_stop") || u.asked() != 2 {
-		t.Fatalf("single retry: got %d %q, asked %d; %+v", res.StatusCode, string(b), u.asked(), lastRoute(s).Tries)
-	}
-	if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRate || r.Tries[0].Again <= 0 {
-		t.Errorf("single retry tries = %+v, want try 0 failRate with Again > 0", r.Tries)
-	}
-
-	// two-key pool: fails over immediately to the second and rests the first as failRate
+func TestShortBurst429GoesToClient(t *testing.T) {
+	checkRateLimit(t, raccoonShortBurst429)
 	fresh(t)
 	var asked []string
 	poolUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -291,11 +150,11 @@ func TestShortBurst429RetriesInPlaceAndFailsOver(t *testing.T) {
 	}
 	s2 := New()
 	code, body := postAs(t, s2, "", `{"model":"rac/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || len(asked) != 2 || asked[0] != "Bearer k1" || asked[1] != "Bearer k2" {
-		t.Fatalf("failover: code %d body %s asked %v", code, body, asked)
+	if code != 429 || body != raccoonShortBurst429 || len(asked) != 1 || asked[0] != "Bearer k1" {
+		t.Fatalf("code %d body %s asked %v", code, body, asked)
 	}
 	r2 := lastRoute(s2)
-	if len(r2.Tries) != 2 || r2.Tries[0].Fail != failRate || r2.Tries[0].Rest == nil || r2.Tries[0].Rest.By != "cooldown" {
-		t.Fatalf("failover tries = %+v, want try 0 failRate rested by cooldown", r2.Tries)
+	if len(r2.Tries) != 1 || r2.Tries[0].Fail != failRate || r2.Tries[0].Rest != nil || r2.Tries[0].Again != 0 {
+		t.Fatalf("rate limit on the first key: %+v", r2.Tries)
 	}
 }

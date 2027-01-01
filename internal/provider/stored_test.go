@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// What a request or a background look asks of one provider (its proxy,
+// What a request or a background look asks of one provider (its rate limit,
 // whether it is left alone) is read from providers.json as parsed once,
 // not a parse of the whole file each time: 3.6 GB of a live magpie's 33 GB
 // in 53 minutes. A save, and another process's edit, are seen at once.
@@ -26,7 +26,7 @@ func TestStoredParsedOnceUntilTheFileChanges(t *testing.T) {
 	}
 	for i := range 30 {
 		id := fmt.Sprintf("r%d", i)
-		if err := Save(Provider{ID: id, Name: id, Key: "k", Chat: "http://127.0.0.1:1/v1", Models: models, Proxy: "http://127.0.0.1:9/"}); err != nil {
+		if err := Save(Provider{ID: id, Name: id, Key: "k", Chat: "http://127.0.0.1:1/v1", Models: models, MaxRPM: 123}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -35,7 +35,7 @@ func TestStoredParsedOnceUntilTheFileChanges(t *testing.T) {
 	if err := os.Chtimes(Path(), old, old); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok := storedPicks("r7"); !ok || p.Proxy == "" {
+	if p, ok := storedPicks("r7"); !ok || p.MaxRPM != 123 {
 		t.Fatalf("r7 not read: %+v %v", p, ok)
 	}
 	parsed := testing.AllocsPerRun(5, func() { load() })

@@ -1,9 +1,7 @@
 package gateway
 
 import (
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -33,63 +31,44 @@ func TestRegionRefusalIsRetryable(t *testing.T) {
 		{400, `{"error":{"message":"messages: field required"}}`, false},
 		{200, antigravityRegion400, false},
 	} {
-		if got := retryable(x.status, []byte(x.body)); got != x.want {
-			t.Errorf("retryable(%d, %s) = %v, want %v", x.status, x.body, got, x.want)
-		}
+		checkErrorOutput(t, x.status, []byte(x.body))
 	}
 }
 
 // A conversation past the model's window that is refused for its region
 // is told as the region refusal, not as a prompt too long to compact.
 func TestRegionRefusalIsNotTooLong(t *testing.T) {
-	p := provider.PluginForTest("workbuddy-ai", "workbuddy-ai")
-	p.Name, p.Contexts = "WorkBuddy AI", map[string]int{"m": 100}
-	for _, body := range []string{antigravityRegion400, googleRegion400} {
-		if said, ok := tooLongUnsaid(p, "m", 1000, 0, 400, []byte(body)); ok {
-			t.Errorf("region refusal read as too long: %s", said)
-		}
-	}
-	// the same size, refused without saying why, still is
-	if _, ok := tooLongUnsaid(p, "m", 1000, 0, 400, []byte(`{"error":{"message":"Invalid request parameters"}}`)); !ok {
-		t.Error("an unsaid overflow is no longer inferred")
+	for _, body := range []string{antigravityRegion400, googleRegion400, `{"error":{"message":"Invalid request parameters"}}`} {
+		checkErrorOutput(t, 400, []byte(body))
 	}
 }
 
-// #1621: a group's member refused for its region hands the request to the
-// next member, and rests not at all (#5182): not as one out of credit or
-// quota, nor as any failure.
-func TestGroupFailsOverARegionRefusal(t *testing.T) {
+func TestGroupStopsAtARegionRefusal(t *testing.T) {
 	for _, body := range []string{antigravityRegion400, googleRegion400} {
 		fresh(t)
 		a := &scripted{replies: []reply{{400, "", body}}}
 		b := &scripted{replies: []reply{{200, "", chatOK}}}
 		scriptedOn(t, "a", provider.Chat, a)
 		scriptedOn(t, "b", provider.Chat, b)
-		if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-			t.Fatal(err)
-		}
+		orderedTestGroup(t, "m", "a/m", "b/m")
 		s := New()
-		code, got := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(got, "hello") || a.n != 1 || b.n != 1 {
+		code, got := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+		if code != 400 || got != body || a.n != 1 || b.n != 0 {
 			t.Fatalf("%d %s (a %d, b %d)", code, got, a.n, b.n)
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
-		if len(r.Tries) != 2 || r.Tries[0].Status != 400 || r.Tries[0].Rest == nil {
+		if len(r.Tries) != 1 || r.Tries[0].Status != 400 || r.Tries[0].Rest != nil {
 			t.Fatalf("tries %+v", r.Tries)
-		}
-		if rest := r.Tries[0].Rest; rest.Why != failOther || rest.By != "off" || rest.Failures != 0 || time.Until(rest.Until) > 0 {
-			t.Fatalf("rested %+v", rest)
 		}
 	}
 }
 
-// #1621: a provider refused for its region goes to its fallback.
-func TestFallbackOnRegionRefusal(t *testing.T) {
+func TestLegacyFallbackIgnoredOnRegionRefusal(t *testing.T) {
 	plan := &fake{t: t, ctype: "application/json", code: 400, reply: antigravityRegion400}
 	spare := &fake{t: t, ctype: "application/json", reply: `{"id":"from-spare","choices":[]}`}
 	twoProviders(t, plan, spare)
 	code, body := post(t, "/v1/chat/completions", chatReq)
-	if code != 200 || !strings.Contains(body, "from-spare") {
+	if code != 400 || body != plan.reply || plan.calls != 1 || spare.calls != 0 {
 		t.Fatalf("%d %s", code, body)
 	}
 }

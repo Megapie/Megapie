@@ -104,7 +104,7 @@ func estimateWithImages(req *Request) (n int, whole bool) {
 				}
 				images++
 			}
-			if len(p.Audio) > 0 {
+			if len(p.Files) > 0 {
 				whole = false
 			}
 		}

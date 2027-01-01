@@ -75,79 +75,41 @@ func ccThinkingOf(t *testing.T, m map[string]any) map[string]any {
 	return th
 }
 
-// Command Code's Anthropic endpoint answers Claude Code's
-// thinking.display "updates" with 400 "Invalid input at thinking", naming
-// no field. magpie reads it as the display, asked once without it, and
-// sends no display there from then on.
-func TestCommandCodeThinkingDisplayRefusedGoesWithout(t *testing.T) {
+func TestCommandCodeThinkingDisplayRefusalIsReturned(t *testing.T) {
 	up, post := thinkingGateway(t, false)
 	body := `{"model":"commandcode/claude-sonnet-5-5","max_tokens":32,` +
 		`"thinking":{"type":"adaptive","display":"updates"},` +
 		`"messages":[{"role":"user","content":"Say OK."}]}`
-	if code, out := post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) != 2 {
-		t.Fatalf("Command Code asked %d times, want once more without the display", len(sent))
-	}
-	if d := ccThinkingOf(t, sent[0])["display"]; d != "updates" {
-		t.Errorf("first ask's display = %v, want updates", d)
-	}
-	if th := ccThinkingOf(t, sent[1]); th["type"] != "adaptive" || th["display"] != nil {
-		t.Errorf("second ask's thinking = %v, want adaptive with no display", th)
-	}
-
-	// learned: the next turn goes without a display the first time
-	if code, out := post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if sent = up.all(); len(sent) != 3 || ccThinkingOf(t, sent[2])["display"] != nil {
-		t.Fatalf("Command Code asked %d times in all, want once more with no display: %v", len(sent), ccThinkingOf(t, sent[len(sent)-1]))
-	}
-}
-
-func TestCommandCodeThinkingRefusalNamesOnlyTheWholeField(t *testing.T) {
-	body := []byte(`{"model":"claude-sonnet-5-5","thinking":{"type":"adaptive","display":"updates"},"messages":[{"role":"user","content":"hi"}]}`)
-	p := provider.Provider{ID: "commandcode"}
-	for _, message := range []string{
-		"Invalid input at thinking.display",
-		"Invalid input at thinking.budget_tokens",
-		"Invalid input at thinking[0]",
-		"Invalid input at thinking_extra",
-	} {
-		s := New()
-		if s.refuseShapes(p, []byte(message), body) {
-			t.Errorf("nested or unrelated refusal %q learned as a whole-field refusal", message)
+	for turn := range 2 {
+		code, out := post(body)
+		checkReply(t, code, out, 400, "Invalid input at thinking")
+		sent := up.all()
+		if len(sent) != turn+1 {
+			t.Fatalf("turn %d sent %d times in total", turn, len(sent))
+		}
+		th := ccThinkingOf(t, sent[turn])
+		if th["type"] != "adaptive" || th["display"] != "updates" {
+			t.Fatalf("turn %d changed: %v", turn, sent[turn])
 		}
 	}
 }
 
-// The field itself turned away, with no display to leave out: magpie asks
-// again without the thinking field, and sends none there from then on.
-func TestCommandCodeThinkingFieldRefusedGoesWithout(t *testing.T) {
+func TestCommandCodeThinkingFieldRefusalIsReturned(t *testing.T) {
 	up, post := thinkingGateway(t, true)
 	body := `{"model":"commandcode/claude-sonnet-5-5","max_tokens":32,` +
 		`"thinking":{"type":"enabled","budget_tokens":1024},` +
 		`"messages":[{"role":"user","content":"Say OK."}]}`
-	if code, out := post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) != 2 {
-		t.Fatalf("Command Code asked %d times, want once more without thinking", len(sent))
-	}
-	if _, ok := sent[1]["thinking"]; ok {
-		t.Errorf("second ask still has thinking: %v", sent[1]["thinking"])
-	}
-	if code, out := post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if sent = up.all(); len(sent) != 3 {
-		t.Fatalf("Command Code asked %d times in all, want once more", len(sent))
-	}
-	if _, ok := sent[2]["thinking"]; ok {
-		t.Errorf("the next turn still has thinking: %v", sent[2]["thinking"])
+	for turn := range 2 {
+		code, out := post(body)
+		checkReply(t, code, out, 400, "Invalid input at thinking")
+		sent := up.all()
+		if len(sent) != turn+1 {
+			t.Fatalf("turn %d sent %d times in total", turn, len(sent))
+		}
+		th := ccThinkingOf(t, sent[turn])
+		if th["type"] != "adaptive" || th["display"] != "summarized" || sent[turn]["output_config"].(map[string]any)["effort"] != "low" {
+			t.Fatalf("turn %d changed: %v", turn, sent[turn])
+		}
 	}
 }
 
@@ -200,12 +162,7 @@ func ccRoles(m map[string]any) string {
 	return strings.Join(rs, ",")
 }
 
-// #1407 fixed the system message's 400; Claude Code's own turn carries a
-// thinking display too, and Command Code's Claude route refuses that next
-// with "Invalid input at thinking". One turn then took two retries: the
-// system message out, then the display, and answered. Both are learned,
-// so the next turn goes as Command Code takes it the first time.
-func TestCommandCodeSystemThenThinkingRefusedEndsFixed(t *testing.T) {
+func TestCommandCodeSystemRefusalPreservesThinking(t *testing.T) {
 	fresh(t)
 	up := &commandCodeClaude{}
 	srv := httptest.NewServer(up)
@@ -225,27 +182,16 @@ func TestCommandCodeSystemThenThinkingRefusedEndsFixed(t *testing.T) {
 		`"messages":[{"role":"user","content":"Say OK."},` +
 		`{"role":"system","content":"Use concise answers."},` +
 		`{"role":"user","content":"Reply OK."}]}`
-	if code, out := post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) != 3 {
-		t.Fatalf("Command Code asked %d times, want the role, then the display, then taken", len(sent))
-	}
-	if ccRoles(sent[1]) != "user,user" || ccRoles(sent[2]) != "user,user" {
-		t.Errorf("roles went as %s, then %s", ccRoles(sent[1]), ccRoles(sent[2]))
-	}
-	if d := ccThinkingOf(t, sent[2])["display"]; d != nil {
-		t.Errorf("the taken ask still has display %v", d)
-	}
-	// learned: one ask, no system message and no display
-	if code, out := post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if sent = up.all(); len(sent) != 4 {
-		t.Fatalf("Command Code asked %d times in all, want once more", len(sent))
-	}
-	if ccRoles(sent[3]) != "user,user" || ccThinkingOf(t, sent[3])["display"] != nil {
-		t.Errorf("the next turn went as %v with thinking %v", sent[3]["messages"], sent[3]["thinking"])
+	for turn := range 2 {
+		code, out := post(body)
+		checkReply(t, code, out, 400, "at messages.1.role")
+		sent := up.all()
+		if len(sent) != turn+1 {
+			t.Fatalf("turn %d sent %d times in total", turn, len(sent))
+		}
+		th := ccThinkingOf(t, sent[turn])
+		if ccRoles(sent[turn]) != "user,system,user" || th["type"] != "adaptive" || th["display"] != "updates" {
+			t.Fatalf("turn %d changed: %v", turn, sent[turn])
+		}
 	}
 }

@@ -13,8 +13,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // silentHost is a TLS server that keeps what reaches it once TLS is made:
@@ -203,7 +201,8 @@ func TestConnectThroughProxy(t *testing.T) {
 	clearProxyEnv(t)
 	h := newSilentHost(t, "tcp4", "127.0.0.1:0")
 	p, asked := connectVia(t, h.addr)
-	u, via, err := connectOnly(t, With(context.Background(), p.URL), "https://example.com/v1")
+	t.Setenv("ALL_PROXY", p.URL)
+	u, via, err := connectOnly(t, context.Background(), "https://example.com/v1")
 	if err != nil || via == nil || via.String() != p.URL || ProxyOnly(u, via) {
 		t.Fatalf("https behind a proxy: via %v, proxy only %v, %v", via, via != nil && ProxyOnly(u, via), err)
 	}
@@ -215,7 +214,7 @@ func TestConnectThroughProxy(t *testing.T) {
 	}
 
 	// the host behind it is gone now
-	_, via, err = connectOnly(t, With(context.Background(), p.URL), "https://example.com/v1")
+	_, via, err = connectOnly(t, context.Background(), "https://example.com/v1")
 	if err == nil {
 		t.Fatal("a host its proxy can't reach was reached")
 	}
@@ -226,7 +225,7 @@ func TestConnectThroughProxy(t *testing.T) {
 	// a plain http:// address: only the proxy is known to be there, and
 	// it is asked nothing
 	before := len(asked())
-	u, via, err = connectOnly(t, With(context.Background(), p.URL), "http://example.com/v1")
+	u, via, err = connectOnly(t, context.Background(), "http://example.com/v1")
 	if err != nil || via == nil || !ProxyOnly(u, via) {
 		t.Fatalf("http behind a proxy: via %v, %v", via, err)
 	}
@@ -236,7 +235,8 @@ func TestConnectThroughProxy(t *testing.T) {
 
 	login := fakeHTTPProxy(t, "me", "s3cretword")
 	addr := strings.TrimPrefix(login.URL, "http://")
-	_, via, err = connectOnly(t, With(context.Background(), "http://me:wr0ngword@"+addr), "https://example.com")
+	t.Setenv("ALL_PROXY", "http://me:wr0ngword@"+addr)
+	_, via, err = connectOnly(t, context.Background(), "https://example.com")
 	if err == nil {
 		t.Fatal("a refused login got through")
 	}
@@ -244,7 +244,7 @@ func TestConnectThroughProxy(t *testing.T) {
 		t.Fatalf("a refused login: %q", s)
 	}
 	login.Close()
-	_, via, err = connectOnly(t, With(context.Background(), "http://me:wr0ngword@"+addr), "https://example.com")
+	_, via, err = connectOnly(t, context.Background(), "https://example.com")
 	if err == nil {
 		t.Fatal("a proxy that isn't running got through")
 	}
@@ -272,26 +272,9 @@ func TestConnectChecksTheCertificate(t *testing.T) {
 	}
 }
 
-// A failover group's members are tried in turn, as a request tries them,
-// and a remote's addresses are, with none of them asked to prove itself.
-func TestConnectTriesEachWay(t *testing.T) {
-	// a group's health and its log, put back after
-	newGroupWorld(t, settings.ProxyInOrder, newGroupProxy(t, "a", 0))
+func TestConnectTriesRemoteAddresses(t *testing.T) {
+	clearProxyEnv(t)
 	h := newSilentHost(t, "tcp4", "127.0.0.1:0")
-	p, _ := connectVia(t, h.addr)
-	gone := newGroupProxy(t, "gone", 0)
-	gone.Close()
-	if err := settings.Save(settings.Settings{Proxies: []settings.NamedProxy{
-		{ID: "pxone", Name: "One", URL: gone.URL}, {ID: "pxtwo", Name: "Two", URL: p.URL},
-		{ID: "pxgrp", Name: "Group", Members: []string{"pxone", "pxtwo"}, Mode: settings.ProxyInOrder},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	_, via, err := connectOnly(t, With(context.Background(), settings.ProxyRef("pxgrp")), "https://example.com")
-	if err != nil || via == nil || via.String() != p.URL {
-		t.Fatalf("a group whose first member is gone: via %v, %v", via, err)
-	}
-
 	dead, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -306,8 +289,8 @@ func TestConnectTriesEachWay(t *testing.T) {
 	if _, _, err := connectOnly(t, ctx, down); err != nil {
 		t.Fatalf("a remote whose second address answers: %v", err)
 	}
-	if n, b := h.said(t); n != 2 || b != "" {
-		t.Fatalf("TLS made %d times, then %q sent: want twice, and nothing", n, b)
+	if n, b := h.said(t); n != 1 || b != "" {
+		t.Fatalf("TLS made %d times, then %q sent: want once, and nothing", n, b)
 	}
 }
 

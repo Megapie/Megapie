@@ -19,14 +19,8 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// A reply from a group says which member answered it (#822): its
-// X-Magpie-Provider and X-Magpie-Model headers always, relayed or
-// translated, streamed or not, after a failover too; its body's model the
-// group the agent asked for, unless ReplyModel member (or the request's
-// X-Magpie-Response-Model: member) asks for magpie's provider/model id
-// there — never for Claude Code or Codex, which read it themselves — or
-// ReplyModel or X-Magpie-Response-Model vendor for the vendor's own name,
-// for every agent.
+// A group keeps its request name by default. Each request can choose
+// the member or vendor name without changing the route or usage record.
 func TestReplyNamesMember(t *testing.T) {
 	group := "group/" + provider.AutoGroupID("glm-5.3-flash")
 	bodies := map[string]string{
@@ -51,33 +45,24 @@ func TestReplyNamesMember(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			for _, c := range []struct {
 				name   string
-				reply  string // Settings' ReplyModel; old: memberModel in a file from before it
+				legacy string
 				header string // X-Magpie-Response-Model
 				token  string // the agent's key
 				want   string // the model the body names
 			}{
 				{"default", "", "", "", group},
-				{"on", "member", "", "", "b/glm-5.3-flash"},
-				{"old file on", "old", "", "", group},
-				{"asked", "", "member", "", "b/glm-5.3-flash"},
-				{"on, vendor asked", "member", "vendor", "", served},
-				{"vendor asked", "", "vendor", "", served},
-				// ZoeCats on Discord (after v0.1.2760): member picked in
-				// Settings names the member to Claude Code and Codex too,
-				// as vendor does; they got the name asked for
-				{"on, codex", "member", "", TokenFor("codex"), "b/glm-5.3-flash"},
-				{"on, claude code", "member", "", TokenFor("claude"), "b/glm-5.3-flash"},
-				{"on, claude desktop", "member", "", TokenFor("claude-desktop"), "b/glm-5.3-flash"},
-				{"old file on, codex", "old", "", TokenFor("codex"), group},
-				{"on, codex, name asked", "member", "asked", TokenFor("codex"), group},
-				// ZoeCats on Discord: the vendor's own name, as before the
-				// asked-for name, for every agent and every request
-				{"vendor", "vendor", "", "", served},
-				{"vendor, codex", "vendor", "", TokenFor("codex"), served},
-				{"vendor, claude code", "vendor", "", TokenFor("claude"), served},
-				{"vendor, member asked", "vendor", "member", "", "b/glm-5.3-flash"},
-				{"vendor, name asked", "vendor", "asked", "", group},
-				{"on, name asked", "member", "asked", "", group},
+				{"old switch", `{"memberModel":true}`, "", "", group},
+				{"old member", `{"replyModel":"member"}`, "", "", group},
+				{"old vendor", `{"replyModel":"vendor"}`, "", "", group},
+				{"asked", "", "asked", "", group},
+				{"member", "", "member", "", "b/glm-5.3-flash"},
+				{"vendor", "", "vendor", "", served},
+				{"codex", "", "", TokenFor("codex"), group},
+				{"codex, member", "", "member", TokenFor("codex"), "b/glm-5.3-flash"},
+				{"claude code, member", "", "member", TokenFor("claude"), "b/glm-5.3-flash"},
+				{"claude desktop, member", "", "member", TokenFor("claude-desktop"), "b/glm-5.3-flash"},
+				{"codex, vendor", "", "vendor", TokenFor("codex"), served},
+				{"claude code, vendor", "", "vendor", TokenFor("claude"), served},
 			} {
 				name := pa.name + "/" + c.name
 				if stream {
@@ -85,7 +70,7 @@ func TestReplyNamesMember(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					fresh(t)
-					// a fails, so b answers after a failover
+					// A client can explicitly put b first after seeing a's error.
 					down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						http.Error(w, `{"error":{"message":"overloaded"}}`, 529)
 					}))
@@ -116,17 +101,11 @@ func TestReplyNamesMember(t *testing.T) {
 					if err := provider.ConfigureGroup(provider.AutoGroupID("glm-5.3-flash"), []string{"a/glm-5.3-flash", "b/glm-5.3-flash"}, &mode, &on); err != nil {
 						t.Fatal(err)
 					}
-					switch c.reply {
-					case "":
-					case "old":
+					if c.legacy != "" {
 						if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
 							t.Fatal(err)
 						}
-						if err := os.WriteFile(settings.Path(), []byte(`{"memberModel":true}`), 0o600); err != nil {
-							t.Fatal(err)
-						}
-					default:
-						if err := settings.Save(settings.Settings{ReplyModel: c.reply}); err != nil {
+						if err := os.WriteFile(settings.Path(), []byte(c.legacy), 0o600); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -134,20 +113,29 @@ func TestReplyNamesMember(t *testing.T) {
 					if stream {
 						body += `,"stream":true`
 					}
-					req := httptest.NewRequest("POST", pa.agent, strings.NewReader(body+"}"))
-					if c.header != "" {
-						req.Header.Set(responseModelHeader, c.header)
-					}
-					if c.token != "" {
-						req.Header.Set("Authorization", "Bearer "+c.token)
-					}
-					rec := httptest.NewRecorder()
 					s := New()
-					s.Handler().ServeHTTP(rec, req)
+					ask := func() *httptest.ResponseRecorder {
+						req := httptest.NewRequest("POST", pa.agent, strings.NewReader(body+"}"))
+						if c.header != "" {
+							req.Header.Set(responseModelHeader, c.header)
+						}
+						if c.token != "" {
+							req.Header.Set("Authorization", "Bearer "+c.token)
+						}
+						rec := httptest.NewRecorder()
+						s.Handler().ServeHTTP(rec, req)
+						return rec
+					}
+					rec := ask()
+					if rec.Code != 529 || !strings.Contains(rec.Body.String(), "overloaded") || len(lastRoute(s).Tries) != 1 || rec.Header().Get(providerHeader) != "a" || rec.Header().Get(modelHeader) != "a/glm-5.3-flash" {
+						t.Fatalf("first member: %d %s %v", rec.Code, rec.Body, rec.Header())
+					}
+					orderedTestGroup(t, "glm-5.3-flash", "b/glm-5.3-flash", "a/glm-5.3-flash")
+					rec = ask()
 					if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hi") {
 						t.Fatalf("%d %s", rec.Code, rec.Body)
 					}
-					if r := lastRoute(s); len(r.Tries) != 2 {
+					if r := lastRoute(s); len(r.Tries) != 1 {
 						t.Fatalf("tries %+v", r.Tries)
 					}
 					if p, m := rec.Header().Get(providerHeader), rec.Header().Get(modelHeader); p != "b" || m != "b/glm-5.3-flash" {
@@ -417,7 +405,7 @@ func TestGeminiReplyNamesAskedModel(t *testing.T) {
 				if err := provider.Save(provider.Provider{ID: "d", Name: "D", Key: "k", Chat: up.URL + "/v1", Models: []string{"deepseek-v4.1-flash"}}); err != nil {
 					t.Fatal(err)
 				}
-				if err := settings.Save(settings.Settings{ReplyModel: c.reply, ModelIDs: map[string]string{"d/deepseek-v4.1-flash": "deepseek-v4.1-flash-1017"}}); err != nil {
+				if err := settings.Save(settings.Settings{ModelIDs: map[string]string{"d/deepseek-v4.1-flash": "deepseek-v4.1-flash-1017"}}); err != nil {
 					t.Fatal(err)
 				}
 				path := "/v1beta/models/deepseek-v4.1-flash:generateContent"
@@ -425,7 +413,9 @@ func TestGeminiReplyNamesAskedModel(t *testing.T) {
 					path = "/v1beta/models/deepseek-v4.1-flash:streamGenerateContent?alt=sse"
 				}
 				rec := httptest.NewRecorder()
-				New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)))
+				req := httptest.NewRequest("POST", path, strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+				req.Header.Set(responseModelHeader, c.reply)
+				New().Handler().ServeHTTP(rec, req)
 				if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hi") {
 					t.Fatalf("%d %s", rec.Code, rec.Body)
 				}

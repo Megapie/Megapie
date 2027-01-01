@@ -12,8 +12,7 @@ import (
 // JackyFill on X: Codex's settings in magpie set the service tier every
 // request of Codex's goes at, whatever Codex asked: as Codex asks it
 // (unset), none (standard), priority (Fast) or ultrafast (Ultrafast).
-// Another agent's request goes as it asked, and Ultrafast on a model no
-// account lists it on goes as priority. Both of Codex's ways in: with
+// Both of Codex's ways in, with
 // magpie as its provider (/v1/responses) and signed in, on the ChatGPT
 // backend's route.
 func TestCodexServiceTierSet(t *testing.T) {
@@ -66,8 +65,8 @@ func TestCodexServiceTierSet(t *testing.T) {
 		{settings.CodexTierStandard, "ultrafast", "acct-plus:", "", ""},
 		{"priority", "", "acct-plus:priority", "priority", "priority"},
 		{"priority", "ultrafast", "acct-plus:priority", "priority", "priority"},
-		{"ultrafast", "", "acct-pro:ultrafast", "ultrafast", "priority"},
-		{"ultrafast", "priority", "acct-pro:ultrafast", "ultrafast", "priority"},
+		{"ultrafast", "", "acct-pro:ultrafast", "ultrafast", "ultrafast"},
+		{"ultrafast", "priority", "acct-pro:ultrafast", "ultrafast", "ultrafast"},
 	} {
 		if err := provider.SetCodexServiceTier(c.set); err != nil {
 			t.Fatal(err)

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/library"
@@ -55,5 +56,37 @@ func TestLibraryMCPOffOn(t *testing.T) {
 	}
 	if s := server(); s.Hidden || !slices.Equal(s.Agents, []string{"claude"}) || s.Env["K"] != "v" {
 		t.Fatalf("on: %+v", s.Server)
+	}
+}
+
+// An agent's own server that the library's by its name takes the place of is
+// named, with how to have it back.
+func TestLibraryMCPSaysWhatItReplaced(t *testing.T) {
+	h := t.TempDir()
+	for k, v := range map[string]string{"HOME": h, "USERPROFILE": h, "XDG_CONFIG_HOME": filepath.Join(h, ".config"), "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "", "APPDATA": "", "LOCALAPPDATA": ""} {
+		t.Setenv(k, v)
+	}
+	if err := os.MkdirAll(filepath.Join(h, ".codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h, ".codex/config.toml"), []byte("[mcp_servers.github]\ncommand = \"own\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		says bool
+	}{
+		{[]string{"add", "github", "gh-mcp", "agents=codex"}, true},
+		{[]string{"off", "github"}, false},
+		{[]string{"on", "github"}, true},
+		{[]string{"add", "docs", "docs-mcp", "agents=codex"}, false},
+	} {
+		out, err := stdoutOf(t, func() error { return libraryCmd(append([]string{"library", "mcp"}, tc.args...)) })
+		if err != nil {
+			t.Fatalf("%v: %v", tc.args, err)
+		}
+		if says := strings.Contains(out, "github replaced codex's own server of the same name") && strings.Contains(out, "off there"); says != tc.says {
+			t.Errorf("%v says it %v: %q", tc.args, says, out)
+		}
 	}
 }

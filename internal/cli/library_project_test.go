@@ -492,3 +492,26 @@ func TestLibraryProjectPluginCmd(t *testing.T) {
 		t.Errorf("the file MegaPie made stayed:\n%s", read())
 	}
 }
+
+// A project that can't be cleared stays one, and the command says what is in
+// the way: here a file of its own that Magpie wrote a server into, broken
+// since.
+func TestLibraryProjectRmSaysWhatStays(t *testing.T) {
+	proj := projectSandbox(t)
+	dir, _ := json.Marshal(proj)
+	for p, s := range map[string]string{
+		filepath.Join(library.Dir(), "..", "library.json"): `{"projects": [{"dir": ` + string(dir) + `, "servers": {"notes": ["claude"]}, "wrote": {".mcp.json": ["notes"]}}]}`,
+		filepath.Join(proj, ".mcp.json"):                   `{"mcpServers": {"notes": `,
+	} {
+		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := projectOut(t, "rm", proj)
+	if err == nil {
+		t.Errorf("it succeeds: %s", out)
+	}
+	if !strings.Contains(out, ".mcp.json") {
+		t.Errorf("it says %q", out)
+	}
+}

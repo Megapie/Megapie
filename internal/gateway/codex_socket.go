@@ -12,14 +12,13 @@ import (
 	"net/http/httptrace"
 	"strconv"
 	"strings"
-	"sync"
+
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
-	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -41,19 +40,6 @@ import (
 // "type":"response.create" ahead of it. Every event comes back a frame;
 // codex.rate_limits and codex.response.metadata, which the HTTP route says
 // in headers, are told in headers too (x-codex-*, x-codex-turn-state).
-//
-// Anything the socket can't do falls back to the HTTP request as it was:
-// a refused handshake (and that host is spoken HTTP for codexSocketShun),
-// a connection limit, a body that isn't a streamed turn, and a socket
-// that ends, or won't take the message, before any of the reply was
-// handed on. That last one is Lamrfu's (Discord): chatgpt.com closed the
-// socket 1009 (message too big) on a long conversation's turn, and the
-// turn was a 502. Codex's own client sends a turn on a kept socket as a
-// delta after previous_response_id, so its messages stay small; magpie
-// does too (codex_socket_keep.go). A message as big as one refused 1009
-// goes straight over HTTP to that host for codexSocketShun (codexTooBig),
-// and a host that keeps ending turns HTTP then answers is left to HTTP as
-// long (codexSentTwice).
 
 // codexSocketOff turns the socket off: the gateway's tests' fakes of the
 // ChatGPT backend speak HTTP, so TestMain sets it, and codex_socket_test
@@ -63,28 +49,6 @@ var codexSocketOff atomic.Bool
 // codexSocketBeta is the OpenAI-Beta Codex's WebSocket handshake carries.
 const codexSocketBeta = "responses_websockets=2026-02-06"
 
-// codexSocketShun is how long a host that refused the handshake is
-// spoken HTTP before it is tried again.
-var codexSocketShun = 10 * time.Minute
-
-// codexRelayShun is how long a relay (provider.SocketRelay) that refused
-// the socket is spoken HTTP: most relays never take it (tried 11-21:
-// DeepSeek 405, OpenRouter and OpenCode Go 404), and asking
-// every ten minutes cost each a refused handshake ahead of a turn. A
-// passing fault (429, 5xx) is still codexSocketShun's.
-var codexRelayShun = 6 * time.Hour
-
-// codexDeltaCool is how long a relay's conversation whose delta was
-// answered not as one (codexDeltaIgnored) is sent each turn whole, on
-// its socket still; its first turn after is a delta again. Until #10292
-// it was the whole host for 24 hours: one Claude CLI turn on a relay
-// that once left the echo out sent an OMP session's turns to the same
-// host whole for a day.
-var codexDeltaCool = 10 * time.Minute
-
-// codexDeltaNow is the clock codexNoDelta is read against.
-var codexDeltaNow = time.Now
-
 // codexSocketDial bounds the handshake, as Codex's own
 // websocket_connect_timeout does.
 var codexSocketDial = 30 * time.Second
@@ -92,22 +56,6 @@ var codexSocketDial = 30 * time.Second
 // codexSocketPrelude is how many frames ahead of the reply proper are read
 // for headers before the reply is handed on.
 const codexSocketPrelude = 8
-
-type socketShun struct {
-	until time.Time
-	why   string
-}
-
-var (
-	codexShunMu sync.Mutex
-	codexShun   = map[string]socketShun{}
-	// codexTooBig is the smallest message a host closed 1009 on, and
-	// until when messages that big go to it over HTTP; under codexShunMu.
-	codexTooBig = map[string]tooBig{}
-	// codexNoDelta is until when a relay's conversation, by its
-	// codexKeepKey, goes whole (codexDeltaIgnored); under codexShunMu.
-	codexNoDelta = map[string]time.Time{}
-)
 
 // codexEcholess says whether host (a host[:port]) answers a delta without
 // naming its previous_response_id in response.created. OpenCode's gateway
@@ -118,127 +66,10 @@ var (
 // #9501). Held to the echo, every delta to it was thrown away and its
 // conversation went whole (#9501, #10640). A stale id is still caught:
 // OpenCode answers it with an error frame (previous_response_not_found),
-// and an error frame on a kept socket sends the turn whole on a new one.
+// which the gateway passes to the client.
 // A package var so a test can name its own host.
 var codexEcholess = func(host string) bool {
 	return provider.OpenCodeURL("https://" + host)
-}
-
-// codexDeltaIgnored notes that k's host answered k's conversation's turn
-// sent after previous_response_id without saying it followed that
-// response, as a relay that drops the field would; that conversation's
-// turns go whole for codexDeltaCool, and every other conversation to the
-// host still goes as deltas. The key is the conversation's on that host
-// and sign-in (codexKeepKeyOf), so another session never shares it.
-func codexDeltaIgnored(k *codexKept) {
-	if k.key == "" {
-		return
-	}
-	now := codexDeltaNow()
-	codexShunMu.Lock()
-	until, was := codexNoDelta[k.key]
-	was = was && !now.After(until)
-	for key, until := range codexNoDelta {
-		if now.After(until) {
-			delete(codexNoDelta, key)
-		}
-	}
-	codexNoDelta[k.key] = now.Add(codexDeltaCool)
-	codexShunMu.Unlock()
-	if !was {
-		log.Printf("codex: %s answered a turn after previous_response_id without naming it; this conversation's turns go whole for %s, then a delta is tried again", k.host, codexDeltaCool)
-	}
-}
-
-// codexDeltaLapsed says key's conversation goes whole (codexDeltaIgnored).
-func codexDeltaLapsed(key string) bool {
-	codexShunMu.Lock()
-	defer codexShunMu.Unlock()
-	until, ok := codexNoDelta[key]
-	if ok && codexDeltaNow().After(until) {
-		delete(codexNoDelta, key)
-		return false
-	}
-	return ok
-}
-
-type tooBig struct {
-	size  int
-	until time.Time
-}
-
-// codexMessageTooBig says whether a message of size bytes is as big as
-// one host refused, and so goes over HTTP.
-func codexMessageTooBig(host string, size int) bool {
-	codexShunMu.Lock()
-	defer codexShunMu.Unlock()
-	tb, ok := codexTooBig[host]
-	if ok && time.Now().After(tb.until) {
-		delete(codexTooBig, host)
-		return false
-	}
-	return ok && size >= tb.size
-}
-
-func refusedTooBig(host string, size int) {
-	codexShunMu.Lock()
-	tb, was := codexTooBig[host]
-	if !was || size < tb.size || time.Now().After(tb.until) {
-		tb.size = size
-	}
-	tb.until = time.Now().Add(codexSocketShun)
-	codexTooBig[host] = tb
-	codexShunMu.Unlock()
-	if !was {
-		log.Printf("codex: %s closed the WebSocket on a %d-byte turn as too big; turns that big go over HTTP for %s", host, size, codexSocketShun)
-	}
-}
-
-func codexShunned(host string) bool {
-	codexShunMu.Lock()
-	defer codexShunMu.Unlock()
-	s, ok := codexShun[host]
-	if ok && time.Now().After(s.until) {
-		delete(codexShun, host)
-		return false
-	}
-	return ok
-}
-
-// SocketFallback reports whether host is currently in a Responses WebSocket
-// HTTP fallback window (shunCodexSocket), returning when WebSocket will be
-// tried again and the reason it fell back (#10767).
-func SocketFallback(host string) (until time.Time, reason string, ok bool) {
-	if host == "" {
-		return time.Time{}, "", false
-	}
-	codexShunMu.Lock()
-	defer codexShunMu.Unlock()
-	s, ok := codexShun[host]
-	if !ok {
-		return time.Time{}, "", false
-	}
-	if time.Now().After(s.until) {
-		delete(codexShun, host)
-		return time.Time{}, "", false
-	}
-	return s.until, s.why, true
-}
-
-func shunCodexSocket(host string, why string, d time.Duration) {
-	now := time.Now()
-	codexShunMu.Lock()
-	prev, was := codexShun[host]
-	if was && now.After(prev.until) {
-		was = false
-	}
-	if t := now.Add(d); !was || t.After(prev.until) {
-		codexShun[host] = socketShun{until: t, why: why}
-	}
-	codexShunMu.Unlock()
-	if !was {
-		log.Printf("codex: %s refused the WebSocket (%s); its turns go over HTTP for %s", host, why, d)
-	}
 }
 
 // codexSocket sends a streamed turn to the ChatGPT backend over its
@@ -258,11 +89,10 @@ func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 	if codexSocketOff.Load() || req.Method != http.MethodPost || req.GetBody == nil {
 		return t.next.RoundTrip(req)
 	}
-	turn, shun := provider.SocketTurn(req)
-	if !turn || (shun && codexShunned(req.URL.Host)) {
+	if !provider.SocketTurn(req) {
 		return t.next.RoundTrip(req)
 	}
-	res, err := t.overSocket(req, shun, shun && provider.SocketRelay(req))
+	res, err := t.overSocket(req, provider.SocketRelay(req))
 	if res != nil && res.StatusCode == http.StatusOK && res.Header.Get("Content-Type") == "" &&
 		!provider.CodexTurnURL(req.URL) {
 		// what a Responses provider's stream is said to be over HTTP;
@@ -272,21 +102,13 @@ func (t codexSocket) RoundTrip(req *http.Request) (*http.Response, error) {
 	return res, err
 }
 
-// overSocket is RoundTrip for a turn that may go over the socket; shun
-// says a refused handshake leaves the host to HTTP for a while, and relay
-// that it is a relay's (provider.SocketRelay).
-func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Response, error) {
-	overHTTP := false
-	defer func() { sentOnSocket(req.Context(), !overHTTP) }()
-	viaHTTP := func() (*http.Response, error) {
-		overHTTP = true
-		return t.next.RoundTrip(req)
-	}
+func (t codexSocket) overSocket(req *http.Request, relay bool) (*http.Response, error) {
 	body, ok := codexSocketMessage(req)
 	copilot := provider.CopilotSocketTurn(req)
 	if !ok || (copilot && !provider.CopilotSocketModel(topGet(body, "model").String())) {
-		return viaHTTP()
+		return t.next.RoundTrip(req)
 	}
+	defer sentOnSocket(req.Context(), true)
 	create := codexCreate
 	if copilot {
 		initiator := "agent"
@@ -324,11 +146,6 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 		why = "it names no conversation (session-id, thread-id or prompt_cache_key)"
 	case k == nil:
 		why = "pool miss: no socket kept for its conversation"
-	case netproxy.FreshAsked(req.Context()):
-		// asked again on a connection of its own (FirstToken's one more
-		// try): the kept socket may be the one that stalled
-		k.close()
-		why = "asked again on a fresh connection"
 	default:
 		send, after := msg, ""
 		translated, _ := req.Context().Value(translatedSocketInputKey{}).(bool)
@@ -336,11 +153,7 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 		// a step magpie gave its placeholder reasoning: in the input
 		// magpie built, or by withReasoningText (#10684)
 		shape.placed = rebuilt || placedReasoning(req.Context())
-		if relay && codexDeltaLapsed(k.key) {
-			// it answered this conversation's delta not as one lately:
-			// whole on its socket
-			why = "the host answered this conversation's delta as a whole conversation lately"
-		} else if d, w := k.delta(body, shape, translated, rebuilt); w == "" {
+		if d, w := k.delta(body, shape, translated, rebuilt); w == "" {
 			send = create(d)
 			if relay {
 				after = k.replyID
@@ -349,42 +162,10 @@ func (t codexSocket) overSocket(req *http.Request, shun, relay bool) (*http.Resp
 			why = w
 		}
 		codexWholeWhy(req.URL.Host, body, len(send), why)
-		why = ""
-		if codexMessageTooBig(req.URL.Host, len(send)) {
-			k.close()
-		} else {
-			res, err := t.turn(req, k, send, shape, true, after)
-			if !errors.Is(err, errCodexSocketAgain) {
-				return res, err
-			}
-			why = "the kept socket failed before the reply (closed, an error frame, or a delta not answered as one)"
-		}
+		return t.turn(req, k, send, shape, true, after)
 	}
 	codexWholeWhy(req.URL.Host, body, len(msg), why)
-	if codexMessageTooBig(req.URL.Host, len(msg)) {
-		return viaHTTP()
-	}
-	began := time.Now()
-	res, err := t.socket(req, msg, key, shape, shun, relay, copilot)
-	if errors.Is(err, errCodexSocketRelayError) {
-		// a relay's socket answered a new turn with an error: HTTP
-		// answers it, and a relay whose HTTP takes the turn it refused
-		// is one whose socket isn't to be asked
-		res, err := viaHTTP()
-		if err == nil && res.StatusCode < 400 {
-			shunCodexSocket(req.URL.Host, "an error frame its HTTP route answered", codexRelayShun)
-		}
-		return res, err
-	}
-	if errors.Is(err, errCodexSocketFallBack) {
-		twice := shun && errors.Is(err, errCodexSocketTwice)
-		res, err := viaHTTP()
-		if twice && err == nil && res.StatusCode < 400 {
-			codexSentTwice(req.URL.Host, len(msg), began)
-		}
-		return res, err
-	}
-	return res, err
+	return t.socket(req, msg, key, shape, copilot)
 }
 
 // codexWholeWhy logs why a turn that carries on from an earlier one (its
@@ -412,20 +193,6 @@ func codexContinues(body []byte) bool {
 	})
 	return found
 }
-
-var (
-	// errCodexSocketFallBack says the turn goes over HTTP after all.
-	errCodexSocketFallBack = errors.New("codex: over HTTP")
-	// errCodexSocketTwice is errCodexSocketFallBack for a turn that had
-	// gone up on a new socket already (codexSentTwice).
-	errCodexSocketTwice = fmt.Errorf("%w, uploaded twice", errCodexSocketFallBack)
-	// errCodexSocketAgain says a kept socket failed before the reply was
-	// handed on, and the turn goes whole on a new one.
-	errCodexSocketAgain = errors.New("codex: on a new socket")
-	// errCodexSocketRelayError says a relay's new socket answered with
-	// an error frame ahead of the reply: the turn goes over HTTP.
-	errCodexSocketRelayError = errors.New("codex: a relay's error over HTTP")
-)
 
 // codexSocketMessage is req's turn as the body of the socket's
 // response.create message, and false for a body that isn't a streamed
@@ -593,24 +360,29 @@ func codexSocketHeaders(req *http.Request, copilot bool) http.Header {
 	return h
 }
 
-// socket opens a socket for the turn and sends msg on it; one that
-// carries on with key's conversation is kept for its next turn. A host
-// that refuses the handshake is left to HTTP for a while when shun says
-// so (a provider's Socket "on" never is).
-func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *codexTurnShape, shun, relay, copilot bool) (*http.Response, error) {
+func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *codexTurnShape, copilot bool) (*http.Response, error) {
 	// the socket may outlive the request, kept for the next turn: only
 	// the handshake ends with it
 	ctx, cancel := context.WithCancel(context.WithoutCancel(req.Context()))
 	stop := context.AfterFunc(req.Context(), cancel)
 	timer := time.AfterFunc(codexSocketDial, cancel)
 	u := *req.URL
-	k := &codexKept{key: key, host: u.Host, copilot: copilot, relay: relay, wire: &codexWire{}}
+	k := &codexKept{key: key, host: u.Host, copilot: copilot, wire: &codexWire{}}
+	trip := &codexWireTrip{next: t.next, wire: k.wire}
 	c, hs, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
-		HTTPClient:      &http.Client{Transport: codexWireTrip{t.next, k.wire}, CheckRedirect: provider.KeepsCredentials},
+		HTTPClient:      &http.Client{Transport: trip, CheckRedirect: provider.KeepsCredentials},
 		HTTPHeader:      codexSocketHeaders(req, copilot),
 		CompressionMode: websocket.CompressionNoContextTakeover,
 		OnPongReceived:  func(context.Context, []byte) { k.hear() },
 	})
+	if trip.refusal != nil {
+		if hs != nil && req.Context().Err() == nil {
+			hs.Request = req
+			hs.Body = &cancelOnClose{ReadCloser: trip.refusal, cancel: func() { timer.Stop(); stop(); cancel() }}
+			return hs, nil
+		}
+		trip.refusal.Close()
+	}
 	stopped := timer.Stop()
 	going := stop()
 	if err != nil {
@@ -618,33 +390,7 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 		if req.Context().Err() != nil {
 			return nil, req.Context().Err()
 		}
-		switch {
-		case !shun:
-			// tried again next turn
-		case hs == nil && relay:
-			// a relay that never answers the handshake costs a turn
-			// codexSocketDial each time it is asked
-			shunCodexSocket(u.Host, err.Error(), codexRelayShun)
-		case hs == nil:
-			shunCodexSocket(u.Host, err.Error(), codexSocketShun)
-		case relay && (hs.StatusCode == http.StatusTooManyRequests || hs.StatusCode >= 500):
-			shunCodexSocket(u.Host, hs.Status, codexSocketShun)
-		case relay:
-			// a 401 too: a relay that answers HTTP with the same key
-			// may answer the socket's path with anything
-			shunCodexSocket(u.Host, hs.Status, codexRelayShun)
-		case hs.StatusCode == http.StatusUnauthorized || hs.StatusCode == http.StatusPaymentRequired ||
-			hs.StatusCode == http.StatusTooManyRequests || hs.StatusCode >= 500:
-			// the account's or a passing fault: HTTP says it as it is,
-			// and the account rests on it. A 402 too: Copilot's quota
-			// spent (Provider.SpentQuota) is one account's, and shunning the
-			// host sent every account there over HTTP for 10 minutes,
-			// the spent one's socket tried again each time it ended
-			// (plugins#2123)
-		default:
-			shunCodexSocket(u.Host, hs.Status, codexSocketShun)
-		}
-		return nil, errCodexSocketFallBack
+		return nil, err
 	}
 	if !stopped || !going {
 		c.CloseNow()
@@ -652,7 +398,7 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 		if req.Context().Err() != nil {
 			return nil, req.Context().Err()
 		}
-		return nil, errCodexSocketFallBack
+		return nil, context.DeadlineExceeded
 	}
 	c.SetReadLimit(-1)
 	header := http.Header{}
@@ -672,19 +418,11 @@ func (t codexSocket) socket(req *http.Request, msg []byte, key string, shape *co
 	return t.turn(req, k, msg, shape, false, "")
 }
 
-// turn sends msg on k and reads the frames ahead of the reply proper. On
-// a kept socket (reused), whatever fails before the reply is handed on
-// is errCodexSocketAgain. after is the response a relay's delta was sent
-// after: its reply is handed on only once response.created names it
-// (provider.SocketRelay); one that doesn't is sent again whole.
+// A relay must name the previous response before its delta is safe to pass on.
 func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *codexTurnShape, reused bool, after string) (*http.Response, error) {
 	ended := func(err error) error {
 		if req.Context().Err() != nil {
 			return req.Context().Err()
-		}
-		err = codexSocketEnded(k.host, len(msg), err)
-		if reused {
-			return errCodexSocketAgain
 		}
 		return err
 	}
@@ -747,40 +485,19 @@ func (t codexSocket) turn(req *http.Request, k *codexKept, msg []byte, shape *co
 				return true
 			})
 		case "error":
-			if reused {
-				// previous_response_not_found, the connection limit, or
-				// any other fault: a new socket answers for itself
-				body.Close()
-				return nil, errCodexSocketAgain
-			}
-			if k.relay {
-				body.Close()
-				return nil, errCodexSocketRelayError
-			}
-			// ahead of the reply: it stands for the HTTP route's status
-			if res, fall := codexSocketError(req, header, frame, k.copilot); fall || res != nil {
-				body.Close()
-				if fall {
-					return nil, errCodexSocketTwice
-				}
-				return res, nil
-			}
-		}
-		if after != "" && !codexEcholess(k.host) && kind != "codex.rate_limits" && kind != "codex.response.metadata" &&
-			(kind != "response.created" || topGet(frame, "response").Get("previous_response_id").String() != after) {
-			// a relay that answers the new input alone as a whole
-			// conversation: nothing has been handed on, and the turn goes
-			// whole on a new socket
 			body.Close()
-			codexDeltaIgnored(k)
-			return nil, errCodexSocketAgain
+			return codexSocketError(req, header, frame), nil
+		}
+		if after != "" && kind != "response.failed" && kind != "response.incomplete" && !codexEcholess(k.host) && kind != "codex.rate_limits" && kind != "codex.response.metadata" &&
+			(kind != "response.created" || topGet(frame, "response").Get("previous_response_id").String() != after) {
+			body.Close()
+			return nil, errors.New("responses websocket: the provider did not resume the previous response")
 		}
 		body.pending = append(body.pending, sseEvent(kind, frame)...)
 		if kind != "codex.rate_limits" && kind != "codex.response.metadata" {
 			break
 		}
 	}
-	codexSocketAnswered(k.host, len(msg))
 	return &http.Response{
 		Status:        "200 OK",
 		StatusCode:    http.StatusOK,
@@ -821,55 +538,31 @@ func socketTrace(req *http.Request, reused bool) *httptrace.ClientTrace {
 	return trace
 }
 
-// codexSocketEnded is the turn going over HTTP after the socket ended,
-// or failed to take the message, before any of the reply was handed on:
-// whatever the close (1009 message too big, 1011, 1012, 1013, a dropped
-// connection, a normal close with no reply), nothing has reached the
-// caller and the backend has begun no reply, so the same body is asked
-// over HTTP, which answers as the route does. A 1009 is remembered for
-// that host (refusedTooBig), and any other end counts to its socket being
-// left alone (codexSentTwice).
-func codexSocketEnded(host string, size int, err error) error {
-	if websocket.CloseStatus(err) == websocket.StatusMessageTooBig {
-		refusedTooBig(host, size)
-		return errCodexSocketFallBack
-	}
-	return errCodexSocketTwice
-}
-
-// codexSocketError is the HTTP reply an error frame that comes ahead of
-// the reply stands for, and true when the turn is to go over HTTP
-// instead; neither for one the stream carries on with.
-func codexSocketError(req *http.Request, header http.Header, frame []byte, copilot bool) (*http.Response, bool) {
-	code := topGet(frame, "error").Get("code").String()
-	if code == "websocket_connection_limit_reached" {
-		return nil, true
-	}
+func codexSocketError(req *http.Request, header http.Header, frame []byte) *http.Response {
 	status := int(topGet(frame, "status").Int())
 	if status == 0 {
 		status = int(topGet(frame, "status_code").Int())
 	}
 	if status < 400 || status > 599 {
-		// Copilot's error frames name no status
-		// ({"type":"error","error":{"code":"bad_request",...}}): the
-		// turn is asked over HTTP, whose reply has the status the
-		// account's resting and retries read
-		return nil, copilot
+		status = http.StatusBadGateway
 	}
 	h := header.Clone()
 	for _, path := range []string{"headers", "error.headers"} {
 		gjson.GetBytes(frame, path).ForEach(func(k, v gjson.Result) bool {
-			h.Set(k.String(), v.String())
+			name := strings.ToLower(k.String())
+			switch name {
+			case "x-ratelimit-scope", "ratelimit-scope", "x-codex-active-limit":
+				h.Add(name, v.String())
+			default:
+				if clientErrorHeader(name) {
+					h.Set(name, v.String())
+				}
+			}
 			return true
 		})
 	}
 	h.Set("Content-Type", "application/json")
-	var b []byte
-	if e := topGet(frame, "error"); e.IsObject() {
-		b = []byte(`{"error":` + e.Raw + `}`)
-	} else {
-		b = frame
-	}
+	b := withoutFields(frame, "headers")
 	return &http.Response{
 		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
 		StatusCode:    status,
@@ -880,7 +573,7 @@ func codexSocketError(req *http.Request, header http.Header, frame []byte, copil
 		Body:          io.NopCloser(bytes.NewReader(b)),
 		ContentLength: int64(len(b)),
 		Request:       req,
-	}, false
+	}
 }
 
 // codexLimitHeaders tells a codex.rate_limits event in the x-codex-*

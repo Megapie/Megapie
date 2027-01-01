@@ -647,8 +647,18 @@ func TestSpeechLeftMidAnswer(t *testing.T) {
 				w = &cancelOnWrite{ResponseRecorder: rec, cancel: cancel}
 			}
 			s := New()
-			s.Handler().ServeHTTP(w, r)
+			var broke, want any
+			if !leaves {
+				want = http.ErrAbortHandler // the agent's connection ends as the vendor's did
+			}
+			func() {
+				defer func() { broke = recover() }()
+				s.Handler().ServeHTTP(w, r)
+			}()
 			close(served)
+			if broke != want {
+				t.Fatalf("the handler ended with %v, want %v", broke, want)
+			}
 			if gjson.Valid(rec.Body.String()) || strings.Contains(rec.Body.String(), `"error"`) {
 				t.Errorf("an error was written after the audio: %.200q", rec.Body)
 			}

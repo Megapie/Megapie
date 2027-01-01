@@ -224,39 +224,25 @@ func TestHoldEndsOnce(t *testing.T) {
 // for good: not while it is held, nor while what passes is still read for
 // a refusal another candidate would be asked over.
 func TestOnceKept(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		over *refusalHandover
-	}{{"the only candidate", nil}, {"another behind it", &refusalHandover{}}} {
-		t.Run(c.name, func(t *testing.T) {
-			h := newHoldWriter(httptest.NewRecorder(), true)
-			h.over = c.over
-			ran := [2]int{}
-			h.onceKept(func() { ran[0]++ })
-			h.onceKept(func() { ran[1]++ })
-			h.Header().Set("Content-Type", "text/event-stream")
-			h.WriteHeader(http.StatusOK)
-			// held back yet: another try may still need what is let go
-			h.Write([]byte(": ping\n\n"))
-			if h.passing || ran != [2]int{} {
-				t.Fatal("run before anything of the reply went through")
-			}
-			h.mu.Lock()
-			h.passing = true
-			h.mu.Unlock()
-			if c.over != nil {
-				h.Write([]byte(": ping\n\n"))
-				if ran != [2]int{} {
-					t.Fatal("run while the reply may yet be handed over")
-				}
-				c.over.spoke = true
-			}
-			for range 3 {
-				h.Write([]byte(": ping\n\n"))
-			}
-			if ran != [2]int{1, 1} {
-				t.Errorf("run %v times, want once each", ran)
-			}
-		})
+	h := newHoldWriter(httptest.NewRecorder())
+
+	ran := [2]int{}
+	h.onceKept(func() { ran[0]++ })
+	h.onceKept(func() { ran[1]++ })
+	h.Header().Set("Content-Type", "text/event-stream")
+	h.WriteHeader(http.StatusOK)
+	if ran != [2]int{} {
+		t.Fatalf("before first write: %v", ran)
 	}
+	for range 3 {
+		h.Write([]byte(": ping\n\n"))
+	}
+	if ran != [2]int{1, 1} {
+		t.Errorf("run %v times, want once each", ran)
+	}
+	pending := newHoldWriter(httptest.NewRecorder())
+	pending.onceKept(func() { t.Fatal("released request during quota decision") })
+	pending.quota = &provider.QuotaExhaustion{}
+	pending.WriteHeader(http.StatusTooManyRequests)
+	pending.Write([]byte("quota"))
 }

@@ -63,6 +63,7 @@ var ownConfigs = map[string]string{
   "language_models": {"openai_compatible": {"mine": {"api_url": "https://llm.example/v1", "available_models": []}}}
 }
 `,
+	"goose":       "GOOSE_MODE: auto\nactive_provider: mine\nproviders:\n  mine:\n    enabled: true\n    model: glm-4.6\n    configured: true\n",
 	"dsh":         dshOwnConfig,
 	"dsh-desktop": dshOwnConfig,
 	"ds-bot":      dshOwnConfig,

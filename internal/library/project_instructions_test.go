@@ -3,8 +3,12 @@ package library
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/yetone/magpie/internal/library/sections"
+	"github.com/yetone/magpie/internal/pluginrt"
 )
 
 func instrProject(t *testing.T) (h, dir string) {
@@ -357,5 +361,103 @@ func TestProjectInstructionsBeforeSharingReadTheSame(t *testing.T) {
 	}
 	if pa := instrOf(t, a); len(pa.InstrWith) != 0 {
 		t.Errorf("a shares with %v", pa.InstrWith)
+	}
+}
+
+// magpie's part edited in a project's file is the user's still when the
+// part goes: closing Instructions leaves it there and says so, as in the
+// agents' own files, and a change the user makes to the project keeps the
+// file as it was with the backups.
+func TestProjectInstructionsEditedPartIsNeverLost(t *testing.T) {
+	const edit = "And mind the tabs."
+	library := func(t *testing.T, config string) error {
+		write(t, pluginrt.Path(), "plugins:\n  - id: library\n"+config)
+		return ApplySections(sections.Current())
+	}
+	for _, tc := range []struct {
+		name  string
+		do    func(t *testing.T, dir string) error
+		stays bool // the edited part stays in the file; else the backups have it
+	}{
+		{"the text changes", func(t *testing.T, dir string) error { setInstr(t, dir, "Use bun."); return nil }, false},
+		{"no agent is ticked", func(t *testing.T, dir string) error {
+			ok(t)(ProjectInstructions(dir, ProjectInstr{Agents: &[]string{}}))
+			return nil
+		}, false},
+		{"the project is removed", func(t *testing.T, dir string) error { ok(t)(RemoveProject(dir, false)); return nil }, false},
+		{"Instructions is closed", func(t *testing.T, _ string) error {
+			return library(t, "    config:\n      disabled: instructions\n")
+		}, true},
+		{"the Library is closed", func(t *testing.T, _ string) error { return library(t, "    enabled: false\n") }, true},
+	} {
+		for _, edited := range []bool{true, false} {
+			name := tc.name
+			if !edited {
+				name += ", with nothing edited"
+			}
+			t.Run(name, func(t *testing.T) {
+				_, dir := instrProject(t)
+				f := filepath.Join(dir, "AGENTS.md")
+				write(t, f, "# Mine\r\n") // a file with Windows' line ends, which it keeps
+				setInstr(t, dir, "Use pnpm.\nNever npm.", "codex")
+				if edited {
+					write(t, f, strings.Replace(read(t, f), "Never npm.", "Never npm.\r\n"+edit, 1))
+				}
+				err := tc.do(t, dir)
+				got := read(t, f)
+				if has := strings.Contains(got, edit); has != (edited && tc.stays) {
+					t.Errorf("the file has the edit: %v", has)
+				}
+				if !strings.Contains(got, "# Mine") {
+					t.Errorf("the user's own text is gone: %q", got)
+				}
+				if !edited && strings.Contains(got, "Use pnpm.") {
+					t.Errorf("magpie's part is still there: %q", got)
+				}
+				if got := backedUp(t, edit); got != (edited && !tc.stays) {
+					t.Errorf("the backups have the edit: %v", got)
+				}
+				if said := err != nil && strings.Contains(err.Error(), dir); said != (edited && tc.stays) {
+					t.Errorf("closing said %v", err)
+				}
+				if !edited || !tc.stays {
+					return
+				}
+				// open again, the edit is the file's as before
+				if err := library(t, "    enabled: true\n"); err != nil {
+					t.Fatal(err)
+				}
+				if got := read(t, f); !strings.Contains(got, edit) {
+					t.Errorf("open again, the edit is gone: %s", got)
+				}
+			})
+		}
+	}
+}
+
+// Projects whose folders have the same name each have their own file with
+// the backups.
+func TestProjectInstructionsEachProjectsFileIsKept(t *testing.T) {
+	sandbox(t)
+	text := "Use pnpm."
+	var dirs []string
+	for range 4 {
+		dir := filepath.Join(t.TempDir(), "site")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		ok(t)(AddProject(dir))
+		dirs = append(dirs, dir)
+	}
+	with := dirs[1:]
+	ok(t)(ProjectInstructions(dirs[0], ProjectInstr{Text: &text, Agents: &[]string{"codex"}, With: &with}))
+	for i, dir := range dirs {
+		write(t, filepath.Join(dir, "AGENTS.md"), block(text+"\nEdit "+strconv.Itoa(i)+".")+"\n")
+	}
+	setInstr(t, dirs[0], "Use bun.")
+	for i := range dirs {
+		if !backedUp(t, "Edit "+strconv.Itoa(i)+".") {
+			t.Errorf("project %d's edit isn't with the backups", i)
+		}
 	}
 }

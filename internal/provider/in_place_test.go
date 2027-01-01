@@ -186,22 +186,21 @@ func TestResolveToGivesWhatResolveGives(t *testing.T) {
 	}
 }
 
-// A model two of a provider's fallbacks reach is listed once, where it was
-// met first, and an entry that reaches nothing is left out.
-func TestFallbackModelsListsAModelOnce(t *testing.T) {
+func TestRetiredFallbackDoesNotAdvertiseBlockedModel(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
-	const chat = "http://127.0.0.1:9/v1"
-	for _, id := range []string{"box", "crate"} {
-		if err := Save(Provider{ID: id, Name: id, Key: "k", Chat: chat, Models: []string{"m1", "m2"}}); err != nil {
+	for _, p := range []Provider{
+		{ID: "box", Name: "box", Key: "k", Chat: "http://127.0.0.1:9/v1", Models: []string{"m"}},
+		{ID: "crate", Name: "crate", Key: "k", Chat: "http://127.0.0.1:9/v1", Models: []string{"m"}, OnlyAgents: []string{"claude"}, Fallback: []string{"box/m"}},
+	} {
+		if err := Save(p); err != nil {
 			t.Fatal(err)
 		}
 	}
-	var got []string
-	for _, m := range FallbackModels(Provider{ID: "own", Fallback: []string{"box/m2", "crate/m1", "none/m", "box/m2", "box/m1", "crate/m1"}}) {
-		got = append(got, m.Provider.ID+"/"+m.Model)
+	if _, ok := ServedFor("codex", "box/m"); !ok {
+		t.Error("allowed model unavailable")
 	}
-	if want := []string{"box/m2", "crate/m1", "box/m1"}; !slices.Equal(got, want) {
-		t.Errorf("FallbackModels = %q, want %q", got, want)
+	if _, ok := ServedFor("codex", "crate/m"); ok || !Refuses("codex", "crate/m") {
+		t.Error("obsolete fallback made an unavailable model look usable")
 	}
 }

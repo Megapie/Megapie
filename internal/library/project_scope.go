@@ -119,33 +119,43 @@ func (l *Library) syncSkillsOff(p *Project, fail func(what string, err error)) {
 	}
 	sort.Strings(mine)
 	p.Overrides = mine
-	if len(mine) == 0 && len(p.ClaudeWrote) == 0 {
-		p.dropMadeFile(claudeSettingsRel)
-	}
 }
 
-// dropMadeFile takes away a file magpie made once nothing is left in it;
+// dropMadeFiles takes away each file magpie made once nothing is left in it;
 // one with anything of the user's in it is theirs from then on.
-func (p *Project) dropMadeFile(rel string) {
-	i := slices.Index(p.MadeFiles, rel)
-	if i < 0 {
-		return
-	}
-	abs := filepath.Join(p.Dir, filepath.FromSlash(rel))
-	if p.inside(abs) != nil {
-		return
-	}
-	format := fmtClaude
-	if strings.HasSuffix(rel, ".toml") {
-		format = fmtCodex
-	}
-	blank := blankFile(abs, format)
-	if blank {
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
-			return
+func (p *Project) dropMadeFiles(fail func(what string, err error)) {
+	p.MadeFiles = slices.DeleteFunc(p.MadeFiles, func(rel string) bool {
+		if p.wroteIn(rel) {
+			return false
 		}
+		abs := filepath.Join(p.Dir, filepath.FromSlash(rel))
+		err := p.inside(abs)
+		format := fmtClaude
+		if strings.HasSuffix(rel, ".toml") {
+			format = fmtCodex
+		}
+		if err == nil && blankFile(abs, format) {
+			err = os.Remove(abs)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			fail(rel, err)
+			return false
+		}
+		return true
+	})
+}
+
+// wroteIn says whether something magpie wrote is in the project's file rel.
+func (p *Project) wroteIn(rel string) bool {
+	switch rel {
+	case claudeSettingsRel:
+		return len(p.Overrides)+len(p.ClaudeWrote) > 0
+	case piSettingsRel:
+		return len(p.PiRecs) > 0
+	case codexProjectRel:
+		return len(p.Wrote[rel])+len(p.CodexOff) > 0
 	}
-	p.MadeFiles = slices.Delete(p.MadeFiles, i, i+1)
+	return len(p.Wrote[rel]) > 0
 }
 
 // ---- worktrees -------------------------------------------------------------
@@ -154,7 +164,7 @@ func (p *Project) dropMadeFile(rel string) {
 // repository the project's set, as its own project magpie keeps records
 // of (Project.Trees), and takes it back out of a folder that is no longer
 // one of them. A worktree gone from disk takes its records with it:
-func (l *Library) syncTrees(p *Project, res *Result) {
+func (l *Library) syncTrees(p *Project, b *backups, res *Result) {
 	var dirs []string
 	if !p.MainOnly {
 		dirs = p.treeDirs()
@@ -167,11 +177,12 @@ func (l *Library) syncTrees(p *Project, res *Result) {
 		}
 		t.Copy, t.Skills, t.SkillsOff = p.Copy, p.Skills, p.SkillsOff
 		t.Instr, t.InstrAgents, t.Plugins, t.ClaudePlugins = p.Instr, p.InstrAgents, p.Plugins, p.ClaudePlugins
+		t.Servers, t.ServersOff = p.Servers, p.ServersOff
 		active[i] = t
 	}
 	activeRes := make([]Result, len(active))
 	runWithPool(len(active), l.syncSem, func(i int) {
-		l.syncFolder(active[i], &activeRes[i])
+		l.syncFolder(active[i], b, &activeRes[i])
 	})
 	var trees []*Project
 	for i, t := range active {
@@ -192,11 +203,12 @@ func (l *Library) syncTrees(p *Project, res *Result) {
 		// project's: what magpie put there comes out
 		t.Skills, t.SkillsOff = nil, nil
 		t.Instr, t.InstrAgents, t.Plugins, t.ClaudePlugins = "", nil, nil, nil
+		t.Servers, t.ServersOff = nil, nil
 		stale = append(stale, t)
 	}
 	staleRes := make([]Result, len(stale))
 	runWithPool(len(stale), l.syncSem, func(i int) {
-		l.syncFolder(stale[i], &staleRes[i])
+		l.syncFolder(stale[i], b, &staleRes[i])
 	})
 	for i, t := range stale {
 		res.Problems = append(res.Problems, staleRes[i].Problems...)
@@ -219,9 +231,11 @@ func (p *Project) tree(dir string) *Project {
 	return nil
 }
 
-// holds says whether magpie has anything of its own in the folder still.
+// holds says whether magpie has anything of its own in the project still, in
+// its folder in another worktree too.
 func (p *Project) holds() bool {
-	return len(p.Placed) > 0 || len(p.Overrides) > 0 || len(p.MadeFiles) > 0 || len(p.InstrFiles) > 0 || len(p.ClaudeWrote) > 0 || len(p.PiRecs) > 0
+	return len(p.Placed) > 0 || len(p.Overrides) > 0 || len(p.MadeFiles) > 0 || len(p.InstrFiles) > 0 || len(p.ClaudeWrote) > 0 || len(p.PiRecs) > 0 ||
+		len(p.Wrote) > 0 || len(p.CodexOff) > 0 || p.Claude != nil || slices.ContainsFunc(p.Trees, (*Project).holds)
 }
 
 // ignored are the files and folders of the project magpie put there, which

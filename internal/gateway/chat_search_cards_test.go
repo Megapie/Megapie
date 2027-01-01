@@ -404,7 +404,7 @@ func TestChatSearchCardsCountMismatchConsistency(t *testing.T) {
 // clean stream byte-for-byte (with zero extra or missing blank lines), while
 // searchTally still logs the searches and usage.magpie_searches is preserved.
 // Streams without magpie_search pass byte-for-byte unchanged, mixed chunks
-// drop only magpie_search, chatWhole defensively strips top-level magpie_search,
+// drop only magpie_search, tidyWholeChat defensively strips top-level magpie_search,
 // and translated Chat inbound draws no search cards.
 func TestChatSearchCardsPassthroughByteForByteAndWhole(t *testing.T) {
 	roleLine := `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"fake-1","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}`
@@ -468,21 +468,19 @@ func TestChatSearchCardsPassthroughByteForByteAndWhole(t *testing.T) {
 		t.Fatalf("passthrough without magpie_search mismatch:\ngot:  %q\nwant: %q", gotWithout, wantGatewayWithout)
 	}
 
-	// 3. chatWhole defensive strip on non-streaming Chat passthrough (direct + HTTP)
+	// 3. tidyWholeChat defensive strip on non-streaming Chat passthrough (direct + HTTP)
 	wholeWithSearch := `{"id":"c1","object":"chat.completion","created":1,"model":"fake-1","choices":[{"index":0,"message":{"role":"assistant","content":"Whole."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15},"magpie_search":{"query":"leaked","hits":[]}}`
-	var cw chatWhole
-	gotWhole := string(cw.whole([]byte(wholeWithSearch)))
+	gotWhole := string(tidyWholeChat([]byte(wholeWithSearch)))
 	if strings.Contains(gotWhole, "magpie_search") {
-		t.Fatalf("chatWhole leaked magpie_search: %s", gotWhole)
+		t.Fatalf("tidyWholeChat leaked magpie_search: %s", gotWhole)
 	}
 	var wholeObj map[string]any
 	if err := json.Unmarshal([]byte(gotWhole), &wholeObj); err != nil || len(wholeObj["choices"].([]any)) != 1 {
-		t.Fatalf("chatWhole malformed JSON: %v %s", err, gotWhole)
+		t.Fatalf("tidyWholeChat malformed JSON: %v %s", err, gotWhole)
 	}
 	wholeClean := `{"id":"c1","object":"chat.completion","created":1,"model":"fake-1","choices":[{"index":0,"message":{"role":"assistant","content":"Whole."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
-	var cwClean chatWhole
-	if gotClean := string(cwClean.whole([]byte(wholeClean))); gotClean != wholeClean {
-		t.Fatalf("chatWhole altered clean reply:\ngot:  %q\nwant: %q", gotClean, wholeClean)
+	if gotClean := string(tidyWholeChat([]byte(wholeClean))); gotClean != wholeClean {
+		t.Fatalf("tidyWholeChat altered clean reply:\ngot:  %q\nwant: %q", gotClean, wholeClean)
 	}
 	scriptedOn(t, "whole-chat", provider.Chat, &scripted{replies: []reply{{200, "application/json", wholeWithSearch}}})
 	recWhole := httptest.NewRecorder()

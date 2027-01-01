@@ -977,11 +977,6 @@ func Relisting() bool {
 	return provBusy && !provGood
 }
 
-// ProxyFor is the proxy choice (netproxy.With's) of the provider's
-// account at key, or of the provider for key "": set by the providers
-// magpie keeps, which know them.
-var ProxyFor func(provider, key string) string
-
 // ListingOff is the plugin providers (by the plugin's own id) switched off
 // in magpie: set by the providers magpie keeps, which know them. A
 // listing asks none of them their models (ChangQiu on Discord): Off means no request
@@ -1004,14 +999,13 @@ var ListingOff func() []string
 // until the user fetched the list (#10574).
 var ListingAskedOnly func() []string
 
-// listingArgs is what a providers call is given: the proxies each list is
-// asked through; the providers not to ask, which keep the list they told
+// listingArgs names the providers not to ask, which keep the list they told
 // last (keepListed): those switched off (ListingOff), and with scope.some
 // those of the plugins it doesn't name (only) but for the providers it
 // does (with, ask); and those that act only when asked, unless scope asks
 // them, to be asked only what their plugin keeps (local).
 func listingArgs(scope listScope) map[string]any {
-	args := map[string]any{"proxies": listingProxies()}
+	args := map[string]any{}
 	var off, local []string
 	if ListingOff != nil {
 		off = ListingOff()
@@ -1043,25 +1037,6 @@ func listingArgs(scope listScope) map[string]any {
 		args["ask"] = slices.Sorted(maps.Keys(scope.ask))
 	}
 	return args
-}
-
-// listingProxies are the proxies each provider's model list is asked
-// through, by provider and account key ("" the provider's own): a
-// built-in's list is fetched through the account's proxy, so a plugin's
-// is too.
-func listingProxies() map[string]map[string]string {
-	out := map[string]map[string]string{}
-	if ProxyFor == nil {
-		return out
-	}
-	for k := range authRaw() {
-		id := ProviderOf(k)
-		if out[id] == nil {
-			out[id] = map[string]string{"": forHost(ProxyFor(id, ""))}
-		}
-		out[id][k] = forHost(ProxyFor(id, k))
-	}
-	return out
 }
 
 // keepListed is ps with a list a plugin fell back to replaced by the one
@@ -1577,7 +1552,7 @@ type KeptSignedIn struct {
 // and waits for it.
 func KeepSignedIn(ctx context.Context, provider, account string) (KeptSignedIn, error) {
 	var k KeptSignedIn
-	err := Call(ctx, "keepSignedIn", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &k)
+	err := Call(ctx, "keepSignedIn", map[string]any{"provider": provider, "account": account}, &k)
 	return k, err
 }
 
@@ -1772,7 +1747,7 @@ func authorize(ctx context.Context, provider string, method int, inputs map[stri
 		Error string `json:"error"`
 		Authorization
 	}
-	args := map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}
+	args := map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account}
 	if again != "" {
 		args["again"] = again
 	}
@@ -1852,7 +1827,7 @@ func apiKey(ctx context.Context, provider string, method int, inputs map[string]
 		Error string `json:"error"`
 		Saved
 	}
-	args := map[string]any{"provider": provider, "method": method, "inputs": inputs, "key": key, "account": account, "proxy": proxyOf(ctx)}
+	args := map[string]any{"provider": provider, "method": method, "inputs": inputs, "key": key, "account": account}
 	if again != "" {
 		args["again"] = again
 	}
@@ -1883,7 +1858,7 @@ func ImportFiles(ctx context.Context, provider string, texts []string) ([]Import
 	var r struct {
 		Results []Imported `json:"results"`
 	}
-	if err := Call(ctx, "importFiles", map[string]any{"provider": provider, "texts": texts, "proxy": proxyOf(ctx)}, &r); err != nil {
+	if err := Call(ctx, "importFiles", map[string]any{"provider": provider, "texts": texts}, &r); err != nil {
 		return nil, err
 	}
 	return r.Results, nil
@@ -1925,7 +1900,7 @@ func InstallCLIProgress(ctx context.Context, provider string, progress func(done
 		stop := listenCLIProgress(provider, progress)
 		defer stop()
 	}
-	return Call(ctx, "installCli", map[string]any{"provider": provider, "proxy": proxyOf(ctx)}, nil)
+	return Call(ctx, "installCli", map[string]any{"provider": provider}, nil)
 }
 
 // cliProgress are the installs under way that want the host's
@@ -2076,7 +2051,7 @@ func LoaderOptions(ctx context.Context, provider, account string) (Options, erro
 		return e.o, nil
 	}
 	var o Options
-	if err := Call(ctx, "load", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &o); err != nil {
+	if err := Call(ctx, "load", map[string]any{"provider": provider, "account": account}, &o); err != nil {
 		return Options{}, err
 	}
 	optMu.Lock()
@@ -2125,7 +2100,7 @@ type Checked struct {
 // models hook falling back to a list it keeps proves nothing.
 func Check(ctx context.Context, provider, account string) (Checked, error) {
 	var r Checked
-	if err := Call(ctx, "check", map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}, &r); err != nil {
+	if err := Call(ctx, "check", map[string]any{"provider": provider, "account": account}, &r); err != nil {
 		return Checked{}, err
 	}
 	return r, nil
@@ -2216,7 +2191,7 @@ type ActionResult struct {
 // reading named runs; it is the user's click, never magpie's own.
 func AccountAction(ctx context.Context, provider, account, id string) (ActionResult, error) {
 	var r ActionResult
-	err := Call(ctx, "action", map[string]any{"provider": provider, "account": account, "id": id, "proxy": proxyOf(ctx)}, &r)
+	err := Call(ctx, "action", map[string]any{"provider": provider, "account": account, "id": id}, &r)
 	return r, err
 }
 
@@ -2332,7 +2307,7 @@ func AccountUsageTimed(ctx context.Context, provider, account string) (Usage, er
 
 func accountUsage(ctx context.Context, provider, account string, printOnly, asked, usageCmdOnly, timed bool) (Usage, error) {
 	var u Usage
-	params := map[string]any{"provider": provider, "account": account, "proxy": proxyOf(ctx)}
+	params := map[string]any{"provider": provider, "account": account}
 	if printOnly {
 		params["printOnly"] = true
 	}

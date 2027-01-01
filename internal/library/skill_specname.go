@@ -365,15 +365,10 @@ func copyHoldsWithMark(p, lib, as string, untouched bool, m copyMark, hasMark bo
 }
 
 // sameAsLibrary reports whether the copy matches what magpie put there
-// or the current library. Creating desktop.ini changes the directory time
-// even though the copy's files still match its mark. A renamed copy can
-// only be compared with its mark, as its name differs from the library's.
+// or the current library: no edit of the user's is in it that the library
+// doesn't have. Creating desktop.ini changes the directory time even
+// though the copy's files still match its mark.
 func sameAsLibrary(p, lib string) bool {
-	if h, ok := markedHash(p); ok && hashDir(p) == h {
-		return true
-	}
-	if named, _, _ := renamed(p); named != "" {
-		return false
-	}
-	return sameTree(p, lib)
+	h, ok := markedHash(p)
+	return ok && hashDir(p) == h || sameTree(p, lib)
 }

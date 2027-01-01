@@ -476,17 +476,11 @@ func TestVertexToolCallsRoundTrip(t *testing.T) {
 	}
 }
 
-// Calls another model made (no signature in their ids) go to Vertex AI
-// waved through, each with the value Google documents for history it
-// didn't sign. A signature it didn't give — one a client made up, or one
-// from another API, whose conversation moved here — is a 400 "Invalid
-// thought signature."; the request is made again with every call waved
-// through.
 func TestVertexCallsItDidNotSign(t *testing.T) {
 	v := &vertexUp{}
 	s := vertexServe(t, v, vertexLevels)
-	ask := func(a, b string) {
-		vertexAsk(t, s, "/v1/chat/completions", `{"model":"google-vertex/gemini-3.8-flash","stream":true,"messages":[
+	ask := func(a, b string) (int, string) {
+		return postTo(t, s, "/v1/chat/completions", `{"model":"google-vertex/gemini-3.8-flash","stream":true,"messages":[
 			{"role":"user","content":"Weather in Paris and in Tokyo?"},
 			{"role":"assistant","content":null,"tool_calls":[
 				{"id":"`+a+`","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}},
@@ -507,15 +501,18 @@ func TestVertexCallsItDidNotSign(t *testing.T) {
 		}
 	}
 
-	ask("toolu_01", "toolu_02")
+	if code, body := ask("toolu_01", "toolu_02"); code != 200 {
+		t.Fatalf("unsigned history: %d %s", code, body)
+	}
 	if v.count() != 1 {
 		t.Fatalf("%d requests for calls another model made", v.count())
 	}
 	waved(0)
 
-	ask(signedID("call_1", "c2lnbmF0dXJlLW9uZQ=="), "call_2")
-	if v.count() != 3 {
-		t.Fatalf("%d requests, want the one turned away and the one after it", v.count()-1)
+	code, body := ask(signedID("call_1", "c2lnbmF0dXJlLW9uZQ=="), "call_2")
+	checkReply(t, code, body, 400, "Invalid thought signature.")
+	if v.count() != 2 {
+		t.Fatalf("%d requests for rejected signature, want one", v.count()-1)
 	}
 	v.mu.Lock()
 	sent := v.asked[1].body["contents"].([]any)[1].(map[string]any)["parts"].([]any)[0].(map[string]any)["thoughtSignature"]
@@ -523,7 +520,6 @@ func TestVertexCallsItDidNotSign(t *testing.T) {
 	if sent != "c2lnbmF0dXJlLW9uZQ==" {
 		t.Errorf("the call's own signature wasn't tried first: %v", sent)
 	}
-	waved(2)
 }
 
 // A Gemini 3 model's summaries of its thinking reach the client as its
@@ -639,9 +635,6 @@ func TestVertexEffort(t *testing.T) {
 	}
 }
 
-// A model models.dev gives minimal that Vertex AI turns minimal away for,
-// in either of its words for that, is asked again at its lowest when
-// reasoning is turned off, and asked at that from then on.
 func TestVertexMinimalTurnedAway(t *testing.T) {
 	for _, refusal := range []string{vertexMinimalFlash, vertexMinimalPro} {
 		v := &vertexUp{reply: func(_ int, body map[string]any) (int, string) {
@@ -656,16 +649,14 @@ func TestVertexMinimalTurnedAway(t *testing.T) {
 	"gemini-3.6-flash"`, `"values":["minimal","low","medium","high"]}]},
 	"gemini-3.6-flash"`, 1))
 		off := `{"model":"google-vertex/gemini-3.8-flash","stream":true,"reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`
-		vertexAsk(t, s, "/v1/chat/completions", off)
-		if v.count() != 2 {
-			t.Fatalf("%d requests, want minimal turned away and low after it", v.count())
-		}
-		if tc := thinkingOf(v.last(t)); tc["thinkingLevel"] != "low" || tc["includeThoughts"] != false {
-			t.Errorf("asked again with %v", tc)
-		}
-		vertexAsk(t, s, "/v1/chat/completions", off)
-		if v.count() != 3 || thinkingOf(v.last(t))["thinkingLevel"] != "low" {
-			t.Errorf("minimal asked for again: %d requests, the last %v", v.count(), thinkingOf(v.last(t)))
+		for turn := range 2 {
+			code, body := postTo(t, s, "/v1/chat/completions", off)
+			if code != 400 || !strings.Contains(body, "MINIMAL") || v.count() != turn+1 {
+				t.Fatalf("turn %d: %d %s after %d requests", turn, code, body, v.count())
+			}
+			if tc := thinkingOf(v.last(t)); tc["thinkingLevel"] != "minimal" || tc["includeThoughts"] != false {
+				t.Errorf("turn %d: asked %v", turn, tc)
+			}
 		}
 	}
 }

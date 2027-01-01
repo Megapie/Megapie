@@ -3,7 +3,6 @@ package gateway
 import (
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/routes"
@@ -39,15 +38,15 @@ func TestRouteVendorErrorForms(t *testing.T) {
 			s := New()
 			status, out := postTo(t, s, "/v1/chat/completions", `{"model":"auto/m","messages":[{"role":"user","content":"hello"}]}`)
 			tries := lastRoute(s).Tries
-			if status != 200 || !strings.Contains(out, "hello") || len(tries) != 2 || a.n != 1 || b.n != 1 {
-				t.Fatalf("got HTTP %d calls %d/%d, want one per member: %+v", status, a.n, b.n, tries)
+			if status != tc.status || out != tc.body || len(tries) != 1 || a.n != 1 || b.n != 0 {
+				t.Fatalf("got HTTP %d %q calls %d/%d, want only the first refusal: %+v", status, out, a.n, b.n, tries)
 			}
 			first := tries[0]
 			if tc.fail != "" && first.Fail != tc.fail {
 				t.Errorf("failure %q, want %q", first.Fail, tc.fail)
 			}
-			if tc.fail == failRate && (first.Rest == nil || time.Until(first.Rest.Until) > time.Minute+time.Second) {
-				t.Errorf("expected a short rate limit, got %+v", first.Rest)
+			if first.Rest != nil || first.Again != 0 {
+				t.Fatalf("unexpected retry or rest: %+v", first)
 			}
 		})
 	}

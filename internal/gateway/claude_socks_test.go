@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
 )
@@ -64,7 +63,10 @@ esac
 
 	s := New()
 	t.Cleanup(s.subscription.abortAll)
-	p := provider.Provider{ID: "claude", Proxy: socks, Account: &provider.Account{Agent: "claude", User: "u"}}
+	for _, k := range []string{"ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "https_proxy"} {
+		t.Setenv(k, socks)
+	}
+	p := provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}
 	body := `{"model":"claude-sonnet-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
 	var u Usage
@@ -80,7 +82,7 @@ esac
 	}
 	bridged("a turn", res.Content[0].Text)
 
-	ctx := netproxy.With(context.Background(), socks)
+	ctx := context.Background()
 	if err := askClaude(ctx, "", "haiku"); err != nil {
 		t.Fatal(err)
 	}

@@ -913,13 +913,23 @@ function libraryPage(ctx, menu, main) {
     const shown = [...me.box.children].filter((x) => isChip(x) && !cannot(x)).flatMap((x) => idsOf(x).filter((id) => !x.dataset.fixed?.split("\t").includes(id)));
     const n = shown.filter((id) => me.want.includes(id)).length;
     const bad = (v.result?.problems || []).filter((p) => p.what === what && shown.includes(p.agent));
+    const own = replacedSaid(v.result);
     if (!bad.length) {
-      status(n ? t("{name} is on for all {n} agents", { name: me.name, n }) : t("{name} is off for every agent", { name: me.name }), "ok");
+      if (own) status(own, "warn", 12000);
+      else status(n ? t("{name} is on for all {n} agents", { name: me.name, n }) : t("{name} is off for every agent", { name: me.name }), "ok");
       return;
     }
     const p = bad[0];
     status((n ? t("{name} is on for {ok} of {n} agents", { name: me.name, ok: n - bad.length, n }) : t("{name} couldn't be taken from every agent", { name: me.name })) + " — "
-      + t("{agent}: {error}", { agent: nameOf(p.agent), error: p.error }) + (bad.length > 1 ? " " + t("(and {n} more)", { n: bad.length - 1 }) : ""), "warn", 8000);
+      + t("{agent}: {error}", { agent: nameOf(p.agent), error: p.error }) + (bad.length > 1 ? " " + t("(and {n} more)", { n: bad.length - 1 }) : "")
+      + (own && " · " + own), "warn", own ? 12000 : 8000);
+  }
+  // The agents' own servers that the library's of the same name took the
+  // place of (own_entries.go), or "" for a change that met none.
+  function replacedSaid(res) {
+    const by = res?.replaced || {}, agents = [...new Set(Object.values(by).flat())];
+    return agents.length ? t("The library's {names} replaced {agents}'s own server of the same name — turn it off there to get that one back",
+      { names: Object.keys(by).join(", "), agents: agents.map(nameOf).join(", ") }) : "";
   }
 
   // take is the page as magpie answered it, with the rows still being
@@ -1192,8 +1202,9 @@ function libraryPage(ctx, menu, main) {
     }
     // skills installed together (lc on Discord): those the library had
     // already, and those left out because another by that name is in the
-    // way, are named, beside how many were installed
-    const had = res.had || [], skipped = res.skipped || [], linked = res.linked || [];
+    // way, are named, beside how many were installed. What a plugin has
+    // that no agent is given is named in done (plugins/client.js).
+    const had = res.had || [], skipped = (res.skipped || []).filter((p) => !p.what.startsWith("plugin:")), linked = res.linked || [];
     if (had.length || skipped.length || linked.length) {
       const n = res.installed?.length || 0, parts = [];
       if (n) parts.push(n === 1 ? t("1 skill installed") : t("{n} skills installed", { n }));
@@ -1206,14 +1217,20 @@ function libraryPage(ctx, menu, main) {
       return;
     }
     const told = written(res.problems).filter((p) => !settled || failure(p) || settled.includes(p.agent));
+    const own = replacedSaid(res);
     if (told.length) {
       const p = told[0];
-      status(t("{agent}: {error}", { agent: tilde(nameOf(p.agent)), error: p.error }) + (told.length > 1 ? " " + t("(and {n} more)", { n: told.length - 1 }) : ""), "warn", 8000);
+      status(t("{agent}: {error}", { agent: tilde(nameOf(p.agent)), error: p.error }) + (told.length > 1 ? " " + t("(and {n} more)", { n: told.length - 1 }) : "")
+        + (own && " · " + own), "warn", own ? 12000 : 8000);
+      return;
+    }
+    if (own) {
+      status(own, "warn", 12000);
       return;
     }
     const n = res.changed?.length || 0;
     const out = given ? (res.changed || []).filter((id) => !given.includes(id)).length : 0;
-    if (done) status(typeof done === "function" ? done(res) : done, "ok");
+    if (done) status(typeof done === "function" ? done(res) : done, ...(res.skipped?.length ? ["warn", 12000] : ["ok"]));
     else if (out && out === n) status(n === 1 ? t("Removed from {agent}", { agent: nameOf(res.changed[0]) }) : t("Removed from {n} agents", { n }), "ok");
     else if (out) status(t("{n} agents updated", { n }), "ok");
     else if (n) status(n === 1 ? t("Written to {agent}", { agent: nameOf(res.changed[0]) }) : t("Written to {n} agents", { n }), "ok");
@@ -2620,7 +2637,6 @@ function libraryPage(ctx, menu, main) {
     ed.append(say);
     // #514: skills given to a project once are often to stay
     // there; magpie can forget the project and leave them as they are
-    const has = p.placed?.length || p.instrFiles?.length;
     const keep = el("input");
     keep.type = "checkbox";
     const tell = () => {
@@ -2629,7 +2645,7 @@ function libraryPage(ctx, menu, main) {
         : t("The project files MegaPie put in it are taken away. Nothing else in the folder is touched.");
     };
     keep.onchange = tell;
-    if (has) {
+    if (p.holds) {
       const r = el("label", "lib-pick lib-keep");
       const w = el("span", "who");
       w.append(el("span", "name", t("Keep its project files")), el("span", "sub", t("Remove the project from MegaPie only, leaving what MegaPie wrote into it")));
@@ -3271,7 +3287,8 @@ function libraryPage(ctx, menu, main) {
       const done = n === 1 ? (named ? t("{name} is in the library now, for {agents}", { name: brought[0], agents: agentsSaid }) : t("{name} is in the library now", { name: brought[0] }))
         : skills ? (named ? t("{n} skills are in the library now, for {agents}", { n, agents: agentsSaid }) : t("{n} skills are in the library now", { n }))
         : named ? t("{n} servers are in the library now, for {agents}", { n, agents: agentsSaid }) : t("{n} servers are in the library now", { n });
-      if (no.length) status(done + " · " + t("{name} wasn't brought in: {error}", { name: what(no[0]), error: whyOf(no[0]) }) + (no.length > 1 ? " " + t("(and {n} more)", { n: no.length - 1 }) : ""), "warn", 10000);
+      const own = replacedSaid(v.result);
+      if (no.length) status(done + (own && " · " + own) + " · " + t("{name} wasn't brought in: {error}", { name: what(no[0]), error: whyOf(no[0]) }) + (no.length > 1 ? " " + t("(and {n} more)", { n: no.length - 1 }) : ""), "warn", 10000);
       // what either step met (an agent's file it couldn't write) is said
       else report(v.result === first ? first : { ...v.result, problems: [...first.problems || [], ...v.result?.problems || []] }, done);
     } catch (e) {
@@ -3585,7 +3602,7 @@ function libraryPage(ctx, menu, main) {
     openInstall, openLib, openNativeCheck, openPart, opened, partCount, partIcon, partsBar, patchChips,
     pathLink, pathMenu, pickAll, pickBar, pickButton, pickRow, pickSheet, picked, pickingFor,
     profileFamilies, projectChange, projectMCPAgents, projectSkillBlocked, projectSkillRemoval,
-    projectTwinned, quietLoad, reaches, removeEveryButton, render, renderProjects, report, rowName,
+    projectTwinned, quietLoad, reaches, removeEveryButton, render, renderProjects, replacedSaid, report, rowName,
     runsLabel, scopedChips, sharedDir, sheetPick, shownAgents, skillAgents, skillNamed, splitChosen,
     sseBlocked, syncPicks, t, tag, take, takenFrom, tilde, toLibrary, toggle, twinRows, twinned,
     updatedSaid, usedIn, withCheck, withGone, withPlugin,

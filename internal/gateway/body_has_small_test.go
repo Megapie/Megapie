@@ -7,7 +7,7 @@ import (
 )
 
 // streamNeedles are what each event of a streamed reply is looked for,
-// by mayCall, mayReason, mayRefuse, toolScan, upstreamOf, upstreamTier
+// by mayCall, mayReason, mayRefuse, upstreamOf, upstreamTier
 // and mayStop.
 var streamNeedles = []string{`"tool_calls"`, `"tool_use"`, `"function_call"`, "reasoning", "thinking", "encrypted_content", `"thought"`,
 	`error`, `failed`, `refusal`, `filter`, `incomplete`, `finishReason`, `blockReason`, `"sensitive"`,

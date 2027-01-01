@@ -417,8 +417,8 @@ func TestSignedOutChosenByNone(t *testing.T) {
 
 	restFor(t, s, "w", map[string]time.Time{"other": time.Now().Add(time.Hour), "fakeco": time.Now().Add(time.Minute)})
 	all, _ := s.planGroup(g, ms, provider.Chat)
-	if got := probeOne(all); !someOf(got, func(c *candidate) bool { return c.p.ID == "other" }) || someOf(got, func(c *candidate) bool { return c.p.ID == "fakeco" }) {
-		t.Errorf("of those resting, the signed-out one is asked as back soonest: %+v", got)
+	if len(all) == 0 || all[0].p.ID != "other" {
+		t.Errorf("the signed-out member was preferred over the signed-in member: %+v", all)
 	}
 }
 

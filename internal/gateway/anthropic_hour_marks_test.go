@@ -107,27 +107,21 @@ func TestResponsesToClaudeMarksLastAnHour(t *testing.T) {
 	}
 }
 
-// A Messages upstream (a relay) that knows no ttl in cache_control turns
-// the 1h marks away with a 400: the turn is sent again at five minutes,
-// and the provider is remembered, so the next turn goes so at once. A 400
-// for something else is not taken for it.
 func TestHourMarksRefused(t *testing.T) {
 	for _, c := range []struct {
-		name   string
-		refuse func(body []byte) (int, string)
-		codes  []int
-		calls  []int
-		fits   bool
+		name    string
+		refuse  func(body []byte) (int, string)
+		message string
 	}{
 		{"ttl refused", func(body []byte) (int, string) {
 			if bytes.Contains(body, []byte(`"ttl"`)) {
 				return 400, `{"type":"error","error":{"type":"invalid_request_error","message":"system.0.cache_control.ttl: Extra inputs are not permitted"}}`
 			}
 			return 0, ""
-		}, []int{200, 200}, []int{2, 1}, false},
+		}, "cache_control.ttl"},
 		{"refused for something else", func(body []byte) (int, string) {
 			return 400, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`
-		}, []int{400, 400}, []int{1, 1}, true},
+		}, "prompt is too long"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fake{t: t, reply: anthropicAnswer, refuse: c.refuse}
@@ -139,18 +133,12 @@ func TestHourMarksRefused(t *testing.T) {
 			for turn := range 2 {
 				calls := f.calls
 				code, body := postTo(t, srv, "/v1/responses", strings.Replace(string(hourTurn("")), `"model":"m"`, `"model":"fake/claude-sonnet-5"`, 1))
-				if code != c.codes[turn] || f.calls-calls != c.calls[turn] {
-					t.Fatalf("turn %d: %d after %d calls, want %d after %d: %s", turn, code, f.calls-calls, c.codes[turn], c.calls[turn], body)
+				if code != 400 || f.calls-calls != 1 || !strings.Contains(body, c.message) {
+					t.Fatalf("turn %d: %d after %d calls: %s", turn, code, f.calls-calls, body)
 				}
-				if c.fits && !bytes.Contains(f.got, []byte(`"ttl":"1h"`)) {
+				if !bytes.Contains(f.got, []byte(`"ttl":"1h"`)) {
 					t.Fatalf("turn %d went without 1h marks: %s", turn, f.got)
 				}
-				if !c.fits && bytes.Contains(f.got, []byte(`"ttl"`)) {
-					t.Fatalf("turn %d's last try kept a ttl: %s", turn, f.got)
-				}
-			}
-			if srv.fits("fake", hourMarksRefused, provider.Anthropic) != c.fits {
-				t.Fatalf("fits = %v, want %v", !c.fits, c.fits)
 			}
 		})
 	}

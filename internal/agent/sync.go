@@ -79,8 +79,12 @@ func SyncCatalog() {
 	}
 }
 
-// syncRound is one round of SyncCatalog.
+// syncRound is one round of SyncCatalog. While providers.json can't be read
+// what the catalog has isn't known, and the lists stay as they are.
 func syncRound() {
+	if provider.FileError() != nil {
+		return
+	}
 	// the catalog built once for every agent's lists, not for each
 	// look-up of each (thousands at magpie's start, with 30 providers)
 	release := provider.Hold()

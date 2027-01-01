@@ -14,10 +14,10 @@ import "./accountsbox.js";
 import "./acctfind.js";
 (() => {
   const GROUPS = [
-    ["Routing", ["Routing", "Rate limited", "Stays", "Resets", "Warm up", "Claude Code", "Fallback", "Rests", "Errors", "Streaming"]],
+    ["Routing", ["Routing", "Rate limited", "Stays", "Resets", "Warm up", "Claude Code", "Streaming"]],
     ["Models", ["Display name", "Thinking", "Context window", "Max output", "Compaction", "Compact at", "Images", "Image size", "Web search"]],
     ["Limits and cost", ["Service tier", "Requests at once", "Accounts at once", "Requests per minute", "Queue size", "Gateway keys", "Price rate", "Top-up rate", "Free for me", "Billing", "Rate windows", "Account balance", "Balance URL", "Balance field"]],
-    ["Connection", ["Access key ID", "Headers", "Extra body", "Reply headers", "Request headers to pass", "Proxy", "Upstream", "Key header", "User-Agent", "Codex client", "Codex requests", "Certificate", "HTTP version", "WebSocket", "Agents"]],
+    ["Connection", ["Access key ID", "Headers", "Extra body", "Reply headers", "Request headers to pass", "Upstream", "Key header", "User-Agent", "Codex client", "Codex requests", "Certificate", "HTTP version", "WebSocket", "Agents"]],
   ];
   window.advGroups = function (box) {
     if (box.dataset.grouped) return;
@@ -26,8 +26,8 @@ import "./acctfind.js";
     GROUPS.forEach(([, labels], i) => labels.forEach((k) => of.set(t(k), i)));
     // a row is its label and the control after it; anything else (the
     // balance slot, a placeholder a lazy module fills) is a row of its own,
-    // a placeholder named for its first row's label (passerrors.js's
-    // "Errors") in that row's group
+    // a placeholder named for its first row's label (streammodes.js's
+    // "Streaming") in that row's group
     const rows = [];
     for (let n = box.firstChild; n; ) {
       const next = n.nextSibling;

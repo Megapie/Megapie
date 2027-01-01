@@ -71,7 +71,7 @@ func TestProjectSyncReusesHashesParentChecksAndMarks(t *testing.T) {
 	t.Cleanup(func() { lookAt = origLook })
 
 	res := &Result{}
-	l.syncProjects(res)
+	l.syncProjects(newBackups(), res)
 	if len(res.Problems) > 0 {
 		t.Fatalf("unexpected problems: %+v", res.Problems)
 	}
@@ -105,7 +105,7 @@ func TestProjectSyncReusesHashesParentChecksAndMarks(t *testing.T) {
 	write(t, filepath.Join(skillDir(names[0]), "SKILL.md"), "---\nname: "+names[0]+"\ndescription: updated\n---\nnew body\n")
 	l.hashes = nil
 	res = &Result{}
-	l.syncProjects(res)
+	l.syncProjects(newBackups(), res)
 	if len(res.Problems) > 0 {
 		t.Fatalf("problems after skill edit: %+v", res.Problems)
 	}
@@ -154,7 +154,7 @@ func TestProjectSyncReusesTakeEditsUntouchedMark(t *testing.T) {
 	if err := os.Chtimes(note, later, later); err != nil {
 		t.Fatal(err)
 	}
-	l.syncProjects(res)
+	l.syncProjects(newBackups(), res)
 	if len(res.Problems) > 0 {
 		t.Fatalf("unexpected problems: %+v", res.Problems)
 	}
@@ -167,7 +167,7 @@ func TestProjectSyncReusesTakeEditsUntouchedMark(t *testing.T) {
 	write(t, filepath.Join(skillDir(name), "SKILL.md"), "---\nname: "+name+"\ndescription: updated\n---\nupdated-library-body\n")
 	l.hashes = nil
 	res = &Result{}
-	l.syncProjects(res)
+	l.syncProjects(newBackups(), res)
 	if len(res.Problems) > 0 {
 		t.Fatalf("problems after library update: %+v", res.Problems)
 	}

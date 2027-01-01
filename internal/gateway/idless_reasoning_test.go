@@ -65,13 +65,6 @@ func (u *idlessChannel) sent() (n int, last []map[string]any) {
 	return len(u.inputs), u.inputs[len(u.inputs)-1]
 }
 
-// TestIdlessReasoningRefusedByChannel (yyhhyyyyyy on X): Codex continuing
-// on a DeepSeek channel whose reply had no reasoning sends a step with
-// nothing to replay, and magpie leads it with a " " reasoning item without
-// an id (reasonFirst), which DeepSeek's own API wants (#1822). The channel
-// turned the whole request away with 422 and the agent got it. It is asked
-// once more without the item, and not sent one again; its own reasoning,
-// with an id, still goes.
 func TestIdlessReasoningRefusedByChannel(t *testing.T) {
 	for _, refuse := range idlessReasoning422s {
 		fresh(t)
@@ -90,28 +83,25 @@ func TestIdlessReasoningRefusedByChannel(t *testing.T) {
 		  {"type":"function_call_output","call_id":"c2","output":"ok"}`
 		req := `{"model":"ch/deepseek-v4-pro","stream":true,"store":false,"tools":[{"type":"function","name":"shell","parameters":{"type":"object"}}],"input":[` + input + `]}`
 		code, b := postTo(t, s, "/v1/responses", req)
-		if code != 200 || strings.Contains(b, "expected tags") {
+		if code != 422 || b != refuse {
 			t.Fatalf("%.40s: %d %s", refuse, code, b)
 		}
 		n, last := up.sent()
-		if n != 2 {
-			t.Fatalf("asked %d times, want the refusal and once more", n)
+		if n != 1 {
+			t.Fatalf("asked %d times, want one refusal", n)
 		}
-		if got := stepShape(last); got != `message:user,reasoning="Look first.",function_call,function_call_output,function_call,function_call_output` {
+		if got := stepShape(last); got != `message:user,reasoning="Look first.",function_call,function_call_output,reasoning=" ",function_call,function_call_output` {
 			t.Fatalf("sent %s", got)
 		}
-		if code, b := postTo(t, s, "/v1/responses", req); code != 200 {
+		if code, b := postTo(t, s, "/v1/responses", req); code != 422 || b != refuse {
 			t.Fatalf("again: %d %s", code, b)
 		}
-		if n, _ := up.sent(); n != 3 {
-			t.Fatalf("asked %d times in all, want the second request taken at once", n)
+		if n, _ := up.sent(); n != 2 {
+			t.Fatalf("asked %d times in all, want one per request", n)
 		}
 	}
 }
 
-// Translated to the channel (an agent on Chat), a turn's reasoning goes
-// as an item without an id, and the " " before a step without one too:
-// the channel's 422 has them left out, and the member asked again.
 func TestTranslatedIdlessReasoningRefusedByChannel(t *testing.T) {
 	fresh(t)
 	up := &idlessChannel{refuse: idlessReasoning422s[0]}
@@ -128,23 +118,21 @@ func TestTranslatedIdlessReasoningRefusedByChannel(t *testing.T) {
 	  {"role":"assistant","content":"","tool_calls":[{"id":"c2","type":"function","function":{"name":"shell","arguments":"{}"}}]},
 	  {"role":"tool","tool_call_id":"c2","content":"ok"}]}`
 	code, b := postTo(t, s, "/v1/chat/completions", req)
-	if code != 200 {
+	if code != 422 || !strings.Contains(b, idlessReasoningMsg) {
 		t.Fatalf("%d %s", code, b)
 	}
 	n, last := up.sent()
-	if n != 2 {
-		t.Fatalf("asked %d times, want the refusal and once more", n)
+	if n != 1 {
+		t.Fatalf("asked %d times, want one refusal", n)
 	}
-	for _, it := range last {
-		if it["type"] == "reasoning" {
-			t.Fatalf("sent %s", stepShape(last))
-		}
+	if got := stepShape(last); got != `message:user,reasoning="Look first.",function_call,function_call_output,reasoning=" ",function_call,function_call_output` {
+		t.Fatalf("sent %s", got)
 	}
-	if code, b := postTo(t, s, "/v1/chat/completions", req); code != 200 {
+	if code, b := postTo(t, s, "/v1/chat/completions", req); code != 422 || !strings.Contains(b, idlessReasoningMsg) {
 		t.Fatalf("again: %d %s", code, b)
 	}
-	if n, _ := up.sent(); n != 3 {
-		t.Fatalf("asked %d times in all, want the second request taken at once", n)
+	if n, _ := up.sent(); n != 2 {
+		t.Fatalf("asked %d times in all, want one per request", n)
 	}
 }
 
@@ -170,46 +158,23 @@ func TestIdlessReasoningKeptForDeepSeek(t *testing.T) {
 	}
 }
 
-// A channel that turns such an item away is a shape it can't read, not a
-// fault of the account or of the request: a group's next member, DeepSeek's
-// own API, may take it as it is, and the member doesn't rest.
-func TestGroupFailsOverIdlessReasoningRefusal(t *testing.T) {
+func TestGroupReturnsIdlessReasoningRefusal(t *testing.T) {
 	for _, refuse := range idlessReasoning422s {
-		if !retryable(422, []byte(refuse)) || !shapeRefused(422, wordsOf([]byte(refuse))) {
-			t.Errorf("not handed on: %s", refuse)
-		}
+		checkErrorOutput(t, 422, []byte(refuse))
 		fresh(t)
 		a := &scripted{replies: []reply{{422, "", refuse}}}
 		b := &scripted{replies: []reply{{200, "", chatOK}}}
 		scriptedOn(t, "a", provider.Chat, a)
 		scriptedOn(t, "b", provider.Chat, b)
-		if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-			t.Fatal(err)
-		}
+		orderedTestGroup(t, "m", "a/m", "b/m")
 		s := New()
-		code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "hello") || a.n != 1 || b.n != 1 {
+		code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+		if code != 422 || body != refuse || a.n != 1 || b.n != 0 {
 			t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
-		if len(r.Tries) != 2 || r.Tries[0].Fail != failShape || r.Tries[0].Rest != nil {
+		if len(r.Tries) != 1 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil {
 			t.Fatalf("tries %+v", r.Tries)
-		}
-	}
-}
-
-func TestWithoutIDlessReasoning(t *testing.T) {
-	in := `{"model":"m","input":[{"type":"message","role":"user","content":"hi"},{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":" "}]},{"type":"reasoning","id":"rs_1","summary":[]},{"type":"function_call","call_id":"c","name":"x","arguments":"{}"}]}`
-	var q struct {
-		Input []map[string]any `json:"input"`
-	}
-	json.Unmarshal(withoutIDlessReasoning([]byte(in)), &q)
-	if got := stepShape(q.Input); got != "message:user,reasoning,function_call" || q.Input[1]["id"] != "rs_1" {
-		t.Fatalf("%s", got)
-	}
-	for _, b := range []string{`{"model":"m","input":"hi"}`, `{"model":"m","input":[{"type":"reasoning","id":"rs_1"}]}`} {
-		if got := string(withoutIDlessReasoning([]byte(b))); got != b {
-			t.Errorf("%s became %s", b, got)
 		}
 	}
 }

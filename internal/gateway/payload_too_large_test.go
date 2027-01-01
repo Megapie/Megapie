@@ -5,7 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
+
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,34 +24,11 @@ func TestPayloadTooLargeIsNotContextOverflow(t *testing.T) {
 		if tooLong(413, msg) || overflowed(413, wordsOf([]byte(msg))) {
 			t.Errorf("byte limit classified as token limit: %s", msg)
 		}
-		p := provider.Provider{ID: "fake", Name: "Fake", Contexts: map[string]int{"m": 100}}
-		// Image bytes don't make a text estimate pass the token margin.
-		tokens := estimate(&Request{Messages: []Message{{Role: "user", Parts: []Part{
-			{Kind: Text, Text: strings.Repeat("word", 100)},
-			{Kind: Image, Data: strings.Repeat(pngA, 4096)},
-		}}}})
-		if inferred, ok := tooLongUnsaid(p, "m", tokens, 0, 413, []byte(msg)); ok {
-			t.Errorf("byte limit inferred as token limit: %s", inferred)
-		}
-		// a 413 is read as an overflow only for Factory (#711), whose
-		// plugin serves it; any other vendor's byte cap is its own
-		if inferred, ok := tooLongUnsaid(p, "m", 1000, 0, 413, []byte(msg)); ok {
-			t.Errorf("another vendor's byte cap inferred as a token limit: %s", inferred)
-		}
-		factory := provider.PluginForTest("factory", "factory")
-		factory.Name, factory.Contexts = "Factory", map[string]int{"m": 100}
-		if inferred, ok := tooLongUnsaid(factory, "m", 1000, 0, 413, []byte(msg)); !ok || !strings.Contains(inferred, "prompt is too long") {
-			t.Errorf("text estimate past the window lost compaction: %s", inferred)
-		}
-		if retryable(413, []byte(msg)) {
-			t.Error("unchanged oversized request would be retried")
-		}
+		checkErrorOutput(t, 413, []byte(msg))
 	}
 }
 
-// Body limits belong to a vendor, so another member may accept the same
-// request. Neither account retry nor resting helps a member with a byte cap.
-func TestPayloadTooLargeTriesAnotherMember(t *testing.T) {
+func TestPayloadTooLargeStopsAtFirstMember(t *testing.T) {
 	const answer = `{"id":"ok","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 	for _, path := range []string{"/v1/messages", CodexPath + "/responses"} {
 		for _, refusal := range []struct{ name, body string }{
@@ -75,28 +52,28 @@ func TestPayloadTooLargeTriesAnotherMember(t *testing.T) {
 					}
 					scriptedOn(t, "a", provider.Anthropic, a)
 					scriptedOn(t, "b", provider.Anthropic, b)
-					if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-						t.Fatal(err)
-					}
-					body := `{"model":"group/g","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`
+					orderedTestGroup(t, "m", "a/m", "b/m")
+					body := `{"model":"auto/m","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`
 					if strings.HasSuffix(path, "/responses") {
-						body = `{"model":"group/g","input":[{"role":"user","content":"hi"}]}`
+						body = `{"model":"auto/m","input":[{"role":"user","content":"hi"}]}`
 					}
 					s := New()
 					w := httptest.NewRecorder()
 					s.Handler().ServeHTTP(w, httptest.NewRequest("POST", path, strings.NewReader(body)))
-					if a.n != 1 || b.n != 1 {
-						t.Fatalf("body limit did not ask each member once: a %d, b %d, status %d", a.n, b.n, w.Code)
+					if a.n != 1 || b.n != 0 {
+						t.Fatalf("body limit changed the number of sends: a %d, b %d, status %d", a.n, b.n, w.Code)
 					}
-					if accepts {
-						if w.Code != 200 || !strings.Contains(w.Body.String(), "hello") || strings.Contains(w.Body.String(), "byte limit") {
-							t.Fatalf("accepted fallback: %d %s", w.Code, w.Body.String())
-						}
-					} else if w.Code != 413 || strings.Count(w.Body.String(), "byte limit") != 1 || strings.Contains(w.Body.String(), "context_length_exceeded") {
-						t.Fatalf("exhausted byte limits: %d %s", w.Code, w.Body.String())
+					if w.Code != 413 || strings.Contains(w.Body.String(), "hello") || strings.Contains(w.Body.String(), "context_length_exceeded") {
+						t.Fatalf("byte limit became another result: %d %s", w.Code, w.Body.String())
+					}
+					if path == "/v1/messages" && w.Body.String() != refusal.body {
+						t.Fatalf("refusal body changed: %q", w.Body.String())
+					}
+					if path != "/v1/messages" && !strings.Contains(w.Body.String(), provider.APIError([]byte(refusal.body), "")) {
+						t.Fatalf("lost refusal message: %q", w.Body.String())
 					}
 					route := lastRoute(s)
-					if len(route.Tries) != 2 || route.Tries[0].Status != 413 || route.Tries[0].Fail == failOverflow || route.Tries[0].Rest != nil || route.Tries[1].Rest != nil {
+					if len(route.Tries) != 1 || route.Tries[0].Status != 413 || route.Tries[0].Fail == failOverflow || route.Tries[0].Rest != nil {
 						t.Fatalf("byte cap rested a member or became a token limit: %+v", route.Tries)
 					}
 					restingUntil.Lock()
@@ -121,12 +98,10 @@ func TestPayloadTooLargeSkipsSameMemberAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 1 || b.n != 1 {
+	code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 413 || body != a.replies[0].body || a.n != 1 || b.n != 0 {
 		t.Fatalf("byte cap accounts: %d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 }
@@ -147,11 +122,9 @@ func TestPayloadTooLargeOverWindowTriesMemberWithRoom(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m", "c/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m", "c/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"`+strings.Repeat("word ", 2400)+`"}]}`)
+	code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"`+strings.Repeat("word ", 2400)+`"}]}`)
 	route := lastRoute(s)
 	// text past a's and b's windows isn't sent them at all (roomy): only
 	// c, which holds it, is asked
@@ -172,13 +145,8 @@ func TestPayloadTooLargeErrorShapes(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Responses, provider.Chat, provider.Anthropic, provider.Gemini} {
 		t.Run(string(proto), func(t *testing.T) {
 			msg := "Factory: request_too_large: Request exceeds the maximum size"
-			held := newHoldWriter(httptest.NewRecorder(), true)
-			writeError(held, proto, 413, msg)
-			if strings.Contains(string(held.errText().body), "byte limit") {
-				t.Fatal("byte hint added before other members were tried")
-			}
 			immediate := httptest.NewRecorder()
-			writeError(newHoldWriter(immediate, false), proto, 413, msg)
+			writeError(newHoldWriter(immediate), proto, 413, msg)
 			if strings.Count(immediate.Body.String(), "byte limit") != 1 {
 				t.Fatal("final unheld byte refusal lost its hint")
 			}
@@ -250,17 +218,15 @@ func TestMovedFactoryPayloadTooLarge(t *testing.T) {
 				io.WriteString(w, payloadAnswerStream())
 			}))
 			t.Cleanup(fallback.Close)
-			if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Key: "synthetic", Anthropic: fallback.URL, Models: []string{"m"}}); err != nil {
+			if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Key: "synthetic", Anthropic: fallback.URL, Models: []string{"fake-claude"}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := catalog.SaveLive("other", fallback.URL, []catalog.Model{{ID: "m", Images: true, ImageInput: imageInputBool(true)}}); err != nil {
+			if err := catalog.SaveLive("other", fallback.URL, []catalog.Model{{ID: "fake-claude", Images: true, ImageInput: imageInputBool(true)}}); err != nil {
 				t.Fatal(err)
 			}
-			if err := provider.SaveGroup(provider.Group{ID: "payload", Name: "Payload", Members: []string{"factory/fake-claude", "other/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "fake-claude", "factory/fake-claude", "other/fake-claude")
 			body, _ := json.Marshal(map[string]any{
-				"model": "group/payload", "stream": true, "instructions": system,
+				"model": "auto/fake-claude", "stream": true, "instructions": system,
 				"tools": []any{map[string]any{"type": "function", "name": "inspect_fixture", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}},
 				"input": []any{
 					map[string]any{"role": "user", "content": "Inspect the fixture."},
@@ -277,24 +243,20 @@ func TestMovedFactoryPayloadTooLarge(t *testing.T) {
 			rec := httptest.NewRecorder()
 			s := New()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(string(body))))
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hello") || strings.Contains(rec.Body.String(), "byte limit") || calls.Load() != 1 || fallbackCalls.Load() != 1 {
-				t.Fatalf("size fallback: status %d, Factory calls %d, fallback calls %d, tries %+v", rec.Code, calls.Load(), fallbackCalls.Load(), lastRoute(s).Tries)
+			if rec.Code != 413 || !strings.Contains(rec.Body.String(), provider.APIError([]byte(tc.reply), "")) || strings.Contains(rec.Body.String(), "hello") || calls.Load() != 1 || fallbackCalls.Load() != 0 || len(lastRoute(s).Tries) != 1 {
+				t.Fatalf("size rejection: status %d %s, Factory calls %d, fallback calls %d, tries %+v", rec.Code, rec.Body, calls.Load(), fallbackCalls.Load(), lastRoute(s).Tries)
 			}
 		})
 	}
 }
 
-// A vendor's byte cap reaches an agent on the OpenAI routes in words pi
-// knows (its overflow.ts matches request_too_large), so pi compacts and
-// tries once more instead of stopping — @wilsonxuuuu on X, whose pi got
-// an api_error 413 and never compacted.
-func TestPayloadTooLargeSaysRequestTooLargeToPi(t *testing.T) {
+func TestPayloadTooLargePreservesProxyResponse(t *testing.T) {
 	const nginx = "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
-	piOverflow := regexp.MustCompile(`(?i)request_too_large`)
 	fresh(t)
-	scriptedOn(t, "a", provider.Chat, &scripted{replies: []reply{{413, "text/html", nginx}}})
+	a := &scripted{replies: []reply{{413, "text/html", nginx}}}
+	scriptedOn(t, "a", provider.Chat, a)
 	code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 413 || !piOverflow.MatchString(body) || !strings.Contains(body, "byte limit") || strings.Contains(body, "context_length_exceeded") {
+	if code != 413 || body != nginx || a.n != 1 {
 		t.Fatalf("byte cap on the chat route: %d %s", code, body)
 	}
 }

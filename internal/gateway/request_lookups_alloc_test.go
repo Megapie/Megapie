@@ -1,80 +1,25 @@
 package gateway
 
 import (
-	"fmt"
 	"net/http"
 	"net/netip"
-	"strings"
 	"testing"
 )
 
-// loopGuardMessageMade is loopGuardMessage as it was, each needle made on
-// every ask.
-func loopGuardMessageMade(msg string) bool {
-	if strings.Contains(msg, "MegaPie ended this reply") {
-		return true
-	}
-	for _, n := range loopNotices {
-		if before, _, _ := strings.Cut(n.blank, "%d"); strings.Contains(msg, n.prefix+n.colon+before) {
-			return true
+func TestLegacyPeerDiagnostics(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"This reply was stopped: the model's reasoning was stuck in a loop, its last 100 lines":                true,
+		"This reply was stopped: the model's tool call was stuck writing blank space, its last 100 characters": true,
+		"这条回复已停止：模型的工具调用陷入了循环，最近 100 个字符":                                                                      true,
+		"This reply was stopped: quota exceeded (HTTP 429)":                                                    false,
+		"这条回复已停止：超过限额":                                                                                         false,
+	} {
+		if magpieSaid(msg) != want {
+			t.Errorf("local diagnostic %q, want %v", msg, want)
 		}
-		for _, form := range []string{n.lines, n.runOn, n.cycle} {
-			before, _, _ := strings.Cut(form, "%d")
-			for _, channel := range []string{n.reasoning, n.text, n.tool} {
-				if strings.Contains(msg, n.prefix+n.colon+fmt.Sprintf(before, channel)) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// TestLoopGuardMessageAsMadeEachTime: the needles made once find what the
-// ones made on each ask found, every notice in every language, as said
-// and as a peer relays it inside its own error, and nothing else.
-func TestLoopGuardMessageAsMadeEachTime(t *testing.T) {
-	var msgs []string
-	for lang := range loopNotices {
-		for _, trip := range []loopTrip{
-			{units: []string{"a", "b"}, window: 40},
-			{reasoning: true, units: []string{"a", "b"}, window: 40},
-			{runOn: true, units: []string{"x"}, window: 900},
-			{reasoning: true, runOn: true, units: []string{"x"}, window: 900},
-			{cycle: 3, units: []string{"a", "b", "c"}, window: 60},
-			{reasoning: true, cycle: 3, units: []string{"a", "b", "c"}, window: 60},
-			{tool: true, cycle: 1, window: 656},
-			{tool: true, runOn: true, units: []string{"repeat"}, window: 16384},
-			{blank: true, window: 4000},
-		} {
-			m := trip.message(lang)
-			msgs = append(msgs, m, `{"error":{"message":"`+m+`"}}`, m[:len(m)/2])
-		}
-		n := loopNotices[lang]
-		msgs = append(msgs, n.prefix, n.prefix+n.colon, n.prefix+n.colon+"you exceeded your quota")
-	}
-	msgs = append(msgs, "", "MegaPie ended this reply: it looped", "rate limit exceeded",
-		`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
-	found := 0
-	for _, m := range msgs {
-		want := loopGuardMessageMade(m)
-		if got := loopGuardMessage(m); got != want {
-			t.Errorf("loopGuardMessage(%q) = %v, made each time %v", m, got, want)
-		}
-		if want {
-			found++
-		}
-	}
-	if found < 7*2*len(loopNotices) {
-		t.Fatalf("only %d of %d messages are notices: the cases test nothing", found, len(msgs))
 	}
 }
 
-// TestRequestLookupsAllocateNothing: what every request asks of its headers
-// (its session, its subagent, Codex's kind of call, the forwarded client)
-// and whether a failure is a loop notice, allocate nothing. Each header name
-// was made canonical again on every Get, about 175 allocations a request for
-// the session headers alone, and the loop notices' needles 120.
 func TestRequestLookupsAllocateNothing(t *testing.T) {
 	h := http.Header{}
 	h.Set("User-Agent", "codex_cli_rs/0.80.0")
@@ -107,13 +52,13 @@ func TestRequestLookupsAllocateNothing(t *testing.T) {
 	}
 	notice := `{"error":{"message":"Your credit balance is too low"}}`
 	for name, f := range map[string]func(){
-		"sessionOf":        func() { sessionOf(h); sessionOf(empty); sessionOf(named) },
-		"nativeSessionOf":  func() { nativeSessionOf(h) },
-		"subagentOf":       func() { subagentOf(named) },
-		"callKind":         func() { callKind(h) },
-		"codexNamed":       func() { codexNamed(h); hostedCodex(h) },
-		"dshCompacts":      func() { dshCompacts(h) },
-		"loopGuardMessage": func() { loopGuardMessage(notice) },
+		"sessionOf":       func() { sessionOf(h); sessionOf(empty); sessionOf(named) },
+		"nativeSessionOf": func() { nativeSessionOf(h) },
+		"subagentOf":      func() { subagentOf(named) },
+		"callKind":        func() { callKind(h) },
+		"codexNamed":      func() { codexNamed(h); hostedCodex(h) },
+		"dshCompacts":     func() { dshCompacts(h) },
+		"magpieSaid":      func() { magpieSaid(notice) },
 	} {
 		if n := testing.AllocsPerRun(50, f); n != 0 && !raceOn {
 			t.Errorf("%s: %.0f allocations, want 0", name, n)

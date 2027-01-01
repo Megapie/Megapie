@@ -75,7 +75,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.doesNotMatch(await shown("#about"), /127\.0\.0\.1/);
         assert.equal(await page.locator("#statuslineRemoteRow").count(), 0);
         await fits("About");
-        await settingsTab("models");
+        await settingsTab("general");
         assert.equal(await page.locator("#visionMcpRow").count(), 0);
         assert.equal(await page.locator("#imageMcpRow").count(), 0);
         assert.equal(await page.locator("#searchMcpRow").count(), 0);
@@ -98,7 +98,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator("#about code").first().waitFor();
         assert.doesNotMatch(await shown("#about"), /203\.0\.113\.7:8080/);
         assert.doesNotMatch(await shown("#about"), /127\.0\.0\.1/);
-        await settingsTab("models");
+        await settingsTab("general");
         assert.equal(await page.locator("#visionMcpRow").count(), 0);
         assert.equal(await page.locator("#imageMcpRow").count(), 0);
         assert.equal(await page.locator("#searchMcpRow").count(), 0);
@@ -143,7 +143,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.locator("#statuslineRemoteRow").count(), 0);
         await fits("About");
 
-        await settingsTab("models");
+        await settingsTab("general");
         assert.equal(await page.locator("#visionMcpRow").count(), 0);
         assert.equal(await page.locator("#imageMcpRow").count(), 0);
         assert.equal(await page.locator("#searchMcpRow").count(), 0);

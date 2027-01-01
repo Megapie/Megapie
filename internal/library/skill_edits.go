@@ -11,7 +11,8 @@ package library
 // every other agent. The library's own change wins when it is newer still
 // (an update, a folder edited by hand). An edit that loses, to the library
 // or to a newer edit in another agent, is never lost: it is kept aside
-// with the backups, as an agent's own skill is.
+// with the backups, as an agent's own skill is. So is one the library has
+// no place for as the copy goes (dropEntry).
 
 import (
 	"io/fs"
@@ -32,8 +33,14 @@ func (l *Library) blocked(p string) bool {
 }
 
 // takeEdits takes into the library the newest edit made in an agent's copy
-// of each of its skills, before the sync gives the library's to the agents.
+// of each of its skills, before the sync gives the library's to the agents
+// or takes a copy away: the copies looked at are those magpie made
+// (Applied, a project's Placed), whoever is ticked now.
 func (l *Library) takeEdits(targets []*Target, res *Result) {
+	made := func(t *Target, s *Skill) bool {
+		a := l.Applied[t.Agent.ID]
+		return s.gives(t.Agent.ID) || a != nil && slices.Contains(a.Skills, s.Name)
+	}
 	failed := func(agent, name, p string, err error) {
 		res.fail(agent, "skill:"+name, err)
 		if l.blockedSkills == nil {
@@ -136,7 +143,7 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 		var edits []edit
 		seen := map[string]bool{}
 		for _, t := range targets {
-			if t.Skills == "" || t.indexed() || t.Unreached != nil || !s.gives(t.Agent.ID) {
+			if t.Skills == "" || t.indexed() || t.Unreached != nil || !made(t, s) {
 				continue
 			}
 			p := skillPath(t, s.Name)
@@ -209,7 +216,7 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 		// An interrupted Crush migration may leave both entries. Read the
 		// older folder too before syncSkills removes it.
 		for _, t := range targets {
-			if baseID(t) != "crush" || t.Skills == "" || t.Unreached != nil || !s.gives(t.Agent.ID) {
+			if baseID(t) != "crush" || t.Skills == "" || t.Unreached != nil || !made(t, s) {
 				continue
 			}
 			if old := filepath.Join(t.Skills, s.Name); old != skillPath(t, s.Name) {
@@ -293,7 +300,7 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 			log.Printf("library: %s changed %s in its copy; the library takes it, and the other agents get it", e.agent, s.Name)
 			// made again, with a mark newer than the edit, so the copy isn't
 			// taken for edited once the library's changes after it
-			if err := copyInAs(e.path, s.Name, named); err != nil {
+			if err := copyInAs(e.agent, e.path, s.Name, named); err != nil {
 				res.fail(e.agent, "skill:"+s.Name, err)
 			}
 			res.changed(e.agent)

@@ -178,15 +178,7 @@ func (v *xxapiRelay) calls() (int, map[string]any) {
 	return n, last
 }
 
-// elonnzhang on Discord: Claude Code's call to Opus 5.5 on his xxAPI relay
-// failed "400 … claude-opus-5-5 requires adaptive thinking; omit thinking
-// or use thinking.type=adaptive and output_config.effort". magpie sent
-// thinking "enabled" with a budget to a model that takes it adaptively
-// alone: once the relay had said thinking must be "enabled" for it, the
-// model was given a budget from then on, and never made adaptive again.
-// An upstream turning "enabled" away is asked again adaptive, and so from
-// then on, whatever it said before and whatever the model's name.
-func TestEnabledThinkingRefusedGoesAdaptive(t *testing.T) {
+func TestThinkingRefusalKeepsRequestedMode(t *testing.T) {
 	fresh(t)
 	up := &xxapiRelay{needsEnabled: true}
 	vendor := httptest.NewServer(up)
@@ -214,43 +206,31 @@ func TestEnabledThinkingRefusedGoesAdaptive(t *testing.T) {
 	const title = `{"model":"xxapi/claude-opus-5-5","max_tokens":200,"system":"You write short session titles.","messages":[{"role":"user","content":"hi"}]}`
 	const turn = `{"model":"xxapi/claude-opus-5-5","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":10000},"messages":[{"role":"user","content":"hi"}]}`
 
-	// a title, no thinking: "must be enabled", then "requires adaptive"
-	// for the budget it was given, then adaptive
-	if code, out := send(title); code != 200 {
-		t.Fatalf("title: %d %s", code, out)
+	checkTitle := func() {
+		t.Helper()
+		code, out := send(title)
+		checkReply(t, code, out, 400, "thinking.type must be")
+		if n, last := up.calls(); n != 1 || thinking(last) != "null" || effort(last) != "" {
+			t.Fatalf("title: %d calls, sent thinking %s effort %q", n, thinking(last), effort(last))
+		}
 	}
-	if n, last := up.calls(); n != 3 || thinking(last) != `{"display":"summarized","type":"adaptive"}` || effort(last) != "low" {
-		t.Fatalf("title: %d calls, last thinking %s effort %q, want 3 and adaptive at low", n, thinking(last), effort(last))
-	}
-	// Claude Code's turn with a budget, and the next title: adaptive at
-	// once, the budget as its effort
+	checkTitle()
 	if code, out := send(turn); code != 200 {
 		t.Fatalf("turn: %d %s", code, out)
 	}
 	if n, last := up.calls(); n != 1 || thinking(last) != `{"display":"summarized","type":"adaptive"}` || effort(last) != "medium" {
 		t.Fatalf("turn: %d calls, sent thinking %s effort %q, want 1 adaptive at medium", n, thinking(last), effort(last))
 	}
-	if code, out := send(title); code != 200 {
-		t.Fatalf("title again: %d %s", code, out)
-	}
-	if n, last := up.calls(); n != 1 || thinking(last) != `{"display":"summarized","type":"adaptive"}` || effort(last) != "low" {
-		t.Fatalf("title again: %d calls, sent thinking %s effort %q, want 1 adaptive at low", n, thinking(last), effort(last))
-	}
-
-	// a name magpie doesn't know as adaptive alone, turned away in
-	// Anthropic's words: asked again adaptive, and so from then on
+	checkTitle()
 	up.mu.Lock()
 	up.needsEnabled, up.realWords = false, true
 	up.mu.Unlock()
 	alias := strings.Replace(turn, "claude-opus-5-5", "opus-latest", 1)
-	for i, want := range []int{2, 1} {
-		if code, out := send(alias); code != 200 {
-			t.Fatalf("alias %d: %d %s", i, code, out)
-		}
-		// display is left out for a name that isn't Claude's
-		// (withoutForeignDisplay)
-		if n, last := up.calls(); n != want || thinking(last) != `{"type":"adaptive"}` || effort(last) != "medium" {
-			t.Fatalf("alias %d: %d calls, sent thinking %s effort %q, want %d, adaptive at medium", i, n, thinking(last), effort(last), want)
+	for range 2 {
+		code, out := send(alias)
+		checkReply(t, code, out, 400, "is not supported for this model")
+		if n, last := up.calls(); n != 1 || thinking(last) != `{"budget_tokens":10000,"type":"enabled"}` || effort(last) != "" {
+			t.Fatalf("alias: %d calls, sent thinking %s effort %q", n, thinking(last), effort(last))
 		}
 	}
 
@@ -261,28 +241,5 @@ func TestEnabledThinkingRefusedGoesAdaptive(t *testing.T) {
 	}
 	if n, last := up.calls(); n != 1 || thinking(last) != `{"budget_tokens":10000,"type":"enabled"}` {
 		t.Fatalf("older Claude: %d calls, sent thinking %s, want its budget once", n, thinking(last))
-	}
-}
-
-// The words an upstream turns thinking "enabled" away in, and those it
-// turns "disabled" away in, which aren't these.
-func TestAdaptiveNeededRefusal(t *testing.T) {
-	for _, c := range []struct {
-		msg  string
-		want bool
-	}{
-		// elonnzhang's relay, as posted, and as first shown masked
-		{`claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort`, true},
-		{`claude-opus-5-5 requires adaptive thinking; omit thinking or use ***.type=adaptive and output_config.effort`, true},
-		// Anthropic's own
-		{`"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.`, true},
-		// cybercaius's relay asks for "enabled"
-		{`thinking.type must be \"enabled\"`, false},
-		// MiniMax refusing thinking off
-		{`requires adaptive thinking; thinking.type="disabled" (including reasoning.effort=none) is not allowed (2013)`, false},
-	} {
-		if got := adaptiveNeededRefusal.MatchString(c.msg); got != c.want {
-			t.Errorf("%q: %v, want %v", c.msg, got, c.want)
-		}
 	}
 }

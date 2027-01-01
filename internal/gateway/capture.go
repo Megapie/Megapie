@@ -192,8 +192,6 @@ type captureResponseWriter struct {
 	whole *spool
 	// events: what of the body a kept turn reads (reply_events.go)
 	events *replyEvents
-	// tools: whether the reply calls a tool, for a turn's end (turns)
-	tools *toolScan
 	// live: the reply counted for the Routing page while it is out
 	// (live.go), nil when it isn't
 	live *liveRow
@@ -201,7 +199,6 @@ type captureResponseWriter struct {
 
 func (w *captureResponseWriter) Write(p []byte) (int, error) {
 	w.live.observe(p)
-	w.tools.add(p)
 	return w.pass(p)
 }
 

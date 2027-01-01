@@ -354,11 +354,6 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 	// (#940: it read as not connected), the change told as drift. One
 	// picked on the Agents page still takes magpie out (set).
 	beside := func() bool { return viaBase() && stashShared()[at.key("codex.beside")] == "1" }
-	// chatGPT is whether Codex is signed in to ChatGPT. With account
-	// discovery off (#1535) auth.json stays unread, and Codex is taken to be
-	// as magpie last wired it, beside a ChatGPT sign-in or not, so turning
-	// discovery off never rewires Codex by itself.
-	//
 	// A Codex that reaches the gateway from another machine (gen.go's,
 	// or MAGPIE_ADDR pinned beyond loopback) is wired as one
 	// with no ChatGPT sign-in: beside its sign-in it would send the gateway
@@ -369,9 +364,6 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 	chatGPT := func() bool {
 		if onAnotherMachine(at.gw()) {
 			return false
-		}
-		if settings.AccountDiscoveryOff() {
-			return joined() || beside()
 		}
 		// a read that says nothing (auth.json caught while Codex rewrites
 		// it) leaves Codex as magpie last wired it: beside its sign-in, or
@@ -1234,15 +1226,24 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 	threadTableFor := func(id string) bool {
 		return ccSwitchProvider.MatchString(id) || slices.Contains(filedTables(), id)
 	}
+	// the user disconnected Codex and hasn't connected it since: magpie
+	// writes nothing of its own back (paynezhuang on Discord: the base URL
+	// was back after every update)
+	disconnected := func() bool { return stashShared()[at.key("codex"+disconnectedKey)] == "1" }
 	// dropStrayTables takes out a table putThreadTables wrote, by an
 	// older magpie, for an id threadTableFor no longer gives one: as
-	// written, with magpie's key, nothing of the user's in it
+	// written, with magpie's key, nothing of the user's in it. Once the
+	// user disconnected Codex every table it wrote goes, the ones for
+	// CC Switch's ids and for a table config.toml lost too: config.toml
+	// had none before magpie, and one left there sent those threads to
+	// magpie's gateway still. The next Connect writes it again.
 	dropStrayTables := func(providers map[string]any) error {
 		names, _ := edit.TOMLTables(path)
 		named := profileNamed(names)
+		off := disconnected()
 		for id, v := range providers {
 			// one Codex or a profile is on is the user's, however made
-			if threadTableFor(id) || !codexThreadTableOurs(id, v) || !slices.Contains(names, "model_providers."+id) || named[id] || get("model_provider") == id {
+			if threadTableFor(id) && !off || !codexThreadTableOurs(id, v) || !slices.Contains(names, "model_providers."+id) || named[id] || get("model_provider") == id {
 				continue
 			}
 			if slices.ContainsFunc(names, func(n string) bool { return strings.HasPrefix(n, "model_providers."+id+".") }) {
@@ -1251,7 +1252,7 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 			if err := edit.DelTOMLTable(path, "model_providers."+id); err != nil {
 				return err
 			}
-			log.Printf("codex: took out [model_providers.%s], written by an older MegaPie for threads another app starts on its own provider", id)
+			log.Printf("codex: took out [model_providers.%s], which MegaPie wrote and no longer keeps", id)
 		}
 		return nil
 	}
@@ -1276,7 +1277,8 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 	// a thread started through CC Switch reopened after CC Switch rewrote
 	// config.toml without its table (#1372). Codex's built-in providers
 	// need none, and magpie's own is putProvider's. A table written so
-	// stays, as magpie's own does, for the threads that name it. Only for
+	// stays while Codex is connected, for the threads that name it, and
+	// goes with a Disconnect (dropStrayTables). Only for
 	// a table config.toml lost (threadTableFor): an id another app gives
 	// Codex on its command line is that app's.
 	putThreadTables := func() error {
@@ -1519,10 +1521,6 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 		forget(at.key("codex.mirror_failover"))
 		return nil
 	}
-	// the user disconnected Codex and hasn't connected it since: magpie
-	// writes nothing of its own back (paynezhuang on Discord: the base URL
-	// was back after every update)
-	disconnected := func() bool { return stashShared()[at.key("codex"+disconnectedKey)] == "1" }
 	// dropOwnTable takes magpie's [model_providers.magpie] out of
 	// config.toml once the user disconnected Codex and nothing needs it:
 	// no model_provider names magpie, at the top or in a profile, and no
@@ -2023,11 +2021,6 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 		}
 		return settle()
 	}
-	// takeOverOwn moves Codex off its held ChatGPT account onto magpie as its
-	// provider when Codex is on one of its own models beside the sign-in
-	// (joined, or beside after Codex switched back to an own model in
-	// config.toml): onto codex/<m> when magpie serves it while out, else onto
-	// another provider's model so the Codex app still sends.
 	takeOverOwn := func(m string) (bool, error) {
 		if m == "" || isMagpie(m) || api() || !chatGPT() || !(joined() || beside()) || !outOn(m) {
 			return false, nil
@@ -2037,10 +2030,6 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 				stash(map[string]string{at.key("codex.out_own"): m})
 				return true, set(id)
 			}
-		}
-		if id := codexOtherModel(); id != "" {
-			stash(map[string]string{at.key("codex.out_own"): m, at.key("codex.out_stand"): id})
-			return true, set(id)
 		}
 		return false, nil
 	}
@@ -2095,8 +2084,13 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 				return err
 			}
 			forget(at.key("codex.model"), at.key("codex.effort"), at.key("codex.effort_set"), at.key("codex.provider"), at.key("codex.catalog"))
-			// magpie's table goes where no thread is on it, in the same write
+			// magpie's table goes where no thread is on it, in the same
+			// write, and those it wrote for threads on a provider
+			// config.toml has none of (dropStrayTables)
 			if err := dropOwnTable(); err != nil {
+				return err
+			}
+			if err := tidyTables(); err != nil {
 				return err
 			}
 			if err := settle(); err != nil {
@@ -2283,18 +2277,6 @@ func codexOn(at place, path, catalogPath, deskPath string, desktopCatalog func()
 			if m := get("model"); isMagpie(m) && viaBase() && get("model_provider") == "" && !chatGPT() {
 				return set(m)
 			}
-			// the ChatGPT account ran out on one of Codex's own models,
-			// wired beside the sign-in (joined, or beside after Codex
-			// switched back to its own model; MasterYi on Discord: the Codex
-			// app greyed Send, a magpie model's turn too), as in #540 below:
-			// magpie becomes Codex's provider on that model as magpie serves
-			// it, the one picked kept (codex.out_own) to go back to once the
-			// account has room. When magpie can't serve that model while out
-			// (no fallback and no other account, or the model isn't listed on
-			// Codex in magpie), magpie becomes Codex's provider on another
-			// provider's model (codexOtherModel) so the user can send at all
-			// (shamen, chenhan, xiaoq6285 on Discord); with none in magpie,
-			// Codex stays on its sign-in.
 			if took, err := takeOverOwn(get("model")); took || err != nil {
 				return err
 			}
@@ -2818,22 +2800,6 @@ func codexOwnViaMagpie(model string) string {
 	return ""
 }
 
-// codexOtherModel is a model of magpie's that no ChatGPT account serves
-// (a provider's or a key's own), the one magpie takes Codex over on while
-// the account is out and cannot serve what was picked. "" when magpie has
-// none.
-func codexOtherModel() string {
-	shown, _ := provider.CatalogFor("codex")
-	for _, es := range [][]provider.Entry{shown, provider.Catalog()} {
-		for _, e := range es {
-			if a := e.Provider.Account; e.Group == "" && e.ID != "" && isMagpie(e.ID) && !provider.IsGroupRef(e.ID) && (a == nil || a.Agent != "codex") {
-				return e.ID
-			}
-		}
-	}
-	return ""
-}
-
 // codexOwnOf is the model of Codex's own a catalog id serves on a ChatGPT
 // account (codexOwnViaMagpie's way back); "" for any other.
 func codexOwnOf(id string) string {
@@ -3248,9 +3214,6 @@ func codexChatGPT(dir string) bool {
 // Codex app showed "magpie" for its account and magpie's catalog for its
 // models, on and off (lucy on Discord, v0.1.1394).
 func codexChatGPTKnown(dir string) (signedIn, known bool) {
-	if settings.AccountDiscoveryOff() {
-		return false, true
-	}
 	// forced_login_method = "api" in Codex's own config (another tool or
 	// guide writes it; magpie never does): Codex won't use a ChatGPT
 	// sign-in then. The TUI logs it out on start and the app server reads

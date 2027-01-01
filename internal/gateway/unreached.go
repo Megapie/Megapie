@@ -61,13 +61,3 @@ func noReply(status int, words []byte) bool {
 func unreached(c *candidate, status int, words []byte) bool {
 	return c.p.Account != nil && noReply(status, words)
 }
-
-// wayOf is the way c's request goes: its provider (one host for all its
-// accounts) and the proxy it goes through.
-func wayOf(c *candidate) string {
-	return c.p.ID + "\x00" + c.p.ProxyChoiceFor(c.model)
-}
-
-func (c *candidate) usesWay(route string) bool {
-	return c.p.Account != nil && wayOf(c) == route
-}

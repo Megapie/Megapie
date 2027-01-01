@@ -5,7 +5,6 @@ package tray
 import (
 	"bytes"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -26,17 +25,10 @@ const (
 
 var periods = [...]usage.Period{usage.Today, usage.Week, usage.Month, usage.All}
 
-func (h *host) togglePanel(card string) {
+func (h *host) togglePanel() {
 	if h.panel != nil {
 		h.panel.Close()
 		return
-	}
-	if p, ok := gui.TrayTotalPeriod(card); ok {
-		h.tab, h.period = usageTab, slices.Index(periods[:], p)
-	} else if card != "" {
-		h.tab = allowancesTab
-	} else {
-		h.tab = routingTab
 	}
 	prefs := settings.Shared()
 	zoom := max(100, prefs.TextSize)
@@ -48,7 +40,7 @@ func (h *host) togglePanel(card string) {
 		Tray: h.tray, Placement: mygo.PlacementBottom, Gap: 5,
 		Width: width, Height: height, Shadow: true, Focusable: true, Popover: true, Hidden: true,
 		FitContent: true, MinWidth: width, MaxWidth: width, MinHeight: min(height, zoomed(panelMin, zoomOf(zoom))), MaxHeight: height,
-		Content: ui.View(func() { h.panelView(card, prefs.Theme, zoom) }),
+		Content: ui.View(func() { h.panelView(prefs.Theme, zoom) }),
 	})
 	h.panel = w
 	w.OnClosed(func() {
@@ -262,7 +254,7 @@ func segments(choice *ui.Signal[int], height int, labels ...string) {
 	})
 }
 
-func (h *host) panelView(card, theme string, zoom int) {
+func (h *host) panelView(theme string, zoom int) {
 	c := ui.Current()
 	c.SetZoom(float32(zoom) / 100)
 	switch theme {
@@ -273,7 +265,7 @@ func (h *host) panelView(card, theme string, zoom int) {
 	}
 	c.Root().Style(s.Background(paper))
 	p := &panel{
-		host: h, tab: ui.NewSignal(h.tab), period: ui.NewSignal(h.period),
+		host: h, tab: ui.NewSignal(routingTab), period: ui.NewSignal(h.period),
 		metric: ui.NewSignal(h.metric), split: ui.NewSignal(h.split),
 		age: ui.NewSignal(""), icons: make(map[string]ui.ImageSource),
 	}
@@ -293,7 +285,7 @@ func (h *host) panelView(card, theme string, zoom int) {
 		p.code = f.Family
 	}
 	ui.Effect(func() {
-		h.tab, h.period, h.metric, h.split = p.tab.Get(), p.period.Get(), p.metric.Get(), p.split.Get()
+		h.period, h.metric, h.split = p.period.Get(), p.metric.Get(), p.split.Get()
 	})
 	open := func() { h.ShowMain("") }
 	prefs := func() { h.ShowMain("settings") }
@@ -333,7 +325,7 @@ func (h *host) panelView(card, theme string, zoom int) {
 			seen[tab] = true
 			visited.Set(seen)
 		})
-		for tab, draw := range [...]func(){p.routing, func() { p.allowances(card) }, p.stats} {
+		for tab, draw := range [...]func(){p.routing, p.allowances, p.stats} {
 			ui.Show(func() bool { return visited.Get()[tab] }, func() {
 				ui.ScrollView().Role(ui.RoleTabPanel).Hidden(func() bool { return p.tab.Get() != tab }).
 					Style(s.Grow(1), s.MinHeight(0), s.Padding(11, 12, 12), s.Gap(8)).Children(draw)

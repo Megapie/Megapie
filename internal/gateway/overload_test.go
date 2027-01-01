@@ -25,54 +25,7 @@ var overloadedLead = []string{
 
 const overloadedFailed = `event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"id":"r0","status":"failed","error":{"code":"server_is_overloaded","message":"Our servers are currently overloaded. Please try again later."}}}`
 
-// A stream with nothing but its frames, held past 15s while its agent is
-// kept alive with comments, stays held: its server_is_overloaded after
-// that is a failure the group's next member answers, not the agent's
-// error (#1418). Before, the frame that came after 15s let the stream
-// through, and the failure 21s later reached Codex as the turn's end with
-// sub2api, next in the group, never asked. A Gemini stream, whose agent
-// takes no comment, is let through at 15s as before.
-func TestLeadOnlyStreamHeldWhileKeptAlive(t *testing.T) {
-	held := func(proto provider.Protocol) (*holdWriter, *httptest.ResponseRecorder) {
-		rec := httptest.NewRecorder()
-		h := newHoldWriter(rec, true)
-		h.alive, h.streams = &keptAlive{proto: proto}, true
-		h.Header().Set("Content-Type", "text/event-stream")
-		h.WriteHeader(200)
-		io.WriteString(h, sse(overloadedLead[:2]...))
-		h.since = time.Now().Add(-(holdLongest + 5*time.Second))
-		io.WriteString(h, sse(overloadedLead[2]))
-		io.WriteString(h, ": ping\n\n")
-		return h, rec
-	}
-	h, rec := held(provider.Responses)
-	if h.passing || strings.Contains(rec.Body.String(), "response.created") {
-		t.Fatalf("let through after %s with nothing said: %q", holdLongest, rec.Body.String())
-	}
-	io.WriteString(h, sse(overloadedFailed))
-	retryable := rulesOf(h.p).classify(h, &candidate{p: h.p}).retryable
-	if !retryable || h.code() != 529 || !strings.Contains(h.failMsg, "server_is_overloaded") || strings.Contains(rec.Body.String(), "server_is_overloaded") {
-		t.Fatalf("retryable %v (%d %q); sent %q", retryable, h.code(), h.failMsg, rec.Body.String())
-	}
-
-	// held so long, it is let through as before
-	h, rec = held(provider.Responses)
-	h.since = time.Now().Add(-(holdLead + time.Second))
-	io.WriteString(h, ": ping\n\n")
-	if !h.passing || !strings.Contains(rec.Body.String(), "response.created") {
-		t.Fatalf("held past %s: %q", holdLead, rec.Body.String())
-	}
-
-	h, rec = held(provider.Gemini)
-	if !h.passing || !strings.Contains(rec.Body.String(), "response.created") {
-		t.Fatalf("a stream whose agent takes no comment held past %s", holdLongest)
-	}
-}
-
-// What Codex was sent (#1418): plus-B's 200 and frames, then
-// server_is_overloaded, and sub2api the same. With patience, the agent's
-// stream is the reply of the one asked again, and nothing of the failures.
-func TestCodexStreamWaitsOutOverloadedGroup(t *testing.T) {
+func TestCodexStreamEndsAtOverload(t *testing.T) {
 	fresh(t)
 	failed := reply{200, "text/event-stream", sse(append(slices.Clone(overloadedLead), overloadedFailed)...)}
 	done := reply{200, "text/event-stream", sse(
@@ -82,11 +35,9 @@ func TestCodexStreamWaitsOutOverloadedGroup(t *testing.T) {
 	b := &scripted{replies: []reply{failed}}
 	responsesOn(t, "a", a)
 	responsesOn(t, "b", b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	code, body := sendTo(New(), "/v1/responses", `{"model":"group/g","stream":true,"input":"hi"}`)
-	if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "server_is_overloaded") || a.n != 2 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body := sendTo(New(), "/v1/responses", strings.Replace(codexAsk, "group/g", "auto/m", 1))
+	if code != 200 || strings.Contains(body, "hello") || !strings.Contains(body, "server_is_overloaded") || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %q (a %d, b %d)", code, body, a.n, b.n)
 	}
 }
@@ -122,23 +73,10 @@ func (s *slowFrames) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, s.then(n))
 }
 
-// Codex counts only events toward its stream idle timeout, not the
-// comments it is kept alive with (fadenoob on Discord: "stream
-// disconnected before completion: idle timeout waiting for SSE", Codex
-// reconnecting turn after turn). Each held try waited up to its own 4
-// minutes, so a second one held after a first that failed late kept Codex
-// past its 300s with no event. Now, once Codex has gone agentQuietMost
-// with none, the try held goes to it as it is, and the next one's reply
-// follows; a group's pause that would run past it isn't waited.
-//
-// Room on both sides (#1800): a fails 1.3s before Codex's quiet limit
-// here, so a busy machine's lag doesn't carry a's failure past it to go
-// as it is; the bounds sit over a second from both what is expected and
-// what the old waits would take.
 func TestCodexHeardWithinItsIdleTimeout(t *testing.T) {
-	k, w, q := keepHeldAfter, watchEvery, agentQuietMost
-	keepHeldAfter, watchEvery, agentQuietMost = 50*time.Millisecond, 10*time.Millisecond, 2*time.Second
-	t.Cleanup(func() { keepHeldAfter, watchEvery, agentQuietMost = k, w, q })
+	w := watchEvery
+	watchEvery = 10 * time.Millisecond
+	t.Cleanup(func() { watchEvery = w })
 	fresh(t)
 	const wait = 4 * time.Second
 	a := &slowFrames{wait: 700 * time.Millisecond, then: func(int) string { return sse(overloadedFailed) }}
@@ -153,13 +91,11 @@ func TestCodexHeardWithinItsIdleTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	gw := httptest.NewServer(New().Handler())
 	t.Cleanup(gw.Close)
 	start := time.Now()
-	res, err := http.Post(gw.URL+"/v1/responses", "application/json", strings.NewReader(codexAsk))
+	res, err := http.Post(gw.URL+"/v1/responses", "application/json", strings.NewReader(strings.Replace(codexAsk, "group/g", "auto/m", 1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,18 +118,14 @@ func TestCodexHeardWithinItsIdleTimeout(t *testing.T) {
 	if first == 0 || first > 3500*time.Millisecond {
 		t.Fatalf("Codex's first event came after %s:\n%s", first, got.String())
 	}
-	if !strings.Contains(got.String(), "hello") || strings.Contains(got.String(), "server_is_overloaded") {
+	if strings.Contains(got.String(), "hello") || !strings.Contains(got.String(), "server_is_overloaded") || a.n != 1 || b.n != 0 {
 		t.Fatalf("the stream:\n%s", got.String())
 	}
 
-	// a group's pause past it: Codex has the failure, not the wait
 	fresh(t)
 	a.n, b.n = 0, 0
 	a.wait, b.wait = 600*time.Millisecond, 600*time.Millisecond
 	b.then = a.then
-	k2 := retryPause
-	retryPause = 10 * time.Second
-	t.Cleanup(func() { retryPause = k2 })
 	for id, up := range map[string]http.Handler{"a": a, "b": b} {
 		srv := httptest.NewServer(up)
 		t.Cleanup(srv.Close)
@@ -201,21 +133,17 @@ func TestCodexHeardWithinItsIdleTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	gw2 := httptest.NewServer(New().Handler())
 	t.Cleanup(gw2.Close)
 	start = time.Now()
-	res2, err := http.Post(gw2.URL+"/v1/responses", "application/json", strings.NewReader(codexAsk))
+	res2, err := http.Post(gw2.URL+"/v1/responses", "application/json", strings.NewReader(strings.Replace(codexAsk, "group/g", "auto/m", 1)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(res2.Body)
 	res2.Body.Close()
-	// a's failure at 0.6s and b's at 1.2s; the pause waited would make it
-	// 11.2s
-	if took := time.Since(start); took > 6*time.Second || !strings.Contains(string(body), "server_is_overloaded") {
+	if took := time.Since(start); took > 3*time.Second || !strings.Contains(string(body), "server_is_overloaded") || a.n != 1 || b.n != 0 {
 		t.Fatalf("after %s (a %d, b %d):\n%s", took, a.n, b.n, body)
 	}
 }

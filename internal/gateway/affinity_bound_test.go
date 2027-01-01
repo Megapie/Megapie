@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"testing"
@@ -22,12 +21,6 @@ func resetAffinityMapsForTest(t *testing.T) {
 		sticks.forks = map[string]string{}
 		sticks.from, sticks.mod = "", time.Time{}
 		sticks.Unlock()
-		refusedSeals.Lock()
-		refusedSeals.m = map[string]sealsRefused{}
-		refusedSeals.Unlock()
-		overflowLearned.Lock()
-		overflowLearned.m = map[string]map[string]refusedLong{}
-		overflowLearned.Unlock()
 	}
 	clearAll()
 	t.Cleanup(func() {
@@ -91,38 +84,6 @@ func TestAnsweredBoundsSticksInMemory(t *testing.T) {
 }
 
 func TestSiblingConversationMapsBoundedInMemory(t *testing.T) {
-	t.Run("refusedSeals", func(t *testing.T) {
-		resetAffinityMapsForTest(t)
-		seal := sha256.Sum256([]byte("enc-foreign"))
-		base := time.Now().Add(-20 * time.Minute)
-		refusedSeals.Lock()
-		refusedSeals.m["g|stale|acct-a"] = sealsRefused{at: base, seals: map[[sha256.Size]byte]bool{seal: true}}
-		for i := range sticksKept*2 - 1 {
-			refusedSeals.m[fmt.Sprintf("g|conv-%05d|acct-a", i)] = sealsRefused{
-				at:    base.Add(time.Minute + time.Duration(i)*time.Millisecond),
-				seals: map[[sha256.Size]byte]bool{seal: true},
-			}
-		}
-		refusedSeals.Unlock()
-
-		noteRefused("g|newest", "acct-a", [][sha256.Size]byte{seal})
-
-		refusedSeals.Lock()
-		got := len(refusedSeals.m)
-		_, hasStale := refusedSeals.m["g|stale|acct-a"]
-		refusedSeals.Unlock()
-		if got != sticksKept {
-			t.Fatalf("refusedSeals.m holds %d entries past %d, want %d", got, sticksKept*2, sticksKept)
-		}
-		if hasStale {
-			t.Fatal("refusedSeals.m kept the oldest entry past capacity")
-		}
-		body := []byte(`{"input":[{"type":"reasoning","encrypted_content":"enc-foreign"},{"type":"message","role":"user","content":"hi"}]}`)
-		if _, stripped := withoutRefused("g|newest", "acct-a", body); !stripped {
-			t.Fatal("refusedSeals.m dropped the newest refused seal")
-		}
-	})
-
 	t.Run("forks", func(t *testing.T) {
 		resetAffinityMapsForTest(t)
 		base := time.Now().Add(-20 * time.Minute)
@@ -160,35 +121,4 @@ func TestSiblingConversationMapsBoundedInMemory(t *testing.T) {
 		}
 	})
 
-	t.Run("overflowLearned", func(t *testing.T) {
-		resetAffinityMapsForTest(t)
-		c1 := candidate{p: provider.Provider{ID: "a"}, model: "small", rest: "a"}
-		c2 := candidate{p: provider.Provider{ID: "b"}, model: "big", rest: "b"}
-		base := time.Now().Add(-20 * time.Minute)
-		overflowLearned.Lock()
-		overflowLearned.m["g|stale"] = map[string]refusedLong{"a\x00small": {at: base, bytes: 1000}}
-		for i := range sticksKept*2 - 1 {
-			overflowLearned.m[fmt.Sprintf("g|conv-%05d", i)] = map[string]refusedLong{
-				"a\x00small": {at: base.Add(time.Minute + time.Duration(i)*time.Millisecond), bytes: 1000},
-			}
-		}
-		overflowLearned.Unlock()
-
-		noteOverflow("g|newest", &c1, 1000)
-
-		overflowLearned.Lock()
-		got := len(overflowLearned.m)
-		_, hasStale := overflowLearned.m["g|stale"]
-		overflowLearned.Unlock()
-		if got != sticksKept {
-			t.Fatalf("overflowLearned.m holds %d entries past %d, want %d", got, sticksKept*2, sticksKept)
-		}
-		if hasStale {
-			t.Fatal("overflowLearned.m kept the oldest entry past capacity")
-		}
-		cs, _ := behindOverflow("g|newest", []candidate{c1, c2}, planned{order: []Weighed{{ID: "a"}, {ID: "b"}}}, 1200)
-		if cs[0].p.ID != "b" {
-			t.Fatalf("behindOverflow lost the newest refusal: %s leads", cs[0].p.ID)
-		}
-	})
 }

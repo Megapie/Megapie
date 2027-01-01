@@ -18,7 +18,11 @@ type generationAttempt struct {
 	call   *Call
 	route  *Route
 	try    *Try
+	live   *liveRow
+	prompt func() *Prompt
 
+	before   int64 // live's content as the try began
+	letGo    bool  // the request was ended from here, not by its vendor
 	dispatch time.Time
 	wire     wireAt
 	net      netTrace
@@ -26,14 +30,11 @@ type generationAttempt struct {
 	entry    func() (string, string)
 }
 
-func (a *generationAttempt) begin(log *trace, asker *backAsker) {
+func (a *generationAttempt) begin(log *trace) {
 	c, t, hw := a.member, a.try, a.reply
+	a.before = a.live.content()
 	hw.first.start = t.Start
-	first := log.firstContent(a.route)
-	hw.first.onFirst = func(ms int64) {
-		asker.answered()
-		first(ms)
-	}
+	hw.first.onFirst = log.firstContent(a.route)
 	window := windowOf(c.p, c.model)
 	log.update(a.route, func(r *Route) {
 		r.startTry(c, t)
@@ -45,35 +46,12 @@ func (a *generationAttempt) begin(log *trace, asker *backAsker) {
 	})
 }
 
-// A translated stream cut off at its token limit can ask again on the
-// same account. Only the first try waited for the slot.
-func (a *generationAttempt) again(log *trace, msg string) {
-	now := time.Now()
-	written := a.net.again()
-	t := a.try
-	timing := written.timing(t.Start, t.Queued)
-	message := a.member.p.MaskError(msg)
-	log.update(a.route, func(r *Route) {
-		was := &r.Tries[len(r.Tries)-1]
-		was.Done, was.Status, was.Error, was.Fail = true, http.StatusBadGateway, message, failRoom
-		was.Millis, was.Net = now.Sub(t.Start).Milliseconds(), timing
-		t.Start, t.Queued = now, 0
-		a.dispatch = now
-		r.Tries = append(r.Tries, *t)
-	})
-	a.reply.startOver(now)
-}
-
-func (a *generationAttempt) send(s *Server, ctx context.Context, seat attemptSeat, body []byte, more *voidAsk) {
+func (a *generationAttempt) send(s *Server, ctx context.Context, seat attemptSeat, body []byte) {
 	defer seat.release.finish()
 	c, hw, r := a.member, a.reply, a.req
 	ctx, stop := context.WithCancel(withWireAt(ctx, &a.wire))
 	defer stop()
 	hw.stop, hw.name = stop, c.p.Name
-	ctx = withVoidAsk(ctx, more)
-	if more != nil {
-		more.again = func(msg string) { a.again(&s.trace, msg) }
-	}
 	if magpieAsks(r) {
 		hw.tierStamp = func(h http.Header) { stampTier(h, c.p, a.wire.tier) }
 	}
@@ -84,7 +62,7 @@ func (a *generationAttempt) send(s *Server, ctx context.Context, seat attemptSea
 		ctx, a.picks = provider.WithAutoPicks(ctx, func(m string) { noteMember(hw, r, c.p, m) })
 	}
 	ctx = a.net.track(ctx)
-	hw.sending = a.net.sending
+
 	ctx = withReplySink(ctx, c.p.ID, hw.heardUpstream)
 	if c.p.IsRemoteMagpie() {
 		ctx = withThereSink(ctx, c.p.ID, hw.setThere)
@@ -100,6 +78,7 @@ func (a *generationAttempt) send(s *Server, ctx context.Context, seat attemptSea
 	defer notePhase(ctx, phaseUpstream)()
 	a.dispatch = time.Now()
 	a.call.Status, a.call.Error = s.attempt(hw, r.WithContext(ctx), a.from, c.p, c.model, body, a.call)
+	a.letGo = ctx.Err() != nil
 }
 
 func (a *generationAttempt) finish(first time.Time, tierAsked string) (time.Time, generationUsage) {
@@ -125,6 +104,9 @@ func (a *generationAttempt) finish(first time.Time, tierAsked string) (time.Time
 	}
 	if a.picks != nil {
 		t.Auto = a.picks()
+		if n := len(t.Auto); n > 0 && t.Status == http.StatusBadRequest && provider.CopilotRefusal([]byte(t.Error)) {
+			t.Auto[n-1].Refused = t.Error
+		}
 	}
 	if a.entry != nil {
 		t.Entry, t.EntryWhy = a.entry()
@@ -146,7 +128,18 @@ func (a *generationAttempt) finish(first time.Time, tierAsked string) (time.Time
 		to.offset = written.sentAt(a.dispatch).Sub(t.Start)
 	}
 	to.endpoint = endpointOf(a.req, a.from, call.To, c.p, c.model)
-	bill := generationUsage{target: to, attempt: t, reply: hw, tierAsked: tierAsked}
+	bill := generationUsage{target: to, attempt: t, reply: hw, tierAsked: tierAsked, proto: a.from, live: a.live, before: a.before, prompt: a.prompt}
+	bill.took = call.Status < 400 && call.Error == "" || a.letGo && a.underWay(!written.last.wrote.IsZero())
 	bill.timing(call, first, written.last.getConn, written.last.wrote)
 	return ended, bill
+}
+
+// underWay says the vendor was at the request, wrote being whether that went
+// out whole: it had said nothing yet, or no failure.
+func (a *generationAttempt) underWay(wrote bool) bool {
+	status := int32(0)
+	if u := upBytesOf(a.req.Context()); u != nil {
+		status = u.status.Load()
+	}
+	return (wrote || status > 0) && status < 400 && !a.reply.errored
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -29,10 +30,7 @@ func TestTokenFloor(t *testing.T) {
 	}
 }
 
-// A provider that turns away a request for a reply of a token or two
-// (#64: "max_tokens must be greater than 2", to an app checking the model
-// is up) is asked again for the least it gives, and the app gets a reply.
-func TestTooFewTokensAskedAgain(t *testing.T) {
+func TestTooFewTokensPreserveRequestedLimit(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	var asked []int
@@ -57,32 +55,27 @@ func TestTooFewTokensAskedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, body := post(t, "/v1/chat/completions", `{"model":"bai/m1","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, `"ok"`) {
+	if code != 400 || !strings.Contains(body, "max_tokens must be greater than 2") {
 		t.Fatalf("status %d: %s", code, body)
 	}
-	if len(asked) != 2 || asked[0] != 1 || asked[1] != 3 {
+	if len(asked) != 1 || asked[0] != 1 {
 		t.Fatalf("asked for %v tokens", asked)
 	}
 
-	// once is enough: a provider that still says no is the app's to see
 	asked, stubborn = nil, true
 	code, _ = post(t, "/v1/chat/completions", `{"model":"bai/m1","max_tokens":2,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 400 || len(asked) != 2 {
+	if code != 400 || len(asked) != 1 || asked[0] != 2 {
 		t.Fatalf("%d after %v", code, asked)
 	}
 	// and a request that didn't ask for a length isn't sent again
 	asked = nil
 	code, _ = post(t, "/v1/chat/completions", `{"model":"bai/m1","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 400 || len(asked) != 1 {
+	if code != 400 || len(asked) != 1 || asked[0] != 0 {
 		t.Fatalf("%d after %v", code, asked)
 	}
 	stubborn = false
 }
 
-// A floor said with >= or > (Command Code's "Expected a value >= 16") is
-// read as well, whichever way the error reaches the classifier: an
-// Anthropic client's error is magpie's own re-encoding of the vendor's,
-// and a vendor may send the sign escaped itself (#260).
 func TestTooFewTokensSaidWithSigns(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -132,10 +125,10 @@ func TestTooFewTokensSaidWithSigns(t *testing.T) {
 		} {
 			said, asked = c.said, nil
 			code, body := post(t, q.path, q.body)
-			if code != 200 || !strings.Contains(body, `"ok"`) {
+			if code != 400 || gjson.Get(body, "error.message").String() != gjson.Get(c.said, "error.message").String() || tokenFloor([]byte(c.said)) != c.want {
 				t.Errorf("%s, %s: status %d: %s", q.path, c.said, code, body)
 			}
-			if len(asked) != 2 || asked[0] != 1 || asked[1] != c.want {
+			if len(asked) != 1 || asked[0] != 1 {
 				t.Errorf("%s, %s: asked for %v tokens", q.path, c.said, asked)
 			}
 		}

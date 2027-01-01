@@ -56,7 +56,14 @@ func TestCodexAccountWeighedByItsListsMost(t *testing.T) {
 		}
 		return out
 	}
-	ask := func(words int, cs ...candidate) ([]candidate, planned, []candidate, []Weighed) {
+	skipped := func(rows []Weighed) []string {
+		var ids []string
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		return ids
+	}
+	ask := func(words int, cs ...candidate) ([]candidate, planned, []Weighed) {
 		t.Helper()
 		var pl planned
 		for _, c := range cs {
@@ -68,35 +75,29 @@ func TestCodexAccountWeighedByItsListsMost(t *testing.T) {
 
 	// about 600K tokens (five bytes a word, four a token): past both
 	// windows, within both mosts
-	got, pl, small, smallW := ask(480000, codex, oth, big)
-	if !slices.Equal(ids(got), []string{"codex", "big"}) || !slices.Equal(ids(small), []string{"other"}) {
-		t.Fatalf("about 600K tokens: asked %v, left out %v; want the Codex account asked and the other vendor left out", ids(got), ids(small))
+	got, pl, smallW := ask(480000, codex, oth, big)
+	if !slices.Equal(ids(got), []string{"codex", "big"}) || !slices.Equal(skipped(smallW), []string{"other"}) {
+		t.Fatalf("about 600K tokens: asked %v, left out %v; want the Codex account asked and the other vendor left out", ids(got), skipped(smallW))
 	}
 	if len(pl.order) != 2 || len(smallW) != 1 || smallW[0].Window != 500000 {
 		t.Fatalf("about 600K tokens: order %+v, left %+v", pl.order, smallW)
 	}
-	if !holds(&codex, 600000) || holds(&oth, 600000) {
-		t.Fatalf("holds 600K: Codex %v, other %v; want true, false", holds(&codex, 600000), holds(&oth, 600000))
-	}
 
 	// about 900K tokens: past the Codex account's most too, which the
 	// trace tells as its window
-	got, _, small, smallW = ask(720000, codex, oth, big)
-	if !slices.Equal(ids(got), []string{"big"}) || !slices.Equal(ids(small), []string{"codex", "other"}) {
-		t.Fatalf("about 900K tokens: asked %v, left out %v", ids(got), ids(small))
+	got, _, smallW = ask(720000, codex, oth, big)
+	if !slices.Equal(ids(got), []string{"big"}) || !slices.Equal(skipped(smallW), []string{"codex", "other"}) {
+		t.Fatalf("about 900K tokens: asked %v, left out %v", ids(got), skipped(smallW))
 	}
 	if len(smallW) != 2 || smallW[0].Window != 872000 || smallW[1].Window != 500000 {
 		t.Fatalf("about 900K tokens: left %+v, want the Codex account's 872000 and the other's 500000", smallW)
-	}
-	if holds(&codex, 900000) {
-		t.Fatal("the Codex account holds 900K tokens, past its most")
 	}
 
 	// a window the user set on the model is the one weighed
 	own := codex
 	own.p.Contexts = map[string]int{model: 500000}
-	got, _, small, _ = ask(480000, own, big)
-	if !slices.Equal(ids(got), []string{"big"}) || !slices.Equal(ids(small), []string{"codex"}) {
-		t.Fatalf("the user's own 500K: asked %v, left out %v", ids(got), ids(small))
+	got, _, smallW = ask(480000, own, big)
+	if !slices.Equal(ids(got), []string{"big"}) || !slices.Equal(skipped(smallW), []string{"codex"}) {
+		t.Fatalf("the user's own 500K: asked %v, left out %v", ids(got), skipped(smallW))
 	}
 }

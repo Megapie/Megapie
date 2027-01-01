@@ -64,13 +64,14 @@ func keyLimited(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		size, model := r.ContentLength, ""
-		// a compressed body (#1223) is reserved at its decoded size and model
-		costCap := slices.ContainsFunc(limits, func(l *access.Limit) bool { return l.Cost > 0 })
+		var size, reply int64
+		var model string
 		if rt {
 			// no body: the model is named in the query
-			size, model = 0, strings.TrimSpace(r.URL.Query().Get("model"))
-		} else if enc := r.Header.Get("Content-Encoding"); costCap || scoped || size < 0 || (enc != "" && !strings.EqualFold(enc, "identity")) {
+			model = strings.TrimSpace(r.URL.Query().Get("model"))
+		} else {
+			// read decoded (#1223), for its size, its model and the most it
+			// asks its reply to hold
 			// a turn on Codex's own path reads to its own limit (codexBackend)
 			var most int64
 			if strings.HasPrefix(r.URL.Path, CodexPath+"/") {
@@ -82,7 +83,7 @@ func keyLimited(next http.Handler) http.Handler {
 				return
 			}
 			r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(b)), int64(len(b))
-			size, model = int64(len(b)), modelOf(b)
+			size, model, reply = int64(len(b)), modelOf(b), int64(bodyOutput(protoOfPath(r.URL.Path), b))
 		}
 		// a Gemini call names its model in its path, not its body: held
 		// at that model's price, and to a limit of it (#8933)
@@ -90,7 +91,7 @@ func keyLimited(next http.Handler) http.Handler {
 			model = m
 		}
 		now := limitClock()
-		release, spent, err := reserveFor(who, size, model, now)
+		release, spent, err := reserveFor(who, size, reply, model, now)
 		if err != nil {
 			status, errType := http.StatusServiceUnavailable, "gateway_key_limit_off"
 			var refused gwbudget.Refusal
@@ -102,8 +103,11 @@ func keyLimited(next http.Handler) http.Handler {
 					w.Header().Set(remoteKeyLimitHeader, refused.ResetAt().Format(time.RFC3339))
 				}
 			}
-			// the Anthropic and OpenAI SDKs would otherwise retry a 429 or 503
-			w.Header().Set("X-Should-Retry", "false")
+			// the Anthropic and OpenAI SDKs would otherwise retry a 429 or
+			// 503, as they should one held for requests about to end
+			if refused == nil || !refused.Held() {
+				w.Header().Set("X-Should-Retry", "false")
+			}
 			writeError(w, protoOfPath(r.URL.Path), status, err.Error())
 			keyTurnedAway(r, now, model, status, errType, err.Error())
 			return
@@ -136,7 +140,7 @@ func withSpent(r *http.Request, who access.Identity, spent []access.SpentScope) 
 // gateway's budget point (gwbudget): its release, or why it isn't let in,
 // a gwbudget.Refusal or, for a key held to a limit while no limiter serves
 // it, gwbudget.ErrUnlimited. A request without a limit is let in as it is.
-func reserveFor(who access.Identity, size int64, model string, now time.Time) (release func(), spent []access.SpentScope, err error) {
+func reserveFor(who access.Identity, size, reply int64, model string, now time.Time) (release func(), spent []access.SpentScope, err error) {
 	l, err := gwbudget.Limiting(who)
 	if err != nil {
 		return nil, nil, err
@@ -144,7 +148,7 @@ func reserveFor(who access.Identity, size int64, model string, now time.Time) (r
 	if l == nil {
 		return func() {}, nil, nil
 	}
-	return l.Reserve(who, size, model, now)
+	return l.Reserve(who, size, reply, model, now)
 }
 
 // geminiPathModel is the model of a call to /v1beta/models/{model}:{method},

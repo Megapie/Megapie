@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding"
 	"encoding/binary"
@@ -61,6 +62,16 @@ func decodeJSONView(data []byte, dst any) error { return decodeJSONIn(data, dst,
 // of what it allocated.
 func decodeJSONFacts(data []byte, dst any) error { return decodeJSONIn(data, dst, shareText) }
 
+// decodeReply is decodeJSON of what a vendor sends, an event of its stream
+// or a whole reply, read value by value: one of another kind than its API
+// gives is left out alone, and errLeftOut says one was, everything else
+// being in dst. A number where a whole one belongs is read however it is
+// written and cut to it, as seqOf reads one: JSON's 100.0 is 100.
+func decodeReply(data []byte, dst any) error { return decodeJSONIn(data, dst, byValue) }
+
+// errLeftOut: decodeReply read the rest and left something out.
+var errLeftOut = errors.New("a value of another kind left out")
+
 // jsonShare is how much of the bytes it decodes a decodeJSON shares.
 type jsonShare uint8
 
@@ -68,6 +79,8 @@ const (
 	copyAll   jsonShare = iota // decodeJSON: a copy, but of a held body
 	shareRaw                   // decodeJSONView: raw values shared
 	shareText                  // decodeJSONFacts: plain ASCII strings too
+
+	byValue jsonShare = 4 // beside one of them: decodeReply
 )
 
 func decodeJSONIn(data []byte, dst any, share jsonShare) error {
@@ -122,11 +135,12 @@ func decodeValid(data []byte, dst any, v reflect.Value, members []memberSpan, sh
 		}
 		return json.Unmarshal(append(data[:start+1:start+1], close), dst)
 	}
-	if err := fillJSONIn(trimJSON(data), v.Elem(), members, share); err != nil {
+	err := fillJSONIn(trimJSON(data), v.Elem(), members, share)
+	if err != nil && err != errLeftOut {
 		v.Elem().SetZero()
 		return json.Unmarshal(data, dst)
 	}
-	return nil
+	return err
 }
 
 // heldBodies are the request bodies being served (holdBody). A raw value
@@ -513,6 +527,20 @@ func fillJSON(raw []byte, v reflect.Value, share jsonShare) error {
 	return fillJSONIn(raw, v, nil, share)
 }
 
+// fillAlone fills v, by value, with a value fillJSON gave err for: encoding/json
+// reads it by itself, and one of another kind than v is left out.
+func fillAlone(raw []byte, v reflect.Value, err error) error {
+	if err == errLeftOut {
+		return err // a part of it was; the rest is in v
+	}
+	v.SetZero()
+	if json.Unmarshal(raw, v.Addr().Interface()) == nil {
+		return nil
+	}
+	v.SetZero()
+	return errLeftOut
+}
+
 // fillJSONIn is fillJSON with where raw's members are, when known
 // (longBody): a struct or map at raw's top is filled from them. share
 // is decodeJSONView's: every raw value is raw's own bytes.
@@ -523,7 +551,7 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonSha
 		return nil
 	}
 	if t == rawMessageType {
-		if share != copyAll || inHeldBody(raw) {
+		if share&^byValue != copyAll || inHeldBody(raw) {
 			// the request's own body, which nothing writes to: shared,
 			// and capped so an append to it can't write over the body
 			v.SetBytes(raw[:len(raw):len(raw)])
@@ -557,7 +585,7 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonSha
 		if raw[0] != '"' {
 			return errSlowJSON
 		}
-		if share == shareText && len(raw) >= 2 && raw[len(raw)-1] == '"' {
+		if share&^byValue == shareText && len(raw) >= 2 && raw[len(raw)-1] == '"' {
 			if in := raw[1 : len(raw)-1]; plainASCII(in) {
 				v.SetString(unsafe.String(unsafe.SliceData(in), len(in)))
 				return nil
@@ -596,7 +624,7 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonSha
 		// request's commonest allocations
 		var few uint64
 		var many []bool
-		var err error
+		var err, left error
 		eachMemberIn(raw, members, func(key, val []byte) bool {
 			name, ok := keyName(key)
 			if !ok {
@@ -621,9 +649,12 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonSha
 				return false
 			}
 			err = fillJSON(val, v.Field(f.index[i]), share)
+			if err != nil && share&byValue != 0 {
+				left, err = cmp.Or(fillAlone(val, v.Field(f.index[i]), err), left), nil
+			}
 			return err == nil
 		})
-		return err
+		return cmp.Or(err, left)
 	case reflect.Slice:
 		if t.Elem().Kind() == reflect.Uint8 {
 			return errSlowJSON // base64, or bytes of a type of their own
@@ -669,16 +700,19 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonSha
 		if many != nil {
 			elems = many.els
 		}
-		var err error
+		var err, left error
 		for i, el := range elems {
 			if err = fillJSON(el, v.Index(i), share); err != nil {
-				break
+				if share&byValue == 0 {
+					break
+				}
+				left, err = cmp.Or(fillAlone(el, v.Index(i), err), left), nil
 			}
 		}
 		if many != nil {
 			many.done()
 		}
-		return err
+		return cmp.Or(err, left)
 	case reflect.Map:
 		if t.Key() != stringType {
 			return errSlowJSON
@@ -732,6 +766,13 @@ func fillJSONIn(raw []byte, v reflect.Value, members []memberSpan, share jsonSha
 			v.SetFloat(n)
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			n, err := strconv.ParseInt(s, 10, 64)
+			if err != nil && share&byValue != 0 {
+				var f float64
+				if f, err = strconv.ParseFloat(s, 64); f >= 1<<63 || f < -1<<63 {
+					return errSlowJSON
+				}
+				n = int64(f)
+			}
 			if err != nil || v.OverflowInt(n) {
 				return errSlowJSON
 			}

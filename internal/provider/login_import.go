@@ -36,9 +36,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/yetone/magpie/internal/netproxy"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // loginImport is one account read from a file.
@@ -376,12 +373,6 @@ type ImportOptions struct {
 	// AccessOnly keeps ChatGPT accounts access token only
 	// (ImportCodexAccessOnly).
 	AccessOnly bool
-	// Proxy, when set, is the one this import's requests go through (a
-	// ChatGPT sign-in's refresh), as netproxy.With takes it: "direct"
-	// for none, an address, or a saved proxy. It is this import's alone,
-	// kept as no account's proxy nor the global one. Unset, each goes
-	// through the proxy of the account it is (importLogin).
-	Proxy *string
 	// Target, when set, is the one account the import may update. An
 	// entry for another, or one whose file doesn't say whose it is, is
 	// "rejected" with nothing asked of the vendor, and so is every entry
@@ -400,13 +391,6 @@ type ImportTarget struct {
 
 // ImportLoginsWith is ImportLogins with an import's choices.
 func ImportLoginsWith(ctx context.Context, agent string, files []string, o ImportOptions) ([]ImportedAccount, error) {
-	if o.Proxy != nil {
-		if err := settings.CheckProxy(*o.Proxy); err != nil {
-			return nil, err
-		}
-		p := strings.TrimSpace(*o.Proxy)
-		o.Proxy = &p
-	}
 	if t := o.Target; t != nil {
 		t = &ImportTarget{Email: strings.TrimSpace(t.Email), Workspace: strings.TrimSpace(t.Workspace)}
 		if t.Email == "" || t.Workspace == "" {
@@ -429,9 +413,6 @@ func importLogins(ctx context.Context, agent string, files []string, o ImportOpt
 	accessOnly := o.AccessOnly
 	if accessOnly && agent != "codex" {
 		return nil, fmt.Errorf("only ChatGPT accounts can be kept access token only")
-	}
-	if settings.AccountDiscoveryOff() {
-		return nil, errAccountDiscoveryOff
 	}
 	if agent != "codex" && agent != "claude" {
 		return nil, fmt.Errorf("accounts can't be imported for %s", agent)
@@ -725,31 +706,6 @@ func importWho(agent string, e loginImport) (email, workspace string) {
 	return cmp.Or(claimString(id, "email"), e.email), cmp.Or(claimString(id, "https://api.openai.com/auth", "chatgpt_account_id"), e.accountID)
 }
 
-// importOwner is the ChatGPT account in kept the file says e is
-// (importWho): "" when it says none, or two could be it (one email's
-// Plus and Team seat, the file naming no workspace).
-func importOwner(e loginImport, kept []savedLogin) string {
-	email, ws := importWho("codex", e)
-	if email == "" {
-		return ""
-	}
-	user := ""
-	for _, k := range kept {
-		if k.Agent != "codex" {
-			continue
-		}
-		ke, kw := codexWho(k.Auth)
-		if !strings.EqualFold(ke, email) || (ws != "" && kw != ws) {
-			continue
-		}
-		if user != "" && !strings.EqualFold(user, k.User) {
-			return ""
-		}
-		user = k.User
-	}
-	return user
-}
-
 // importLogin checks one account as a sign-in is finished and keeps it.
 func importLogin(ctx context.Context, agent string, e loginImport, name string, kept []savedLogin, o ImportOptions) ImportedAccount {
 	fail := func(msg string) ImportedAccount {
@@ -766,15 +722,6 @@ func importLogin(ctx context.Context, agent string, e loginImport, name string, 
 	var err error
 	switch agent {
 	case "codex":
-		// through the proxy the account's requests go through: its own
-		// when the file says it is one magpie has, else the
-		// subscription's, never the global one alone (xjdata on X: a
-		// Docker magpie reaching ChatGPT only through the account's)
-		if o.Proxy != nil {
-			ctx = netproxy.With(ctx, *o.Proxy)
-		} else {
-			ctx = ViaLogin(ctx, "codex", importOwner(e, kept))
-		}
 		raw := map[string]any{"tokens": map[string]any{"refresh_token": e.refreshToken}}
 		if _, err := codexRefresh(ctx, raw, codexRefreshForced); err != nil {
 			return refused("ChatGPT", err)

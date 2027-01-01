@@ -98,6 +98,7 @@ func ccHaha(home string) *Agent {
 	// keyActive is activeId as it was ("-": none), keyEntry the user's own
 	// Magpie entry as it was, keyMade the id of one magpie added, keyNew a
 	// file magpie made
+	keyOrder := key("generatedOrder")
 	keyActive, keyEntry, keyMade, keyNew := key("active"), key("entry"), key("made"), key("new")
 	index := func() (gjson.Result, bool) {
 		raw, err := edit.Read(path)
@@ -133,14 +134,26 @@ func ccHaha(home string) *Agent {
 		_, p := active(idx)
 		return strings.TrimSuffix(p.Get("models.main").String(), "[1m]")
 	}
-	// ours: cc-haha runs a model of magpie's through a Magpie entry
+	// mine is the entry magpie connected cc-haha with: the one it added, or
+	// the user's own Magpie entry it took
+	mine := func() string {
+		held := peek(keyMade, keyEntry)
+		return cmp.Or(held[keyMade], gjson.Get(held[keyEntry], "id").String())
+	}
+	// ours: cc-haha is on that entry, or on another of its Magpie preset
+	// with a model of magpie's
 	ours := func() bool {
 		idx, ok := index()
 		if !ok {
 			return false
 		}
 		i, p := active(idx)
-		return i >= 0 && p.Get("presetId").String() == ccHahaPreset && isMagpie(strings.TrimSuffix(p.Get("models.main").String(), "[1m]"))
+		if i < 0 {
+			return false
+		}
+		id := mine()
+		return id != "" && p.Get("id").String() == id ||
+			p.Get("presetId").String() == ccHahaPreset && isMagpie(strings.TrimSuffix(p.Get("models.main").String(), "[1m]"))
 	}
 	connect := func(ref string) error {
 		raw, err := edit.Read(path)
@@ -173,7 +186,7 @@ func ccHaha(home string) *Agent {
 			}
 		}
 		if !ours() {
-			forget(keyActive, keyEntry, keyMade, keyNew)
+			forget(keyActive, keyEntry, keyMade, keyNew, keyOrder)
 			was := "-"
 			if a := idx.Get("activeId"); a.Exists() {
 				was = a.Raw
@@ -216,6 +229,13 @@ func ccHaha(home string) *Agent {
 			elems = append(elems, b)
 		}
 		order := ccHahaOrder(idx, providers, id)
+		if !idx.Get("providerOrder").Exists() {
+			generated, err := json.Marshal(order)
+			if err != nil {
+				return err
+			}
+			stash(map[string]string{keyOrder: string(generated)})
+		}
 		if made {
 			if err := os.MkdirAll(dir, 0o700); err != nil {
 				return err
@@ -247,27 +267,27 @@ func ccHaha(home string) *Agent {
 		if err != nil {
 			return err
 		}
-		_, cur := active(idx)
-		curID := cur.Get("id").String()
-		madeFile := unstash(keyNew) != ""
-		madeID := unstash(keyMade)
-		wasEntry := unstash(keyEntry)
-		wasActive := unstash(keyActive)
+		// what the user had stays stashed until it is written back
+		held := peek(keyActive, keyEntry, keyMade, keyNew, keyOrder)
+		madeID, wasEntry, wasActive := held[keyMade], held[keyEntry], held[keyActive]
 		providers := idx.Get("providers").Array()
 		// id is magpie's entry: the one cc-haha is on, else the one magpie
 		// connected with
-		id := cmp.Or(madeID, gjson.Get(wasEntry, "id").String())
-		on := ours() || id != "" && curID == id
+		id, on := mine(), ours()
 		if on {
-			id = curID
+			_, cur := active(idx)
+			id = cur.Get("id").String()
 		} else if id == "" || !slices.ContainsFunc(providers, func(p gjson.Result) bool { return p.Get("id").String() == id }) {
+			forgetValues(held)
 			return nil // the user has taken it out
 		}
 		elems := make([]json.RawMessage, 0, len(providers))
-		var order []string
+		order := []string{}
 		for _, o := range idx.Get("providerOrder").Array() {
 			order = append(order, o.String())
 		}
+		var generated []string
+		unchanged := json.Unmarshal([]byte(held[keyOrder]), &generated) == nil && slices.Equal(order, generated)
 		for _, p := range providers {
 			pid := p.Get("id").String()
 			switch {
@@ -282,7 +302,9 @@ func ccHaha(home string) *Agent {
 		}
 		set := []edit.KV{{Path: "providers", Value: elems}}
 		var del []string
-		if idx.Get("providerOrder").IsArray() {
+		if unchanged {
+			del = append(del, "providerOrder")
+		} else if idx.Get("providerOrder").IsArray() {
 			set = append(set, edit.KV{Path: "providerOrder", Value: order})
 		}
 		switch {
@@ -308,26 +330,25 @@ func ccHaha(home string) *Agent {
 			if err := edit.WriteAtomic(file, out); err != nil {
 				return err
 			}
-			if madeFile && ccHahaEmpty(file) {
+			if held[keyNew] != "" && ccHahaEmpty(file) {
 				return edit.Remove(file)
 			}
 			return nil
 		}); err != nil {
 			return err
 		}
-		return ccHahaSettingsOff(settings, id)
+		if err := ccHahaSettingsOff(settings, id); err != nil {
+			return err
+		}
+		forgetValues(held)
+		return nil
 	}
 	return atomic(&Agent{
 		ID: ccHahaID, Name: "cc-haha", Icon: "cc-haha",
 		Bin: "cc-haha", Dir: dir, Path: path,
 		sign:     func() bool { return (&Agent{ID: ccHahaID}).HasApp() },
 		ListOnly: true,
-		Unwire: func() error {
-			if ours() {
-				return nil // the model set back does it all
-			}
-			return disconnect()
-		},
+		Unwire:   disconnect,
 		Notice: func() string {
 			if Running(ccHahaApp...) {
 				return noticeCcHaha.String()
@@ -335,7 +356,7 @@ func ccHaha(home string) *Agent {
 			return ""
 		},
 		Sync: func() error {
-			if !ours() {
+			if !ours() || !isMagpie(model()) {
 				return nil
 			}
 			idx, _ := index()
@@ -369,6 +390,7 @@ func ccHaha(home string) *Agent {
 		Fields: []Field{{
 			Key: "model", Label: "model",
 			Get: model,
+			on:  ours,
 			Set: func(v string) error {
 				if isMagpie(v) {
 					return connect(v)

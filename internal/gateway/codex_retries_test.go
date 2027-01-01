@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -84,7 +83,6 @@ func (b *acctBackend) got() string {
 
 // acctsSaying signs Codex in to ChatGPT with acct-1, and magpie to the
 // spares, asked after it in order, on a backend that answers as says does.
-// The pauses are short, not the rounds nor the waits' order.
 func acctsSaying(t *testing.T, says func(acct string, n int) reply, spares ...string) *acctBackend {
 	t.Helper()
 	codexSignedIn(t, spares...)
@@ -96,9 +94,9 @@ func acctsSaying(t *testing.T, says func(acct string, n int) reply, spares ...st
 	b := &acctBackend{says: says}
 	up := httptest.NewServer(b)
 	t.Cleanup(up.Close)
-	was, pause := provider.CodexBase, retryPause
-	provider.CodexBase, retryPause = up.URL+"/backend-api/codex", time.Millisecond
-	t.Cleanup(func() { provider.CodexBase, retryPause = was, pause })
+	was := provider.CodexBase
+	provider.CodexBase = up.URL + "/backend-api/codex"
+	t.Cleanup(func() { provider.CodexBase = was })
 	return b
 }
 
@@ -116,143 +114,102 @@ func turnAs(s *Server, codex bool, model string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// timesAsked is how often each account was asked, in the order first asked.
-func timesAsked(got string) string {
-	n := map[string]int{}
-	var order []string
-	for _, a := range strings.Fields(got) {
-		if n[a]++; n[a] == 1 {
-			order = append(order, a)
-		}
-	}
-	for i, a := range order {
-		order[i] = a + "x" + strconv.Itoa(n[a])
-	}
-	return strings.Join(order, " ")
-}
-
-// A real Codex asks again by itself for a backend that fails: 37 requests
-// for one turn on one that answers 500 to each. Through magpie each of
-// those was asked again too, 216 of the same turn. Each account is asked
-// once now and the failure told, with one ChatGPT account, two or three;
-// an app that goes by Codex's name alone, which may not ask again, has
-// magpie's tries as before.
-func TestCodexTurnAsksEachAccountOnce(t *testing.T) {
-	// 39 asks take seconds on a slow computer, and a reply held that long is
-	// kept alive: it is a 200 then, its failure told inside it
-	held := keepHeldAfter
-	keepHeldAfter = time.Hour
-	t.Cleanup(func() { keepHeldAfter = held })
+func TestCodexTurnDoesNotRepeatBackendFailures(t *testing.T) {
 	for _, f := range []struct {
-		name string
-		says reply
-		told int
-		// what a turn of Codex asks of one, two and three accounts, and
-		// one of an app that goes by its name
-		codex, other [3]string
+		name     string
+		says     reply
+		status   int
+		contains string
 	}{
-		{"500", reply{500, "application/json", backend500}, 500, [3]string{"1", "1 2", "1 2 3"}, [3]string{"1x3", "1x13 2x13", "1x13 2x13 3x13"}},
-		{"503", reply{503, "text/plain", "upstream connect error"}, 503, [3]string{"1", "1 2", "1 2 3"}, [3]string{"1x3", "1x13 2x13", "1x13 2x13 3x13"}},
-		// the connection closed: every account goes the same way, so one
-		// is asked for them all (routeWalk.dropBackend)
-		{"dropped", dropped, 502, [3]string{"1", "1", "1"}, [3]string{"1x3", "1x3", "1x3"}},
-		// Codex's own sign-in is relayed the stream as it came
-		{"cut", cutStream, 200, [3]string{"1", "1 2", "1 2 3"}, [3]string{"1x1", "1x13 2x13", "1x13 2x13 3x13"}},
+		{"500", reply{500, "application/json", backend500}, 500, "server_error"},
+		{"503", reply{503, "text/plain", "upstream connect error"}, 503, "upstream connect error"},
+		{"rate", reply{429, "application/json", backendRate}, 429, "rate_limit_exceeded"},
+		{"dropped", dropped, 502, "error"},
+		{"cut", cutStream, 200, "response.failed"},
 	} {
 		for i, spares := range [][]string{nil, {"b@example.com"}, {"b@example.com", "c@example.com"}} {
 			t.Run(f.name+" on "+strconv.Itoa(i+1), func(t *testing.T) {
-				b := acctsSaying(t, func(string, int) reply { return f.says }, spares...)
-				rec := turnAs(New(), true, "gpt-5.5")
-				if got := b.got(); got != f.codex[i] || rec.Code != f.told {
-					t.Errorf("Codex: asked %q, want %q; told %d %s", got, f.codex[i], rec.Code, rec.Body)
-				}
-				noRests()
-				rec = turnAs(New(), false, "gpt-5.5")
-				if got := timesAsked(b.got()); got != f.other[i] || rec.Code != f.told {
-					t.Errorf("another agent: asked %s, want %s; told %d %s", got, f.other[i], rec.Code, rec.Body)
-				}
-			})
-		}
-	}
-}
-
-// What a turn moves on to is asked as for any agent: another account, a
-// member of the group, the subscription's fallbacks, an account the
-// request may have to wait a moment for.
-func TestCodexTurnMovesOnAsBefore(t *testing.T) {
-	fails := reply{500, "application/json", backend500}
-	answers := reply{200, "", codexAnswer}
-	const two = "b@example.com"
-	for _, c := range []struct {
-		name   string
-		spares []string
-		says   func(acct string, n int) reply
-		model  string
-		setup  func(t *testing.T)
-		// who was asked before the answer, and its words
-		asks, answer string
-	}{
-		{"the next account", []string{two}, func(acct string, _ int) reply {
-			if acct == "1" {
-				return fails
-			}
-			return answers
-		}, "gpt-5.5", nil, "1x1 2x1", "hello"},
-		// Codex's own sign-in is asked as often as before on the way to a
-		// fallback, which Codex's own tries would come to no sooner
-		{"a fallback after one account", nil, func(string, int) reply { return fails }, "gpt-5.5", fallbackSaved, "1x3", "from the fallback"},
-		{"a fallback after two", []string{two}, func(string, int) reply { return fails }, "gpt-5.5", fallbackSaved, "1x1 2x1", "from the fallback"},
-		{"a group's next member", []string{two}, func(string, int) reply { return fails }, "group/g", func(t *testing.T) {
-			fallbackServed(t)
-			if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"codex/gpt-5.5", "fb/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
-		}, "1x1 2x1", "from the fallback"},
-		{"an account limited for a moment", []string{two}, func(acct string, n int) reply {
-			if acct == "1" && n == 0 {
-				return reply{429, "application/json", backendRate}
-			} else if acct == "1" {
-				return answers
-			}
-			return fails
-		}, "gpt-5.5", nil, "1x2 2x1", "hello"},
-	} {
-		for _, codex := range []bool{true, false} {
-			t.Run(c.name+"/Codex "+strconv.FormatBool(codex), func(t *testing.T) {
-				b := acctsSaying(t, c.says, c.spares...)
-				if c.setup != nil {
-					c.setup(t)
-				}
-				rec := turnAs(New(), codex, c.model)
-				if got := timesAsked(b.got()); rec.Code != 200 || got != c.asks || !strings.Contains(rec.Body.String(), c.answer) {
-					t.Errorf("asked %s, want %s; told %d %s", got, c.asks, rec.Code, rec.Body)
+				b := acctsSaying(t, func(acct string, n int) reply {
+					if acct != "1" || n != 0 {
+						return reply{200, "", codexAnswer}
+					}
+					return f.says
+				}, spares...)
+				s := New()
+				for _, codex := range []bool{true, false} {
+					rec := turnAs(s, codex, "gpt-5.5")
+					if got := b.got(); got != "1" || rec.Code != f.status || !strings.Contains(rec.Body.String(), f.contains) || strings.Contains(rec.Body.String(), "event: response.completed\n") {
+						t.Errorf("Codex=%v: asked %q, got %d %.390s", codex, got, rec.Code, rec.Body)
+					}
+					if f.name == "cut" {
+						var created, failed int
+						for _, ev := range events(rec.Body.String()) {
+							switch ev["type"] {
+							case "response.created":
+								created++
+							case "response.failed":
+								failed++
+							case "response.completed":
+								t.Fatal("stream was cut, reported completion")
+							}
+						}
+						if created != 1 || failed != 1 {
+							t.Errorf("created %d, failed %d: %.500s", created, failed, rec.Body)
+						}
+					}
 				}
 			})
 		}
 	}
 }
 
-// fallbackServed adds the provider fb, whose model m answers.
-func fallbackServed(t *testing.T) {
+func TestCodexServerErrorStopsWithAccountsAndGroupMembersLeft(t *testing.T) {
+	for _, n := range []int{0, 1} {
+		for _, group := range []bool{false, true} {
+			t.Run(strconv.Itoa(n)+" spares, group "+strconv.FormatBool(group), func(t *testing.T) {
+				b := acctsSaying(t, func(string, int) reply { return reply{500, "application/json", backend500} }, []string{"b@example.com"}[:n]...)
+				model := "gpt-5.5"
+				if group {
+					fallbackServed(t, model)
+					typeCodexModels(t, model)
+					orderedTestGroup(t, model, "codex/gpt-5.5", "fb/gpt-5.5")
+					model = "auto/" + model
+				} else {
+					fallbackSaved(t)
+				}
+				for _, codex := range []bool{true, false} {
+					rec := turnAs(New(), codex, model)
+					if got := b.got(); got != "1" || rec.Code != 500 || rec.Body.String() != backend500 {
+						t.Errorf("Codex=%v: asked %q, got %d %s", codex, got, rec.Code, rec.Body)
+					}
+				}
+			})
+		}
+	}
+}
+
+// fallbackServed adds the provider fb, whose model answers.
+func fallbackServed(t *testing.T, model string) {
 	t.Helper()
-	responsesOn(t, "fb", &scripted{replies: []reply{{200, "text/event-stream", sse(
+	up := httptest.NewServer(&scripted{replies: []reply{{200, "text/event-stream", sse(
 		`event: response.output_text.delta`+"\n"+`data: {"type":"response.output_text.delta","delta":"from the fallback"}`,
 		`event: response.completed`+"\n"+`data: {"type":"response.completed","response":{"id":"f1","status":"completed","output":[]}}`)}}})
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "fb", Name: "FB", Key: "k", Models: []string{model}, Responses: up.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // fallbackSaved is fallbackServed, m the Codex subscription's fallback.
 func fallbackSaved(t *testing.T) {
 	t.Helper()
-	fallbackServed(t)
+	fallbackServed(t, "m")
 	if err := provider.Save(provider.Provider{ID: "codex", Fallback: []string{"fb/m"}}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// With one account failing and the other out of its allowance, Codex is
-// told the failure, which it asks again for, never the usage limit, which
-// ends its turn; the account that fails is asked once.
-func TestCodexTurnToldTheFailureNotTheLimit(t *testing.T) {
+func TestCodexDirectShowsTheSelectedAccountsError(t *testing.T) {
 	for _, spent := range []string{"1", "2"} {
 		t.Run("account "+spent+" out", func(t *testing.T) {
 			b := acctsSaying(t, func(acct string, _ int) reply {
@@ -262,24 +219,23 @@ func TestCodexTurnToldTheFailureNotTheLimit(t *testing.T) {
 				return reply{500, "application/json", backend500}
 			}, "b@example.com")
 			s := New()
-			// Codex's own next tries too, the one out known to be by then
+			want := backend500
+			status := 500
+			if spent == "1" {
+				want = backendOut
+				status = 429
+			}
 			for i := range 3 {
 				rec := turnAs(s, true, "gpt-5.5")
-				got := strings.Fields(b.got())
-				failing := len(slices.DeleteFunc(got, func(a string) bool { return a == spent }))
-				if failing != 1 || rec.Code != 500 || strings.Contains(rec.Body.String(), "usage limit") {
-					t.Errorf("try %d: the failing account asked %d times, told %d %s", i+1, failing, rec.Code, rec.Body)
+				if got := b.got(); got != "1" || rec.Code != status || rec.Body.String() != want {
+					t.Errorf("request %d asked %q: %d %s", i, got, rec.Code, rec.Body)
 				}
 			}
 		})
 	}
 }
 
-// What the user set for retries holds for a real Codex too: a number of
-// them, the statuses asked again for, a Patience of the subscription.
-// Codex's own sign-in goes by Settings', an account by its provider's.
-func TestCodexTurnKeepsTheUsersRetries(t *testing.T) {
-	noPatience(t)
+func TestCodexIgnoresOldRetrySettings(t *testing.T) {
 	one, spare := 1, []string{"b@example.com"}
 	for _, c := range []struct {
 		name   string
@@ -287,12 +243,11 @@ func TestCodexTurnKeepsTheUsersRetries(t *testing.T) {
 		codes  string
 		p      provider.Provider
 		spares []string
-		asks   string
 	}{
-		{"one retry", 1, "", provider.Provider{}, nil, "1x2"},
-		{"500 asked again", -1, "500", provider.Provider{}, nil, "1x3"},
-		{"one retry, two accounts", -1, "", provider.Provider{RetryCount: &one}, spare, "1x1 2x2"},
-		{"500 asked again, two accounts", -1, "", provider.Provider{RetryCodes: "500"}, spare, "1x1 2x3"},
+		{"one retry", 1, "", provider.Provider{}, nil},
+		{"500 asked again", -1, "500", provider.Provider{}, nil},
+		{"one retry, two accounts", -1, "", provider.Provider{RetryCount: &one}, spare},
+		{"500 asked again, two accounts", -1, "", provider.Provider{RetryCodes: "500"}, spare},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			b := acctsSaying(t, func(string, int) reply { return reply{500, "application/json", backend500} }, c.spares...)
@@ -302,31 +257,24 @@ func TestCodexTurnKeepsTheUsersRetries(t *testing.T) {
 				t.Fatal(err)
 			}
 			rec := turnAs(New(), true, "gpt-5.5")
-			if got := timesAsked(b.got()); got != c.asks || rec.Code != 500 {
-				t.Errorf("asked %s, want %s; told %d", got, c.asks, rec.Code)
+			if got := b.got(); got != "1" || rec.Code != 500 || rec.Body.String() != backend500 {
+				t.Errorf("asked %q: %d %s", got, rec.Code, rec.Body)
 			}
 		})
 	}
 }
 
-// A model overloaded on Codex's one account is asked again for a moment
-// at the first 529, as it often passes, and then once a rest while the
-// overload goes on: Codex asks again for each by itself, and each of
-// those asked three times. An answer ends it. Overloaded on the stream,
-// which ends Codex's turn, and for another agent, it is asked again each
-// time as before.
-func TestCodexOverloadAskedOnceARest(t *testing.T) {
+func TestCodexOverloadReturnsOncePerRequest(t *testing.T) {
 	status := reply{529, "application/json", overloadedStatus}
 	stream := reply{200, "", sse(append(slices.Clone(overloadedLead), overloadedFailed)...)}
 	for _, c := range []struct {
 		name  string
 		says  reply
 		codex bool
-		asks  []string // by each turn, one after each rest
 	}{
-		{"Codex", status, true, []string{"1x3", "1x1", "1x1"}},
-		{"Codex, on the stream", stream, true, []string{"1x3", "1x3", "1x3"}},
-		{"another agent", status, false, []string{"1x3", "1x3", "1x3"}},
+		{"Codex", status, true},
+		{"Codex, on the stream", stream, true},
+		{"another agent", status, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var over atomic.Bool
@@ -338,30 +286,29 @@ func TestCodexOverloadAskedOnceARest(t *testing.T) {
 				return reply{200, "", codexAnswer}
 			})
 			s := New()
-			for i, want := range c.asks {
+			for i := range 3 {
 				rec := turnAs(s, c.codex, "gpt-5.5")
-				if got := timesAsked(b.got()); got != want || rec.Code != c.says.code || !strings.Contains(rec.Body.String(), "server_is_overloaded") {
-					t.Fatalf("turn %d: asked %s, want %s; told %d %s", i+1, got, want, rec.Code, rec.Body)
+				if got := b.got(); got != "1" || rec.Code != c.says.code || !strings.Contains(rec.Body.String(), "server_is_overloaded") {
+					t.Fatalf("request %d asked %q: %d %.400s", i+1, got, rec.Code, rec.Body)
 				}
-				overloadOver("gpt-5.5")
 			}
 			over.Store(false)
 			if rec := turnAs(s, c.codex, "gpt-5.5"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "hello") {
 				t.Fatalf("answered: %d %s", rec.Code, rec.Body)
 			}
-			b.got()
+			if got := b.got(); got != "1" {
+				t.Fatalf("success asked %q", got)
+			}
 			over.Store(true)
 			turnAs(s, c.codex, "gpt-5.5")
-			if got := timesAsked(b.got()); got != "1x3" {
-				t.Errorf("a new overload after an answer: asked %s, want 1x3", got)
+			if got := b.got(); got != "1" {
+				t.Errorf("a new overload after an answer: asked %q", got)
 			}
 		})
 	}
 }
 
-// Another magpie testing a model as Codex, which waits for one answer and
-// asks no more (provider.WaitHeader), has magpie's tries.
-func TestCodexModelTestKeepsRetries(t *testing.T) {
+func TestCodexWaitHeaderDoesNotRepeatTheRequest(t *testing.T) {
 	b := acctsSaying(t, func(_ string, n int) reply {
 		if n == 0 {
 			return reply{500, "application/json", backend500}
@@ -373,7 +320,7 @@ func TestCodexModelTestKeepsRetries(t *testing.T) {
 	req.Header.Set(provider.WaitHeader, "60")
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, req)
-	if got := b.got(); got != "1 1" || rec.Code != 200 {
+	if got := b.got(); got != "1" || rec.Code != 500 || rec.Body.String() != backend500 {
 		t.Errorf("asked %q; told %d %s", got, rec.Code, rec.Body)
 	}
 }

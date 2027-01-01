@@ -23,7 +23,6 @@ func (h *host) watchTrayUsage() func() {
 		}
 		wake()
 	})
-	onTrayCellClick = func(id string) { go mygo.RunOnMain(func() { h.click(id) }) }
 	return refresh
 }
 

@@ -178,20 +178,22 @@ func TestCodexRelayedTextTurnGoesZstd(t *testing.T) {
 	}
 }
 
-// A turn asked again goes again whole: each try is the same JSON,
-// compressed, with its own Content-Length. A screenshot's random bytes
-// don't compress, so the turn is still past 1 MiB on the wire and the
-// backend's reset of it is asked again (#1628), by the accounts and on
-// the relay.
-func TestCodexTurnAskedAgainGoesZstdAgain(t *testing.T) {
+func TestCodexTurnGoesZstdOncePerClientRequest(t *testing.T) {
 	zstdTurns(t)
 	for _, spares := range [][]string{{"spare@example.com"}, nil} {
 		codexSignedIn(t, spares...)
 		got, mu := turnsBackend(t, 1)
 		turn := screenshotTurn(t, 1600<<10)
 		code, body := codexPost(t, turn)
+		mu.Lock()
+		n := len(*got)
+		mu.Unlock()
+		if code != 503 || body != edgeDropped || n != 1 {
+			t.Fatalf("accounts %v: %d after %d calls: %.300s", spares, code, n, body)
+		}
+		code, body = codexPost(t, turn)
 		if code != 200 || !strings.Contains(body, "pong") {
-			t.Fatalf("accounts %v: status %d, want 200 pong: %.300s", spares, code, body)
+			t.Fatalf("second request: %d %.300s", code, body)
 		}
 		mu.Lock()
 		if len(*got) != 2 {
@@ -200,7 +202,7 @@ func TestCodexTurnAskedAgainGoesZstdAgain(t *testing.T) {
 		for _, s := range *got {
 			checkZstd(t, s, "gpt-5.5")
 			if !bytes.Equal(s.body, (*got)[0].body) {
-				t.Errorf("accounts %v: the try again sent another body", spares)
+				t.Errorf("accounts %v: the second request sent another body", spares)
 			}
 		}
 		mu.Unlock()

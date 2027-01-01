@@ -8,12 +8,12 @@ import (
 	"strings"
 )
 
-// commandLine is a process's command line as ps prints it, its arguments
-// apart by a space; "" when it can't be read.
-func commandLine(pid int) string {
+// argv is a process's command line, the program first; nil when it can't
+// be read.
+func argv(pid int) []string {
 	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/cmdline")
 	if err != nil {
-		return ""
+		return nil
 	}
-	return strings.TrimRight(strings.ReplaceAll(string(b), "\x00", " "), " ")
+	return strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
 }

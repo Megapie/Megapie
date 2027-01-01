@@ -3,7 +3,6 @@ package gateway
 import (
 	"bytes"
 	"context"
-	"github.com/yetone/magpie/internal/provider"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,8 @@ import (
 	"testing"
 	"time"
 	"weak"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // unroutedLimits sets when a request held before routing shows, and when
@@ -253,9 +254,11 @@ func TestUnroutedSlowBodyNotCutOff(t *testing.T) {
 func TestUnroutedShownBeforeItsModelNamesIt(t *testing.T) {
 	unroutedLimits(t, 20*time.Millisecond, time.Hour)
 	unknownLimit(t, time.Hour)
-	s, release := heldBeforeRoute(t)
+	s, _ := slowEyed(t, 0)
+	sticks.Lock()
+	release := sync.OnceFunc(sticks.Unlock)
 	defer release()
-	body := chat("write tests", nil, 0, "")
+	body := heldChat("write tests")
 	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 	pr, pw := io.Pipe()
@@ -288,7 +291,7 @@ func TestUnroutedShownBeforeItsModelNamesIt(t *testing.T) {
 	pw.Close()
 	// held before its route, so still shown, not routed
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
-		if len(routesOf(s, "group/r")) > 0 {
+		if len(routesOf(s, "probe/text")) > 0 {
 			break
 		}
 		select {
@@ -357,32 +360,37 @@ func TestUnroutedSlotWaitNotCutOff(t *testing.T) {
 	}
 }
 
-// heldBeforeRoute is a gateway whose group/r waits in its one provider's
-// queue, taken by another request, until release or its request ends.
-func heldBeforeRoute(t *testing.T) (*Server, func()) {
+func heldChat(text string) string {
+	return `{"model":"probe/text","messages":[{"role":"user","content":` + quote(text) + `}]}`
+}
+
+// Provider slots now wait after routing. Hold a slot in front of the
+// route so the watchdog sees a known wait before a route exists.
+func heldBeforeRoute(t *testing.T) (*Server, http.Handler, func()) {
 	t.Helper()
-	s, up := slowEyed(t, 0)
-	if err := provider.SaveGroup(provider.Group{Name: "R", Members: []string{"probe/text"}, Routing: provider.Ordered}); err != nil {
+	s, _ := slowEyed(t, 0)
+	var slots lanes
+	free, _, err := slots.take(t.Context(), "pre-route", 1, 0, 0, nil)
+	if err != nil {
 		t.Fatal(err)
 	}
-	first := make(chan int, 1)
-	go func() {
-		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(strings.Replace(unroutedHi, "hi", "hold", 1))))
-		first <- rec.Code
-	}()
-	select {
-	case <-up.held:
-	case <-time.After(20 * time.Second):
-		t.Fatal("the request that takes the queue's place never went out")
-	}
-	t.Cleanup(func() {
-		up.open()
-		if code := <-first; code != http.StatusOK && code != http.StatusGatewayTimeout {
-			t.Errorf("the request that took the queue's place: %d", code)
+	release := sync.OnceFunc(func() { free(false) })
+	t.Cleanup(release)
+	h := s.counted(keptBodyRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := s.requestBody(w, r, provider.Chat)
+		if !ok {
+			return
 		}
-	})
-	return s, up.open
+		model := modelOf(body)
+		noteAsked(r.Context(), model)
+		leave, _, err := slots.take(r.Context(), "pre-route", 1, 0, 0, nil)
+		if err != nil {
+			return
+		}
+		defer leave(true)
+		s.serveAgent(w, r, provider.Chat, body, model)
+	})))
+	return s, h, release
 }
 
 // routesOf is the trace's routes for model now.
@@ -403,10 +411,10 @@ func routesOf(s *Server, model string) []Route {
 // time, whole, rather than left to wait with nothing said.
 func TestUnroutedRequestShownThenAnswered(t *testing.T) {
 	unroutedLimits(t, 100*time.Millisecond, time.Second)
-	s, release := heldBeforeRoute(t)
+	s, h, release := heldBeforeRoute(t)
 	defer release()
-	body := chat("write tests", nil, 0, "")
-	srv := httptest.NewServer(s.Handler())
+	body := heldChat("write tests")
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	// #4200: giveUp is held once its 504 is out until the test has read
 	// the route, so a route ended only after the answer is seen undone
@@ -445,7 +453,7 @@ func TestUnroutedRequestShownThenAnswered(t *testing.T) {
 	// shown as routing while it waits
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		rs := routesOf(s, "group/r")
+		rs := routesOf(s, "probe/text")
 		if len(rs) == 1 && !rs[0].Done {
 			break
 		}
@@ -464,7 +472,7 @@ func TestUnroutedRequestShownThenAnswered(t *testing.T) {
 	if r.err != nil || r.code != http.StatusGatewayTimeout || !strings.Contains(r.body, "without routing it to any provider") {
 		t.Fatalf("held request answered %d %q %v", r.code, r.body, r.err)
 	}
-	rs := routesOf(s, "group/r")
+	rs := routesOf(s, "probe/text")
 	if len(rs) != 1 || !rs[0].Done || rs[0].Status != http.StatusGatewayTimeout || !strings.Contains(rs[0].Error, "without routing") {
 		t.Fatalf("the held request's route: %+v", rs)
 	}
@@ -472,23 +480,22 @@ func TestUnroutedRequestShownThenAnswered(t *testing.T) {
 		t.Fatalf("the held request's route names no report as it is answered: %+v", rs)
 	}
 	look()
-	heldSaved(t, s, "group/r")
+	heldSaved(t, s, "probe/text")
 }
 
 // One shown while it waited gives way to its own route once routed: the
 // Routing page has the request once, and its reply is the provider's.
 func TestUnroutedShownGivesWayToItsRoute(t *testing.T) {
 	unroutedLimits(t, 50*time.Millisecond, time.Minute)
-	s, release := heldBeforeRoute(t)
+	s, h, release := heldBeforeRoute(t)
 	defer release()
-	body := chat("write tests", nil, 0, "")
+	body := heldChat("write tests")
 	done := make(chan int, 1)
 	go func() {
-		code, _ := postAs(t, s, "", body)
-		done <- code
+		done <- keysCall(h, "POST", "/v1/chat/completions", fromHere, "", body).Code
 	}()
 	deadline := time.Now().Add(10 * time.Second)
-	for len(routesOf(s, "group/r")) == 0 {
+	for len(routesOf(s, "probe/text")) == 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the held request never showed on the Routing page")
 		}
@@ -503,7 +510,7 @@ func TestUnroutedShownGivesWayToItsRoute(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("never answered once let go")
 	}
-	rs := routesOf(s, "group/r")
+	rs := routesOf(s, "probe/text")
 	if len(rs) != 1 || rs[0].Provider != "probe" || !rs[0].Done || rs[0].Status != 200 {
 		t.Fatalf("routes for the request: %+v", rs)
 	}

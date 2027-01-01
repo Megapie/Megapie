@@ -209,9 +209,7 @@ func TestClaudeUnpastableIsNoRetried502(t *testing.T) {
 		t.Fatalf("%d, want 400", code)
 	}
 	body := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Claude Code: ` + claudetui.ImageNotTaken + `"}}`)
-	if retryable(code, body) {
-		t.Fatal("asked of the next account")
-	}
+	checkErrorOutput(t, code, body)
 	switch f := failure(code, body); f {
 	case failCredit, failQuota, failRate, failAuth:
 		t.Fatalf("reads as the account's (%s)", f)

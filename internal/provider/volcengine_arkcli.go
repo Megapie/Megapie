@@ -119,14 +119,14 @@ func volcArkCLIEnv(env []string) []string {
 	return append(out, "ARKCLI_NO_UPDATE_NOTIFIER=1", "ARKCLI_NO_TUI=1", "NO_COLOR=1")
 }
 
-func queryVolcArkCLI(ctx context.Context, path, proxy, profile, product string) ([]byte, error) {
+func queryVolcArkCLI(ctx context.Context, path, profile, product string) ([]byte, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("arkcli not found")
 	}
 	ctx, cancel := context.WithTimeout(ctx, volcArkCLITimeout)
 	defer cancel()
 	cmd := proc.CommandContext(ctx, path, "usage", "plan", "--profile", profile, "--product", product, "--format", "json")
-	cmd.Env = volcArkCLIEnv(netproxy.EnvWith(proxy, os.Environ()))
+	cmd.Env = volcArkCLIEnv(netproxy.Env(os.Environ()))
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	err := proc.RunOf(cmd)
@@ -227,7 +227,7 @@ func volcArkCLIQuota(ctx context.Context, p Provider, plan, arkPath, profile, pr
 	if arkPath == "" {
 		arkPath = proc.FindTool("arkcli")
 	}
-	raw, err := queryVolcArkCLI(ctx, arkPath, p.Proxy, profile, product)
+	raw, err := queryVolcArkCLI(ctx, arkPath, profile, product)
 	if err != nil {
 		return fail(err.Error())
 	}

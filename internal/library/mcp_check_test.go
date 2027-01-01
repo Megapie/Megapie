@@ -90,6 +90,15 @@ func TestFakeMCPServer(t *testing.T) {
 		time.Sleep(time.Minute)
 		os.Exit(0)
 	}
+	// MAGPIE_FAKE_MCP_GATE: it answers nothing until the file is there
+	// (mcp_hub_late_test.go)
+	if f := os.Getenv("MAGPIE_FAKE_MCP_GATE"); f != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		if !gateOpen(ctx, f) {
+			os.Exit(0)
+		}
+		cancel()
+	}
 	// a server that needs its token, as GitHub's does: it exits when the
 	// token isn't the one MAGPIE_FAKE_MCP_WANT names
 	if want, ok := os.LookupEnv("MAGPIE_FAKE_MCP_WANT"); ok && os.Getenv("MAGPIE_FAKE_MCP_TOKEN") != want {

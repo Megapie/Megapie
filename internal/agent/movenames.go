@@ -14,6 +14,8 @@ import (
 	"github.com/yetone/magpie/internal/desktopdir"
 	"github.com/yetone/magpie/internal/desktopiso"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/legacy"
 	"github.com/yetone/magpie/internal/provider"
@@ -25,6 +27,10 @@ import (
 // Not there (rather than {}) until the user asks for the move. A new setup
 // has {} from its first start.
 const dueNamesKey = "names.due"
+
+// offNamesKey, in the stash, holds the agent being taken off the old names,
+// by id, with what it was set to: its config may be written by now or not.
+const offNamesKey = "names.off"
 
 // dueSessionsKey is there while the agents' sessions are to be moved too.
 const dueSessionsKey = "names.sessions"
@@ -50,7 +56,7 @@ func TakeNames() {
 				due[a.ID] = nil
 			}
 		}
-		saveDueNames(due)
+		saveDueNames(due, nil)
 		stash(map[string]string{dueSessionsKey: "due"})
 	}
 }
@@ -68,6 +74,11 @@ func NamesWaiting() []string {
 	return slices.Sorted(maps.Keys(dueNames()))
 }
 
+// namesMu is held while the agents are moved, by one MegaPie at a time: each
+// `megapie mcp hub` an agent runs is a start too, and one that ends its wait
+// looks at every file again.
+var namesMu = filelock.Mutex{Path: func() string { return stashPath() + ".names.lock" }, Locked: filememo.Forget}
+
 // StartNames has agents known by their old name while NamesDue, for this
 // process's life. Else it moves the ones still to be moved, and answers
 // their names, the folders it renamed and the names of those left. To be
@@ -77,6 +88,11 @@ func StartNames() (moved, folders, waiting []string) {
 		useID(legacy.Agents)
 		return nil, nil, nil
 	}
+	if len(dueNames()) == 0 && !SessionsDue() {
+		return nil, nil, nil
+	}
+	namesMu.Lock()
+	defer namesMu.Unlock()
 	if SessionsDue() {
 		folders = moveDesktopFolders()
 	}
@@ -137,7 +153,7 @@ func newValues(m map[string]string) {
 // (its app is open) is tried again at the next
 // start; the gateway takes the old names meanwhile.
 func moveNamesDue() (moved, waiting []string) {
-	due := dueNames()
+	due, off := dueNames(), stashedValues(offNamesKey)
 	if len(due) == 0 {
 		return nil, nil
 	}
@@ -175,18 +191,10 @@ func moveNamesDue() (moved, waiting []string) {
 		var err error
 		if id == "codex" {
 			did[id], err = moveCodexNames(a.Dir)
-		} else if due[id] == nil && on[id] && (!a.Wired() || wiredByAddress(id)) {
+		} else if off[id] != nil || due[id] == nil && on[id] && (!a.Wired() || wiredByAddress(id)) {
 			// else off MegaPie, or on it by nothing that names it: the next
 			// Sync writes the rest
-			var vals map[string]string
-			back := useID(legacy.Agents)
-			vals, err = was[id].offNames()
-			back()
-			if err == nil {
-				newValues(vals)
-				due[id] = vals
-				saveDueNames(due)
-			}
+			err = was[id].takeOffNames(due, off[id], on[id])
 		}
 		if err != nil {
 			failed(id, err)
@@ -210,7 +218,9 @@ func moveNamesDue() (moved, waiting []string) {
 			log.Printf("%s: %s names megapie now", a.Name, a.Path)
 		}
 	}
-	saveDueNames(due)
+	if err := saveDueNames(due, nil); err != nil {
+		log.Printf("the agents moved off the old name are looked at again at the next start: %v", err)
+	}
 	return moved, waiting
 }
 
@@ -220,38 +230,65 @@ func wiredByAddress(id string) bool {
 	return slices.Contains([]string{"codebuddy", "kun", "nowledge-mem", "stepcode"}, id)
 }
 
-// offNames takes the agent off MegaPie as Disconnect does, without the
-// user's say in it (Disconnected), and answers what it was set to.
-func (a *Agent) offNames() (map[string]string, error) {
-	if a.Native != nil {
-		before := a.Values()
-		plan, err := a.Native.Disconnect()
-		if err != nil {
-			return nil, err
-		}
-		return before, a.Native.Execute(plan)
+// takeOffNames takes the agent, when it is on the old names, off them, and
+// leaves in due what to set it to again. vals is what it was set to, when a
+// start noted that and ended before it was done. It is noted before the
+// config is written: a start ended between the two left the agent off
+// MegaPie for good.
+func (a *Agent) takeOffNames(due map[string]map[string]string, vals map[string]string, on bool) error {
+	values := func() map[string]string {
+		defer useID(legacy.Agents)()
+		return a.Values()
 	}
-	rec := appliedOf(a.ID)
-	var before map[string]string
-	off := func(in *Agent) (err error) {
-		before, err = in.takeOff(rec)
+	if vals == nil {
+		vals = values()
+		newValues(vals)
+		if err := saveDueNames(due, map[string]map[string]string{a.ID: vals}); err != nil {
+			return err
+		}
+	}
+	back := useID(legacy.Agents)
+	var err error
+	if on {
+		err = a.offNames()
+	} else if a.ListOnly && a.Unwire != nil {
+		// a start ended with its models off the old name, its list not
+		err = a.Unwire()
+	}
+	back()
+	if err != nil {
 		return err
 	}
+	if a.Native == nil {
+		// what taking it off left as it was isn't MegaPie's to set
+		after := values()
+		maps.DeleteFunc(vals, func(key, v string) bool { return newValue(after[key]) == v })
+	}
+	due[a.ID] = vals
+	return saveDueNames(due, nil)
+}
+
+// offNames takes the agent off MegaPie as Disconnect does, without the
+// user's say in it (Disconnected).
+func (a *Agent) offNames() error {
+	if a.Native != nil {
+		plan, err := a.Native.Disconnect()
+		if err != nil {
+			return err
+		}
+		return a.Native.Execute(plan)
+	}
+	rec := appliedOf(a.ID)
+	off := func(in *Agent) error { _, err := in.takeOff(rec); return err }
 	whole := a.whole
 	if whole == nil {
 		whole = func(do func(*Agent) error) error { return do(a) }
 	}
 	if err := whole(off); err != nil {
-		return nil, err
-	}
-	set, after := map[string]string{}, a.Values()
-	for _, f := range a.Fields {
-		if v := before[f.Key]; v != after[f.Key] {
-			set[f.Key] = v
-		}
+		return err
 	}
 	a.forgetSetUp()
-	return set, nil
+	return nil
 }
 
 // onNames puts the agent on what offNames took it off, its models before
@@ -328,11 +365,10 @@ func moveCodexNames(dir string) (bool, error) {
 // set up so far, and gives what is remembered of those switched off the new
 // names.
 func dueNames() map[string]map[string]string {
-	due := map[string]map[string]string{}
-	if s := stashShared()[dueNamesKey]; s != "" {
-		json.Unmarshal([]byte(s), &due)
-		return due
+	if stashShared()[dueNamesKey] != "" {
+		return stashedValues(dueNamesKey)
 	}
+	due := map[string]map[string]string{}
 	for id := range appliedLoad() {
 		due[id] = nil
 	}
@@ -351,8 +387,15 @@ func dueNames() map[string]map[string]string {
 		}
 	}
 	stash(kv)
-	saveDueNames(due)
+	saveDueNames(due, nil)
 	return due
+}
+
+// stashedValues are the agents' values the stash has at key, by id.
+func stashedValues(key string) map[string]map[string]string {
+	m := map[string]map[string]string{}
+	json.Unmarshal([]byte(stashShared()[key]), &m)
+	return m
 }
 
 // appliedNewNames has the record of what MegaPie set on the agent by its new
@@ -371,7 +414,14 @@ func appliedNewNames(id string) {
 	}
 }
 
-func saveDueNames(due map[string]map[string]string) {
+// saveDueNames notes the agents still to be moved, and off as the one being
+// taken off the old names, if any is.
+func saveDueNames(due, off map[string]map[string]string) error {
 	b, _ := json.Marshal(due)
-	stash(map[string]string{dueNamesKey: string(b)})
+	kv := map[string]string{dueNamesKey: string(b), offNamesKey: ""}
+	if off != nil {
+		b, _ = json.Marshal(off)
+		kv[offNamesKey] = string(b)
+	}
+	return stashSave(kv)
 }

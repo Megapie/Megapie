@@ -135,9 +135,7 @@ func TestModelScopeMessagesTellTheCache(t *testing.T) {
 	}
 }
 
-// A model ModelScope doesn't serve on Responses (404 there) is asked on
-// Chat, as before, and stays there.
-func TestModelScopeModelNotOnResponsesGoesToChat(t *testing.T) {
+func TestModelScopeResponses404DoesNotSwitchToChat(t *testing.T) {
 	srv, seen := fakeModelScope(t, modelScopeChatUsage, "Qwen/Qwen-Chat-Only")
 	fresh(t)
 	if err := provider.Save(provider.Provider{ID: "modelscope", Preset: "modelscope", Name: "ModelScope", Key: "k",
@@ -150,18 +148,16 @@ func TestModelScopeModelNotOnResponsesGoesToChat(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(
 			`{"model":"modelscope/Qwen/Qwen-Chat-Only","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
+		if rec.Code != 404 || !strings.Contains(rec.Body.String(), "Not Found") {
 			t.Fatalf("%d %s", rec.Code, rec.Body.String())
 		}
 	}
 	seen()
-	ask()
-	if paths := seen(); len(paths) != 2 || paths[0] != "/v1/responses" || paths[1] != "/v1/chat/completions" {
-		t.Fatalf("went to %v, want Responses then Chat", paths)
-	}
-	ask()
-	if paths := seen(); len(paths) != 1 || paths[0] != "/v1/chat/completions" {
-		t.Fatalf("second request went to %v, want Chat alone", paths)
+	for i := range 2 {
+		ask()
+		if paths := seen(); len(paths) != 1 || paths[0] != "/v1/responses" {
+			t.Fatalf("turn %d went to %v, want Responses alone", i, paths)
+		}
 	}
 }
 

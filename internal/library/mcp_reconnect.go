@@ -48,7 +48,7 @@ func hubReconnect(ctx context.Context, name string) error {
 	b.mu.Unlock()
 	if wait != nil {
 		select {
-		case <-wait:
+		case <-wait.done:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -59,7 +59,8 @@ func hubReconnect(ctx context.Context, name string) error {
 		return nil
 	}
 	c := b.conn
-	b.conn, b.listed = nil, false
+	// why the old one's list failed says nothing of the new one
+	b.conn, b.listed, b.listErr = nil, false, nil
 	if b.idle != nil {
 		b.idle.Stop()
 		b.idle = nil

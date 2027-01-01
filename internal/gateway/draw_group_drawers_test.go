@@ -52,9 +52,13 @@ func TestImageGroupOfUnpickedImageModelsDraws(t *testing.T) {
 		}
 	}
 
-	// named at the images API: the first member's 502, then pix draws
 	code, a, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"`+ref+`","prompt":"a MegaPie"}`)
-	if code != 200 || a.Model != "pix/gpt-image-2" || brokeAsked.Load() == 0 {
+	if code != 502 || brokeAsked.Load() != 1 || !strings.Contains(raw, "bad gateway") || len(e.got("/v1/images/generations")) != 0 {
+		t.Fatalf("502: %d %s", code, raw)
+	}
+	orderedTestGroup(t, "gpt-image-2", "pix/gpt-image-2", "relay/gpt-image-2")
+	code, a, raw = postImages(t, s, "/v1/images/generations", "application/json", `{"model":"`+ref+`","prompt":"a MegaPie"}`)
+	if code != 200 || a.Model != "pix/gpt-image-2" || brokeAsked.Load() != 1 {
 		t.Fatalf("%s: %d %s (first member asked %d)", ref, code, raw, brokeAsked.Load())
 	}
 	if got := e.got("/v1/images/generations"); len(got) != 1 || !strings.Contains(got[0], `"model":"gpt-image-2"`) {

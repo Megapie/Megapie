@@ -12,9 +12,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// magpie provider pool (plugins#349) sets a subscription's caps, Stop at
-// the caps and Check usage near the cap from one command, and shows them;
-// a bad value or an account the subscription hasn't changes nothing.
 func TestPoolCmd(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -48,14 +45,16 @@ func TestPoolCmd(t *testing.T) {
 	if p, _ := provider.Find("codex"); p.CapStop || p.CapCareful {
 		t.Fatalf("on by default: stop %v careful %v", p.CapStop, p.CapCareful)
 	}
-	if err := providerCmd([]string{"provider", "pool", "codex", "--cap", "85%", "--stop=on", "--careful", "on"}); err != nil {
+	if err := providerCmd([]string{"provider", "pool", "codex", "--cap", "85%", "--careful", "on"}); err != nil {
 		t.Fatal(err)
 	}
 	p, _ := provider.Find("codex")
-	if c := provider.AccountCapOf("codex", "me@example.com"); c != 85 || !p.CapStop || !p.CapCareful {
+	if c := provider.AccountCapOf("codex", "me@example.com"); c != 85 || p.CapStop || !p.CapCareful {
 		t.Fatalf("cap %v stop %v careful %v", c, p.CapStop, p.CapCareful)
 	}
 	for _, bad := range [][]string{
+		{"provider", "pool", "codex", "--stop=on"},
+		{"provider", "pool", "codex", "--stop", "off"},
 		{"provider", "pool", "codex", "--stop", "maybe"},
 		{"provider", "pool", "codex", "--cap", "150"},
 		{"provider", "pool", "codex", "--accounts", "nobody@example.com", "--careful", "off"},
@@ -70,10 +69,10 @@ func TestPoolCmd(t *testing.T) {
 		}
 	}
 	p, _ = provider.Find("codex")
-	if c := provider.AccountCapOf("codex", "me@example.com"); c != 85 || !p.CapStop || !p.CapCareful {
+	if c := provider.AccountCapOf("codex", "me@example.com"); c != 85 || p.CapStop || !p.CapCareful {
 		t.Fatalf("a refused command changed it: cap %v stop %v careful %v", c, p.CapStop, p.CapCareful)
 	}
-	if err := providerCmd([]string{"provider", "pool", "codex", "--accounts", "Me@Example.com", "--cap", "off", "--stop", "off"}); err != nil {
+	if err := providerCmd([]string{"provider", "pool", "codex", "--accounts", "Me@Example.com", "--cap", "off"}); err != nil {
 		t.Fatal(err)
 	}
 	p, _ = provider.Find("codex")

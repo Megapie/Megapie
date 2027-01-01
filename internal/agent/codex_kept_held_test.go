@@ -25,10 +25,10 @@ func TestCodexKeptOnAHeldAccountShowsIt(t *testing.T) {
 	t.Cleanup(func() { codexSignInKept = func() bool { return false } })
 
 	for _, c := range []struct {
-		name, config, model string
-		setup               func(t *testing.T, home string, cx *Agent)
+		name, model string
+		setup       func(t *testing.T, home string, cx *Agent)
 	}{
-		{name: "Codex's own model", config: "model = \"gpt-a\"\n", model: "gpt-a", setup: func(t *testing.T, home string, cx *Agent) {
+		{name: "Codex's own model", model: "gpt-a", setup: func(t *testing.T, home string, cx *Agent) {
 			if err := provider.Save(provider.Provider{ID: "codex", Fallback: []string{"fake/m1"}}); err != nil {
 				t.Fatal(err)
 			}
@@ -40,7 +40,7 @@ func TestCodexKeptOnAHeldAccountShowsIt(t *testing.T) {
 		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			home, read := codexHome(t, `{"tokens":{"access_token":"x","id_token":"x.e30.x"}}`, c.config)
+			home, read := codexWithTwoAccounts(t, c.model)
 			cx := codex(home)
 			codexTakesOver(t, cx)
 			c.setup(t, home, cx)
@@ -61,7 +61,7 @@ func TestCodexKeptOnAHeldAccountShowsIt(t *testing.T) {
 			if err := cx.Sync(); err != nil {
 				t.Fatal(err)
 			}
-			if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !cx.AppOut() {
+			if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !strings.Contains(cfg, `model = "codex/gpt-a"`) || !cx.AppOut() {
 				t.Fatalf("held, not kept: no takeover:\n%s", cfg)
 			}
 
@@ -85,7 +85,7 @@ func TestCodexKeptOnAHeldAccountShowsIt(t *testing.T) {
 			if err := cx.Sync(); err != nil {
 				t.Fatal(err)
 			}
-			if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !cx.AppOut() {
+			if cfg := read(); !strings.Contains(cfg, `model_provider = "magpie"`) || !strings.Contains(cfg, `model = "codex/gpt-a"`) || !cx.AppOut() {
 				t.Fatalf("held, let go: no takeover:\n%s", cfg)
 			}
 		})

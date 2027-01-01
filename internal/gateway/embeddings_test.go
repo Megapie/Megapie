@@ -202,7 +202,7 @@ func TestRetrievalFailures(t *testing.T) {
 // rerank as for a chat: one out of quota (429) or one without the API
 // (404) passes the request to the next, and when all fail the last one's
 // refusal comes back with those tried first.
-func TestRetrievalGroupFailsOver(t *testing.T) {
+func TestRetrievalGroupReturnsFirstRefusal(t *testing.T) {
 	s, l := shelved(t)
 	var asked []string
 	var mu sync.Mutex
@@ -225,15 +225,17 @@ func TestRetrievalGroupFailsOver(t *testing.T) {
 	for _, m := range []string{"embed-1", "rerank-1"} {
 		orderedTestGroup(t, m, "free/"+m, "lib/"+m)
 	}
-	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embed-1","input":"hi"}`); code != 200 || !strings.Contains(raw, `"embedding":[0.1,-0.2]`) {
+	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embed-1","input":"hi"}`); code != 429 || raw != `{"error":{"message":"free-models-per-day"}}` {
 		t.Fatalf("embeddings: %d %s", code, raw)
 	}
-	if sent := l.got("/v1/embeddings"); len(sent) != 1 || !strings.Contains(sent[0], `"model":"embed-1"`) {
+	if sent := l.got("/v1/embeddings"); len(sent) != 0 {
 		t.Fatalf("lib was sent %v", sent)
 	}
-	checkMediaRetry(t, s, "embeddings", "free", "lib", "key")
-	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"group/auto-rerank-1","query":"q","documents":["a","b"]}`); code != 200 || !strings.Contains(raw, `"relevance_score":0.9`) {
+	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"group/auto-rerank-1","query":"q","documents":["a","b"]}`); code != 404 || raw != "<!DOCTYPE html>" {
 		t.Fatalf("rerank: %d %s", code, raw)
+	}
+	if sent := l.got("/v1/rerank"); len(sent) != 0 {
+		t.Fatal("sent a rejected rerank request to lib")
 	}
 	mu.Lock()
 	got := slices.Clone(asked)
@@ -245,7 +247,19 @@ func TestRetrievalGroupFailsOver(t *testing.T) {
 	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embed-1","input":"hi"}`); code != 429 || !strings.Contains(raw, "free-models-per-day") {
 		t.Fatalf("all failing: %d %s", code, raw)
 	}
-	if len(l.got("/v1/embeddings")) != 1 {
+	if len(l.got("/v1/embeddings")) != 0 {
 		t.Fatal("the deselected provider received a request")
+	}
+}
+
+func TestRetrievalMissingPinMakesNoRequest(t *testing.T) {
+	s, l := shelved(t)
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/v1/embeddings", strings.NewReader(`{"model":"lib/embed-1","input":"hi"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set(AccountHeader, "not-my-key")
+	s.Handler().ServeHTTP(w, r)
+	if w.Code != 404 || !strings.Contains(w.Body.String(), AccountHeader) || len(l.got("/v1/embeddings")) != 0 {
+		t.Fatalf("missing account: %d %q, sent %v", w.Code, w.Body.String(), l.got("/v1/embeddings"))
 	}
 }

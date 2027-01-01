@@ -14,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/yetone/magpie/internal/netproxy"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 const volcFakeTeamKey = "ark-team-test-key"
@@ -272,45 +271,6 @@ func TestVolcArkCLIAuthFailureWords(t *testing.T) {
 	}
 }
 
-func TestVolcArkCLIAccountDiscoveryOffStartsNoProcess(t *testing.T) {
-	isolate(t)
-	h := t.TempDir()
-	t.Setenv("HOME", h)
-	t.Setenv("USERPROFILE", h)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
-	t.Setenv("PATH", h)
-	lastQuotas.Lock()
-	lastQuotas.m, lastQuotas.loaded = nil, false
-	lastQuotas.Unlock()
-	forgetPlanQuotas()
-	t.Cleanup(forgetPlanQuotas)
-
-	if err := settings.Save(settings.Settings{NoAccountDiscovery: true}); err != nil {
-		t.Fatal(err)
-	}
-	writeVolcArkCLIConfig(t, h, "profiles:\n"+arkCLIProfileYAML("team-profile", "agent-plan-team", volcFakeTeamKey))
-	fakeVolcArkCLI(t)
-	argv := filepath.Join(h, "argv")
-	t.Setenv("ARKCLI_FAKE_ARGV", argv)
-	t.Setenv("ARKCLI_FAKE_REPLY", arkCLIPlanJSON("agent-plan-team", "team", "max", "team-profile", `{"label":"5h","percent":10}`))
-	if err := Save(Provider{ID: "volc-nodisc", Name: "Ark", Preset: "volcengine", Chat: "https://ark.cn-beijing.volces.com/api/plan/v3", Key: volcFakeTeamKey}); err != nil {
-		t.Fatal(err)
-	}
-	var card SubscriptionQuota
-	for _, q := range PlanQuotas(context.Background()) {
-		if q.Provider == "volc-nodisc" {
-			card = q
-		}
-	}
-	if !card.NeedsAccessKey || len(card.Windows) != 0 {
-		t.Fatalf("expected access-key notice when account discovery is off: %+v", card)
-	}
-	if _, err := os.Stat(argv); !os.IsNotExist(err) {
-		t.Fatalf("arkcli ran with NoAccountDiscovery=true: %v", err)
-	}
-}
-
 func TestVolcArkCLINonASCIITierAndProxyAndDistinctAccount(t *testing.T) {
 	isolate(t)
 	h := t.TempDir()
@@ -345,11 +305,11 @@ func TestVolcArkCLINonASCIITierAndProxyAndDistinctAccount(t *testing.T) {
 	fakeVolcArkCLI(t)
 	t.Setenv("ARKCLI_FAKE_ARGV", filepath.Join(h, "argv"))
 	t.Setenv("ARKCLI_FAKE_REPLY", arkCLIPlanJSON("agent-plan-team", "team", "旗舰版", "team-profile", `{"label":"5h","percent":33}`))
-
+	useSystemProxy(t, "http://127.0.0.1:7890")
 	for _, p := range []Provider{
 		{ID: "volc-ak", Name: "Ark AK", Preset: "volcengine", Chat: "https://ark.cn-beijing.volces.com/api/plan/v3", Key: "ak-key", AccessKeyID: "AK1", SecretAccessKey: "SK1"},
 		{ID: "volc-ak-dup", Name: "Ark AK Dup", Preset: "volcengine", Chat: "https://ark.cn-beijing.volces.com/api/plan/v3", Key: "ak-key"},
-		{ID: "volc-cli", Name: "Ark CLI", Preset: "volcengine", Chat: "https://ark.cn-beijing.volces.com/api/plan/v3", Key: volcFakeTeamKey, Proxy: "http://127.0.0.1:7890"},
+		{ID: "volc-cli", Name: "Ark CLI", Preset: "volcengine", Chat: "https://ark.cn-beijing.volces.com/api/plan/v3", Key: volcFakeTeamKey},
 	} {
 		if err := Save(p); err != nil {
 			t.Fatal(err)
@@ -368,7 +328,7 @@ func TestVolcArkCLINonASCIITierAndProxyAndDistinctAccount(t *testing.T) {
 	if !ok || !utf8.ValidString(cliCard.Plan) || cliCard.Plan != "Agent Plan Team 旗舰版" || len(cliCard.Windows) != 1 || cliCard.Windows[0].Used != 33 {
 		t.Fatalf("distinct arkcli account card: %+v", cliCard)
 	}
-	env := volcArkCLIEnv(netproxy.EnvWith("http://127.0.0.1:7890", []string{"ARK_API_KEY=old", "HTTPS_PROXY=http://old:1"}))
+	env := volcArkCLIEnv(netproxy.Env([]string{"ARK_API_KEY=old", "HTTPS_PROXY=http://127.0.0.1:7890"}))
 	joined := strings.Join(env, "\n")
 	if !strings.Contains(joined, "HTTPS_PROXY=http://127.0.0.1:7890") || strings.Contains(joined, "ARK_API_KEY=") {
 		t.Fatalf("volcArkCLIEnv with proxy: %v", env)

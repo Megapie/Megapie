@@ -19,17 +19,16 @@ func TestResponsesGroupEnd(t *testing.T) {
 	const item = "event: response.output_item.done\ndata: " + `{"type":"response.output_item.done","output_index":0,"item":` + comp + "}\n\n"
 	for _, tc := range []struct {
 		name, body, want string
-		second           int
 	}{
-		{"text", done(msg), "fine", 0},
-		{"compaction in output", done(comp), "opaque-test", 0},
-		{"compaction before end", item + done(""), "opaque-test", 0},
-		{"truncated", end, "second", 1},
-		{"malformed", end + "\n\n", "second", 1},
-		{"after content", strings.ReplaceAll(item, comp, msg) + end, "response.failed", 0},
-		{"named complete", strings.Replace(done(msg), `"type":"response.completed",`, "", 1), "fine", 0},
-		{"header only", "event: response.completed\n", "second", 1},
-		{"empty", done(""), "second", 1},
+		{"text", done(msg), "fine"},
+		{"compaction in output", done(comp), "opaque-test"},
+		{"compaction before end", item + done(""), "opaque-test"},
+		{"truncated", end, "response.failed"},
+		{"malformed", end + "\n\n", "response.failed"},
+		{"after content", strings.ReplaceAll(item, comp, msg) + end, "response.failed"},
+		{"named complete", strings.Replace(done(msg), `"type":"response.completed",`, "", 1), "fine"},
+		{"header only", "event: response.completed\n", "response.failed"},
+		{"empty", done(""), `"output":[]`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fresh(t)
@@ -40,8 +39,8 @@ func TestResponsesGroupEnd(t *testing.T) {
 			scriptedOn(t, "b", provider.Responses, b)
 			orderedTestGroup(t, "m", "a/m", "b/m")
 			status, out := postTo(t, New(), "/v1/responses", `{"model":"auto/m","stream":true,"input":"continue"}`)
-			if status != 200 || a.n != 1 || b.n != tc.second || !strings.Contains(out, tc.want) || strings.Contains(out, "response.failed") != (tc.want == "response.failed") {
-				t.Errorf("status %d, calls %d/%d, want 1/%d and %q, got %s", status, a.n, b.n, tc.second, tc.want, out)
+			if status != 200 || a.n != 1 || b.n != 0 || strings.Contains(out, "second") || !strings.Contains(out, tc.want) || strings.Contains(out, "response.failed") != (tc.want == "response.failed") {
+				t.Errorf("status %d, calls %d/%d, want 1/0 and %q, got %s", status, a.n, b.n, tc.want, out)
 			}
 		})
 	}

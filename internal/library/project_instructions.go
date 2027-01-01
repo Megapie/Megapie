@@ -143,8 +143,10 @@ type InstrFile struct {
 // syncProjectInstr writes the project's instructions into the file of
 // each agent picked for them, and takes them out of a file no longer
 // wanted. A part the user edited in the file is left alone until the
-// project's text changes; one taken out of the file is written again.
-func (l *Library) syncProjectInstr(p *Project, fail func(what string, err error)) {
+// project's text changes, or the project is to have none there; it stays
+// too, and is said, when it is only Instructions that is closed
+// (syncInstructions). One taken out of the file is written again.
+func (l *Library) syncProjectInstr(p *Project, b *backups, fail func(what string, err error)) {
 	text := markersOut(strings.TrimSpace(strings.ReplaceAll(p.Instr, "\r\n", "\n")))
 	wanted := map[string]bool{}
 	if text != "" {
@@ -183,13 +185,22 @@ func (l *Library) syncProjectInstr(p *Project, fail func(what string, err error)
 			continue
 		}
 		file := string(raw)
-		if _, _, _, ok := split(file); !ok {
+		_, have, _, ok := split(file)
+		if !ok {
 			continue // the user took it out themselves
 		}
+		if l.withheld.instructions && hash(have) != f.Hash {
+			fail("instructions", errors.New("edited instructions kept"))
+			kept = append(kept, f)
+			continue
+		}
 		rest := own(strings.ReplaceAll(file, "\r\n", "\n"))
-		if rest == "" && f.Made {
+		err = b.keep("project", abs)
+		switch {
+		case err != nil:
+		case rest == "" && f.Made:
 			err = os.Remove(abs)
-		} else {
+		default:
 			err = edit.WriteAtomic(abs, []byte(withEnds(withBlock(file, ""), file)))
 		}
 		if err != nil {
@@ -253,7 +264,11 @@ func (l *Library) syncProjectInstr(p *Project, fail func(what string, err error)
 				continue
 			}
 		}
-		if err := edit.WriteAtomic(abs, []byte(withEnds(withBlock(file, text), file))); err != nil {
+		err = b.keep("project", abs)
+		if err == nil {
+			err = edit.WriteAtomic(abs, []byte(withEnds(withBlock(file, text), file)))
+		}
+		if err != nil {
 			fail("instructions", err)
 			if had {
 				kept = append(kept, r)

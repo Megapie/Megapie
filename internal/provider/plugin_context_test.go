@@ -128,10 +128,15 @@ func TestGroupOfAPluginModelToldTheWindowSetOnIt(t *testing.T) {
 	if err := SetContext(*p, "*", 1_000_000); err != nil {
 		t.Fatal(err)
 	}
-	if err := SaveGroup(Group{ID: "flash", Name: "flash", Members: []string{"cline/cline-free/mimo-v2.6-flash"}}); err != nil {
+	const model = "cline-free/mimo-v2.6-flash"
+	if err := Save(Provider{ID: "second", Name: "Second", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{model}, Contexts: map[string]int{model: 1_048_576}}); err != nil {
 		t.Fatal(err)
 	}
-	alone, group := pluginWindow(t, "cline/cline-free/mimo-v2.6-flash"), pluginWindow(t, GroupPrefix+"flash")
+	enabled := true
+	if err := ConfigureGroup(AutoGroupID(model), []string{"cline/" + model, "second/" + model}, nil, &enabled); err != nil {
+		t.Fatal(err)
+	}
+	alone, group := pluginWindow(t, "cline/"+model), pluginWindow(t, "auto/mimo-v2.6-flash")
 	if alone != 1_000_000 || group != alone {
 		t.Errorf("alone %d, in its group %d: want 1000000 both", alone, group)
 	}
@@ -163,11 +168,11 @@ func TestPluginModelMaxContext(t *testing.T) {
 		t.Fatalf("tiny: maxContext %d, want 0", tiny.MaxContext)
 	}
 	p := Provider{ID: "minimax"}
-	if w := p.WindowIn(ds, &settings.Settings{}); w != 400_000 {
+	if w := p.WindowOf(ds); w != 400_000 {
 		t.Fatalf("default window = %d, want 400000", w)
 	}
 	p.Contexts = map[string]int{"*": 1_000_000}
-	if w := p.WindowIn(ds, &settings.Settings{}); w != 1_000_000 {
+	if w := p.WindowOf(ds); w != 1_000_000 {
 		t.Fatalf("with * = 1M: window = %d, want 1000000", w)
 	}
 	// Full window tells agents up to MaxContext too (withFullWindows)

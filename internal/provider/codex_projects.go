@@ -758,7 +758,7 @@ func withoutChatGPTProjects(v json.RawMessage) json.RawMessage {
 // on this computer: the one signed in now and each saved login's.
 func codexProjectAuths() [][]byte {
 	var out [][]byte
-	if b, err := readAccountFile(codexAuthPath()); err == nil {
+	if b, err := os.ReadFile(codexAuthPath()); err == nil {
 		out = append(out, b)
 	}
 	for _, l := range sharedLogins() {

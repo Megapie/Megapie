@@ -154,7 +154,7 @@ func (r *Runtime) warm() {
 	// Claude's way out looked up in this process, for its editor, the
 	// line over Providers and the tray, when another magpie serves the
 	// gateway too (egress.Keep: one at a time with the gateway's)
-	go egress.Keep(r.ctx, provider.ClaudeProxies)
+	go egress.Keep(r.ctx, provider.HasClaudeAccounts)
 
 	// the usage log parsed now, not when the tray panel first asks for
 	// today's calls (CyberCaius)

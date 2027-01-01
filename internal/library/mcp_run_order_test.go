@@ -54,9 +54,8 @@ func TestRunServerAsksOnCallStreamBeforeSendReturns(t *testing.T) {
 	fallback := s.open()
 	defer s.close(fallback)
 	receipt := make(chan bool, 1)
-	original := child.in
-	child.in = &orderedRunInput{WriteCloser: original, session: s, fallback: fallback, observed: receipt}
-	defer func() { child.in = original }()
+	child.w = &orderedRunInput{WriteCloser: child.in, session: s, fallback: fallback, observed: receipt}
+	defer func() { child.w = child.in }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "POST", srv.URL+RunPath+"fake", strings.NewReader(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ask"}}`))

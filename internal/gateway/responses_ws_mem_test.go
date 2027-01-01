@@ -82,7 +82,7 @@ func TestSocketTurnBodiesFreed(t *testing.T) {
 	// unroutedMost, 2m; unroutedShow is 15s).
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	s.sockets.drain(ctx)
+	s.drainSockets(ctx)
 	if ctx.Err() != nil {
 		t.Fatal("the socket's handler did not end after its client went")
 	}

@@ -12,8 +12,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // codexRefreshProxy is a proxy that answers ChatGPT's token refresh
@@ -99,12 +97,7 @@ func savedByWorkspace(t *testing.T, ws string) []savedLogin {
 	return out
 }
 
-// xjdata on X: an outside tool signs a ChatGPT account magpie has in
-// again and imports the new auth.json. It updates that account, not
-// another seat of the same email: its refresh goes through the account's
-// own proxy, not the global one (none here, and the network unreachable),
-// and the account stays off as the user left it, its proxy as it was.
-func TestImportUpdatesTheAccountThroughItsProxy(t *testing.T) {
+func TestImportUpdatesTheAccountThroughSystemProxy(t *testing.T) {
 	for _, signedIn := range []bool{true, false} {
 		name := "codex signed in"
 		if !signedIn {
@@ -114,7 +107,6 @@ func TestImportUpdatesTheAccountThroughItsProxy(t *testing.T) {
 			home := claudeHome(t)
 			dialed := dialsOut(t)
 			plusProxy, plusSaw := codexRefreshProxy(t)
-			teamProxy, teamSaw := codexRefreshProxy(t)
 			old := codexTokenURL
 			t.Cleanup(func() { codexTokenURL = old })
 			codexTokenURL = "http://auth.openai.invalid/oauth/token"
@@ -124,8 +116,8 @@ func TestImportUpdatesTheAccountThroughItsProxy(t *testing.T) {
 			savedCodexLogins(t,
 				savedCodex(t, "a@example.com", "ws-plus", "r-a@ws-plus", false),
 				savedCodex(t, "a@example.com", "ws-team", "r-a@ws-team", true))
-			plus, team := savedByWorkspace(t, "ws-plus")[0].User, savedByWorkspace(t, "ws-team")[0].User
-			setProxies(t, "codex", "", map[string]string{accountKey(plus): plusProxy.URL, accountKey(team): teamProxy.URL})
+			plus := savedByWorkspace(t, "ws-plus")[0].User
+			useSystemProxy(t, plusProxy.URL)
 
 			// the outside tool's new sign-in to the Plus workspace
 			rs, err := ImportLogins(context.Background(), "codex", []string{codexAuthFile("a@example.com", "ws-plus", "r-a@ws-plus#2")})
@@ -136,10 +128,10 @@ func TestImportUpdatesTheAccountThroughItsProxy(t *testing.T) {
 				t.Fatalf("results %+v, want %s updated", rs, plus)
 			}
 			if got := plusSaw(); len(got) != 1 || !strings.Contains(got[0], "auth.openai.invalid") {
-				t.Fatalf("the account's proxy saw %q", got)
+				t.Fatalf("the system proxy saw %q", got)
 			}
-			if got, d := teamSaw(), dialed(); len(got) != 0 || len(d) != 0 {
-				t.Fatalf("the other seat's proxy saw %q, dialed direct %q", got, d)
+			if d := dialed(); len(d) != 0 {
+				t.Fatalf("direct dials %q", d)
 			}
 			ps := savedByWorkspace(t, "ws-plus")
 			if len(ps) != 1 {
@@ -156,9 +148,6 @@ func TestImportUpdatesTheAccountThroughItsProxy(t *testing.T) {
 			if len(ts) != 1 || !ts[0].On || !strings.Contains(string(ts[0].Auth), "r-a@ws-team") {
 				t.Fatalf("the Team seat changed: %+v", ts)
 			}
-			if p, _ := storedPicks("codex"); p.AccountProxies[accountKey(plus)] != plusProxy.URL || p.AccountProxies[accountKey(team)] != teamProxy.URL || p.Proxy != "" {
-				t.Fatalf("proxies now %q %v", p.Proxy, p.AccountProxies)
-			}
 			// the agent stays signed in to what it was
 			b, err := os.ReadFile(filepath.Join(home, ".codex", "auth.json"))
 			if signedIn && (err != nil || !strings.Contains(string(b), "r-live")) {
@@ -171,10 +160,7 @@ func TestImportUpdatesTheAccountThroughItsProxy(t *testing.T) {
 	}
 }
 
-// An account magpie doesn't have yet is refreshed through the proxy its
-// requests will go through, the subscription's, as signing in is
-// (#1663), not the global one.
-func TestImportNewAccountThroughTheSubscriptionsProxy(t *testing.T) {
+func TestImportNewAccountThroughSystemProxy(t *testing.T) {
 	home := claudeHome(t)
 	dialed := dialsOut(t)
 	sub, subSaw := codexRefreshProxy(t)
@@ -182,7 +168,7 @@ func TestImportNewAccountThroughTheSubscriptionsProxy(t *testing.T) {
 	t.Cleanup(func() { codexTokenURL = old })
 	codexTokenURL = "http://auth.openai.invalid/oauth/token"
 	codexSignIn(t, home, "live@example.com", "r-live")
-	setProxies(t, "codex", sub.URL, nil)
+	useSystemProxy(t, sub.URL)
 	rs, err := ImportLogins(context.Background(), "codex", []string{codexAuthFile("b@example.com", "ws-b", "r-b@ws-b#1")})
 	if err != nil {
 		t.Fatal(err)
@@ -191,23 +177,18 @@ func TestImportNewAccountThroughTheSubscriptionsProxy(t *testing.T) {
 		t.Fatalf("results %+v", rs)
 	}
 	if got, d := subSaw(), dialed(); len(got) != 1 || len(d) != 0 {
-		t.Fatalf("the subscription's proxy saw %q, dialed direct %q", got, d)
+		t.Fatalf("the system proxy saw %q, dialed direct %q", got, d)
 	}
 	if ls := savedByWorkspace(t, "ws-b"); len(ls) != 1 || !ls[0].On {
 		t.Fatalf("kept %+v", ls)
 	}
 }
 
-// codexImportSetup keeps a@example.com's Plus seat (off) and Team seat
-// (on) in magpie, each with its own proxy, and the refresh answered only
-// through those (the network unreachable). It gives the seats' names and
-// what each proxy was asked.
-func codexImportSetup(t *testing.T) (plus, team string, plusSaw, teamSaw, dialed func() []string) {
+func codexImportSetup(t *testing.T) (plus string, plusSaw, dialed func() []string) {
 	t.Helper()
 	home := claudeHome(t)
 	dialed = dialsOut(t)
 	plusProxy, plusSaw := codexRefreshProxy(t)
-	teamProxy, teamSaw := codexRefreshProxy(t)
 	old := codexTokenURL
 	t.Cleanup(func() { codexTokenURL = old })
 	codexTokenURL = "http://auth.openai.invalid/oauth/token"
@@ -215,9 +196,9 @@ func codexImportSetup(t *testing.T) (plus, team string, plusSaw, teamSaw, dialed
 	savedCodexLogins(t,
 		savedCodex(t, "a@example.com", "ws-plus", "r-a@ws-plus", false),
 		savedCodex(t, "a@example.com", "ws-team", "r-a@ws-team", true))
-	plus, team = savedByWorkspace(t, "ws-plus")[0].User, savedByWorkspace(t, "ws-team")[0].User
-	setProxies(t, "codex", "", map[string]string{accountKey(plus): plusProxy.URL, accountKey(team): teamProxy.URL})
-	return plus, team, plusSaw, teamSaw, dialed
+	plus = savedByWorkspace(t, "ws-plus")[0].User
+	useSystemProxy(t, plusProxy.URL)
+	return plus, plusSaw, dialed
 }
 
 func codexRefreshOf(t *testing.T, ws string) string {
@@ -237,7 +218,7 @@ func codexRefreshOf(t *testing.T, ws string) string {
 // rejected before ChatGPT is asked anything, so the tool's sign-in is
 // left working; nothing is added.
 func TestImportTargetUpdatesThatAccountOnly(t *testing.T) {
-	plus, _, plusSaw, teamSaw, dialed := codexImportSetup(t)
+	plus, plusSaw, dialed := codexImportSetup(t)
 	target := &ImportTarget{Email: "A@example.com", Workspace: "ws-plus"}
 	files := []string{
 		codexAuthFile("a@example.com", "ws-team", "r-a@ws-team#2"),
@@ -255,8 +236,8 @@ func TestImportTargetUpdatesThatAccountOnly(t *testing.T) {
 	if !strings.Contains(rs[0].Error, "ws-team") || !strings.Contains(rs[2].Error, "doesn't say") {
 		t.Fatalf("reasons %q %q", rs[0].Error, rs[2].Error)
 	}
-	if got, other, d := plusSaw(), teamSaw(), dialed(); len(got) != 1 || len(other) != 0 || len(d) != 0 {
-		t.Fatalf("asked through the Plus proxy %q, the Team one %q, direct %q", got, other, d)
+	if got, d := plusSaw(), dialed(); len(got) != 1 || len(d) != 0 {
+		t.Fatalf("proxy %q, direct %q", got, d)
 	}
 	if codexRefreshOf(t, "ws-plus") != "n-a@ws-plus" || codexRefreshOf(t, "ws-team") != "r-a@ws-team" || len(savedByWorkspace(t, "ws-b")) != 0 {
 		t.Fatal("not only the target was updated")
@@ -283,7 +264,7 @@ func TestImportTargetUpdatesThatAccountOnly(t *testing.T) {
 // said: a file claiming the target whose refresh token is another
 // account's is rejected and kept nowhere.
 func TestImportTargetCheckedAfterTheRefresh(t *testing.T) {
-	plus, _, plusSaw, _, _ := codexImportSetup(t)
+	plus, plusSaw, _ := codexImportSetup(t)
 	f := codexAuthFile("a@example.com", "ws-plus", "r-a@ws-other#1")
 	rs, err := ImportLoginsWith(context.Background(), "codex", []string{f}, ImportOptions{Target: &ImportTarget{Email: "a@example.com", Workspace: "ws-plus"}})
 	if err != nil {
@@ -294,33 +275,6 @@ func TestImportTargetCheckedAfterTheRefresh(t *testing.T) {
 	}
 	if codexRefreshOf(t, "ws-plus") != "r-a@ws-plus" || len(savedByWorkspace(t, "ws-other")) != 0 {
 		t.Fatalf("kept the sign-in that isn't %s", plus)
-	}
-}
-
-// An import's own proxy is the one its refresh goes through, over the
-// account's, and is kept nowhere: not as the account's, the
-// subscription's or the global proxy.
-func TestImportProxyIsThisImportsOnly(t *testing.T) {
-	plus, team, plusSaw, teamSaw, dialed := codexImportSetup(t)
-	mine, mineSaw := codexRefreshProxy(t)
-	before := settings.Load().Proxy
-	p := " " + mine.URL + " "
-	rs, err := ImportLoginsWith(context.Background(), "codex", []string{codexAuthFile("a@example.com", "ws-plus", "r-a@ws-plus#2")}, ImportOptions{Proxy: &p})
-	if err != nil || importStatuses(rs) != plus+":updated" {
-		t.Fatalf("%+v %v", rs, err)
-	}
-	if got, a, b, d := mineSaw(), plusSaw(), teamSaw(), dialed(); len(got) != 1 || len(a)+len(b)+len(d) != 0 {
-		t.Fatalf("this import's proxy saw %q; the account's %q, the other's %q, direct %q", got, a, b, d)
-	}
-	if ps, _ := storedPicks("codex"); ps.Proxy != "" || len(ps.AccountProxies) != 2 || strings.Contains(ps.AccountProxies[accountKey(plus)]+ps.AccountProxies[accountKey(team)], mine.URL) {
-		t.Fatalf("the import's proxy was kept: %+v", ps)
-	}
-	if settings.Load().Proxy != before {
-		t.Fatal("the global proxy changed")
-	}
-	bad := "ftp://nowhere"
-	if _, err := ImportLoginsWith(context.Background(), "codex", []string{codexAuthFile("a@example.com", "ws-plus", "r-a@ws-plus#3")}, ImportOptions{Proxy: &bad}); err == nil || len(mineSaw()) != 1 {
-		t.Fatalf("a proxy MegaPie can't use was taken: %v", err)
 	}
 }
 

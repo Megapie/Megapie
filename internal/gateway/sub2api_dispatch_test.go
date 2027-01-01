@@ -17,10 +17,7 @@ import (
 // request of a Sidrune AI China-region key (Axo, 11-20).
 const sub2apiNoDispatch = `{"type":"error","error":{"type":"permission_error","message":"This group does not allow /v1/messages dispatch"}}`
 
-// A key whose group refuses Messages is asked its models on Chat, and
-// after one refusal no model of it is asked on Messages again: the refusal
-// is of the API, not of the model asked.
-func TestGroupWithoutMessagesGoesToChat(t *testing.T) {
+func TestGroupWithoutMessagesReturnsPermissionError(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	var mu sync.Mutex
@@ -54,14 +51,14 @@ func TestGroupWithoutMessagesGoesToChat(t *testing.T) {
 	for _, model := range []string{"claude-sonnet-4-5", "claude-opus-4-1", "claude-sonnet-4-5"} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"relay/`+model+`","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "chat ok") {
+		if rec.Code != 403 || rec.Body.String() != sub2apiNoDispatch {
 			t.Fatalf("%s: status %d: %s", model, rec.Code, rec.Body.String())
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if calls["/v1/messages"] != 1 || calls["/v1/chat/completions"] != 3 {
-		t.Fatalf("Messages asked %d times, want once; chat %d, want 3 (%v)", calls["/v1/messages"], calls["/v1/chat/completions"], calls)
+	if calls["/v1/messages"] != 3 || len(calls) != 1 {
+		t.Fatalf("expected only the three original Messages requests: %v", calls)
 	}
 }
 

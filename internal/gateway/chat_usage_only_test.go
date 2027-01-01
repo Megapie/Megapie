@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -16,15 +15,8 @@ import (
 // only a usage frame (about 855 bytes down, completion_tokens above 0, no
 // content or tool delta and finish_reason null), which went to Codex as an
 // empty response.completed: the turn stopped without a word (codealc on X).
-// thoughtOnly never saw it, there being no reasoning in it. Such a reply is
-// an empty one: asked again in place, and the error when it comes empty
-// every time. A reply that said something with no finish_reason, and one
-// that ended with a stop and no text, go as they did.
 func TestChatUsageOnlyReplyIsEmpty(t *testing.T) {
 	fresh(t)
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	var calls atomic.Int32
 	var reply string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +38,7 @@ func TestChatUsageOnlyReplyIsEmpty(t *testing.T) {
 
 	reply = sse(role, usage, `data: [DONE]`)
 	code, body := ask()
-	if code != 200 || !strings.Contains(body, "an empty reply") || strings.Contains(body, "response.completed") || calls.Load() < 2 {
+	if code != 200 || !strings.Contains(body, "an empty reply") || strings.Contains(body, "response.completed") || strings.Count(body, "event: response.failed") != 1 || calls.Load() != 1 {
 		t.Errorf("a usage-only reply answered %d after %d calls, not the empty-reply error: %s", code, calls.Load(), body)
 	}
 

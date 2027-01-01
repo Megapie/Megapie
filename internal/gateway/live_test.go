@@ -144,16 +144,21 @@ func TestContentCounterSurvivesSplitWrites(t *testing.T) {
 	}
 }
 
-// A whole JSON reply is not counted (nor copied): it arrives at once and
-// shows nothing while it is out, and it is not learned from.
+// A whole JSON reply arrives at once: it shows nothing while it is out, and
+// it is not learned from. What its content came to is known once it ended.
 func TestContentCounterLeavesAWholeReply(t *testing.T) {
 	freshRates(t)
 	for i := 0; i < liveRateMin+1; i++ {
 		live := liveFor(nil, provider.Chat)
 		live.routed("vendor", "m")
-		live.observe([]byte(`{"choices":[{"message":{"content":"pong"}}],"usage":{"completion_tokens":2}}`))
-		if live.counter.sse || len(live.counter.part) != 0 || len(live.counter.data) != 0 {
-			t.Fatalf("a whole reply was read as a stream or held: %+v", live.counter)
+		for _, part := range []string{`{"choices":[{"message":{"con`, `tent":"pong"}}],"usage":{"completion_tokens":2}}`} {
+			live.observe([]byte(part))
+		}
+		if _, content, _ := live.totals(); live.counter.sse || content != 0 {
+			t.Fatalf("a whole reply was read as a stream: %+v", live.counter)
+		}
+		if got := live.content(); got != 4 {
+			t.Fatalf("its content came to %d bytes, want pong's 4", got)
 		}
 		live.finish(false, 2)
 	}

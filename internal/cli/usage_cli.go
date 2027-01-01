@@ -107,7 +107,7 @@ func usageKeyID(v string) (string, error) {
 }
 
 func usageTo(out io.Writer, args []string) error {
-	const how = "usage: megapie usage [--csv] [--agent <id>] [--key <gateway key>] [--model <id>] [--provider <id>] [--account <name>] [--days <n>|--last <dur>] [today|7d|30d|all]"
+	const how = "usage: megapie usage [--csv] [--agent <id>] [--key <gateway key>] [--model [<provider>/]<id>] [--provider <id>] [--account <name>] [--days <n>|--last <dur>] [today|7d|30d|all]"
 	asCSV := false
 	if i := slices.Index(args, "--csv"); i > 0 {
 		asCSV, args = true, slices.Delete(slices.Clone(args), i, i+1)
@@ -161,6 +161,9 @@ func usageTo(out io.Writer, args []string) error {
 	if f.Model != "" {
 		ms := strings.Split(f.Model, stats.PickSep)
 		for i, m := range ms {
+			if model, ok := strings.CutPrefix(m, localSession+"/"); ok {
+				m = stats.UnknownProvider + "/" + model
+			}
 			ms[i] = pr.CanonicalRef(m)
 		}
 		f.Model = strings.Join(ms, stats.PickSep)
@@ -338,6 +341,10 @@ func cacheHit(t stats.Totals) string {
 	return "  cache hit " + stats.HitPct(h)
 }
 
+// localSession is what a call an agent made on its own is printed under, in
+// the place of a provider.
+const localSession = "local session"
+
 // printUsage is a summary's totals and its tables: agents, models,
 // upstream keys, accounts, gateway keys and the top sessions.
 func printUsage(out io.Writer, s stats.Summary, title string, names map[string]string) {
@@ -376,7 +383,7 @@ func printUsage(out io.Writer, s stats.Summary, title string, names map[string]s
 	}
 	provider := func(id string) string {
 		if id == stats.UnknownProvider {
-			return "local session"
+			return localSession
 		}
 		return id
 	}

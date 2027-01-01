@@ -235,7 +235,8 @@ func TestWebBindFailureLeavesDesktopAlone(t *testing.T) {
 	}
 	defer held.Close()
 	was := Version
-	t.Cleanup(func() { Version = was; webRunKeys.Delete(key) })
+	served := webPage.Load()
+	t.Cleanup(func() { Version = was })
 	if w, err := StartWeb(held.Addr().String(), "failed-web-start"); err == nil {
 		w.Close()
 		t.Fatal("started web on an occupied port")
@@ -245,7 +246,31 @@ func TestWebBindFailureLeavesDesktopAlone(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "failed-web-start") {
 		t.Error("failed web start replaced the desktop version")
 	}
-	if _, ok := webRunKeys.Load(key); ok {
-		t.Error("failed web start registered a sign-in key")
+	if webPage.Load() != served {
+		t.Error("failed web start changed browser access")
+	}
+}
+
+func TestWebKeyOnly(t *testing.T) {
+	h := webGuard("c", "key", "", http.NotFoundHandler())
+	for _, path := range []string{"/_magpie/passkey/options", "/_magpie/passkey/sign-in", "/api/passkeys", "/api/passkeys/add", "/api/passkeys/options", "/api/passkeys/remove"} {
+		method := "POST"
+		if path == "/api/passkeys" {
+			method = "GET"
+		}
+		for _, signedIn := range []bool{false, true} {
+			r := httptest.NewRequest(method, "https://web.example"+path, nil)
+			r.Header.Set("Origin", "https://web.example")
+			want := http.StatusUnauthorized
+			if signedIn {
+				r.AddCookie(&http.Cookie{Name: "c", Value: "key"})
+				want = http.StatusNotFound
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != want || len(w.Result().Cookies()) != 0 {
+				t.Errorf("%s (signed in %v): got %d, want %d with no session issued", path, signedIn, w.Code, want)
+			}
+		}
 	}
 }

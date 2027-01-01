@@ -337,33 +337,6 @@ func TestExitedPlanModeOnEveryTranslatedFace(t *testing.T) {
 	}
 }
 
-// A Messages upstream that refuses a system turn inside messages has the
-// turns before the first reply moved into its top-level system
-// (withSystemOnTop): once the plan is approved, the exit notice's words
-// stand there in the entry notice's place, the block keeping its
-// cache_control (#10332). A planning session's body is as before.
-func TestExitedPlanModeOnTopSystemOfAMessagesUpstream(t *testing.T) {
-	body := strings.Replace(planFixture(true),
-		`"text":`+strconv.Quote(planEntryNotice)+`}`,
-		`"text":`+strconv.Quote(planEntryNotice)+`,"cache_control":{"type":"ephemeral"}}`, 1)
-	out := withSystemOnTop([]byte(body))
-	sys := gjsonGet(out, "system.#.text")
-	if strings.Contains(sys, "Plan mode is active") || !strings.Contains(sys, "You have exited plan mode") ||
-		!strings.Contains(sys, "Sample environment.") || !strings.Contains(sys, "You are a local test.") {
-		t.Fatalf("the top-level system after the exit is %q", sys)
-	}
-	if gjsonGet(out, "system.1.cache_control.type") != "ephemeral" {
-		t.Fatalf("the moved block lost its cache mark: %s", out)
-	}
-	if !strings.Contains(string(out), "<system-reminder>\\n"+strings.ReplaceAll(planExitNotice, "\n", "\\n")) {
-		t.Fatalf("the exit notice left its turn: %s", out)
-	}
-	planning := withSystemOnTop([]byte(planFixture(false)))
-	if sys := gjsonGet(planning, "system.#.text"); !strings.Contains(sys, "Plan mode is active. Do not edit.") {
-		t.Fatalf("the planning session lost its plan notice: %q", sys)
-	}
-}
-
 // Only a system turn's words that start a line are its own notice: a
 // system turn that names the notices inside a line (a file it quotes, a
 // note about them) switches nothing, and neither does an exit notice when
@@ -433,7 +406,5 @@ func TestUsersPastedExitNoticeSwitchesNothing(t *testing.T) {
 	if sys := planSystem(t, planFixture(false, pasted)); sys != "You are a local test.\n\n"+planEntryNotice {
 		t.Fatalf("a user's pasted exit notice switched the mode: %q", sys)
 	}
-	if sys := gjsonGet(withSystemOnTop([]byte(planFixture(false, pasted))), "system.#.text"); sys != "You are a local test.\n"+planEntryNotice {
-		t.Fatalf("a user's pasted exit notice switched the mode on top: %q", sys)
-	}
+
 }

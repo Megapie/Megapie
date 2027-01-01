@@ -18,14 +18,7 @@ func agyTurn(s *Server) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
-// Every account Google suspended, resting as restricted, is not asked
-// again while it rests: the agent is given Google's refusal at once, and
-// the rest isn't taken anew, so it ends when it would. Before, restLast
-// and probeOne kept one resting account for each request, and every
-// request was sent to one of them and refused (leowang on Discord: two
-// suspended Antigravity accounts, 23 and 22 tries, none answered). Lifted
-// on the Routing page, the account is asked again.
-func TestSuspendedAccountsNotAskedWhileTheyRest(t *testing.T) {
+func TestSuspendedAccountsReturnEachRefusalOnce(t *testing.T) {
 	var asked []string
 	s, _ := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
 		asked = append(asked, strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
@@ -33,50 +26,29 @@ func TestSuspendedAccountsNotAskedWhileTheyRest(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 		io.WriteString(w, antigravitySuspended)
 	})
-	if code, out := agyTurn(s); code != 403 || !strings.Contains(out, "violation of Terms of Service") || !slices.Equal(asked, []string{"u1@example.com", "u2@example.com"}) {
-		t.Fatalf("first turn: %d %s, asked %v", code, out, asked)
-	}
-	r1, ok1 := restOf("gemini@u1@example.com")
-	r2, ok2 := restOf("gemini@u2@example.com")
-	if !ok1 || !ok2 || r1.Why != failRestricted || r2.Why != failRestricted {
-		t.Fatalf("rests %+v %v, %+v %v", r1, ok1, r2, ok2)
-	}
-	for n := 2; n <= 6; n++ {
+	for turn := 1; turn <= 6; turn++ {
 		asked = nil
 		code, out := agyTurn(s)
-		if code != 403 || !strings.Contains(out, "violation of Terms of Service") || len(asked) != 0 {
-			t.Fatalf("turn %d: %d %s, asked %v", n, code, out, asked)
+		checkReply(t, code, out, 403, "violation of Terms of Service")
+		if !slices.Equal(asked, []string{"u1@example.com"}) {
+			t.Fatalf("turn %d: %v", turn, asked)
 		}
-		if tr := lastRoute(s).Tries; len(tr) == 0 || tr[len(tr)-1].Fail != failRestricted {
-			t.Fatalf("turn %d's tries %+v", n, tr)
+		if tr := lastRoute(s).Tries; len(tr) != 1 || tr[0].Fail != failRestricted || tr[0].Rest != nil {
+			t.Fatalf("turn %d: %+v", turn, tr)
 		}
-	}
-	if r, _ := restOf("gemini@u1@example.com"); !r.Until.Equal(r1.Until) {
-		t.Fatalf("u1's rest moved from %v to %v", r1.Until, r.Until)
-	}
-	if r, _ := restOf("gemini@u2@example.com"); !r.Until.Equal(r2.Until) {
-		t.Fatalf("u2's rest moved from %v to %v", r2.Until, r.Until)
-	}
-	// an appeal went through for u1: it is asked again, and u2 still not
-	if !s.Unrest("gemini@u1@example.com") {
-		t.Fatal("u1's rest not lifted")
-	}
-	asked = nil
-	if code, _ := agyTurn(s); code != 403 || !slices.Equal(asked, []string{"u1@example.com"}) {
-		t.Fatalf("after the lift: %d, asked %v", code, asked)
+		checkNoAccountPenalty(t, "gemini@u1@example.com", "gemini@u2@example.com")
 	}
 }
 
-// The same for any vendor's account restriction (here magpie's words for
-// ZCode's risk control, on a ChatGPT account): the lone account resting
-// as restricted is not asked by the next requests.
-func TestRestrictedLoneAccountNotAskedWhileItRests(t *testing.T) {
+func TestRestrictedLoneAccountReturnsEachRefusalOnce(t *testing.T) {
 	codexSignedIn(t)
 	var tried []string
 	chatgptRefusing(t, &tried, riskBlocked)
 	s := New()
 	for n := 1; n <= 3; n++ {
+		tried = nil
 		code, body := postAs(t, s, "", `{"model":"codex/gpt-5.5","messages":[{"role":"user","content":"hi"}]}`)
+		checkNoAccountPenalty(t, "codex@me@example.com")
 		if code != http.StatusForbidden || !strings.Contains(body, provider.ZCodeRestrictedHint) || strings.Join(tried, ",") != "acct-1" {
 			t.Fatalf("request %d: %d %s; asked %v", n, code, body, tried)
 		}
@@ -103,11 +75,7 @@ func TestContentRefusalStillAsksTheAccount(t *testing.T) {
 	}
 }
 
-// A conversation kept strictly on its account (Stays: Strict) whose
-// account Google suspended is given the refusal again without asking, and
-// the account's rest isn't taken anew by each such turn: it ends when it
-// would, rather than never while the conversation goes on.
-func TestSuspendedStrictConversationKeepsItsRest(t *testing.T) {
+func TestSuspendedStrictConversationPassesEachRefusal(t *testing.T) {
 	var asked []string
 	suspended := false
 	s, _ := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
@@ -141,21 +109,16 @@ func TestSuspendedStrictConversationKeepsItsRest(t *testing.T) {
 	}
 	kept := asked[0]
 	suspended, asked = true, nil
-	if code, out := turn(); code != 403 || !slices.Equal(asked, []string{kept}) {
+	if code, out := turn(); code != 403 || !strings.Contains(out, "violation of Terms of Service") || !slices.Equal(asked, []string{kept}) {
 		t.Fatalf("suspended turn: %d %s, asked %v", code, out, asked)
 	}
-	first, ok := restOf("gemini@" + kept)
-	if !ok || first.Why != failRestricted {
-		t.Fatalf("%s rests %+v %v", kept, first, ok)
-	}
+	checkNoAccountPenalty(t, "gemini@"+kept)
 	for n := 3; n <= 5; n++ {
 		asked = nil
 		code, out := turn()
-		if code != 403 || !strings.Contains(out, "violation of Terms of Service") || len(asked) != 0 {
+		if code != 403 || !strings.Contains(out, "violation of Terms of Service") || !slices.Equal(asked, []string{kept}) {
 			t.Fatalf("turn %d: %d %s, asked %v", n, code, out, asked)
 		}
-		if r, _ := restOf("gemini@" + kept); !r.Until.Equal(first.Until) {
-			t.Fatalf("turn %d moved the rest from %v to %v", n, first.Until, r.Until)
-		}
+		checkNoAccountPenalty(t, "gemini@"+kept)
 	}
 }

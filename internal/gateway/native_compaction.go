@@ -4,22 +4,8 @@ package gateway
 // (provider.Provider.NativeCompaction) is asked Codex's compaction_trigger
 // as Codex sent it, and the compaction item it writes back goes to Codex
 // as it came, sealed (encrypted_content), not as magpie's "magpie1:"
-// summary. Only the key or account that sealed it can read it again, so
-// magpie remembers who wrote each one (compactions.json, beside
-// affinity.json), and a later request carrying it goes only there — a
-// writer whose own list has since dropped the model included, tried as
-// the last resort an account whose list lacks the model is. A ChatGPT
-// account's compaction goes to the other ChatGPT accounts too (poolReader,
-// #7384): the backend reads one account's compaction on another, the
-// writer first while it can serve. One that refuses it as unreadable rests
-// for nothing, and isn't sent that writer's compactions again
-// (poolRefused). When none can be asked — switched off, removed, out of
-// the group, refused — the request is refused, saying why: the compaction
-// is never sent to another vendor to be refused, dropped
-// (withoutCompaction), or summarised in its place, which would lose the
-// conversation's earlier context unasked. A call beside the conversation
-// (compactionAside: Codex's auto-review and the like), which its writer
-// doesn't serve, goes without it instead.
+// summary. Save its writer beside affinity.json so a later request
+// carrying the sealed item stays with that account or key.
 
 import (
 	"bytes"
@@ -101,7 +87,7 @@ func sealedCompactions(body []byte) []string {
 // compaction for model: its wire carries it, and model is asked on
 // Responses there.
 func (s *Server) carriesCompaction(p provider.Provider, model string) bool {
-	return p.CarriesCompaction() && slices.Contains(s.usable(p, model), provider.Responses)
+	return p.CarriesCompaction() && slices.Contains(modelProtocols(p, model), provider.Responses)
 }
 
 // compactsNatively is whether a Codex compaction for model at p goes to it
@@ -134,16 +120,7 @@ func (s *Server) nativeCompactionFor(asked string) bool {
 	if !ok || !s.compactsNatively(p, model) {
 		return false
 	}
-	// the request goes over the provider's keys, then its fallbacks' (plan)
-	if s.plannedCarrier(p, model) {
-		return true
-	}
-	for _, m := range provider.FallbackModels(p) {
-		if (m.Provider.ID != p.ID || m.Model != model) && s.plannedCarrier(m.Provider, m.Model) {
-			return true
-		}
-	}
-	return false
+	return s.plannedCarrier(p, model)
 }
 
 // plannedCarrier is whether one of the keys or accounts plan would put in
@@ -387,23 +364,10 @@ func saveCheckpoints() {
 	}
 }
 
-// checkpointReaders keeps of cands those that can read cp: the key or
-// account that sealed it (behind a remote magpie, of the provider there
-// too) and, for a ChatGPT account's, the other ChatGPT accounts
-// (poolReader), pl's order with them; left says one is left, if only held
-// or capped. The writer goes first while it can serve (not resting, nor
-// known to lack the model), else after them. A writer whose own list lacks
-// the model now (planned.unlisted) is kept too, last: it is tried as the
-// last resort an account whose list lacks the model is. Its row goes from
-// left to the order with it, so the Routing page doesn't tell it both
-// tried and unlisted, skipped.
 func checkpointReaders(cands []candidate, pl planned, cp checkpointWriter) (_ []candidate, _ planned, left bool) {
 	// behind a remote magpie, the provider there that sealed it too
 	writes := func(c *candidate) bool { return c.sameVendor(cp.Who, cp.Model) }
-	now := time.Now()
-	reads := func(c *candidate) bool { return writes(c) || poolReader(c, cp, now) }
-	kept, pl, ok := keepCandidates(cands, pl, reads)
-	kept, pl.order = writerFirst(kept, pl.order, writes, now)
+	kept, pl, ok := keepCandidates(cands, pl, writes)
 	var found []candidate
 	var ws []Weighed
 	for i, c := range pl.unlisted {
@@ -430,81 +394,6 @@ func checkpointReaders(cands []candidate, pl planned, cp checkpointWriter) (_ []
 	pl.left = slices.DeleteFunc(pl.left, func(w Weighed) bool { return asked[w.ID] })
 	pl.order = append(slices.Clip(pl.order), ws...)
 	return append(slices.Clip(kept), found...), pl, true
-}
-
-// poolReader says whether c may read the native compaction a ChatGPT
-// account sealed as cp, though another account sealed it: another ChatGPT
-// account, not refused it as unreadable before (poolRefused). #2582 and
-// #2517 continued one account's native compaction on another of the same
-// backend (chestnutLeeeee, b1ghawk119), where every other vendor, and a
-// key, reads only its own (#1099); never one behind a remote magpie,
-// whose upstream there is its own.
-func poolReader(c *candidate, cp checkpointWriter, now time.Time) bool {
-	a := c.p.Account
-	if a == nil || a.Agent != "codex" || c.p.ID != cp.Provider || c.p.IsRemoteMagpie() || !pooled(cp) {
-		return false
-	}
-	who := c.who()
-	return who != cp.Who && !poolRefusedPair(cp.Who, who, now)
-}
-
-// writerFirst moves the writer of a native compaction ahead of the other
-// accounts that may read it when it can serve: not resting, nor spending
-// its credits last, nor known to lack the model. Else it stays where
-// restLast put it, behind those ready, for them to be asked first.
-func writerFirst(cands []candidate, order []Weighed, writes func(*candidate) bool, now time.Time) ([]candidate, []Weighed) {
-	at := indexOf(cands, writes)
-	if at <= 0 || at >= len(order) {
-		return cands, order
-	}
-	if c := &cands[at]; c.rests() || c.creditsLast(now) || lacksModel(c, now) {
-		return cands, order
-	}
-	return firstTo(cands, at), firstTo(order, at)
-}
-
-// poolRefused remembers, per pair, the ChatGPT account that refused as
-// unreadable a native compaction another sealed (poolReader): who wrote
-// it, then who refused it, to when. One that can't read an account's
-// compaction can't read the next one it seals either, so it isn't sent
-// them again for checkpointKeep; nor does it rest for it, as it can serve
-// everything else. Per pair, not for the whole pool: accounts that read
-// each other's (#2582) shouldn't be held apart by one that doesn't.
-var poolRefused = struct {
-	sync.Mutex
-	m map[string]time.Time
-}{m: map[string]time.Time{}}
-
-func poolPair(writer, reader string) string { return writer + "\x00" + reader }
-
-// notePoolRefused records that reader refused a compaction writer sealed.
-func notePoolRefused(writer, reader string, now time.Time) {
-	poolRefused.Lock()
-	defer poolRefused.Unlock()
-	poolRefused.m[poolPair(writer, reader)] = now
-	if len(poolRefused.m) <= checkpointsKept {
-		return
-	}
-	oldest, at := "", now
-	for k, t := range poolRefused.m {
-		if now.Sub(t) > checkpointKeep {
-			delete(poolRefused.m, k)
-		} else if t.Before(at) {
-			oldest, at = k, t
-		}
-	}
-	if len(poolRefused.m) > checkpointsKept {
-		delete(poolRefused.m, oldest)
-	}
-}
-
-// poolRefusedPair says whether reader refused a compaction writer sealed,
-// within checkpointKeep.
-func poolRefusedPair(writer, reader string, now time.Time) bool {
-	poolRefused.Lock()
-	defer poolRefused.Unlock()
-	t, ok := poolRefused.m[poolPair(writer, reader)]
-	return ok && now.Sub(t) <= checkpointKeep
 }
 
 // checkpointHeld is, of held, the keys or accounts that may read the
@@ -572,45 +461,16 @@ func checkpointError(names *quotaScope, model string, cp checkpointWriter) strin
 	}
 	writer, named := names.restName(cp.Who)
 	why, fix := checkpointGone(model, what, cp, named)
-	others := "and no other key or account can read it"
-	if pooled(cp) {
-		// another ChatGPT account may: none that can was left to ask
-		others = "which no other key or account can read but another of the same subscription's accounts, and none of those that serve it is left to ask"
-	}
-	msg := fmt.Sprintf("This conversation was compacted natively by %s: the compaction is sealed (encrypted) to that %s, %s. The request for %s can't go to it now: %s. MegaPie doesn't send the compaction to another, which would refuse it, nor drop it or summarise it in its place, which would lose the conversation's earlier context. To go on with this conversation, %s; or start a new conversation.",
-		writer, what, others, model, why, fix)
+	msg := fmt.Sprintf("This conversation was compacted natively by %s. The compaction is sealed (encrypted) to that %s. The request for %s can't go to it now because %s. To continue, %s or start a new conversation.", writer, what, model, why, fix)
 	if p, err := provider.Find(cp.Provider); err == nil {
 		if p.NativeCompaction {
 			held := "the " + what + " that compacted it"
-			if pooled(cp) {
-				// a ChatGPT account's goes on on the others (#7384, #10669)
-				held = "the subscription's ChatGPT accounts, the one that compacted it first"
-			}
 			msg += fmt.Sprintf(" Native compaction is on for %s, so each conversation it compacts is held to %s; turned off (the provider's Compaction row), MegaPie summarises instead, which any of them can read.", p.ID, held)
 		} else {
 			msg += fmt.Sprintf(" Native compaction is off for %s now, so a compaction MegaPie routes among its %ss is MegaPie's summary, which any of them can read.", p.ID, what)
 		}
 	}
 	return msg
-}
-
-// pooled says whether the compaction cp seals may be read by accounts
-// other than its writer: a ChatGPT account's (poolReader), whose
-// accounts are all the codex provider's.
-func pooled(cp checkpointWriter) bool {
-	return cp.Provider == "codex" && strings.HasPrefix(cp.Who, cp.Provider+"@")
-}
-
-// poolRefusedSaid is what checkpointError, or the writer's own failure, is
-// followed by when the other accounts asked in the writer's place refused
-// its compaction as unreadable (#7384): who, in the vendor's words, and
-// that they aren't sent that writer's compactions again.
-func poolRefusedSaid(readers []string, said string) string {
-	said = strings.TrimSpace(said)
-	if len(said) > 300 {
-		said = said[:300] + "…"
-	}
-	return fmt.Sprintf(" %s, of the same subscription, was asked in its place and couldn't read the compaction (%s), so MegaPie doesn't send it compactions that account sealed again.", strings.Join(readers, ", "), said)
 }
 
 // checkpointGone is why the key or account that sealed cp can't be asked

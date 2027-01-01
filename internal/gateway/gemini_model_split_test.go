@@ -108,12 +108,13 @@ func TestGeminiModelSplitByAModelsHeader(t *testing.T) {
 	if err := providertest.SetModelHeaders("relay/google/gemini-3-pro", map[string]string{"X-Model-Provider-Id": "${modelProvider}"}); err != nil {
 		t.Fatal(err)
 	}
-	ask := func(model string) {
+	ask := func(model string, status int, want string) {
 		t.Helper()
-		post(t, "/v1/messages", `{"model":"relay/`+model+`","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		code, body := post(t, "/v1/messages", `{"model":"relay/`+model+`","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		checkReply(t, code, body, status, want)
 	}
-	ask("google/gemini-3-pro")
-	ask("example/model-demo")
+	ask("google/gemini-3-pro", 200, "split ok")
+	ask("example/model-demo", 401, "model not found for this key")
 	uris, provs, has := sr.seen()
 	want := []string{"/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse", "/v1beta/models/example/model-demo:streamGenerateContent?alt=sse"}
 	if len(uris) != 2 || uris[0] != want[0] || uris[1] != want[1] {
@@ -124,8 +125,8 @@ func TestGeminiModelSplitByAModelsHeader(t *testing.T) {
 	}
 	sr.mu.Lock()
 	defer sr.mu.Unlock()
-	if len(sr.bearer) != 1 || sr.bearer[0] != want[1] {
-		t.Errorf("asked again as a Bearer token %v, want the refused %s alone", sr.bearer, want[1])
+	if len(sr.bearer) != 0 {
+		t.Errorf("unexpected Bearer requests %v", sr.bearer)
 	}
 }
 

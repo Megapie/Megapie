@@ -50,7 +50,7 @@ func TestRouteLookupTellsWhy(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer "+secrets[0])
 	req.RemoteAddr = here
 	h.ServeHTTP(rec, req)
-	if rec.Code != 200 {
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "rate limited for ops@kelvarn.io") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	routes := s.Trace(t.Context(), 0, 0).Routes
@@ -79,10 +79,10 @@ func TestRouteLookupTellsWhy(t *testing.T) {
 	if len(r.Order) != 2 || r.Order[0].Account != pins[0] || r.Order[1].Account != pins[1] || r.Order[0].Who != "bob@kelvarn.io" || r.Order[0].Model != "rk/m" || r.Order[0].Rest != nil {
 		t.Errorf("order: %+v", r.Order)
 	}
-	if len(r.Tries) != 2 || r.Tries[0].Account != pins[0] || r.Tries[1].Account != pins[1] || !strings.Contains(r.Tries[0].Error, "ops@kelvarn.io") {
+	if len(r.Tries) != 1 || r.Tries[0].Account != pins[0] || r.Tries[0].Fail != failRate || r.Tries[0].Status != 429 || !strings.Contains(r.Tries[0].Error, "ops@kelvarn.io") {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
-	if x := r.Tries[0].Rest; x == nil || x.Why != failRate || x.Status != 429 || !x.Until.After(time.Now()) {
+	if x := r.Tries[0].Rest; x != nil {
 		t.Errorf("the first key's rest: %+v", x)
 	}
 	if r.Affinity == nil || r.Affinity.Why == "" {
@@ -96,16 +96,16 @@ func TestRouteLookupTellsWhy(t *testing.T) {
 	if strings.Contains(body, "kelvarn") || strings.Contains(body, "93.184") {
 		t.Errorf("redacted, it still names someone: %s", body)
 	}
-	if len(r.Order) != 2 || r.Order[0].Account != pins[0] || r.Tries[1].Account != pins[1] || !strings.Contains(r.Tries[0].Error, "rate limited for ") {
+	if len(r.Order) != 2 || r.Order[0].Account != pins[0] || r.Order[1].Account != pins[1] || len(r.Tries) != 1 || r.Tries[0].Account != pins[0] || r.Tries[0].Status != 429 || !strings.Contains(r.Tries[0].Error, "rate limited for ") {
 		t.Errorf("redacted, it no longer tells the two apart or what went wrong: %s", body)
 	}
 
 	// the key it was asked with is told of its own request, not of the accounts
 	r, body = ask("192.168.1.9:5000", secrets[0], "")
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRate {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Fail != failRate {
 		t.Errorf("a held key's own route: %s", body)
 	}
-	if len(r.Order)+len(r.Left) > 0 || strings.Contains(body, "kelvarn.io") || strings.Contains(body, provider.KeyID("k-ok")) || r.Tries[0].Rest != nil {
+	if r.Error != "" || r.Tries[0].Error != "" || len(r.Order)+len(r.Left) > 0 || strings.Contains(body, "kelvarn.io") || strings.Contains(body, provider.KeyID("k-ok")) || r.Tries[0].Rest != nil {
 		t.Errorf("a held key was told of the accounts: %s", body)
 	}
 }

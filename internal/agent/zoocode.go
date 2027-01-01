@@ -276,7 +276,7 @@ func zooCodeModelInfo(m catalog.Model) map[string]any {
 	}
 	// Zoo Code's own default for a model it isn't told about
 	// (openAiModelInfoSaneDefaults)
-	info["contextWindow"] = unknownWindow(128_000)
+	info["contextWindow"] = 128_000
 	if m.Context > 0 {
 		info["contextWindow"] = m.Context
 	}

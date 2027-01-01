@@ -97,21 +97,17 @@ func TestRetiredModelLeavesTheLists(t *testing.T) {
 	}
 }
 
-func TestRetiredMemberFallsOver(t *testing.T) {
+func TestRetiredMemberReturnsGoneWithoutSwitching(t *testing.T) {
 	fresh(t)
 	z := &zen{}
 	other := &keyed{}
 	serveOn(t, "opencode-zen-free", "k", []string{"exo-free"}, z)
 	serveOn(t, "b", "kb", []string{"exo-free"}, other)
-	if err := provider.SaveGroup(provider.Group{
-		Name: "Exo", Members: []string{"opencode-zen-free/exo-free", "b/exo-free"}, Routing: provider.Ordered,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "exo-free", "opencode-zen-free/exo-free", "b/exo-free")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/exo","messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK || !strings.Contains(body, "from kb") {
-		t.Fatalf("the group's next member wasn't asked: %d %s", code, body)
+	code, body := postAs(t, s, "", `{"model":"auto/exo-free","messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusGone || body != zenDeprecated || !slices.Equal(z.tried, []string{"exo-free"}) || len(other.tried) != 0 || len(lastRoute(s).Tries) != 1 {
+		t.Fatalf("Zen %q B %q: %d %s", z.tried, other.tried, code, body)
 	}
 	if !provider.Retired("opencode-zen-free", "exo-free") || provider.Retired("b", "exo-free") {
 		t.Fatal("retired on the wrong provider")
@@ -207,7 +203,7 @@ func TestRefusalSayingRetiredRetiresNothing(t *testing.T) {
 				io.WriteString(w, x.body)
 			}))
 			code, body := postAs(t, New(), "", `{"model":"a/m1","messages":[{"role":"user","content":"hi"}]}`)
-			if got := provider.Retired("a", "m1"); got != x.retire {
+			if got := provider.Retired("a", "m1"); got != x.retire || code != 400 || body != x.body {
 				t.Fatalf("retired %v, want %v (%d %s)", got, x.retire, code, body)
 			}
 		})

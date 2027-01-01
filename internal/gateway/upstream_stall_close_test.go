@@ -29,9 +29,7 @@ type stallCloseTransport func(*http.Request) (*http.Response, error)
 
 func (f stallCloseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Cancellation wakes RoundTrip before the timer finishes closing the old
-// connection. A retry must not reach the pool until that close has finished.
-func TestStalledBodyRetryWaitsForConnectionClose(t *testing.T) {
+func TestStalledUploadWaitsForConnectionCloseWithoutResending(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
@@ -60,31 +58,29 @@ func TestStalledBodyRetryWaitsForConnectionClose(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { _, err := g.RoundTrip(req); done <- err }()
-	defer func() {
-		release()
-		select {
-		case err := <-done:
-			if !errors.Is(err, retryErr) {
-				t.Errorf("retry result: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Error("request did not finish")
-		}
-	}()
+	defer release()
 	select {
 	case <-c.closing:
 	case <-ctx.Done():
 		t.Fatal("stalled connection was not closed")
 	}
 	select {
+	case err := <-done:
+		t.Fatalf("stall returned before close completed: %v", err)
 	case <-retried:
-		t.Fatal("retry began before the stalled connection finished closing")
+		t.Fatal("retried while the connection was closing")
 	case <-time.After(50 * time.Millisecond):
 	}
 	release()
 	select {
 	case <-retried:
+		t.Fatal("retried after the connection closed")
+	case err := <-done:
+		var stalled errUploadStalled
+		if !errors.As(err, &stalled) || calls.Load() != 1 {
+			t.Fatalf("got %v after %d calls, want one stalled upload", err, calls.Load())
+		}
 	case <-ctx.Done():
-		t.Fatal("retry did not begin after close")
+		t.Fatal("request did not return its upload error after close")
 	}
 }

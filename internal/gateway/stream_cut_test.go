@@ -71,9 +71,7 @@ func TestStreamCutSaysConnection(t *testing.T) {
 	}
 }
 
-// One cut before anything was said is magpie's to try again: the session
-// gets the reply of the try after, never the dropped connection.
-func TestStreamCutBeforeContentTriedAgain(t *testing.T) {
+func TestStreamCutBeforeContentReportsFailure(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	tries := 0
@@ -105,7 +103,7 @@ func TestStreamCutBeforeContentTriedAgain(t *testing.T) {
 	_, body := post(t, "/v1/chat/completions", `{"model":"go/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	mu.Lock()
 	defer mu.Unlock()
-	if tries != 2 || !strings.Contains(body, "hello") || strings.Contains(body, "EOF") {
-		t.Fatalf("a stream cut before its content wasn't tried again (%d tries): %s", tries, body)
+	if tries != 1 || strings.Contains(body, "hello") || !strings.Contains(body, "EOF") || strings.Count(body, `"error":{`) != 1 {
+		t.Fatalf("%d calls: %s", tries, body)
 	}
 }

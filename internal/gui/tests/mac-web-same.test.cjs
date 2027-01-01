@@ -25,8 +25,8 @@ const BROWSER = {
     ["Click the tray icon to", "Open the quick panel", "Open in browser", "Tray icon shows requests in progress", "Open at login", "Ask before quitting", "Open browser on startup"],
     ["Gateway mode", "Automatic"]],
   "settings/usage": [["Menu bar", "Display content", "Show cost"], []],
-  // the tray can manage shared links, shared sessions can set up passkeys
-  "settings/network": [["Share this page", "This computer", "Local network"], ["Passkeys"]],
+  // only the tray can manage shared links
+  "settings/network": [["Share this page", "This computer", "Local network"], []],
   // uninstalled where it is installed
   "settings/about": [["Uninstall MegaPie", "Uninstall…"], []],
 };

@@ -46,7 +46,7 @@ import (
 	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/plugin"
-	"github.com/yetone/magpie/internal/settings"
+
 	"github.com/yetone/magpie/internal/update"
 )
 
@@ -360,9 +360,6 @@ type MoveCandidate struct {
 // just removed (plugins#404: Grok, after the plugin, the provider and its
 // sign-ins were removed; #3542: ZCode).
 func MoveCandidates() []MoveCandidate {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	out := []MoveCandidate{}
 	for id, mv := range movers {
 		if Moved(id) {
@@ -652,9 +649,6 @@ var (
 // Move puts the built-in id's accounts onto its plugin (see above). An
 // error leaves the built-in as it was.
 func Move(ctx context.Context, id string) error {
-	if settings.AccountDiscoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	mv := movers[id]
 	if mv == nil {
 		return fmt.Errorf("%s has no plugin to move to", id)
@@ -687,9 +681,6 @@ func Move(ctx context.Context, id string) error {
 // it from now on, as a moved one does. One with accounts is moved instead,
 // and one whose plugin the user removed is the plugin's again.
 func Adopt(ctx context.Context, id string) error {
-	if settings.AccountDiscoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	mv := movers[id]
 	if mv == nil {
 		return fmt.Errorf("%s has no plugin to move to", id)
@@ -824,7 +815,7 @@ func move(ctx context.Context, id string, mv *mover) (err error) {
 			continue
 		}
 		// through the account's proxy, as its requests go
-		c, err := plugin.Check(ViaLogin(ctx, id, a.User), id, moved[i].Key)
+		c, err := plugin.Check(ctx, id, moved[i].Key)
 		switch {
 		case err == nil && (c.Refused != "" || refused(c.Usage)):
 			notePluginLapse(pp, moved[i].Key, http.StatusUnauthorized)
@@ -1098,9 +1089,6 @@ func handBack(ctx context.Context, id string, mv *mover, accts []movedAccount, k
 // moved back is moved again: there is no way back, as the built-in is
 // going. One whose plugin the user removed waits for them to install it.
 func MoveRetiring(ctx context.Context) map[string]error {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	out := map[string]error{}
 	for _, id := range retiring() {
 		m, ok := MigrationOf(id)
@@ -1136,9 +1124,6 @@ func MoveRetiring(ctx context.Context) map[string]error {
 // its accounts still with the plugin, and a failed move waits retryWait. No
 // plugin is installed for it: the user's own install is what says to.
 func HandOver(ctx context.Context, accounts bool) map[string]error {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	out := map[string]error{}
 	var pps []plugin.Provider
 	asked := false
@@ -1250,10 +1235,6 @@ func KeepRetiringMoved(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-		}
-		if settings.AccountDiscoveryOff() {
-			t.Reset(time.Hour)
-			continue
 		}
 		keepMovedCurrent(ctx)
 		moves := MoveRetiring(ctx)

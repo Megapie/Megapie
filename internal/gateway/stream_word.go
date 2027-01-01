@@ -9,15 +9,7 @@ import (
 )
 
 // streamWord is a write of a streamed reply that is one whole event with a
-// piece of its text and nothing else: a Responses output_text.delta or a
-// Messages text_delta, which is most of what a reply is made of. What the
-// way out reads each write for (an end, a refusal, a tool call, the model
-// going round in a loop, when the text came and how much of it) was looked
-// for in the event's bytes by each reader again, eight passes of a write
-// that came a word at a time and was read cold. It is read once here, and
-// each reader is told; any other write is read by each as it was, and so
-// is a word when what a reader has kept of the write before says it must.
-//
+// piece of its text and nothing else, shared by the stream readers.
 // The zero streamWord is no word.
 type streamWord struct {
 	b []byte
@@ -28,10 +20,8 @@ type streamWord struct {
 	proto provider.Protocol
 }
 
-// A word's event is no shorter than what a reader keeps of a write for the
-// next (holdTail, toolScanTail), and no longer than a few words' is.
 const (
-	streamWordLeast = toolScanTail
+	streamWordLeast = 64
 	streamWordMost  = 4 << 10
 )
 
@@ -74,26 +64,10 @@ func streamWordOf(b []byte) streamWord {
 	if len(w.text) <= 2 || w.text[0] != '"' {
 		return streamWord{}
 	}
-	// a text the readers look for by its bytes, in quotes or without, goes
-	// by them as it did: "tool_use" said alone, [DONE], message_stop
-	for i := range replyNeedles[w.text[1]] {
-		if bytes.Equal(replyNeedles[w.text[1]][i].text, w.text) {
-			return streamWord{}
-		}
-	}
 	if bodyHas(w.text, "[DONE]") || bodyHas(w.text, "message_stop") {
 		return streamWord{}
 	}
 	return w
-}
-
-// feedWord is feed for a word.
-func (g *loopGuard) feedWord(w streamWord) (loopTrip, bool) {
-	if len(g.pending) > 0 {
-		return g.feed(w.b)
-	}
-	g.spoke = true
-	return g.text.add(sseStr(w.text))
 }
 
 // seeWord is see for a word: it ends nothing.
@@ -127,14 +101,6 @@ func (f *firstToken) seeWord(w streamWord) {
 	}
 }
 
-// addWord is add for a word: it calls no tool and ends nothing.
-func (s *toolScan) addWord(w streamWord) {
-	if s == nil || s.saw && s.cut {
-		return
-	}
-	s.tailN = copy(s.tail[:], w.b[len(w.b)-toolScanTail:])
-}
-
 // addWord is add for a word.
 func (c *liveContentCounter) addWord(w streamWord) {
 	if !c.sse || c.skip || len(c.part) > 0 || len(c.data) > 0 || c.proto != w.proto {
@@ -150,6 +116,5 @@ func (c *liveContentCounter) addWord(w streamWord) {
 // writeWord is Write for a word.
 func (w *captureResponseWriter) writeWord(word streamWord) (int, error) {
 	w.live.observeWord(word.b, word)
-	w.tools.addWord(word)
 	return w.pass(word.b)
 }

@@ -44,7 +44,7 @@ function server(lang, web, sign, posts) {
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:${web}};` });
-    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" }, fx: cur.fx });
+    if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light", noAccountDiscovery: true }, fx: cur.fx });
     if (url.pathname === "/api/settings") {
       if (req.method() === "POST") { posts.push(req.postDataJSON()); cur = { ...cur, ...req.postDataJSON() }; }
       return json(cur);
@@ -95,6 +95,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await openPart(page, "privacy");
           const box = page.locator("#signInOpenList");
           await box.locator(".opt").first().waitFor();
+          assert.equal(await page.locator("#discoveryList").count(), 0);
           assert.equal((await box.locator(".name").textContent()).trim(), w.name);
           const opts = box.locator(".opt");
           assert.equal(await opts.nth(1).evaluate((b) => b.classList.contains("on")), true, "On by default");
@@ -119,6 +120,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const { context, page, errors } = await newPage(browser, 900, server(lang, true, sign, []));
           await page.goto("http://magpie.test/?view=providers");
           await page.locator("#addProvider").click();
+          assert.equal(await page.locator("#movable .discovery-off").count(), 0);
           const sheet = page.locator("#addSheet");
           await sheet.locator('.tile[data-pick="Factory"] .n').click();
           const box = sheet.locator(".signing");

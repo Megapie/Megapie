@@ -66,15 +66,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await watchSettingsReads(page);
           await page.goto("http://magpie.test/?view=settings&tab=models");
           await settingsDrawn(page);
-          const want = ["keepHeldAfterRow", "retryCountRow", "retryCodesRow", "passCodesRow"];
-          for (const id of want) await page.locator(`#setPage-models #${id}`).waitFor({ state: "attached" });
+          await page.locator("#setPage-general").waitFor();
+          assert.equal(await page.locator("#setPage-models, #setTab-models, #replyList, #routeList").count(), 0);
+          assert.equal(await page.locator("#modelsMore, #keepHeldAfterRow").count(), 0);
 
           // each tab the page offers (a wide window lists them in the
           // sidebar, so the tab buttons are clicked as card-gap does)
           const tabs = await page.evaluate(() => [...document.querySelectorAll("#setTabs [data-set]")].filter((b) => !b.hidden).map((b) => b.dataset.set));
-          for (const tab of ["general", "usage", "models", "privacy"]) assert(tabs.includes(tab), `${tab} offered: ${tabs}`);
+          for (const tab of ["general", "usage", "network", "privacy"]) assert(tabs.includes(tab), `${tab} offered: ${tabs}`);
           const menuBar = { en: "Menu bar", zh: "菜单栏" };
-          const sections = { general: adv[lang], models: adv[lang], privacy: adv[lang] };
+          const sections = { general: adv[lang], privacy: adv[lang] };
           if (!gateway) sections.usage = menuBar[lang];
           await page.locator("#privacyMoreList > #skillCheckRow").waitFor({ state: "attached" });
           for (const tab of tabs) {
@@ -84,16 +85,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.deepEqual(f.map((x) => x.label), sections[tab] ? [sections[tab]] : [], `${tab}: ${JSON.stringify(f)}`);
             if (f.length) assert(f[0].last, `${tab} section comes last`);
           }
-          assert.equal(await page.locator("#setPage-models #fallbackAllRow, #setPage-models #disabledModelsRow").count(), 0);
-          const models = await page.evaluate(() => [...document.querySelectorAll("#modelsMoreList > .row")].map((r) => r.id));
-          assert.deepEqual(models, want, "Models' Advanced in the page's order");
-          assert(await page.evaluate(() => document.querySelector("#routeList").compareDocumentPosition(document.querySelector("#modelsMore")) & Node.DOCUMENT_POSITION_FOLLOWING), "Routing above Advanced");
+          assert.equal(await page.locator("#fallbackAllRow, #disabledModelsRow, #busyLoadRow, #contextCapRow").count(), 0);
           assert.deepEqual(await page.locator("#privacyMoreList > .row").evaluateAll((rows) => rows.map((r) => r.id)), ["skillCheckRow"]);
           assert(!(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth)), "nothing wider than the window");
           if (process.env.ARTIFACT_DIR) {
             await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });
-            await page.evaluate(() => document.getElementById("setTab-models").click());
-            await page.locator("#setPage-models").screenshot({ path: path.join(process.env.ARTIFACT_DIR, `one-advanced-${engine}-${lang}-${gateway ? "gateway" : "app"}-${width}.png`) });
+            await page.evaluate(() => document.getElementById("setTab-privacy").click());
+            await page.locator("#setPage-privacy").screenshot({ path: path.join(process.env.ARTIFACT_DIR, `one-advanced-${engine}-${lang}-${gateway ? "gateway" : "app"}-${width}.png`) });
           }
           assert.deepEqual(errors, []);
         });

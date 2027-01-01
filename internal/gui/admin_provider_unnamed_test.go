@@ -81,7 +81,7 @@ func TestAdminAPISaveWithNoIDKeepsWhereKeysGo(t *testing.T) {
 			t.Errorf("%s: %d, want 200 (%.200s)", body, w.Code, w.Body)
 		}
 	}
-	if p, err := provider.Find("deepseek"); err != nil || p.Key != "sk-next" || p.Proxy != "" {
+	if p, err := provider.Find("deepseek"); err != nil || p.Key != "sk-next" {
 		t.Errorf("the preset's key didn't change alone: %+v %v", p, err)
 	}
 	for _, id := range []string{"relay", "other"} {
@@ -95,7 +95,7 @@ func TestAdminAPISaveWithNoIDKeepsWhereKeysGo(t *testing.T) {
 }
 
 // An account removed from magpie keeps its settings for when it is added
-// again, so the management API doesn't set its proxy meanwhile, nor drop
+// again, so the management API doesn't change its rate limit meanwhile, nor drop
 // the one it has.
 func TestAdminAPILeavesARemovedAccount(t *testing.T) {
 	home := sandboxHome(t)
@@ -111,7 +111,7 @@ func TestAdminAPILeavesARemovedAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Proxy = "http://127.0.0.1:7890"
+	p.MaxRPM = 37
 	if err := provider.Save(*p); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +125,7 @@ func TestAdminAPILeavesARemovedAccount(t *testing.T) {
 		`{"id":"codex","proxy":"http://caller.example:1"}`,
 		`{"id":" Codex ","proxy":"http://caller.example:1"}`,
 		`{"name":"codex","proxy":"http://caller.example:1"}`,
+		`{"id":"codex","maxRPM":100}`,
 		`{"id":"codex","models":[]}`,
 	} {
 		if w := adminDo(t, "POST", "/provider/save", body); w.Code != http.StatusForbidden {
@@ -134,7 +135,7 @@ func TestAdminAPILeavesARemovedAccount(t *testing.T) {
 	if err := provider.ShowAccount("codex"); err != nil {
 		t.Fatal(err)
 	}
-	if p, err := provider.Find("codex"); err != nil || p.Proxy != "http://127.0.0.1:7890" {
-		t.Errorf("the account's proxy changed: %+v %v", p, err)
+	if p, err := provider.Find("codex"); err != nil || p.MaxRPM != 37 {
+		t.Errorf("the account's rate limit changed: %+v %v", p, err)
 	}
 }

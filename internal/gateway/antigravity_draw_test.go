@@ -6,7 +6,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 // agDrawer is the image model the tests' Antigravity accounts list.
@@ -42,19 +41,15 @@ func drawOn(t *testing.T, s *Server) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
-// Antigravity tells a model's quota used up inside the reply too: a 200
-// whose stream is the error. Told as a 502, the drawing ended on the
-// spent account while the next had its quota (01huadalang on Discord:
-// several accounts, one's image quota spent, no move to the next).
-func TestAntigravityDrawingOutOfQuotaInsideTheReplyGoesOn(t *testing.T) {
+func TestAntigravityDrawingOutOfQuotaInsideTheReplyStops(t *testing.T) {
 	s, asked := antigravityDrawers(t, func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, sse("data: "+antigravityQuota))
 	})
-	if code, out := drawOn(t, s); code != 200 || !strings.Contains(out, "b64_json") {
+	if code, out := drawOn(t, s); code != 429 || !strings.Contains(out, "3h19m30s") || strings.Contains(out, "b64_json") {
 		t.Fatalf("the drawing: %d %s (asked %v)", code, out, *asked)
 	}
-	if got := strings.Join(*asked, " "); got != "u1@example.com u2@example.com" {
+	if got := strings.Join(*asked, " "); got != "u1@example.com" {
 		t.Fatalf("asked %s", got)
 	}
 }
@@ -77,11 +72,7 @@ func TestAntigravityDrawingOtherErrorInsideTheReplyStays(t *testing.T) {
 	}
 }
 
-// A drawing refused for the image model's quota rests that model on the
-// account until the reset Antigravity names, not the account: the next
-// drawing asks the account that still has its quota first, where before
-// every drawing asked the spent one again, and its text models stay in.
-func TestAntigravityDrawingQuotaRestsTheImageModel(t *testing.T) {
+func TestAntigravityDrawingQuotaDoesNotChangeAccount(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		spent func(w http.ResponseWriter)
@@ -98,23 +89,14 @@ func TestAntigravityDrawingQuotaRestsTheImageModel(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, asked := antigravityDrawers(t, tc.spent)
 			for range 2 {
-				if code, out := drawOn(t, s); code != 200 {
+				if code, out := drawOn(t, s); code != 429 || !strings.Contains(out, "3h19m30s") {
 					t.Fatalf("the drawing: %d %s", code, out)
 				}
 			}
-			if got := strings.Join(*asked, " "); got != "u1@example.com u2@example.com u2@example.com" {
-				t.Fatalf("asked %s: the spent account was asked again first", got)
+			if got := strings.Join(*asked, " "); got != "u1@example.com u1@example.com" {
+				t.Fatalf("asked %s", got)
 			}
-			r, ok := restOf("gemini@u1@example.com/" + agDrawer)
-			if !ok || r.Why != failQuota || r.By != "resets" || r.Model != agDrawer {
-				t.Fatalf("the image model's rest: %+v %v (rests %v)", r, ok, rests())
-			}
-			if d := time.Until(r.Until); d < 3*time.Hour+19*time.Minute || d > 3*time.Hour+20*time.Minute {
-				t.Fatalf("rests %v, not until the reset Antigravity named (3h19m30s)", d)
-			}
-			if _, ok := restOf("gemini@u1@example.com"); ok {
-				t.Fatalf("the whole account rests for its image model's quota: %v", rests())
-			}
+			checkNoAccountPenalty(t, "gemini@u1@example.com", "gemini@u1@example.com/"+agDrawer)
 		})
 	}
 }

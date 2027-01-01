@@ -78,15 +78,14 @@ func TestGeminiErrorBeforeStreamIsItsStatus(t *testing.T) {
 		if !strings.Contains(b, `"status":"RESOURCE_EXHAUSTED"`) || !strings.Contains(b, `"code":429`) {
 			t.Fatalf("body: %s", b)
 		}
-		// past farWait: the turn ends, its wait said as Google says it
-		if !strings.Contains(b, geminiRetryInfo) || w.Header().Get("X-Should-Retry") != "false" || w.Header().Get("Retry-After") == "" {
-			t.Fatalf("a far wait not said: %v %s", w.Header(), b)
+		if strings.Contains(b, geminiRetryInfo) || w.Header().Get("X-Should-Retry") != "" || w.Header().Get("Retry-After") != "3600" {
+			t.Fatalf("expected the original wait in Retry-After: %v %s", w.Header(), b)
 		}
 		if strings.Contains(b, "ErrorInfo") {
 			t.Fatalf("a reason the vendor never named: %s", b)
 		}
 		state := s.Trace(context.Background(), 0, 0)
-		if len(state.Routes) != 1 || state.Routes[0].Status != 429 {
+		if len(state.Routes) != 1 || state.Routes[0].Status != 429 || len(state.Routes[0].Tries) != 1 {
 			t.Fatalf("route: %+v", state.Routes)
 		}
 	})

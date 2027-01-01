@@ -8,8 +8,6 @@ import (
 	"strings"
 	"testing"
 	"unsafe"
-
-	"github.com/yetone/magpie/internal/provider"
 )
 
 // walkedElements is the elements of the list at b[at], as encoding/json reads
@@ -243,9 +241,6 @@ func TestTalkReadersGoByKnownPlaces(t *testing.T) {
 	if got := elementsRead(raw); len(got) != want {
 		t.Errorf("%d elements, want the %d places kept", len(got), want)
 	}
-	if _, whole := tailOfIn(provider.Anthropic, b, want, false); !whole {
-		t.Errorf("the last %d of the %d places kept aren't the whole", want, want)
-	}
 }
 
 // Nothing is walked again to find the elements: the places are found once,
@@ -329,40 +324,6 @@ func TestTalkElementsAreBounded(t *testing.T) {
 	for _, k := range bodyPasts.kept {
 		if len(k.read.ends) > endsMost {
 			t.Errorf("%d places kept", len(k.read.ends))
-		}
-	}
-}
-
-// The last items of a held conversation are cut from it as from one that
-// isn't.
-func TestTailOfAKnownTalk(t *testing.T) {
-	t.Cleanup(bodyPasts.forget)
-	for seed := range uint64(30) {
-		bodyPasts.forget()
-		g := newGrownTalk(seed, 80)
-		for n := 1; n <= 80; n += 1 + g.r.IntN(15) {
-			b, _ := g.body(n)
-			from := provider.Anthropic
-			for p, key := range conversationKey {
-				if v, ok := memberOf(b, key); ok && len(v) > 0 && v[0] == '[' {
-					from = p
-				}
-			}
-			for _, bare := range []bool{false, true} {
-				for _, keep := range []int{1, 7, tailItems} {
-					want, wantWhole := tailOfIn(from, b, keep, bare)
-					want = bytes.Clone(want)
-					off := holdBodyScoped(b, nil)
-					heldLongOf(b)
-					got, whole := tailOfIn(from, b, keep, bare)
-					if whole != wantWhole || !bytes.Equal(got, want) {
-						t.Fatalf("seed %d, the last %d of %d: %d bytes, %v; want %d, %v", seed, keep, n, len(got), whole, len(want), wantWhole)
-					}
-					if off != nil {
-						off()
-					}
-				}
-			}
 		}
 	}
 }

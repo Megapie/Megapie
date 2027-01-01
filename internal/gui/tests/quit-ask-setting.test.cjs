@@ -21,7 +21,7 @@ const words = {
 };
 
 function serve(lang, saved, own, web) {
-  const settings = { lang, theme: "light", keepAwake: true, ...own };
+  const settings = { lang, theme: "light", signInLinkOnly: true, colorblind: true, ...own };
   const state = { agents: [], profiles: [], settings };
   return async (r) => {
     const url = new URL(r.request().url());
@@ -108,8 +108,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await until(() => saved.length);
       assert.equal(saved.length, 1, "saved once");
       assert.equal(saved[0].quitNoAsk, true);
-      assert.equal(saved[0].keepAwake, true, "the row near it kept");
-      assert.equal(saved[0].keepAwake, true, "the rest kept");
+      assert.equal(saved[0].colorblind, true, "the appearance kept");
+      assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
       assert.equal(saved[0].lang, lang);
       assert.deepEqual(await page.evaluate(() => [scrollX, scrollY, document.querySelector("#view-settings")?.scrollTop]), before, "the click moved nothing");
     });
@@ -125,7 +125,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await until(() => saved.length);
       assert.equal(saved.length, 1, "saved once");
       assert.equal(saved[0].quitNoAsk, false);
-      assert.equal(saved[0].keepAwake, true, "the rest kept");
+      assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
     });
 
     if (width === 960) test(`${engine} ${lang}: a browser's page has no Ask before quitting`, async (t) => {

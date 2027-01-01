@@ -26,13 +26,7 @@ func chatStreamSaid(said string) string {
 		`data: [DONE]`)
 }
 
-// A plugin account whose upstream cut the call short mid-stream is asked
-// again — the parser reads the same, the cut doesn't come again — and its
-// second answer is the reply; the next member isn't needed, and nobody
-// rests: the account did nothing wrong a minute of backoff would mend
-// (#2873: the routing record showed fail "other" and a 60s backoff, and
-// the retry the plugin engineered never happened).
-func TestPluginCutShortIsRetriedNotRested(t *testing.T) {
+func TestPluginCutShortReachesClientWithoutRest(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{
 		{200, "text/event-stream", cutShortStream},
@@ -41,55 +35,47 @@ func TestPluginCutShortIsRetriedNotRested(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", chatStreamSaid("from b")}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from a") || strings.Contains(body, "from b") || a.n != 2 || b.n != 0 {
+	code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || !strings.Contains(body, cutShortSaid) || strings.Contains(body, "from a") || strings.Contains(body, "from b") || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failCut || r.Tries[0].Rest != nil || r.Tries[1].Status != 200 {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failCut || r.Tries[0].Rest != nil || r.Tries[0].Status != 200 || !strings.Contains(r.Tries[0].Error, "cut short") {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
-	if s.resting("a") || s.resting("b") || len(routed.failures) != 0 {
-		t.Fatalf("a cut is nobody's fault: a resting %v, b %v, failures %v", s.resting("a"), s.resting("b"), routed.failures)
+	if s.resting("a") || s.resting("b") {
+		t.Fatalf("a cut is nobody's fault: a resting %v, b %v", s.resting("a"), s.resting("b"))
 	}
 
 	// the next request finds the account as good as it was: asked first
 	// again, and answering
-	code, body = postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from a") || b.n != 0 {
+	code, body = postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || !strings.Contains(body, "from a") || a.n != 2 || b.n != 0 {
 		t.Fatalf("next request: %d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 }
 
-// Every member's stream may cut, and the turn still ends: the same one is
-// asked again once, the members after it as any failure's are, and the
-// agent is told after the retries run out — with nobody resting, so the
-// user's next attempt isn't met by a minute of backoff (#2873).
-func TestPluginCutShortEveryMemberCutEndsTheTurn(t *testing.T) {
+func TestPluginCutEndsTheTurnAtFirstMember(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", cutShortStream}}}
 	b := &scripted{replies: []reply{{200, "text/event-stream", cutShortStream}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	// a streaming agent is told of the failure as its stream's error event
 	if code != 200 || !strings.Contains(body, "cut short") {
 		t.Fatalf("%d %s", code, body)
 	}
-	if a.n != 2 || b.n != 1+lastRetries {
+	if a.n != 1 || b.n != 0 {
 		t.Fatalf("a asked %d, b %d", a.n, b.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if s.resting("a") || s.resting("b") || len(routed.failures) != 0 {
-		t.Fatalf("nobody rests for a cut: a %v, b %v, failures %v", s.resting("a"), s.resting("b"), routed.failures)
+	if s.resting("a") || s.resting("b") {
+		t.Fatalf("nobody rests for a cut: a %v, b %v", s.resting("a"), s.resting("b"))
 	}
 	for i, try := range r.Tries {
 		if try.Rest != nil {
@@ -98,9 +84,6 @@ func TestPluginCutShortEveryMemberCutEndsTheTurn(t *testing.T) {
 	}
 }
 
-// A plugin's other errors keep their own lanes: the contract's unreadable
-// call (#2414), a model its vendor doesn't serve, a sign-in it turned
-// away — none is a cut, and each rests or fails over as it did.
 func TestPluginCutShortLeavesOtherErrorsAlone(t *testing.T) {
 	for _, x := range []struct {
 		status int

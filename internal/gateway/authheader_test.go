@@ -6,23 +6,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Aloha on Discord: a relay answering 401 "鉴权 header， x-api-key 和
-// Authorization 不可以同时存在" to the two key headers magpie sends a
-// third-party Anthropic API. The agent's turn goes through: asked again with
-// x-api-key alone, the same body, and the provider keeps x-api-key, so the
-// next turn is sent one header from the first (Anthropic's own API is
-// TestAuthHeaderChoice's, in internal/provider).
-func TestOneAuthHeaderRelay(t *testing.T) {
+func TestAuthHeaderConflictPassesWithoutChangingLogin(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	type ask struct{ x, a, model string }
 	var asked []ask
+	const refusal = `{"error":{"type":"authentication_error","message":"鉴权 header， x-api-key 和 Authorization 不可以同时存在"}}`
 	up := &adaptiveVendor{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var b struct {
@@ -36,7 +32,7 @@ func TestOneAuthHeaderRelay(t *testing.T) {
 		mu.Unlock()
 		if x != "" && a != "" {
 			w.WriteHeader(http.StatusUnauthorized)
-			io.WriteString(w, `{"error":{"type":"authentication_error","message":"鉴权 header， x-api-key 和 Authorization 不可以同时存在"}}`)
+			io.WriteString(w, refusal)
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
@@ -47,27 +43,26 @@ func TestOneAuthHeaderRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, body := post(t, "/v1/messages", `{"model":"relay/claude-sonnet-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 {
+	if code != http.StatusUnauthorized || body != refusal {
 		t.Fatalf("status %d: %s", code, body)
 	}
 	mu.Lock()
 	got := append([]ask(nil), asked...)
 	mu.Unlock()
-	if len(got) != 2 || got[0].a == "" || got[1] != (ask{"k", "", "claude-sonnet-4-5"}) {
+	if len(got) != 1 || got[0] != (ask{"k", "Bearer k", "claude-sonnet-4-5"}) {
 		t.Fatalf("asked %+v", got)
 	}
-	if p, _ := provider.Find("relay"); p.AuthHeader != provider.AuthXAPIKey {
+	if p, _ := provider.Find("relay"); p.AuthHeader != "" {
 		t.Fatalf("kept %q", p.AuthHeader)
 	}
-	// the next turn, from Chat Completions too, goes with one header first
 	code, body = post(t, "/v1/chat/completions", `{"model":"relay/claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 {
+	if code != http.StatusUnauthorized || !strings.Contains(body, "Authorization 不可以同时存在") {
 		t.Fatalf("status %d: %s", code, body)
 	}
 	mu.Lock()
-	got = append([]ask(nil), asked[2:]...)
+	got = append([]ask(nil), asked[1:]...)
 	mu.Unlock()
-	if len(got) != 1 || got[0].x != "k" || got[0].a != "" {
+	if len(got) != 1 || got[0] != (ask{"k", "Bearer k", "claude-sonnet-4-5"}) {
 		t.Errorf("next turn asked %+v", got)
 	}
 }

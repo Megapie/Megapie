@@ -44,7 +44,7 @@ func TestSimpleGroupRoundRobinMachines(t *testing.T) {
 	}
 }
 
-func TestSimpleGroupFailover(t *testing.T) {
+func TestSimpleGroupPassesKeyRateLimit(t *testing.T) {
 	fresh(t)
 	routes.Forget()
 	a, b := &keyed{fail: map[string]int{"a": 429}}, &keyed{}
@@ -54,8 +54,8 @@ func TestSimpleGroupFailover(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, body := postAs(t, New(), "", `{"model":"auto/qwen","messages":[{"role":"user","content":"hi"}]}`)
-	if status != 200 || !slices.Equal(a.tried, []string{"a"}) || !slices.Equal(b.tried, []string{"b"}) {
-		t.Fatalf("failed over: %d %s %v %v", status, body, a.tried, b.tried)
+	if status != 429 || !strings.Contains(body, "slow down") || !slices.Equal(a.tried, []string{"a"}) || len(b.tried) != 0 {
+		t.Fatalf("key rate limit: %d %s %v %v", status, body, a.tried, b.tried)
 	}
 }
 

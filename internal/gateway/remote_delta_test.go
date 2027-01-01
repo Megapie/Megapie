@@ -216,31 +216,23 @@ func fakeRemote(t *testing.T, keeps, lost bool) (*hopLog, http.Handler) {
 	return hop, New().Handler()
 }
 
-// A magpie that said it kept the turn but no longer holds it (restarted)
-// answers previous_response_not_found: the conversation goes again whole
-// at once, and the next turn isn't tried as a delta, which would cost a
-// failed round trip each turn.
-func TestRemoteMagpieLostTurnSentWhole(t *testing.T) {
+func TestRemoteMagpieLostTurnReturnsError(t *testing.T) {
 	hop, h := fakeRemote(t, true, true)
 	const ua = "codex_cli_rs/0.50.0"
-	askHop(t, h, ua, storeFalseTurn("office/m1", bigImage), nil)
+	req := storeFalseTurn("office/m1", bigImage)
+	if rec := askHop(t, h, ua, req, nil); rec.Code != 200 {
+		t.Fatalf("first turn: %d %s", rec.Code, rec.Body)
+	}
 	rec := askHop(t, h, ua, storeFalseTurn("office/m1", bigImage, userSaw("answer 1"), userAsks("and now?")), nil)
-	if rec.Code != 200 {
-		t.Fatalf("turn 2: %d %s", rec.Code, rec.Body.String())
+	checkReply(t, rec.Code, rec.Body.String(), 400, "previous_response_not_found")
+	if hop.n() != 2 || hop.body(1)["previous_response_id"] != "resp_r1" || strings.Contains(hop.raw(1), "QUFB") || !strings.Contains(hop.raw(1), "and now?") {
+		t.Fatalf("turn 2: %d sends, %.200s", hop.n(), hop.raw(hop.n()-1))
 	}
-	if hop.n() != 3 || hop.body(1)["previous_response_id"] != "resp_r1" {
-		t.Fatalf("turn 2 tried as a delta first: %d asks, %.200s", hop.n(), hop.raw(min(1, hop.n()-1)))
+	rec = askHop(t, h, ua, storeFalseTurn("office/m1", bigImage, userSaw("answer 1"), userAsks("and now?")), nil)
+	if rec.Code != 200 || hop.n() != 3 || hop.body(2)["previous_response_id"] != nil || !strings.Contains(hop.raw(2), "QUFB") || !strings.Contains(hop.raw(2), "and now?") {
+		t.Fatalf("client retry: %d, %d sends: %.200s", rec.Code, hop.n(), rec.Body)
 	}
-	if q := hop.body(2); q["previous_response_id"] != nil || !strings.Contains(hop.raw(2), "QUFB") || !strings.Contains(hop.raw(2), "and now?") {
-		t.Fatalf("turn 2 not sent again whole: %.300s", hop.raw(2))
-	}
-	rec = askHop(t, h, ua, storeFalseTurn("office/m1", bigImage, userSaw("answer 1"), userAsks("and now?"), userSaw("answer 3"), userAsks("third")), nil)
-	if rec.Code != 200 || hop.n() != 4 {
-		t.Fatalf("turn 3: %d, %d asks", rec.Code, hop.n())
-	}
-	if q := hop.body(3); q["previous_response_id"] != nil || !strings.Contains(hop.raw(3), "QUFB") {
-		t.Fatalf("turn 3 tried as a delta after a refusal: %.300s", hop.raw(3))
-	}
+
 }
 
 // A magpie from before this never says it kept a turn: it is never sent

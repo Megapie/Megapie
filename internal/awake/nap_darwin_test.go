@@ -10,9 +10,6 @@ import (
 	"testing"
 )
 
-// TestNoNapLetsTheMacSleep holds NoNap and reads the system's power
-// assertions: none of this process's may hold sleep off, which is Keep's to
-// do and only while the user asked for it (#6261).
 func TestNoNapLetsTheMacSleep(t *testing.T) {
 	if _, err := os.Stat("/usr/bin/pmset"); err != nil {
 		t.Skip("no pmset:", err)

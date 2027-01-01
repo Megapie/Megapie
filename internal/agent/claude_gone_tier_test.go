@@ -77,18 +77,13 @@ func TestClaudeGoneTierNeverBorrowsMain(t *testing.T) {
 						if len(got) != 0 {
 							t.Errorf("%s: unavailable tier reached upstream %+v", endpoint, got)
 						}
-						if endpoint == "/v1/messages" {
-							if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), c.asked) {
-								t.Errorf("missing tier: %d %s", rec.Code, rec.Body)
-							}
-							continue
+						if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), c.asked) {
+							t.Errorf("%s: missing tier: %d %s", endpoint, rec.Code, rec.Body)
 						}
+						continue
 					}
 					if endpoint == "/v1/messages/count_tokens" {
-						want := 0
-						if available {
-							want = 7
-						}
+						const want = 7
 						var count struct {
 							Input *int `json:"input_tokens"`
 						}

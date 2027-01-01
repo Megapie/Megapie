@@ -90,18 +90,14 @@ func TestOpenDesignCompactionSendsNoEmptyTools(t *testing.T) {
 	}
 }
 
-// A summary amr-link refuses in its unsaid words anyway (here over the
-// history's tool calls, which Anthropic's API refuses with no tools
-// declared) is asked again with the conversation as text, as a relay's
-// "Upstream request failed" is, and Codex gets the summary, not the 400.
-func TestOpenDesignCompactionRefusedAsksAsText(t *testing.T) {
+func TestOpenDesignCompactionReturnsRefusalWithoutRewriting(t *testing.T) {
 	calls := func(b []byte) bool { return bytes.Contains(b, []byte(`"function_call"`)) }
 	rec, got := openDesignCompaction(t, calls)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"type":"compaction"`) {
+	if rec.Code != 400 || rec.Body.String() != amrRefusal {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
-	if n := len(got); n < 2 || calls(got[n-1]) || !bytes.Contains(got[n-1], []byte("This is the conversation so far")) {
-		t.Errorf("asked %d times; last %.600s", n, got[len(got)-1])
+	if len(got) != 1 || !calls(got[0]) || bytes.Contains(got[0], []byte("This is the conversation so far")) {
+		t.Fatalf("unexpected requests %q", got)
 	}
 	if strings.Contains(rec.Body.String(), "MegaPie could not") {
 		t.Errorf("compacted locally: %s", rec.Body)

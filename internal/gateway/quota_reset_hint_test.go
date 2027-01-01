@@ -42,17 +42,19 @@ func TestClaudeQuotaResetHint(t *testing.T) {
 			capRetryAfterOn(t, 60)
 			s := New()
 			t.Cleanup(s.subscription.abortAll)
-			for _, name := range []string{"first", "held"} {
+			for _, name := range []string{"first", "next request"} {
 				t.Run(name, func(t *testing.T) {
 					rec := httptest.NewRecorder()
 					body := fmt.Sprintf(`{"model":"claude/claude-sonnet-5","max_tokens":100,"stream":%v,"messages":[{"role":"user","content":"hi"}]}`, stream)
 					s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-					checkQuotaResetHint(t, rec, reset)
+					if rec.Code != 429 || strings.Contains(rec.Body.String(), "(reset after ") {
+						t.Fatalf("%d %s", rec.Code, rec.Body)
+					}
 					if !strings.Contains(rec.Body.String(), "weekly limit") {
 						t.Fatalf("lost vendor's reason: %s", rec.Body)
 					}
-					if rec.Header().Get("Retry-After") != "60" {
-						t.Fatalf("Retry-After %q, want capped 60", rec.Header().Get("Retry-After"))
+					if rec.Header().Get("Retry-After") != "" {
+						t.Fatalf("Retry-After %q, no such header from the CLI", rec.Header().Get("Retry-After"))
 					}
 				})
 			}
@@ -88,15 +90,14 @@ func TestQuotaResetHintPool(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		second     string
-		known      bool
 		wantStatus int
 		path       string
 		pass       bool
 	}{
-		{name: "both spent", second: "quota", known: true, wantStatus: 429},
+		{name: "both spent", second: "quota", wantStatus: 429},
 		{name: "unknown reset", second: "unknown", wantStatus: 429},
 		{name: "rate limit", second: "rate", wantStatus: 429},
-		{name: "fallback answers", second: "ok", wantStatus: 200},
+		{name: "second key available", second: "ok", wantStatus: 429},
 		{name: "chat protocol", second: "quota", wantStatus: 429, path: "/v1/chat/completions"},
 		{name: "pass errors", second: "quota", wantStatus: 429, pass: true},
 	} {
@@ -104,13 +105,14 @@ func TestQuotaResetHintPool(t *testing.T) {
 			fresh(t)
 			now := time.Now().Truncate(time.Second)
 			first, later := now.Add(2*time.Hour), now.Add(3*time.Hour)
-			var asked atomic.Int32
+			var asked, wrong atomic.Int32
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.Copy(io.Discard, r.Body)
 				asked.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				kind, reset := "quota", first
 				if r.Header.Get("x-api-key") == "b-key" {
+					wrong.Add(1)
 					kind, reset = tc.second, later
 				}
 				if kind == "ok" {
@@ -147,39 +149,16 @@ func TestQuotaResetHintPool(t *testing.T) {
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("status %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body)
 			}
-			if tc.known {
-				if got := asked.Load(); got != 2 {
-					t.Fatalf("asked %d keys, want 2", got)
+			for i := range 2 {
+				if i != 0 {
+					rec = post()
 				}
-				checkQuotaResetHint(t, rec, first)
-				rec = post()
-				checkQuotaResetHint(t, rec, first)
-				if got := asked.Load(); got != 2 {
-					t.Fatalf("asked %d keys on held response, want still 2", got)
+				want := fmt.Sprintf(`{"type":"error","error":{"type":"rate_limit_error","message":"you have reached your weekly usage limit","resets_at":%d}}`, first.Unix())
+				if rec.Code != 429 || asked.Load() != int32(i+1) || wrong.Load() != 0 || rec.Header().Get("Retry-After") != "" || !strings.Contains(rec.Body.String(), "you have reached your weekly usage limit") || strings.Contains(rec.Body.String(), "(reset after ") || path == "/v1/messages" && rec.Body.String() != want {
+					t.Fatalf("request %d: %d %s, asked %d wrong key %d", i+1, rec.Code, rec.Body, asked.Load(), wrong.Load())
 				}
-			} else if strings.Contains(rec.Body.String(), "(reset after ") {
-				t.Fatalf("unexpected countdown: %s", rec.Body)
 			}
 		})
-	}
-}
-
-func TestQuotaResetHintPreservesError(t *testing.T) {
-	b := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"quota & limit","code":"spent"},"request_id":"req-1"}`)
-	back := time.Now().Add(time.Hour)
-	out := withQuotaResetHint(b, back)
-	msg := gjson.GetBytes(out, "error.message").String()
-	if !strings.HasPrefix(msg, "quota & limit"+magpieSays) || !strings.Contains(msg, "(reset after ") {
-		t.Fatalf("message %q", msg)
-	}
-	if restored := setErrorField(out, "message", "quota & limit"); string(restored) != string(b) {
-		t.Fatalf("other fields changed: %s", restored)
-	}
-	if twice := withQuotaResetHint(out, back); string(twice) != string(out) {
-		t.Fatalf("duplicate hint: %s", twice)
-	}
-	if expired := withQuotaResetHint(b, time.Now().Add(-time.Second)); string(expired) != string(b) {
-		t.Fatalf("expired hint: %s", expired)
 	}
 }
 

@@ -12,12 +12,8 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// #1907 (foobra): two ChatGPT accounts, both on in magpie, for Codex
-// Desktop and the CLI alone, not for the gateway. Codex isn't connected, so
-// it goes straight to OpenAI whether switch-only is on or off, and magpie
-// only switches its sign-in; a base URL the user wrote by hand is theirs,
-// and stays either way (#856).
-func TestCodexSwitchOnlyKeepsCodexOffTheGateway(t *testing.T) {
+func codexWithTwoAccounts(t *testing.T, model string) (string, func() string) {
+	t.Helper()
 	claims := func(m map[string]any) string {
 		b, _ := json.Marshal(m)
 		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
@@ -29,11 +25,23 @@ func TestCodexSwitchOnlyKeepsCodexOffTheGateway(t *testing.T) {
 			"refresh_token": "r-" + acct, "account_id": acct}}
 	}
 	me, _ := json.Marshal(auth("me@example.com", "acct-1"))
-	home, read := codexHome(t, string(me), "model = \"gpt-5.5\"\n")
+	home, read := codexHome(t, string(me), "model = \""+model+"\"\n")
 	b, _ := json.Marshal([]map[string]any{{"agent": "codex", "user": "spare@example.com", "on": true,
 		"seen": time.Now(), "auth": auth("spare@example.com", "acct-2")}})
 	os.MkdirAll(filepath.Dir(provider.Path()), 0o755)
-	os.WriteFile(filepath.Join(filepath.Dir(provider.Path()), "logins.json"), b, 0o600)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(provider.Path()), "logins.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home, read
+}
+
+// #1907 (foobra): two ChatGPT accounts, both on in magpie, for Codex
+// Desktop and the CLI alone, not for the gateway. Codex isn't connected, so
+// it goes straight to OpenAI whether switch-only is on or off, and magpie
+// only switches its sign-in; a base URL the user wrote by hand is theirs,
+// and stays either way (#856).
+func TestCodexSwitchOnlyKeepsCodexOffTheGateway(t *testing.T) {
+	home, read := codexWithTwoAccounts(t, "gpt-5.5")
 
 	cx := codex(home)
 	for _, only := range []bool{false, true, false} {

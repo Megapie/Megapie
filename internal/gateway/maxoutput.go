@@ -2,13 +2,11 @@ package gateway
 
 import (
 	"bytes"
-	"context"
+
 	"encoding/json"
-	"log"
-	"net/http"
+
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -59,7 +57,7 @@ func askedOutput(p provider.Provider, model string) int {
 
 // defaultMaxTokens is what a request naming no reply limit is sent on
 // Anthropic's API for a model whose limit isn't known.
-const defaultMaxTokens = 16384
+const defaultMaxTokens = provider.UnknownOutput
 
 // DshDefaultOutput is the defaultMaxTokens magpie puts on a DeepSeek Harness
 // llm-pi-ai route when no model on it whose maxTokens is omitted lists a
@@ -362,26 +360,6 @@ func fillsOutput(p provider.Provider, to provider.Protocol) bool {
 		(p.Account == nil || p.IsPlugin())
 }
 
-// outputFieldRefused is a request error about the reply limit itself
-// ("max_tokens must be at most 32768"), not the window it shares with the
-// prompt, which replyLeft reads and the request is asked again for.
-func outputFieldRefused(status int, words []byte) bool {
-	if !badRequest(status) {
-		return false
-	}
-	if replyLeft(words) > 0 {
-		return false
-	}
-	m := strings.ToLower(string(words))
-	return strings.Contains(m, "max_tokens") || strings.Contains(m, "max_output_tokens") ||
-		strings.Contains(m, "max_completion_tokens") || strings.Contains(m, "maxoutputtokens")
-}
-
-// outputFillRefused names, for markUnfit, a model whose vendor turned
-// away the reply limit magpie filled in: a request naming none is sent
-// none there from then on, as before.
-func outputFillRefused(model string) string { return "filled-output:" + model }
-
 // bodyOutput is the reply limit body, in proto's words, asks for: 0 when
 // it names none.
 func bodyOutput(proto provider.Protocol, body []byte) int {
@@ -396,153 +374,6 @@ func bodyOutput(proto provider.Protocol, body []byte) int {
 		return int(topGet(body, "generationConfig").Get("maxOutputTokens").Int())
 	}
 	return 0
-}
-
-// outputCapWords are a vendor's words for the reply limit's field, whose
-// cap it may name beside them.
-var outputCapWords = lazyre.New(`(?i)max_output_tokens|max_completion_tokens|max_tokens|maxoutputtokens|max (output |completion )?tokens`)
-
-// outputCapDigits are the figures a refusal names.
-var outputCapDigits = lazyre.New(`\d{3,9}`)
-
-// outputCapSlack is how far from a mention of the reply limit's field its
-// cap may sit: pydantic names the field a sentence before its "less than
-// or equal to N", and OpenAI's "supports at most N completion tokens"
-// names it after the figure.
-const outputCapSlack = 120
-
-// leastOutputCap is the smallest figure read as a reply limit: a refusal
-// that names the range it takes ("the valid range of max_tokens is
-// [1, 8192]") names the least beside the cap.
-const leastOutputCap = 512
-
-// statedOutputCap is the reply limit a refusal says is the most it takes:
-// the smallest figure beside a mention of the limit's field that a reply
-// could hold and that the request asks more than (a refusal often names
-// the ask too: Anthropic's "max_tokens: 200000 > 64000, which is the
-// maximum allowed"). 0 when it names none.
-func statedOutputCap(words []byte, asked int) int {
-	if asked <= 0 {
-		return 0
-	}
-	least := 0
-	for _, m := range outputCapWords.FindAllIndex(words, -1) {
-		n := leastFigure(words[m[1]:min(len(words), m[1]+outputCapSlack)], asked)
-		if n == 0 {
-			n = leastFigure(words[max(0, m[1]-outputCapSlack):m[1]], asked)
-		}
-		if n > 0 && (least == 0 || n < least) {
-			least = n
-		}
-	}
-	return least
-}
-
-// leastFigure is the smallest number in w that a reply could hold and that
-// the request asks more than: 0 when there is none.
-func leastFigure(w []byte, asked int) int {
-	least := 0
-	for _, m := range outputCapDigits.FindAll(w, -1) {
-		n, err := strconv.Atoi(string(m))
-		if err != nil || n < leastOutputCap || n >= asked {
-			continue
-		}
-		if least == 0 || n < least {
-			least = n
-		}
-	}
-	return least
-}
-
-// outputCaps are the reply limits providers said were the most they take,
-// by provider id and model, for as long as magpie runs. A vendor's figure
-// in a refusal is the one reply limit that is what it takes now: models.dev's
-// figure for a custom provider's model can be the model's, while the gateway
-// in front of it takes less (ebao's 128000 for deepseek-v4.1-flash, which
-// models.dev lists at 384000), and magpie published that larger one to the
-// agent.
-type outputCaps struct {
-	mu sync.Mutex
-	m  map[string]int
-}
-
-func (c *outputCaps) of(providerID, model string) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.m[providerID+"\x00"+model]
-}
-
-// learn keeps the smaller of n and the limit known before.
-func (c *outputCaps) learn(providerID, model string, n int) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.m == nil {
-		c.m = map[string]int{}
-	}
-	k := providerID + "\x00" + model
-	if old := c.m[k]; old > 0 && old <= n {
-		return old
-	}
-	c.m[k] = n
-	return n
-}
-
-// withinOutputCap is body as it goes to p: its reply limit lowered to the
-// one p's vendor said was the most it takes, when it turned a larger one
-// away before (outputCaps).
-func (s *Server) withinOutputCap(p provider.Provider, to provider.Protocol, model, path string, body []byte) []byte {
-	if countsTokens(path) {
-		return body
-	}
-	n := s.outputCaps.of(p.ID, model)
-	if n <= 0 {
-		return body
-	}
-	return withMaxOutput(to, body, n)
-}
-
-// refitOverOutput is forward's answer to res, a refusal of the reply limit
-// body asks for (outputFieldRefused): the limit the vendor says it takes
-// is learned for p's model, and the request asked again within it, so a
-// turn asking for more than a custom provider's gateway takes is answered
-// instead of failed every time it comes.
-func (q *requestRefit) refitOverOutput(ctx context.Context, res *http.Response) (*http.Response, error) {
-	s, p, to, model, body := q.s, q.p, q.to, q.model, q.body
-	for range 2 {
-		if res.StatusCode < 400 || countsTokens(q.path) {
-			return res, nil
-		}
-		asked := bodyOutput(to, body)
-		if asked <= 0 {
-			return res, nil
-		}
-		words := wordsOf(peekError(res))
-		if !outputFieldRefused(res.StatusCode, words) {
-			return res, nil
-		}
-		n := statedOutputCap(words, asked)
-		if n <= 0 {
-			return res, nil
-		}
-		if a := voidAskOf(ctx); a.isFor(p, model) && a.raised > 0 && n < moreWorthAsking(a.named) {
-			// a larger limit than the request named, asked for after a
-			// void, turned away with a figure that leaves no more room:
-			// the request goes on as it was, and a figure misread doesn't
-			// hold every later one to less than it names
-			return res, nil
-		}
-		if n = s.outputCaps.learn(p.ID, model, n); n >= asked {
-			return res, nil
-		}
-		log.Printf("%s: %s takes a reply of at most %d tokens, and %d was asked; asking again within it", p.Name, model, n, asked)
-		body = withMaxOutput(to, body, n)
-		res.Body.Close()
-		var err error
-		if res, err = q.send(ctx, body); err != nil || q.p.PassesStatus(res.StatusCode) {
-			return res, err
-		}
-	}
-	return res, nil
 }
 
 // thinksByDefault is whether p's API runs a model's thinking on a request
@@ -576,8 +407,7 @@ func thinksByDefault(p provider.Provider, model string) bool {
 // the balance ("can only afford"), so a raised limit would turn a small
 // balance away. Nor is a relay, a proxy on this computer or the LAN
 // included (which geminiCompat reads as AI Studio's for the request's
-// shape): it may hold or cap the limit too, and its void is asked again for
-// room (voidRoom).
+// shape): it may hold or cap the limit too.
 func googleGemini(p provider.Provider, model string) bool {
 	if !strings.Contains(strings.ToLower(model), "gemini") {
 		return false
@@ -669,99 +499,6 @@ func withThinkingRoom(p provider.Provider, model string, proto provider.Protocol
 // raised for thinking: a client that asked for more has made room.
 const thinkingRoomBelow = 16384
 
-// voidRoomUnknown is the reply limit a model whose own isn't known is
-// asked for once its API's default cut a reply that said nothing
-// (voidRoom): what the OpenAI-compatible APIs of today's reasoning
-// models take, four times the 8192 a relay's Gemini default cut at.
-const voidRoomUnknown = 32768
-
-// voidRoom is the reply limit to ask p's model for, a request naming
-// none, after its API's own default cut a reply having spent spent
-// tokens on nothing but reasoning (cutVoid): the model's own limit
-// (askedOutput) when it is more than was spent, else voidRoomUnknown
-// when the model's limit isn't known and that is more. 0 when there is
-// no more room to ask for: the model's own was what cut it.
-//
-// JNDliuliuM on X (v0.1.4613): Hermes's subagents, on a Gemini model at
-// a relay's Chat endpoint, named no max_tokens, as Hermes doesn't for a
-// custom provider; the relay cut every reply at 8192 tokens of reasoning,
-// and thirteen 502s later three subagents had failed their tasks.
-func voidRoom(p provider.Provider, model string, spent int) int {
-	own := askedOutput(p, model)
-	switch {
-	case own > spent:
-		return own
-	case own <= 0 && spent < voidRoomUnknown:
-		return voidRoomUnknown
-	}
-	return 0
-}
-
-// voidRoomKey is the key of p's model in voidRooms.
-func voidRoomKey(providerID, model string) string { return providerID + "\x00" + model }
-
-// noteVoid remembers, of a reply from p's model cut at its length having
-// said nothing on a request that named no reply limit, the limit to ask
-// that model for from now on when a request names none (voidRoom); the
-// API's default is the same every ask. It says whether there is one.
-func (s *Server) noteVoid(p provider.Provider, model string, spent int) bool {
-	n := voidRoom(p, model, spent)
-	if n <= 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.voidRooms == nil {
-		s.voidRooms = make(map[string]int)
-	}
-	k := voidRoomKey(p.ID, model)
-	if s.voidRooms[k] < 0 {
-		// its API turned the room asked for away (forgetVoidRoom)
-		return false
-	}
-	s.voidRooms[k] = n
-	return true
-}
-
-// voidRoomOf is the reply limit p's model is asked for when a request
-// names none (noteVoid), 0 when its API's default never cut it void.
-func (s *Server) voidRoomOf(providerID, model string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return max(s.voidRooms[voidRoomKey(providerID, model)], 0)
-}
-
-// forgetVoidRoom drops the limit noteVoid remembered for p's model, its
-// API having turned it away as too large: a request naming none is sent
-// none there again, and no void of the model's asks for more.
-func (s *Server) forgetVoidRoom(providerID, model string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.voidRooms == nil {
-		s.voidRooms = make(map[string]int)
-	}
-	s.voidRooms[voidRoomKey(providerID, model)] = -1
-}
-
-// withVoidRoom is body, in proto's words, asking p's model for the room
-// noteVoid remembered when it names no reply limit of its own (the
-// window it shares with the prompt allowing), and whether it was. A
-// limit the client named goes as it is, until its model spent that one on
-// reasoning alone (voidTurn).
-func (s *Server) withVoidRoom(p provider.Provider, model string, proto provider.Protocol, body []byte) ([]byte, bool) {
-	if namesOutput(proto, body) {
-		return body, false
-	}
-	n := roomedOutput(s.voidRoomOf(p.ID, model), contextOf(p, model), len(body)/4)
-	if n <= 0 {
-		return body, false
-	}
-	if b, ok := withReplyCap(proto, body, n); ok {
-		return b, true
-	}
-	return body, false
-}
-
 func (c *candidate) requestOutput(proto provider.Protocol, body []byte, group, limitOutput bool) []byte {
 	if group {
 		if n := outputLimit(c.p, c.model); n > 0 {
@@ -773,4 +510,18 @@ func (c *candidate) requestOutput(proto provider.Protocol, body []byte, group, l
 		body = withDshOutput(c.p, c.model, proto, body)
 	}
 	return withOwnOutput(c.p, c.model, proto, body)
+}
+
+// replyRoom is the reply limit a side call asked to think at effort is
+// sent with: its usual limit with room for the thinking above it, so a
+// level picked higher doesn't spend the reply on thinking and leave no
+// answer. The model's own limit still caps it (withMaxOutput).
+func replyRoom(usual int, effort string) int {
+	switch effort {
+	case "", "none":
+		return usual
+	case "minimal":
+		return usual + 1024
+	}
+	return usual + budgetOf(effortOf(effort))
 }

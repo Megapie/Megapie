@@ -176,6 +176,12 @@ func (p *Provider) ids() localIDs {
 // the settings' map as it is: the Providers page asks this of every model
 // it lists, and few have one.
 func (p *Provider) OwnModelID(model string) string {
+	if p.ownThen != "" { // a past call's: the ids in force now say nothing of it
+		if model == p.listedThen {
+			return p.ownThen
+		}
+		return model
+	}
 	if all := sharedModelIDs(); len(all) == 0 {
 		return model
 	} else if _, given := all[p.ID+"/"+model]; !given {
@@ -184,9 +190,50 @@ func (p *Provider) OwnModelID(model string) string {
 	return p.ids().ownOf(model)
 }
 
-// OwnModelIDs is OwnModelID with pid's model ids read once, for a ledger
-// scan whose records all keep the ids their providers list them by
-func OwnModelIDs(pid string) func(string) string { return modelIDsOf(pid).ownOf }
+// AsSent is p as the provider of a past call, whose model was listed as model
+// and went out under wire ("" for model itself): OwnModelID, and what is read
+// by it (the price, its peak hours, its rate windows), is of the id the call
+// went out under, whichever model the user lists by either id since. What the
+// user set of the model is found under the id SetModelID took it to, too.
+//
+// A plugin that says what it sent its vendor (SentModelHeader) says the
+// variant of the model it picked for the effort: its own id of the model is
+// the one of them it lists.
+func (p Provider) AsSent(model, wire string) Provider {
+	own := cmp.Or(wire, model)
+	if pp, ok := PluginOf(p.ID); ok && own != model {
+		for _, id := range []string{own, EffortFamily(own), model} {
+			if _, listed := pluginOwnModel(pp, id); listed {
+				own = id
+				break
+			}
+		}
+	}
+	p.listedThen, p.ownThen, p.listedNow = model, own, p.ListedModelID(own)
+	return p
+}
+
+// SentModelID is the provider pid's own id of a past call's model (AsSent).
+func SentModelID(pid, model, wire string) string {
+	p := Provider{ID: pid}.AsSent(model, wire)
+	return p.OwnModelID(model)
+}
+
+// saidOf is the id the user's say of p's model is kept under in set, one of
+// the settings' per-model maps: model, or for a past call's (AsSent) the id
+// it is listed by now, where SetModelID moved that there.
+func saidOf[V any](p *Provider, set map[string]V, model string) string {
+	if p.listedNow == "" || p.listedNow == model || model != p.listedThen {
+		return model
+	}
+	if _, ok := set[p.ID+"/"+model]; ok {
+		return model
+	}
+	if _, ok := set[p.ID+"/"+p.listedNow]; ok {
+		return p.listedNow
+	}
+	return model
+}
 
 // ListedModelID is the id p lists its model of its own id own by: the one
 // the user gave it, else own.

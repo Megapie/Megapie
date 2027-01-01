@@ -73,8 +73,8 @@ func TestStreamWordOf(t *testing.T) {
 		{"a tool's input", strings.NewReplacer("text_delta", "input_json_delta", `"text"`, `"partial_json"`).Replace(ccWord("a")), "", ""},
 		{"a delta with more", strings.Replace(ccWord("a"), `"text":`, `"stop_reason":"end_turn","text":`, 1), "", ""},
 		{"a chat chunk", `data: {"id":"chatcmpl-1234567890","choices":[{"index":0,"delta":{"content":"a"}}]}` + "\n\n", "", ""},
-		{"a call's kind said alone", cxWord("tool_use"), "", ""},
-		{"a call's kind said alone, messages", ccWord("function_call"), "", ""},
+		{"a call's kind said alone", cxWord("tool_use"), `"tool_use"`, provider.Responses},
+		{"a call's kind said alone, messages", ccWord("function_call"), `"function_call"`, provider.Anthropic},
 		{"a stream's end said", cxWord("then data: [DONE]"), "", ""},
 		{"an event's name said", ccWord("event: message_stop"), "", ""},
 		{"a page", cxWord(strings.Repeat("word ", streamWordMost/5)), "", ""},
@@ -147,7 +147,7 @@ func wordStream(r *rand.Rand, proto provider.Protocol) (out [][]byte) {
 		}
 	}
 	if r.Intn(10) == 0 { // going round
-		for range 2 * loopWindow {
+		for range 512 {
 			add(word("again and again.\n"))
 		}
 	}
@@ -164,7 +164,7 @@ func TestWordReadAsItsBytes(t *testing.T) {
 	if testing.Short() {
 		seeds = 60
 	}
-	words, all, trips := 0, 0, 0
+	words, all := 0, 0
 	for seed := range seeds {
 		r := rand.New(rand.NewSource(int64(seed)))
 		proto := []provider.Protocol{provider.Responses, provider.Anthropic}[seed%2]
@@ -174,10 +174,8 @@ func TestWordReadAsItsBytes(t *testing.T) {
 		if seed%7 == 0 {
 			counted = provider.Chat
 		}
-		a, b := newHoldWriter(httptest.NewRecorder(), false), newHoldWriter(httptest.NewRecorder(), false)
+		a, b := newHoldWriter(httptest.NewRecorder()), newHoldWriter(httptest.NewRecorder())
 		a.status, b.status = http.StatusOK, http.StatusOK
-		var loopA, loopB loopGuard
-		scanA, scanB := &toolScan{}, &toolScan{}
 		liveA, liveB := liveContentCounter{proto: counted}, liveContentCounter{proto: counted}
 		firstA, firstB := &a.first, &b.first
 		if seed%5 == 0 { // read almost as far as a reply is
@@ -189,43 +187,29 @@ func TestWordReadAsItsBytes(t *testing.T) {
 			wasA, wasB := *firstA, *firstB
 			w := streamWordOf(p)
 			all++
-			tripA, okA := loopA.feed(p)
 			a.see(p)
 			firstA.see(p)
 			a.refusalAfter(p)
-			scanA.add(p)
 			liveA.add(p)
-			var tripB loopTrip
-			var okB bool
 			if w.b != nil {
 				words++
-				tripB, okB = loopB.feedWord(w)
 				b.seeWord(w)
 				firstB.seeWord(w)
 				b.refusalAfterWord(w)
-				scanB.addWord(w)
 				liveB.addWord(w)
 			} else {
-				tripB, okB = loopB.feed(p)
 				b.see(p)
 				firstB.see(p)
 				b.refusalAfter(p)
-				scanB.add(p)
 				liveB.add(p)
-			}
-			if okB {
-				trips++
 			}
 			for _, c := range []struct {
 				reader string
 				a, b   any
 			}{
-				{"loop", []any{tripA, okA, loopA}, []any{tripB, okB, loopB}},
 				{"end", []any{a.ended, string(a.tail[:a.tailN])}, []any{b.ended, string(b.tail[:b.tailN])}},
-				{"refusal", []any{a.calls, string(a.after)}, []any{b.calls, string(b.after)}},
+				{"refusal", []any{a.refusedAfter, a.errored, string(a.after)}, []any{b.refusedAfter, b.errored, string(b.after)}},
 				{"first text", firstTold(wasA, *firstA), firstTold(wasB, *firstB)},
-				{"tools", []any{scanA.saw, scanA.cut, scanA.ended, string(scanA.tail[:scanA.tailN])},
-					[]any{scanB.saw, scanB.cut, scanB.ended, string(scanB.tail[:scanB.tailN])}},
 				{"live", []any{liveA.known, liveA.sse, liveA.skip, liveA.total, string(liveA.part), string(liveA.data)},
 					[]any{liveB.known, liveB.sse, liveB.skip, liveB.total, string(liveB.part), string(liveB.data)}},
 			} {
@@ -236,8 +220,8 @@ func TestWordReadAsItsBytes(t *testing.T) {
 			}
 		}
 	}
-	if words*4 < all || trips == 0 {
-		t.Errorf("%d of %d writes were words, %d told of a loop", words, all, trips)
+	if words*4 < all {
+		t.Errorf("%d of %d writes were words", words, all)
 	}
 }
 
@@ -280,31 +264,17 @@ func (w *wordRecorder) writeWord(word streamWord) (int, error) {
 // comes and nothing in it is told anew.
 func TestWordGoesOnAsAWord(t *testing.T) {
 	stream := []string{cxWord("a"), cxWord(" b"), ": keepalive\n\n", cxWord(" c"), cxWord("d") + cxWord("e")}
-	for _, c := range []struct {
-		name          string
-		retold        []retelling
-		words, writes int
-		said          string
-	}{
-		{"as it comes", nil, 3, 2, strings.Join(stream, "")},
-		{"told anew", []retelling{{from: " b", to: " B"}}, 0, 5,
-			strings.Replace(strings.Join(stream, ""), `" b"`, `" B"`, 1)},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			rec := &wordRecorder{ResponseRecorder: httptest.NewRecorder()}
-			h := newHoldWriter(rec, false)
-			h.Header().Set("Content-Type", "text/event-stream")
-			h.WriteHeader(http.StatusOK)
-			h.passing, h.retold = true, c.retold
-			for _, p := range stream {
-				if n, err := h.Write([]byte(p)); n != len(p) || err != nil {
-					t.Fatalf("Write = %d, %v", n, err)
-				}
-			}
-			if rec.words != c.words || rec.writes != c.writes || rec.Body.String() != c.said {
-				t.Errorf("%d words and %d writes, want %d and %d; wrote %q", rec.words, rec.writes, c.words, c.writes, rec.Body)
-			}
-		})
+	rec := &wordRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h := newHoldWriter(rec)
+	h.Header().Set("Content-Type", "text/event-stream")
+	h.WriteHeader(http.StatusOK)
+	for _, p := range stream {
+		if n, err := h.Write([]byte(p)); n != len(p) || err != nil {
+			t.Fatalf("Write = %d, %v", n, err)
+		}
+	}
+	if rec.words != 3 || rec.writes != 2 || rec.Body.String() != strings.Join(stream, "") {
+		t.Fatalf("forwarded %d words and %d writes: %s", rec.words, rec.writes, rec.Body)
 	}
 }
 
@@ -313,7 +283,7 @@ func TestWordGoesOnAsAWord(t *testing.T) {
 func TestWordKeptAsItsBytes(t *testing.T) {
 	kept := func(asWord bool) []string {
 		rec := httptest.NewRecorder()
-		w := &captureResponseWriter{ResponseWriter: rec, preview: true, tools: &toolScan{},
+		w := &captureResponseWriter{ResponseWriter: rec, preview: true,
 			full: &spool{limit: 1 << 20, pattern: "magpie-word-*"}, whole: &spool{limit: 1 << 20, pattern: "magpie-word-*"},
 			live: &liveRow{f: &inflight{}, counter: liveContentCounter{proto: provider.Responses}}}
 		defer w.full.discard()
@@ -330,7 +300,7 @@ func TestWordKeptAsItsBytes(t *testing.T) {
 				t.Fatalf("wrote %d of %d, %v", n, len(p), err)
 			}
 		}
-		out := []string{rec.Body.String(), string(w.body.bytes()), string(w.tools.tail[:w.tools.tailN]),
+		out := []string{rec.Body.String(), string(w.body.bytes()),
 			fmt.Sprint(w.live.counter.total, w.live.bytes, w.live.firstAt > 0, w.live.contentAt > 0)}
 		for _, s := range []*spool{w.full, w.whole} {
 			b, err := s.read()
@@ -345,11 +315,11 @@ func TestWordKeptAsItsBytes(t *testing.T) {
 	if !reflect.DeepEqual(was, now) {
 		t.Errorf("kept of the bytes %q\nkept of the words %q", was, now)
 	}
-	if whole := cxWord("a") + cxWord(" b") + cxWord(" c"); now[0] != whole || now[1] != whole || now[4] != whole || now[5] != whole {
+	if whole := cxWord("a") + cxWord(" b") + cxWord(" c"); now[0] != whole || now[1] != whole || now[3] != whole || now[4] != whole {
 		t.Errorf("the reply is %q, want %q in the agent's, the kept one and both spools", now, whole)
 	}
-	if !strings.HasPrefix(now[3], "5 ") { // a, b and c with their spaces
-		t.Errorf("counted %q, want 5 bytes said", now[3])
+	if !strings.HasPrefix(now[2], "5 ") { // a, b and c with their spaces
+		t.Errorf("counted %q, want 5 bytes said", now[2])
 	}
 }
 

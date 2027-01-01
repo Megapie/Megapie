@@ -18,7 +18,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -321,14 +321,34 @@ func TestUnloadedPluginKeepsProviders(t *testing.T) {
 	}
 }
 
-// A request made for a provider or an account with its own proxy goes
-// through it, the plugin's own fetches and its usage's among them; one
-// set to go direct goes through none, though magpie's global proxy is in
-// the host's env.
+func setPluginProxyMode(t *testing.T, mode string) {
+	t.Helper()
+	s := settings.Load()
+	s.Proxy = mode
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setPluginSystemProxy(t *testing.T, proxy string) {
+	t.Helper()
+	old := proxyLookEvery
+	proxyLookEvery = 0
+	t.Cleanup(func() { proxyLookEvery = old })
+	if proxy == "direct" {
+		setPluginProxyMode(t, "direct")
+		return
+	}
+	for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
+		t.Setenv(k, proxy)
+	}
+	setPluginProxyMode(t, "")
+}
+
 func TestPluginProxy(t *testing.T) {
 	sandbox(t)
 	var mu sync.Mutex
-	var own, global, direct []string
+	var global, direct []string
 	serve := func(seen *[]string, answer string) *httptest.Server {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
@@ -339,7 +359,7 @@ func TestPluginProxy(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv
 	}
-	ownSrv, globalSrv := serve(&own, "own"), serve(&global, "global")
+	globalSrv := serve(&global, "global")
 	vendor := serve(&direct, "direct")
 	const site = "http://203.0.113.5:9"
 	t.Setenv("HTTP_PROXY", globalSrv.URL)
@@ -379,56 +399,51 @@ func TestPluginProxy(t *testing.T) {
 		return (*seen)[len(*seen)-1]
 	}
 
-	// none of its own: magpie's
 	if b, err := fetch(ctx); err != nil || b != "global" || last(&global) != site+"/v1/chat/completions" {
-		t.Fatalf("with no proxy of its own: %q, %v; the proxy saw %q", b, err, last(&global))
+		t.Fatalf("with the global proxy: %q, %v; the proxy saw %q", b, err, last(&global))
 	}
-	// its own, as host:port
-	mine := netproxy.With(ctx, strings.TrimPrefix(ownSrv.URL, "http://"))
-	if b, err := fetch(mine); err != nil || b != "own" || last(&own) != site+"/v1/chat/completions" {
-		t.Fatalf("with its own proxy: %q, %v; the proxy saw %q", b, err, last(&own))
-	}
-	if u, err := AccountUsage(mine, "fakeco", ""); err != nil || u.Plan != "own" || last(&own) != site+"/usage" {
-		t.Fatalf("usage with its own proxy: %+v, %v", u, err)
+	if u, err := AccountUsage(ctx, "fakeco", ""); err != nil || u.Plan != "global" || last(&global) != site+"/usage" {
+		t.Fatalf("usage with the global proxy: %+v, %v", u, err)
 	}
 	// a move's check of the account asks the vendor as its requests do
 	mu.Lock()
-	own = nil
+	global = nil
 	mu.Unlock()
-	c, err := Check(mine, "fakeco", "")
+	c, err := Check(ctx, "fakeco", "")
 	mu.Lock()
-	asked := slices.Clone(own)
+	asked := slices.Clone(global)
 	mu.Unlock()
-	if err != nil || !slices.Contains(c.Models, "fake-own") || !slices.Contains(asked, site+"/models") || !slices.Contains(asked, site+"/usage") {
-		t.Fatalf("a check with its own proxy: %+v, %v; the proxy saw %q", c, err, asked)
+	if err != nil || !slices.Contains(c.Models, "fake-global") || !slices.Contains(asked, site+"/models") || !slices.Contains(asked, site+"/usage") {
+		t.Fatalf("a check with the global proxy: %+v, %v; the proxy saw %q", c, err, asked)
 	}
-	// A direct request reaches the vendor itself and neither proxy.
+	// A direct request reaches the vendor itself and no proxy.
 	mu.Lock()
-	n := len(global) + len(own)
+	n := len(global)
 	mu.Unlock()
-	if b, err := fetch(netproxy.With(ctx, "direct")); err != nil || b != "direct" || last(&direct) != "/v1/chat/completions" {
+	t.Setenv("FAKE_MODELS", vendor.URL+"/models")
+	t.Setenv("FAKE_USAGE", vendor.URL+"/usage")
+	setPluginProxyMode(t, "direct")
+	if b, err := fetch(ctx); err != nil || b != "direct" || last(&direct) != "/v1/chat/completions" {
 		t.Fatalf("direct: %q, %v; the vendor saw %q", b, err, last(&direct))
 	}
 	mu.Lock()
-	m := len(global) + len(own)
+	m := len(global)
 	mu.Unlock()
 	if m != n {
-		t.Fatalf("a direct request went through a proxy: own %v, global %v", own, global)
+		t.Fatalf("a direct request went through the proxy: %v", global)
 	}
-	// and the next with none of its own takes magpie's again
+	t.Setenv("FAKE_MODELS", site+"/models")
+	t.Setenv("FAKE_USAGE", site+"/usage")
+	setPluginProxyMode(t, "")
 	if b, err := fetch(ctx); err != nil || b != "global" || last(&global) != site+"/v1/chat/completions" {
 		t.Fatalf("after a direct one: %q, %v", b, err)
 	}
 }
 
-// A sign-in goes through the proxy it was begun with (#1663): the
-// plugin's requests while it authorizes, and the ones its callback makes
-// to trade the code, which Finish is asked for with no proxy named; the
-// global one is asked for neither.
 func TestPluginSignInProxy(t *testing.T) {
 	sandbox(t)
 	var mu sync.Mutex
-	var own, global []string
+	var global []string
 	proxy := func(seen *[]string) *httptest.Server {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			mu.Lock()
@@ -439,7 +454,7 @@ func TestPluginSignInProxy(t *testing.T) {
 		t.Cleanup(srv.Close)
 		return srv
 	}
-	ownSrv, globalSrv := proxy(&own), proxy(&global)
+	globalSrv := proxy(&global)
 	t.Setenv("HTTP_PROXY", globalSrv.URL)
 	t.Setenv("http_proxy", globalSrv.URL)
 	t.Setenv("FAKE_SIGNIN", "http://vendor.invalid/signin")
@@ -452,7 +467,7 @@ func TestPluginSignInProxy(t *testing.T) {
 	if _, err := Providers(ctx); err != nil {
 		t.Fatal(err)
 	}
-	a, err := Authorize(netproxy.With(ctx, ownSrv.URL), "fakeco", 1, map[string]string{"where": "home"}, NewAccount)
+	a, err := Authorize(ctx, "fakeco", 1, map[string]string{"where": "home"}, NewAccount)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -461,8 +476,8 @@ func TestPluginSignInProxy(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(own, []string{"http://vendor.invalid/signin/device", "http://vendor.invalid/signin/token"}) || len(global) != 0 {
-		t.Fatalf("the sign-in's own proxy saw %q, the global one %q", own, global)
+	if !slices.Equal(global, []string{"http://vendor.invalid/signin/device", "http://vendor.invalid/signin/token"}) {
+		t.Fatalf("the global proxy saw %q", global)
 	}
 }
 

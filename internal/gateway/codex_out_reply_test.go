@@ -11,14 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Every one of magpie's ChatGPT accounts used up, Codex's turn routed
-// through them: Codex gets the 429 the backend gave, typed
-// usage_limit_reached with its plan and reset and the x-codex-* windows
-// beside it, as it gets it on its own sign-in, so it shows its usage
-// limit and when it ends. Re-typed rate_limit_error with the headers
-// dropped, Codex took it for a retryable 429 and stopped on "exceeded
-// retry limit" (bitssly on X). Asked again with both resting, the same.
-func TestCodexEveryAccountOutToldAsTheBackend(t *testing.T) {
+func TestDirectCodexRefusalKeepsAccountAndHeaders(t *testing.T) {
 	for _, x := range []struct {
 		name, body string
 		status     int
@@ -53,7 +46,7 @@ func TestCodexEveryAccountOutToldAsTheBackend(t *testing.T) {
 				req.Header.Set("Authorization", "Bearer chatgpt-token")
 				req.Header.Set("chatgpt-account-id", "acct-1")
 				New().Handler().ServeHTTP(rec, req)
-				if rec.Code != x.status {
+				if rec.Code != x.status || rec.Body.String() != x.body {
 					t.Fatalf("turn %d: %d %s", i, rec.Code, rec.Body)
 				}
 				var got map[string]any
@@ -79,8 +72,8 @@ func TestCodexEveryAccountOutToldAsTheBackend(t *testing.T) {
 					t.Errorf("turn %d: Content-Type %q", i, rec.Header().Get("Content-Type"))
 				}
 			}
-			if len(asked) < 2 || asked[0] == asked[1] {
-				t.Fatalf("asked %v: both accounts are to be tried", asked)
+			if len(asked) != 2 || asked[0] != "acct-1" || asked[1] != asked[0] {
+				t.Fatalf("two requests: expected each to reach the first account once, got %v", asked)
 			}
 		})
 	}

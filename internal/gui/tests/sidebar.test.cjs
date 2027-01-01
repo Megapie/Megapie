@@ -28,10 +28,10 @@ function serve(lang, reads) {
   };
 }
 
-// each language's group names, and Settings' Models tab
+// each language's group names, and Settings' Usage tab
 const words = {
-  en: { groups: ["Models", "Extend"], settings: "Settings", models: "Models" },
-  zh: { groups: ["模型", "扩展"], settings: "设置", models: "模型" },
+  en: { groups: ["Models", "Extend"], settings: "Settings", usage: "Usage" },
+  zh: { groups: ["模型", "扩展"], settings: "设置", usage: "用量" },
 };
 const frame = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
@@ -93,10 +93,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator("#prefs").click();
       const subs = page.locator("#side .nav-sub:not(.leaving) .nav-s");
       await subs.first().waitFor();
-      assert.equal(await subs.count(), 7);
+      assert.equal(await subs.count(), 6);
       assert.equal(await page.locator("#setTabs").isVisible(), false, "the page's own strip is hidden");
       assert.deepEqual(await subs.evaluateAll((ss) => ss.map((s) => s.dataset.of)),
-        ["setTab-general", "setTab-usage", "setTab-network", "setTab-models", "setTab-privacy", "setTab-sync", "setTab-about"]);
+        ["setTab-general", "setTab-usage", "setTab-network", "setTab-privacy", "setTab-sync", "setTab-about"]);
       assert.deepEqual(await subs.evaluateAll((ss) => ss.filter((s) => s.scrollWidth > s.clientWidth + 1).map((s) => s.textContent)), [], "tab names read whole");
       // the selection sets off as the row is pressed, ahead of the page,
       // and goes back when the press leaves the row
@@ -114,13 +114,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await hlTo(), startAt, "the press left the row: back");
       await page.mouse.up();
       assert.equal(await page.locator("#setTab-network").evaluate((b) => b.classList.contains("on")), false, "nothing picked");
-      await page.locator(".nav-s[data-of=setTab-models]").click();
-      await page.waitForFunction(() => document.querySelector("#setTab-models").classList.contains("on"));
+      await page.locator(".nav-s[data-of=setTab-usage]").click();
+      await page.waitForFunction(() => document.querySelector("#setTab-usage").classList.contains("on"));
       await frame(page);
-      assert.equal(await page.locator(".nav-s.cur").getAttribute("data-of"), "setTab-models");
+      assert.equal(await page.locator(".nav-s.cur").getAttribute("data-of"), "setTab-usage");
       assert.equal(await page.locator(".nav-s.cur").getAttribute("aria-selected"), "true");
       const crumb = await page.locator("#crumb").evaluate((c) => [...c.querySelectorAll("span, b")].map((e) => e.textContent));
-      assert.deepEqual(crumb, [w.settings, w.models], "the header says where the reader is");
+      assert.deepEqual(crumb, [w.settings, w.usage], "the header says where the reader is");
       // the selection sits on the tab picked
       const [hl, cur] = await page.evaluate(() => [document.querySelector(".nav-sub:not(.leaving) .nav-hl").getBoundingClientRect().top, document.querySelector(".nav-s.cur").getBoundingClientRect().top]);
       assert.ok(Math.abs(hl - cur) < 1, `the selection is on the tab: ${hl} ${cur}`);

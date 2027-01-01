@@ -207,13 +207,13 @@ const settingsServerName = "magpie-settings"
 
 // settingsServer is Magpie Settings: how magpie is set up (agents and
 // their models, providers with no key or token, routing groups,
-// settings), and its model and routing settings changed, through `magpie
-// mcp settings`, which passes each call to the gateway's SettingsMCPPath
+// settings), and model and effort choices for connected agents. `magpie
+// mcp settings` passes each call to the gateway's SettingsMCPPath
 // (gandli on X). An agent given it changes what other agents run on, so
 // it is given only to the agents picked for it.
 func settingsServer() MarketServer {
 	m := localServer(settingsServerName, "MegaPie Settings", "MegaPie", "https://usemagpie.ai/favicon.png", "https://usemagpie.ai",
-		"Read how MegaPie is set up (agents and their models, providers, routing groups, settings) and change an agent's model or a model setting when you ask. No key or sign-in is read, and nothing is removed.", magpieCommand, []string{"mcp", "settings"})
+		"Read how MegaPie is set up (agents and their models, providers, routing groups, settings) and change a connected agent's model or reasoning effort when you ask. No key or sign-in is read, and nothing is removed.", magpieCommand, []string{"mcp", "settings"})
 	m.OptIn = true
 	return m
 }

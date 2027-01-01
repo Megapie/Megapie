@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"hash/fnv"
-	"math/rand/v2"
 	"reflect"
 	"runtime"
 	"slices"
@@ -262,6 +260,20 @@ func TestLeanImagesAndFactsEquivalence(t *testing.T) {
 				{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"big"}]}
 			]}`,
 		},
+		{
+			name:  "anthropic-quoted",
+			proto: provider.Anthropic,
+			body: `{"model":"m","messages":[
+				{"role":"user","content":[
+					{"type":"search_result","source":"https://example.com/a","title":"A","content":[{"type":"text","text":"found words"}]},
+					{"type":"document","title":"B","source":{"type":"base64","media_type":"application/pdf","data":"` + b64 + `"}},
+					{"type":"document","source":{"type":"content","content":[{"type":"text","text":"block words"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + b64 + `"}}]}},
+					{"type":"document","source":{"type":"file","file_id":"file_1"}}
+				]},
+				{"role":"assistant","content":"read"},
+				{"role":"user","content":[{"type":"document","context":"C","source":{"type":"text","media_type":"text/plain","data":"doc words"}}]}
+			]}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -382,7 +394,7 @@ func TestAnthropicPromptFastMatchesKeep(t *testing.T) {
 	}
 }
 
-func BenchmarkSSEEventWordsAndTiming(b *testing.B) {
+func BenchmarkSSEEventTiming(b *testing.B) {
 	events := []struct {
 		name string
 		raw  []byte
@@ -398,106 +410,12 @@ func BenchmarkSSEEventWordsAndTiming(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
-				th, tx := eventWords(tc.raw)
 				c, t, r, h, s := timingParts(tc.raw)
-				if (th == "" && tx == "") || (!c && !t && !r && !h && s == 0) {
+				if !c && !t && !r && !h && s == 0 {
 					b.Fatal("unexpected empty event")
 				}
 			}
 		})
-	}
-}
-
-func BenchmarkRefusesHistoryToolsMiss(b *testing.B) {
-	names := make([]string, 50)
-	for i := range names {
-		names[i] = "mcp__server__tool_action_" + string(rune('a'+i%26)) + string(rune('0'+i/26))
-	}
-	errBody := []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"messages.4.content.0: max_tokens exceeds model context window limit"}}`)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		if refusesHistoryTools(errBody, names, false) {
-			b.Fatal("unexpected match")
-		}
-	}
-}
-
-func BenchmarkRunOnWordsAdversarial(b *testing.B) {
-	// Near-periodic 4096-byte unit (unitMost): naive O(N^2) period scan checks ~1024*4096 bytes.
-	s := strings.Repeat("a", unitMost-1) + "b"
-	b.SetBytes(int64(len(s)))
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		if _, ok := runOnWords(s); ok {
-			b.Fatal("unexpected loop")
-		}
-	}
-}
-
-func TestMinBytePeriodMatchesBruteForce(t *testing.T) {
-	brute := func(s string) int {
-		for p := 1; 4*p <= len(s); p++ {
-			i := p
-			for i < len(s) && s[i] == s[i-p] {
-				i++
-			}
-			if i == len(s) {
-				return p
-			}
-		}
-		return 0
-	}
-	fixed := []string{
-		"", "a", "aa", "aaa", "aaaa", "aaaab", "abababab", "ababababa",
-		"abcabcabcab", "abcabcabcabc", strings.Repeat("中文", 4),
-		strings.Repeat("a", unitMost-1) + "b",
-		strings.Repeat("xyz12", 900), // exceeds stack [unitMost+8]
-	}
-	rng := rand.New(rand.NewPCG(1, 2))
-	for range 400 {
-		n := rng.IntN(64) + 1
-		alpha := rng.IntN(3) + 1
-		b := make([]byte, n)
-		for i := range b {
-			b[i] = byte('a' + rng.IntN(alpha))
-		}
-		fixed = append(fixed, string(b))
-	}
-	for _, s := range fixed {
-		want := brute(s)
-		got := 0
-		if len(s) >= 4 {
-			if p := minBytePeriod(s); 4*p <= len(s) {
-				got = p
-			}
-		}
-		if got != want {
-			t.Fatalf("len=%d %q: got period %d, want %d", len(s), s[:min(len(s), 32)], got, want)
-		}
-	}
-}
-
-func TestUnitKeyHashBytesMatchesUnitKey(t *testing.T) {
-	cases := []string{
-		"", "   ", "12345", "0xdeadbeef", "v2", "Hello, World!..",
-		"  Now...  ", "Writing: ", "好。", "Hello 世界!", "a_b_c",
-		"a1_b2", "a1_b2 word", strings.Repeat("AbC", 120) + "!!!",
-		strings.Repeat("世", 120) + "。", "\u00a0Test\u00a0",
-	}
-	for _, s := range cases {
-		wantKey, wantOK := unitKey(s)
-		var wantSum uint64
-		if wantOK {
-			h := fnv.New64a()
-			h.Write([]byte(wantKey))
-			wantSum = h.Sum64()
-		}
-		gotSum, gotOK := unitKeyHashBytes([]byte(s))
-		if gotOK != wantOK || (wantOK && gotSum != wantSum) {
-			t.Errorf("%q: got (%#x, %v), want (%#x, %v)", s[:min(len(s), 32)], gotSum, gotOK, wantSum, wantOK)
-		}
 	}
 }
 

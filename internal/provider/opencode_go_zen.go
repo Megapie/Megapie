@@ -99,7 +99,7 @@ func (p *Provider) retryOpenCode(proto Protocol, req *http.Request, res *http.Re
 func retryZenFreePublic(p Provider, proto Protocol, req *http.Request, res *http.Response, do func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	// the OpenCode account's token turned away is refreshed before it
 	// goes again (opencode_account.go)
-	openCodeAccountRefused(req, res)
+	OpenCodeAccountRefused(req, res)
 	if res == nil || !zenPublicRefusal(res.StatusCode) || req.GetBody == nil || !p.atOpenCodeGo() && !openCodeAccountSent(req) || !zenFreeTier(req) ||
 		req.Header.Get("Authorization") == "Bearer "+OpenCodeAnonymousKey {
 		return res, nil

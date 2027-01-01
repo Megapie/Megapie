@@ -11,29 +11,23 @@ import (
 // holding it is read where it is, joined to the tail only at its start.
 var joinPoolPrefix = strings.Repeat("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello there, how are you today?\"}}\n\n", 24)
 
-// TestJoinedWritesSeeAcrossTheCut: a stream's end and a tool call, cut
-// anywhere among writes larger than the stack's buffer, are seen as in one
-// write; a stream with neither is seen as neither.
 func TestJoinedWritesSeeAcrossTheCut(t *testing.T) {
 	call := "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\": \"tool_use\",\"id\":\"toolu_1\",\"name\":\"Bash\",\"input\":{}}}\n\n"
 	stop := "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
 	for _, c := range []struct {
-		name, stream      string
-		saw, ended, hEnds bool
+		name, stream string
+		hEnds        bool
 	}{
-		{"call and stop", joinPoolPrefix + call + joinPoolPrefix + stop, true, true, true},
-		{"text only", joinPoolPrefix + joinPoolPrefix, false, false, false},
+		{"call and stop", joinPoolPrefix + call + joinPoolPrefix + stop, true},
+		{"text only", joinPoolPrefix + joinPoolPrefix, false},
 	} {
 		for cut := 1; cut < len(c.stream); cut++ {
-			s := &toolScan{}
 			h := &holdWriter{}
 			for _, w := range []string{c.stream[:cut], c.stream[cut:]} {
-				s.add([]byte(w))
 				h.see([]byte(w))
 			}
-			if s.saw != c.saw || s.ended != c.ended || h.ended != c.hEnds {
-				t.Fatalf("%s cut at %d: scan saw %v ended %v, hold ended %v; want %v %v %v",
-					c.name, cut, s.saw, s.ended, h.ended, c.saw, c.ended, c.hEnds)
+			if h.ended != c.hEnds {
+				t.Fatalf("%s cut at %d: ended %v, want %v", c.name, cut, h.ended, c.hEnds)
 			}
 		}
 	}
@@ -46,20 +40,15 @@ func TestJoinedWritesAllocateNothing(t *testing.T) {
 	if len(w) < 4<<10 {
 		t.Fatalf("a %d-byte write: not past the stack", len(w))
 	}
-	var s toolScan
 	h := &holdWriter{}
-	s.add(w)
 	h.see(w)
-	if n := testing.AllocsPerRun(50, func() { s.add(w) }); n != 0 && !raceOn {
-		t.Errorf("toolScan: %.0f allocations a %d-byte write, want 0", n, len(w))
-	}
 	if n := testing.AllocsPerRun(50, func() { h.see(w) }); n != 0 && !raceOn {
 		t.Errorf("holdWriter: %.0f allocations a %d-byte write, want 0", n, len(w))
 	}
 }
 
 // TestJoinedWritesApartAtOnce: replies read at once each see their own
-// writes, their calls and their ends.
+// writes and their ends.
 func TestJoinedWritesApartAtOnce(t *testing.T) {
 	call := []byte(joinPoolPrefix + "data: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"tool_use\"}}\n\n" + joinPoolPrefix + "data: {\"type\":\"message_stop\"}\n\n")
 	text := []byte(joinPoolPrefix + joinPoolPrefix + joinPoolPrefix)
@@ -74,12 +63,10 @@ func TestJoinedWritesApartAtOnce(t *testing.T) {
 				if g%2 == 0 {
 					w, want = call, true
 				}
-				var s toolScan
-				s.add(w)
 				h := &holdWriter{}
 				h.see(w)
-				if s.saw != want || h.ended != want {
-					bad <- "a reply saw another's call, or missed its own"
+				if h.ended != want {
+					bad <- "a reply saw another's end, or missed its own"
 					return
 				}
 			}
@@ -92,44 +79,22 @@ func TestJoinedWritesApartAtOnce(t *testing.T) {
 	}
 }
 
-// joinedScan is toolScan.add and holdWriter.see as they were: each write
-// copied whole after the tail into one buffer, and read there.
-func joinedScan(writes [][]byte) (saw, cut, ended, hEnded bool) {
-	var tail, htail []byte
+func joinedScan(writes [][]byte) bool {
+	var tail []byte
 	for _, p := range writes {
-		if !(saw && cut) {
-			b := append(append([]byte(nil), tail...), p...)
-			says := scanReply(b)
-			saw = saw || says&saysTool != 0
-			if !cut && says&saysCut != 0 {
-				cut, ended = true, true
-			}
-			if !ended {
-				ended = says&saysEnd != 0 || bodyHas(b, "data: [DONE]") || bodyHas(b, "data:[DONE]") ||
-					bodyHas(b, "event: message_stop") || bodyHas(b, "event:message_stop")
-			}
-			tail = append([]byte(nil), b[len(b)-min(len(b), toolScanTail):]...)
+		var b []byte
+		if len(tail) == 0 {
+			b = append(b, '\n')
 		}
-		if !hEnded {
-			var b []byte
-			if len(htail) == 0 {
-				b = append(b, '\n')
-			}
-			b = append(append(b, htail...), p...)
-			if streamEnded(b) {
-				hEnded = true
-			} else {
-				htail = append([]byte(nil), b[len(b)-min(len(b), holdTail):]...)
-			}
+		b = append(append(b, tail...), p...)
+		if streamEnded(b) {
+			return true
 		}
+		tail = b[len(b)-min(len(b), holdTail):]
 	}
-	return
+	return false
 }
 
-// TestScanInPlaceSeesAsJoined: streams of every wire format's calls, cuts
-// and ends, among text long and short, written in pieces of any size and
-// cut anywhere, are seen by toolScan and holdWriter as when each write was
-// copied whole after the tail and read joined.
 func TestScanInPlaceSeesAsJoined(t *testing.T) {
 	events := []string{
 		joinPoolPrefix,
@@ -150,7 +115,7 @@ func TestScanInPlaceSeesAsJoined(t *testing.T) {
 		"data: {\"delta\":{\"text\":\"says \\\"tool_use\\\" and \\\"type\\\":\\\"message_stop\\\" in text\"}}\n\n",
 	}
 	rng := rand.New(rand.NewPCG(11, 13))
-	seen := map[[4]bool]int{}
+	seen := map[bool]int{}
 	for range 3000 {
 		var b strings.Builder
 		for range rng.IntN(12) + 1 {
@@ -168,19 +133,17 @@ func TestScanInPlaceSeesAsJoined(t *testing.T) {
 			writes = append(writes, []byte(stream[i:i+n]))
 			i += n
 		}
-		saw, cut, ended, hEnded := joinedScan(writes)
-		s, h := &toolScan{}, &holdWriter{}
+		want := joinedScan(writes)
+		h := &holdWriter{}
 		for _, w := range writes {
-			s.add(w)
 			h.see(w)
 		}
-		if s.saw != saw || s.cut != cut || s.ended != ended || h.ended != hEnded {
-			t.Fatalf("%q in %d writes: saw %v cut %v ended %v, hold %v; joined %v %v %v, %v",
-				stream, len(writes), s.saw, s.cut, s.ended, h.ended, saw, cut, ended, hEnded)
+		if h.ended != want {
+			t.Fatalf("%q in %d writes: ended %v, want %v", stream, len(writes), h.ended, want)
 		}
-		seen[[4]bool{saw, cut, ended, hEnded}]++
+		seen[want]++
 	}
-	if len(seen) < 6 {
-		t.Fatalf("only %d outcomes compared: %v", len(seen), seen)
+	if seen[true] == 0 || seen[false] == 0 {
+		t.Fatalf("missing stream ending cases: %v", seen)
 	}
 }

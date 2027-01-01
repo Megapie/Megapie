@@ -20,7 +20,6 @@ func accountListFixture(t testing.TB, n int) (Provider, []string) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
-	t.Setenv("MAGPIE_NO_ACCOUNTS", "")
 	Changed()
 	const id = "fixture"
 	p := Provider{ID: id, Name: "Fixture", Account: &Account{Agent: id, User: "USER-000", Plan: "live"}}

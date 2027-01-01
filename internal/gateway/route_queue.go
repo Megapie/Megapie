@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -10,11 +11,10 @@ import (
 // spent waiting travel with the request, before any attempt is recorded.
 type routeQueue struct {
 	planned            []candidate
-	group              bool
+	group, checkQuota  bool
 	outBehind, gaveWay map[string]bool
-	asker              backAsker
 	seat               string
-	handed             seatRelease
+	handed             attemptSeat
 	began              time.Time
 	waited             time.Duration
 }
@@ -23,12 +23,10 @@ func (s *Server) routeQueue(planned []candidate, group bool) routeQueue {
 	return routeQueue{
 		planned: planned, group: group,
 		outBehind: make(map[string]bool), gaveWay: make(map[string]bool),
-		asker: backAsker{wake: s.lanes.signal},
 	}
 }
 
 func (q *routeQueue) close() {
-	q.asker.let()
 	q.handed.discard()
 }
 
@@ -38,113 +36,93 @@ func (q *routeQueue) follow(c *candidate) {
 	if q.waited == 0 {
 		q.began = time.Now()
 	}
-	if q.handed != nil && q.seat != c.laneSeat() {
+	if q.handed.release != nil && q.seat != c.laneSeat() {
 		q.handed.discard()
 	}
 }
 
-// Only one request probes an account coming out of a rest. Others
-// move on to a different account or wait for that probe to answer.
-func (w *routeWalk) waitProbe(ctx context.Context, s *Server, tr *Route, c *candidate, other *backAsk) (passed bool, err error) {
-	q := &w.queue
-	if cs, ok := q.asker.goOn(w.choices, w.next-1); ok {
-		w.choices = cs
-		w.retry()
-		return true, nil
-	}
-	stop := s.showQueued(ctx, tr, c, &q.waited)
-	defer stop()
-	w.retry()
-	return false, q.asker.wait(ctx, other)
-}
-
 func seatRetryAfter(err error) string {
-	var rpm *errRPM
-	if errors.As(err, &rpm) {
-		return rpm.retryAfter()
+	var limit interface{ retryAfter() string }
+	if errors.As(err, &limit) {
+		return limit.retryAfter()
 	}
 	return "1"
 }
 
+// An attemptSeat is what a request goes to its key or account with, taken
+// in this order: near the account's usage cap its one turn (cap_near.go), the
+// slots there, its place in the minute. It waits for each with those before
+// it alone, so no two requests wait for each other, and keeps the slots
+// while it waits for the minute, so nobody behind it in the line goes first.
+// To another key or account it goes with all of them, or stays (waitMate).
 type attemptSeat struct {
+	turn    tryRelease // tryHolds.near once its try begins
 	release seatRelease
 	minute  *rpmTicket
 }
 
-func (w *routeWalk) takeSeat(ctx context.Context, s *Server, c *candidate, movable bool) (attemptSeat, error) {
+// The minute goes back first: whoever the slot goes to books its own.
+func (a *attemptSeat) discard() {
+	a.minute.discard()
+	a.release.discard()
+	a.turn.release()
+	*a = attemptSeat{}
+}
+
+// takeSeat waits for c's seat, or takes the whole one another key or
+// account has free meanwhile (waitMate) and says errMoved.
+func (w *routeWalk) takeSeat(ctx context.Context, s *Server, c *candidate, holds *tryHolds, movable bool) (seat attemptSeat, err error) {
 	q := &w.queue
 	var move seatMove
 	if movable {
 		i := w.next - 1
-		move = func(held []memberCap) (*candidate, time.Time) {
-			m, rel, next := s.waitMate(held, w.choices, i, q.group, q.gaveWay, q.planned, &q.asker)
+		move = func(held []memberCap) (bool, time.Time) {
+			m, there, next := s.waitMate(held, w.choices, i, q.group, q.gaveWay, q.planned, holds != nil)
 			if m == nil {
-				return nil, next
+				return false, next
 			}
-			q.seat, q.handed = m.laneSeat(), rel
+			q.seat, q.handed = m.laneSeat(), there
 			q.gaveWay[c.laneSeat()] = true
 			w.choices = movedAhead(w.choices, i, m)
-			return m, time.Time{}
+			return true, time.Time{}
 		}
 	}
-	limit := c.p.QueueLimit
-	if c.p.NoQueue {
-		limit = -1
-	}
-	wait := time.Duration(c.p.QueueWait) * time.Second
-	for {
-		slot := q.handed
-		q.handed = nil
-		if slot == nil {
-			var d time.Duration
-			var err error
-			slot, d, err = s.takeSeat(ctx, c, limit, wait, move)
-			q.waited += d
-			if err != nil {
-				return attemptSeat{}, err
-			}
-		}
-		minute, delay, err := s.rpms.book(c)
-		if err == nil && delay == 0 {
-			return attemptSeat{slot, minute}, nil
-		}
-		slot.discard()
+	seat, q.handed = q.handed, attemptSeat{}
+	defer func() {
 		if err != nil {
-			return attemptSeat{}, err
+			seat.discard()
 		}
-		start := time.Now()
-		err = waitMinute(ctx, delay, &s.lanes, move)
-		q.waited += time.Since(start)
+	}()
+	var d time.Duration
+	if seat.release == nil {
+		limit := c.p.QueueLimit
+		if c.p.NoQueue {
+			limit = -1
+		}
+		seat.release, d, err = s.takeSeat(ctx, c, limit, time.Duration(c.p.QueueWait)*time.Second, move)
+		q.waited += d
 		if err != nil {
-			minute.discard()
-			return attemptSeat{}, err
+			return seat, err
 		}
-		// A reservation is for this instant. A slot taken in the
-		// meantime means we must queue again without counting a send.
-		if free, err := s.lanes.takeAvailable(c.caps, c.who(), c.p.LaneLimit()); err == nil {
-			return attemptSeat{s.lanes.releaser(c.who(), free, c.caps), minute}, nil
-		}
-		minute.discard()
 	}
+	if holds != nil {
+		holds.planned.release() // its slot counts the turn now
+	}
+	if seat.minute != nil {
+		return seat, nil
+	}
+	seat.minute, d, err = s.rpms.book(c)
+	if err != nil || d == 0 {
+		return seat, err
+	}
+	defer s.lanes.awaitsMinute(c.who())()
+	start := time.Now()
+	_, err = s.rpms.waitMinute(ctx, seat.minute.place, &s.lanes, move.from(&c.caps))
+	q.waited += time.Since(start)
+	return seat, err
 }
 
-// Recheck the account after waiting. Its sign-in, its rest and the request
-// asking whether it is back can all change while the slot is full.
-func (w *routeWalk) reconsider(c *candidate, wasRefused bool) (again, signedOut bool) {
-	i := w.next - 1
-	q := &w.queue
-	if cs, out := signedOutLast(w.choices, i, q.outBehind); out {
-		w.choices = cs
-		return true, true
-	}
-	if !wasRefused && refusalRests(c) {
-		w.choices, _ = q.asker.goOn(w.choices, i)
-		return true, false
-	}
-	return q.asker.take(c) != nil, false
-}
-
-func (w *routeWalk) acquire(ctx context.Context, s *Server, tr *Route, c *candidate, holds *tryHolds, movable, wasRefused bool) (seat attemptSeat, err error) {
+func (w *routeWalk) acquire(ctx context.Context, s *Server, tr *Route, c *candidate, holds *tryHolds, movable bool) (seat attemptSeat, err error) {
 	q := &w.queue
 	s.trace.update(tr, func(t *Route) { t.queueFor(c) })
 	var signedOut bool
@@ -166,20 +144,28 @@ func (w *routeWalk) acquire(ctx context.Context, s *Server, tr *Route, c *candid
 	if err != nil {
 		return seat, err
 	}
-	seat, err = w.takeSeat(ctx, s, c, movable)
+	seat, err = w.takeSeat(ctx, s, c, holds, movable)
 	if err != nil {
 		if errors.Is(err, errMoved) {
 			signedOut = signedOutNow(c)
 		}
 		return seat, err
 	}
-	if holds != nil {
-		holds.planned.release()
+	if now := time.Now(); q.checkQuota && q.waited > 0 && c.quotaUntil(now).After(now) {
+		seat.discard()
+		ready, _, until := readyGroup(w.choices[w.next-1:], planned{}, now)
+		if len(ready) == 0 {
+			w.replace(nil)
+			return seat, &errGroupSpent{until}
+		}
+		q.planned, _, _ = readyGroup(q.planned, planned{}, now)
+		w.choices = append(slices.Clip(w.choices[:w.next-1]), ready...)
+		return seat, errMoved
 	}
-	if again, out := w.reconsider(c, wasRefused); again {
-		seat.minute.discard()
-		seat.release.discard()
-		signedOut = out
+	if order, out := signedOutLast(w.choices, w.next-1, q.outBehind); out {
+		w.choices = order
+		seat.discard()
+		signedOut = true
 		return seat, errMoved
 	}
 	return seat, nil
@@ -192,26 +178,23 @@ func (w *routeWalk) nextSeat(ctx context.Context, s *Server, tr *Route) (candida
 	for {
 		i, c := w.take()
 		q.follow(&c)
-		if other := q.asker.take(&c); other != nil {
-			if _, err := w.waitProbe(ctx, s, tr, &c, other); err != nil {
-				return c, attemptSeat{}, err
-			}
+		if w.more() && q.handed.release == nil && w.preferFree(s, i, &c, -1) {
 			continue
 		}
-		if w.more() && q.handed == nil && w.preferFree(s, i, &c, -1) {
-			continue
-		}
-		seat, err := w.acquire(ctx, s, tr, &c, nil, len(q.planned) > 1, refusalRests(&c))
+		seat, err := w.acquire(ctx, s, tr, &c, nil, len(q.planned) > 1)
 		if errors.Is(err, errMoved) {
-			w.retry()
+			w.reconsiderOrder()
 			continue
 		}
-		if err == nil || ctx.Err() != nil || !w.more() {
-			return c, seat, err
-		}
-		w.choices = dropReserves(w.choices, i, c.p.ID)
-		if !w.more() {
+		if err == nil || ctx.Err() != nil || !w.moreQueues(i, &c) {
 			return c, seat, err
 		}
 	}
+}
+
+func (w *routeWalk) moreQueues(i int, c *candidate) bool {
+	if w.more() {
+		w.choices = dropReserves(w.choices, i, c.p.ID)
+	}
+	return w.more()
 }

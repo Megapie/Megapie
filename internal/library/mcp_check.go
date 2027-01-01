@@ -1,7 +1,6 @@
 package library
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -17,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +24,7 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/mcpauth"
+	"github.com/yetone/magpie/internal/netguard"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/tooldefaults"
@@ -108,6 +109,14 @@ var (
 	remoteStep = 60 * time.Second
 )
 
+// stepOf is the budget of each step of reaching s.
+func stepOf(s *Server) time.Duration {
+	if s.Transport == "stdio" {
+		return stdioStep
+	}
+	return remoteStep
+}
+
 // checkAtOnce is how many servers are checked together, each a process or
 // a few requests.
 const checkAtOnce = 4
@@ -115,6 +124,13 @@ const checkAtOnce = 4
 const mcpProtocol = "2025-06-18"
 
 var checkClient = &http.Client{Transport: checkTransport()}
+
+func remoteClient(headers http.Header) *http.Client {
+	if len(headers) != 0 {
+		return netguard.Keyed(checkClient)
+	}
+	return checkClient
+}
 
 func checkTransport() http.RoundTripper {
 	t := http.DefaultTransport.(*http.Transport).Clone()
@@ -293,10 +309,7 @@ func CheckServer(ctx context.Context, s *Server) ServerHealth {
 // once for every server checked together; nil reads them when a server
 // asks for a sign-in.
 func checkServer(ctx context.Context, s *Server, own ownSignIns) ServerHealth {
-	each := remoteStep
-	if s.Transport == "stdio" {
-		each = stdioStep
-	}
+	each := stepOf(s)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	st := &checkSteps{step: "initialize", each: each, timer: time.AfterFunc(each, cancel)}
@@ -932,8 +945,7 @@ func checkStdioIn(ctx context.Context, s *Server, dir string) ServerHealth {
 		defer close(msgs)
 		defer close(read)
 		before(exited)
-		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 64*1024), 16<<20)
+		sc := serverLines(stdout, maxReply)
 		for sc.Scan() {
 			var m rpcMsg
 			// a line that isn't JSON-RPC is a server logging to the wrong
@@ -1113,26 +1125,23 @@ func refused(res *http.Response) ServerHealth {
 }
 
 func statusHealth(res *http.Response) ServerHealth {
-	h := failed("http", res.Status)
+	detail := res.Status
+	if origin := netguard.RedirectOrigin(res); origin != "" {
+		detail += " → " + origin
+	}
+	h := failed("http", detail)
 	h.Code = res.StatusCode
 	return h
 }
 
-// httpSession is a connection to a streamable HTTP server: its headers,
-// with magpie's token when it is signed in to it, and the session the
-// server gave. A check holds one for its few requests, the hub for as long
-// as the server is used (mcp_hub.go).
+// httpSession is a connection to a streamable HTTP server: its headers and
+// the session the server gave. A check holds one for its few requests, the
+// hub for as long as the server is used (mcp_hub.go).
 type httpSession struct {
-	s *Server
-
-	mu  sync.Mutex
+	s   *Server
 	hdr http.Header
-	// tok is magpie's own token, when it is signed in: one the server
-	// refuses is renewed once and asked again with, as the gateway's
-	// relay does, and one refused just after it was renewed is a sign-in
-	// that has run out
-	tok              string
-	renewed          bool
+
+	mu               sync.Mutex
 	session, version string
 	// init is initialize's result
 	init json.RawMessage
@@ -1151,22 +1160,35 @@ func newHTTPSession(ctx context.Context, s *Server) (*httpSession, *ServerHealth
 	if bad != nil {
 		return nil, bad
 	}
-	c := &httpSession{s: s, hdr: hdr, version: mcpProtocol}
-	if s.Transport == "http" && mcpauth.SignedIn(s.Name, s.URL) {
-		c.tok = strings.TrimPrefix(hdr.Get("Authorization"), "Bearer ")
-	}
-	return c, nil
+	return &httpSession{s: s, hdr: hdr, version: mcpProtocol}, nil
 }
 
-func (c *httpSession) post(ctx context.Context, body []byte) (*http.Response, error) {
+// token is magpie's own for the server, as its sign-in has it now, whoever
+// renewed it since the session was opened; "" when magpie isn't signed in.
+func (c *httpSession) token() string {
+	if c.s.Transport != "http" || !mcpauth.SignedIn(c.s.Name, c.s.URL) {
+		return ""
+	}
+	r, _ := mcpauth.Get(c.s.Name)
+	return r.Access
+}
+
+// headers are a request's: the server's own, and tok when there is one.
+func (c *httpSession) headers(tok string) http.Header {
+	h := c.hdr.Clone()
+	if tok != "" {
+		h.Set("Authorization", "Bearer "+tok)
+	}
+	return h
+}
+
+func (c *httpSession) post(ctx context.Context, tok string, body []byte) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.s.URL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
+	req.Header = c.headers(tok)
 	c.mu.Lock()
-	for k, v := range c.hdr {
-		req.Header[k] = slices.Clone(v)
-	}
 	session, version, params := c.session, c.version, c.params
 	c.mu.Unlock()
 	if req.Header.Get(gateway.RouterHeader) != "" {
@@ -1186,29 +1208,34 @@ func (c *httpSession) post(ctx context.Context, body []byte) (*http.Response, er
 		req.Header.Set("Mcp-Session-Id", session)
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	return checkClient.Do(req)
+	return remoteClient(c.hdr).Do(req)
 }
+
+// tellWait is how long a POST of a message with no answer to wait for may
+// take.
+const tellWait = 10 * time.Second
 
 // answerer POSTs magpie's answer to a request the server made, for the
 // call ctx is of (its routers).
-func (c *httpSession) answerer(ctx context.Context) func(context.Context, []byte) error {
+func (c *httpSession) answerer(ctx context.Context) func([]byte) {
 	call := context.WithoutCancel(ctx)
-	return func(sent context.Context, b []byte) error {
-		dl, _ := sent.Deadline()
-		ctx, cancel := context.WithDeadline(call, dl)
+	return func(b []byte) {
+		ctx, cancel := context.WithTimeout(call, tellWait)
 		defer cancel()
-		res, err := c.post(ctx, b)
+		res, err := c.post(ctx, c.token(), b)
 		if err != nil {
-			return err
+			return
 		}
 		io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
-		return res.Body.Close()
+		res.Body.Close()
 	}
 }
 
 // call posts a request and reads its reply, as JSON or from an event
 // stream; what else the stream says about it goes to ctx's call
-// (mcp_hub_notes.go).
+// (mcp_hub_notes.go). A token of magpie's that the server refuses is
+// renewed and the request sent again, as the gateway's relay does; the new
+// one refused all the same is a sign-in that has run out.
 func (c *httpSession) call(ctx context.Context, id int, body []byte) (*rpcMsg, *ServerHealth) {
 	c.mu.Lock()
 	md := c.md
@@ -1216,31 +1243,25 @@ func (c *httpSession) call(ctx context.Context, id int, body []byte) (*rpcMsg, *
 	if md != nil {
 		body = md.body(body)
 	}
-	res, err := c.post(ctx, body)
+	tok := c.token()
+	res, err := c.post(ctx, tok, body)
+	if err == nil && res.StatusCode == 401 && tok != "" {
+		io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
+		res.Body.Close()
+		fresh, rerr := mcpauth.Renew(ctx, c.s.Name, tok)
+		if rerr != nil {
+			return nil, renewHealth(rerr, 401)
+		}
+		res, err = c.post(ctx, fresh, body)
+		if err == nil && res.StatusCode == 401 {
+			mcpauth.Rejected(c.s.Name, fresh)
+		}
+	}
 	if err != nil {
 		h := netHealth(ctx, err)
 		return nil, &h
 	}
 	defer res.Body.Close()
-	c.mu.Lock()
-	tok, renewed := c.tok, c.renewed
-	c.mu.Unlock()
-	if res.StatusCode == 401 && tok != "" {
-		if renewed {
-			mcpauth.Rejected(c.s.Name, tok)
-		} else {
-			io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
-			fresh, err := mcpauth.Renew(ctx, c.s.Name, tok)
-			if err != nil {
-				return nil, renewHealth(err, 401)
-			}
-			c.mu.Lock()
-			c.renewed, c.tok = true, fresh
-			c.hdr.Set("Authorization", "Bearer "+fresh)
-			c.mu.Unlock()
-			return c.call(ctx, id, body)
-		}
-	}
 	if res.StatusCode == 401 || res.StatusCode == 403 {
 		h := refused(res)
 		return nil, &h
@@ -1365,7 +1386,7 @@ func (c *httpSession) initialize(ctx context.Context) *ServerHealth {
 	}
 	c.mu.Unlock()
 	stepTo(ctx, "notifications/initialized")
-	if res, err := c.post(ctx, initializedNote); err == nil {
+	if res, err := c.post(ctx, c.token(), initializedNote); err == nil {
 		io.Copy(io.Discard, io.LimitReader(res.Body, 1<<16))
 		res.Body.Close()
 	} else if ctx.Err() != nil {
@@ -1378,10 +1399,10 @@ func (c *httpSession) initialize(ctx context.Context) *ServerHealth {
 // end tells the server the session is done with, when it gave one.
 func (c *httpSession) end() {
 	c.mu.Lock()
-	hdr, session := c.hdr.Clone(), c.session
+	session := c.session
 	c.mu.Unlock()
 	if session != "" {
-		endSession(c.s.URL, hdr, session)
+		endSession(c.s.URL, c.headers(c.token()), session)
 	}
 }
 
@@ -1414,14 +1435,14 @@ func endSession(u string, hdr http.Header, session string) {
 		req.Header[k] = v
 	}
 	req.Header.Set("Mcp-Session-Id", session)
-	if res, err := checkClient.Do(req); err == nil {
+	if res, err := remoteClient(hdr).Do(req); err == nil {
 		res.Body.Close()
 	}
 }
 
 // replyOf is the reply to id in a response: its JSON body, or the event
 // stream's message that carries it.
-func replyOf(res *http.Response, id int, notes *callNotes, answer func(context.Context, []byte) error) (*rpcMsg, error) {
+func replyOf(res *http.Response, id int, notes *callNotes, answer func([]byte)) (*rpcMsg, error) {
 	ct := res.Header.Get("Content-Type")
 	if strings.HasPrefix(ct, "text/event-stream") {
 		done := make(chan struct{})
@@ -1449,9 +1470,12 @@ func replyOf(res *http.Response, id int, notes *callNotes, answer func(context.C
 		}
 		return nil, errors.New("the event stream ended without a reply")
 	}
-	b, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
+	b, err := io.ReadAll(io.LimitReader(res.Body, maxReply+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(b) > maxReply {
+		b = tooLong(json.RawMessage(strconv.Itoa(id)), maxReply)
 	}
 	var m rpcMsg
 	if err := m.view(b); err != nil {
@@ -1476,8 +1500,7 @@ func sseEvents(r io.Reader, done <-chan struct{}) <-chan sseEvent {
 	out := make(chan sseEvent)
 	go func() {
 		defer close(out)
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 64*1024), 16<<20)
+		sc := serverLines(r, maxReply)
 		var e sseEvent
 		var data []string
 		for sc.Scan() {
@@ -1519,7 +1542,7 @@ func checkSSE(ctx context.Context, s *Server) ServerHealth {
 		req.Header[k] = v
 	}
 	req.Header.Set("Accept", "text/event-stream")
-	res, err := checkClient.Do(req)
+	res, err := remoteClient(hdr).Do(req)
 	if err != nil {
 		return netHealth(ctx, err)
 	}
@@ -1571,7 +1594,7 @@ func checkSSE(ctx context.Context, s *Server) ServerHealth {
 			req.Header[k] = v
 		}
 		req.Header.Set("Content-Type", "application/json")
-		res, err := checkClient.Do(req)
+		res, err := remoteClient(hdr).Do(req)
 		if err != nil {
 			h := netHealth(ctx, err)
 			return &h

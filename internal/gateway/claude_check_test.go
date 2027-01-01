@@ -307,10 +307,8 @@ func TestClaudeCheckLeavesToThePerson(t *testing.T) {
 			t.Errorf("%s: answered %s", name, got)
 		}
 	}
-	for name, model := range map[string]string{"off": "", "a group": "group/g", "not a model": "gone/m1", "a Claude model": "one/claude-sonnet-5"} {
-		if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"one/m1", "spare/m1"}}); err != nil {
-			t.Fatal(err)
-		}
+	for name, model := range map[string]string{"off": "", "a group": "group/auto-m1", "not a model": "gone/m1", "a Claude model": "one/claude-sonnet-5"} {
+		orderedTestGroup(t, "m1", "one/m1", "spare/m1")
 		checkWith(s, model)
 		if got := askHook(t, s, permission(talk, "Bash", input)); got != "{}" {
 			t.Errorf("%s: answered %s", name, got)
@@ -474,28 +472,23 @@ func TestClaudeCheckSaidMeanwhile(t *testing.T) {
 	}
 }
 
-// The check is for the model the user picked alone: with its provider
-// resting, over its cap or failing, none of its stand-ins is sent the
-// conversation, though each of them serves the same model for any other
-// request.
 func TestClaudeCheckGoesNowhereElse(t *testing.T) {
 	s, up, spare := checking(t)
 	hook := permission(talkFile(t, typedRow("u1", "", "run the tests")), "Bash", `{"command":"go test ./..."}`)
 	up.say = func(_, _, _ string) (int, string, string) { return 429, "rate limit reached", "" }
-	// the setup's fallback works: a plain request is answered by the spare
 	rec := httptest.NewRecorder()
 	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"one/m1","messages":[{"role":"user","content":"hi"}]}`))
 	s.Handler().ServeHTTP(rec, r)
-	if len(spare.asked()) != 1 {
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "rate limit reached") || len(up.asked()) != 1 || len(spare.asked()) != 0 {
 		t.Fatalf("a plain request: %d %s, the spare asked %d times", rec.Code, rec.Body, len(spare.asked()))
 	}
-	for i := range 3 { // the first tries it, the next find it resting
+	for i := range 3 {
 		if got := askHook(t, s, hook); got != "{}" {
 			t.Errorf("check %d: %s", i, got)
 		}
 	}
-	if n := len(spare.asked()); n != 1 {
-		t.Errorf("the spare was sent %d checks", n-1)
+	if n := len(spare.asked()); n != 0 || len(up.asked()) != 4 {
+		t.Errorf("three separate checks after one ordinary request: asked primary %d times, spare %d", len(up.asked()), n)
 	}
 }
 
@@ -516,10 +509,8 @@ func TestHeldOnly(t *testing.T) {
 	if code, _ := s.attempt(rec, r, provider.Chat, p, m, []byte(`{"model":"m1","messages":[]}`), &Call{}); code != http.StatusBadGateway || len(spare.asked()) != 0 {
 		t.Errorf("sent on to the spare: %d, asked %d times", code, len(spare.asked()))
 	}
-	for _, model := range []string{"spare/m1", "group/g"} {
-		if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"one/m1", "spare/m1"}}); err != nil {
-			t.Fatal(err)
-		}
+	for _, model := range []string{"spare/m1", "group/auto-m1"} {
+		orderedTestGroup(t, "m1", "one/m1", "spare/m1")
 		rec := httptest.NewRecorder()
 		s.serve(rec, r.Clone(r.Context()), provider.Chat, []byte(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
 		if rec.Code != http.StatusBadGateway || len(spare.asked())+len(up.asked()) != 0 {
@@ -605,8 +596,7 @@ func TestClaudeCheckHostileText(t *testing.T) {
 	}
 }
 
-// An upstream that takes no reasoning_effort is asked again without it.
-func TestClaudeCheckWithoutEffort(t *testing.T) {
+func TestClaudeCheckRejectedEffortRequiresUserDecision(t *testing.T) {
 	s, up, spare := checking(t)
 	hook := permission(talkFile(t, typedRow("u1", "", "run the tests")), "Bash", `{"command":"go test ./..."}`)
 	up.say = func(code, _, _ string) (int, string, string) {
@@ -617,8 +607,11 @@ func TestClaudeCheckWithoutEffort(t *testing.T) {
 		return 200, "ALLOW " + code, "stop"
 	}
 	for i := range 2 {
-		if got := askHook(t, s, hook); !strings.Contains(got, `"behavior":"allow"`) {
-			t.Errorf("check %d: %s", i, got)
+		if got := askHook(t, s, hook); got != "{}" {
+			t.Errorf("check %d: automatic approval after the upstream declined the check: %s", i, got)
+		}
+		if calls := up.asked(); len(calls) != i+1 || !calls[i].Get("reasoning_effort").Exists() {
+			t.Fatalf("check %d: expected one unmodified request, got %d", i, len(calls))
 		}
 	}
 	if n := len(spare.asked()); n != 0 {

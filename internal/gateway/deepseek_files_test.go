@@ -303,31 +303,31 @@ func TestDeepSeekUploadSlowGoesInline(t *testing.T) {
 	}
 }
 
-// A file DeepSeek says is gone is uploaded again and the request asked
-// once more with the new id; gone again, the request goes inline.
-func TestDeepSeekFileGoneUploadsAgain(t *testing.T) {
+func TestDeepSeekFileGoneInvalidatesOnlyForTheNextRequest(t *testing.T) {
 	s, u := dsSetup(t)
 	path, upPath, body := dsBody("chat", "deepseek/deepseek-flash", dsPNG1)
 	if code, reply := postTo(t, s, path, body); code != 200 {
 		t.Fatalf("%d %s", code, reply)
 	}
-	u.mu.Lock()
-	u.gone = 1
-	u.mu.Unlock()
-	if code, reply := postTo(t, s, path, body); code != 200 {
-		t.Fatalf("after gone: %d %s", code, reply)
-	}
-	if got := u.last(upPath); !strings.Contains(got, `"file_id":"file-api-2"`) {
-		t.Errorf("not asked again with a new upload: %s", got)
-	}
-	u.mu.Lock()
-	u.gone = 5
-	u.mu.Unlock()
-	if code, reply := postTo(t, s, path, body); code != 200 {
-		t.Fatalf("gone twice: %d %s", code, reply)
-	}
-	if got := u.last(upPath); strings.Contains(got, "file-api-") || !strings.Contains(got, dsPNG1) {
-		t.Errorf("not inline after the file was gone twice: %s", got)
+	for i := range 2 {
+		u.mu.Lock()
+		u.gone = 1
+		u.mu.Unlock()
+		before := u.count(upPath)
+		code, reply := postTo(t, s, path, body)
+		if code != 404 || reply != `{"error":{"message":"File not found","type":"invalid_request_error"}}` || u.count(upPath) != before+1 || len(u.uploaded()) != i+1 {
+			t.Fatalf("expired reference: %d %s in %d requests, uploads %d", code, reply, u.count(upPath)-before, len(u.uploaded()))
+		}
+		if got := u.last(upPath); !strings.Contains(got, fmt.Sprintf(`"file_id":"file-api-%d"`, i+1)) || strings.Contains(got, dsPNG1) {
+			t.Fatalf("request with stale file: %s", got)
+		}
+		code, reply = postTo(t, s, path, body)
+		if code != 200 || u.count(upPath) != before+2 || len(u.uploaded()) != i+2 {
+			t.Fatalf("new request: %d %s in %d requests, uploads %d", code, reply, u.count(upPath)-before, len(u.uploaded()))
+		}
+		if got := u.last(upPath); !strings.Contains(got, fmt.Sprintf(`"file_id":"file-api-%d"`, i+2)) || strings.Contains(got, dsPNG1) {
+			t.Fatalf("new request still has expired reference: %s", got)
+		}
 	}
 }
 

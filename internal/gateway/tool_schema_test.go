@@ -64,16 +64,6 @@ func TestToolSchemaRequiredKeepsClientData(t *testing.T) {
 			t.Errorf("rewrote example or unrelated field: %s", got)
 		}
 	}
-	t.Run("translated", func(t *testing.T) {
-		got, changed := requiredFilledSchema([]byte(" " + schema + " "))
-		if !changed {
-			t.Fatal("no schema change")
-		}
-		check(t, got)
-		if _, again := requiredFilledSchema(got); again {
-			t.Error("changed twice")
-		}
-	})
 	for _, path := range []string{"parameters", "input_schema", "function.parameters"} {
 		t.Run(path, func(t *testing.T) {
 			tool := `{"name":"test","` + path + `":` + schema + `}`

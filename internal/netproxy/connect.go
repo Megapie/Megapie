@@ -3,6 +3,7 @@ package netproxy
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
@@ -22,8 +23,7 @@ var connectTLS *tls.Config
 
 // Connect opens the connection a request to u, made under ctx, would go
 // out on, and closes it without a byte of a request on it: the name
-// looked up, the proxy in force for u crossed (ctx's choice, a failover
-// group's members in turn, the global one), and TLS made with the
+// looked up, the global proxy crossed if used, and TLS made with the
 // certificate rules ctx carries. via is the proxy it went out through, nil
 // for none: the last one tried when err says none got there. Behind an
 // http:// proxy a plain http:// address is asked of the proxy in the
@@ -72,17 +72,9 @@ func Connect(ctx context.Context, u *url.URL) (via *url.URL, err error) {
 		via, _, _ = ForRequest(r)
 		return d.send(r)
 	}
-	at := func(r *http.Request) (*http.Response, error) {
-		if res, ok, err := failingOver(r, one); ok {
-			return res, err
-		}
-		return one(r)
-	}
-	var res *http.Response
-	if g, ms, ok := groupFor(req); ok {
-		res, err = throughGroup(req, g, ms, at)
-	} else {
-		res, err = at(req)
+	res, ok, err := failingOver(req, one)
+	if !ok {
+		res, err = one(req)
 	}
 	if res != nil && res.Body != nil {
 		res.Body.Close()
@@ -103,14 +95,14 @@ func ProxyOnly(u, via *url.URL) bool {
 }
 
 // ConnectError is why Connect's err came about, in words for the user: a
-// proxy's failure said as Explain says it, with no proxy login in it.
+// proxy's failure explained, with no proxy login in it.
 func ConnectError(via *url.URL, err error) string {
-	msg := memberErr(err)
+	msg := proxyError(err)
 	// a certificate the host's name doesn't check out against is the
 	// host's, whichever proxy carried it
-	if via != nil && memberFault(err) {
-		if w := Explain(via.String(), msg); w != nil {
-			return w.Error()
+	if via != nil && proxyFault(err) {
+		if w := proxyProblem(via.String(), msg); w != "" {
+			return w
 		}
 		if !errors.Is(err, context.DeadlineExceeded) {
 			return "through " + via.Host + ": " + msg
@@ -136,4 +128,23 @@ func (c *unsentConn) Write(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	return c.Conn.Write(b)
+}
+
+func proxyFault(err error) bool {
+	var unknown x509.UnknownAuthorityError
+	var host x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	var verify *tls.CertificateVerificationError
+	return !errors.As(err, &unknown) && !errors.As(err, &host) && !errors.As(err, &invalid) && !errors.As(err, &verify)
+}
+
+// proxyError is err's text with any proxy login in it left out.
+func proxyError(err error) string {
+	s := err.Error()
+	for _, f := range strings.Fields(s) {
+		if u, perr := url.Parse(strings.Trim(f, `"',()`)); perr == nil && u.User != nil {
+			s = strings.ReplaceAll(s, u.User.String()+"@", "")
+		}
+	}
+	return s
 }

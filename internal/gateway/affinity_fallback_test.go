@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -37,14 +36,7 @@ func (d *downThenUp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	d.cacheWriter.ServeHTTP(w, r)
 }
 
-// A provider's fallback is its emergency path: a conversation that went to
-// it while the provider was down goes back to the provider at its next
-// turn once the provider can serve again, however much the fallback
-// cached (01huadalang on Discord: "主模型恢复后备用模型还在走缓存逻辑").
-// Within a turn it stays on the fallback, whose sealed reasoning the turn
-// runs on. A provider still resting keeps the conversation on the
-// fallback, cached there.
-func TestFallbackGivesTheConversationBackOnceTheMainIsReady(t *testing.T) {
+func TestLegacyFallbackDoesNotMoveTheConversation(t *testing.T) {
 	const (
 		first = `{"model":"main/m","messages":[{"role":"user","content":"hi"}]}`
 		again = `{"model":"main/m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`
@@ -55,13 +47,11 @@ func TestFallbackGivesTheConversationBackOnceTheMainIsReady(t *testing.T) {
 		next     string
 		mainBack bool
 		mode     string
-		want     string // who answers the next request
-		why      string
 	}{
-		{"next turn, main ready", again, true, "", "main", "main"},
-		{"next turn, main ready, session", again, true, provider.AffinitySession, "main", "main"},
-		{"within the turn, main ready", tool, true, "", "spare", "turn"},
-		{"next turn, main still resting", again, false, "", "spare", "cache"},
+		{"next turn, main ready", again, true, ""},
+		{"next turn, main ready, session", again, true, provider.AffinitySession},
+		{"within the turn, main ready", tool, true, ""},
+		{"next turn, main unavailable", again, false, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fresh(t)
@@ -79,43 +69,30 @@ func TestFallbackGivesTheConversationBackOnceTheMainIsReady(t *testing.T) {
 				}
 			}
 			s := New()
-			if code, body := postAs(t, s, "s1", first); code != 200 || !strings.Contains(body, "from spare-key") {
-				t.Fatalf("first turn %d %s, want the fallback's answer", code, body)
+			if code, body := postAs(t, s, "s1", first); code != 429 || !strings.Contains(body, "rate limited") || main.asked != 1 || spare.asked != 0 {
+				t.Fatalf("first turn %d %s, asked %d/%d", code, body, main.asked, spare.asked)
 			}
 			if c.mainBack {
-				// its rest over, as when the minute or the reset passes
 				main.mu.Lock()
 				main.down = false
 				main.mu.Unlock()
-				restingUntil.Lock()
-				for k := range restingUntil.m {
-					restingUntil.m[k] = time.Now().Add(-time.Second)
-				}
-				restingUntil.Unlock()
 			}
 			code, body := postAs(t, s, "s1", c.next)
-			if code != 200 || !strings.Contains(body, "from "+c.want+"-key") {
-				t.Fatalf("next request %d %s, want %s's answer", code, body, c.want)
+			if main.asked != 2 || spare.asked != 0 || c.mainBack && (code != 200 || !strings.Contains(body, "from main-key")) || !c.mainBack && (code != 429 || !strings.Contains(body, "rate limited")) {
+				t.Fatalf("next request %d %s, asked %d/%d", code, body, main.asked, spare.asked)
 			}
-			a := s.trace.routes[len(s.trace.routes)-1].Affinity
-			if a == nil || a.Why != c.why {
-				t.Fatalf("affinity %+v, want why %q", a, c.why)
+			if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].ID != "main" || r.Tries[0].Rest != nil {
+				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
 	}
 }
 
-// A member of a Smart group that answered while the one listed ahead of
-// it was down stood in for it: once that one is back, the next turn goes
-// to it, whatever the stand-in cached, as a provider's fallback gives it
-// back (01huadalang on Discord, a Codex session kept on the group's MiMo
-// backup by its cache). Before, the stand-in kept it for good. One put
-// first on its merits keeps it (TestGroupMemberPutFirstOnItsMeritsKeepsItsCache).
-func TestGroupMemberGivesTheConversationBackOnceTheOneAheadIsBack(t *testing.T) {
+func TestGroupRateLimitLeavesTheNextTurnInOrder(t *testing.T) {
 	fresh(t)
 	const (
-		first = `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`
-		again = `{"model":"group/g","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`
+		first = `{"model":"group/auto-m","messages":[{"role":"user","content":"hi"}]}`
+		again = `{"model":"group/auto-m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},{"role":"user","content":"more"}]}`
 	)
 	a := &downThenUp{cacheWriter: cacheWriter{wrote: 3000}, down: true}
 	b := &downThenUp{cacheWriter: cacheWriter{wrote: 3000}}
@@ -130,26 +107,19 @@ func TestGroupMemberGivesTheConversationBackOnceTheOneAheadIsBack(t *testing.T) 
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"pa/m", "pb/m"}}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "pa/m", "pb/m")
 	s := New()
-	if code, body := postAs(t, s, "s1", first); code != 200 || !strings.Contains(body, "from b-key") {
-		t.Fatalf("first turn %d %s, want b's answer", code, body)
+	if code, body := postAs(t, s, "s1", first); code != 429 || b.asked != 0 || a.asked != 1 || !strings.Contains(body, "rate limited") {
+		t.Fatalf("first turn %d %s, want the rate limit", code, body)
 	}
 	a.mu.Lock()
 	a.down = false
 	a.mu.Unlock()
-	restingUntil.Lock()
-	for k := range restingUntil.m {
-		restingUntil.m[k] = time.Now().Add(-time.Second)
-	}
-	restingUntil.Unlock()
 	code, body := postAs(t, s, "s1", again)
 	if code != 200 || !strings.Contains(body, "from a-key") {
 		t.Fatalf("next turn %d %s, want a's answer", code, body)
 	}
-	if aff := s.trace.routes[len(s.trace.routes)-1].Affinity; aff == nil || aff.Why != "back" {
-		t.Fatalf("affinity %+v, want back", aff)
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].ID != "pa" || a.asked != 2 || b.asked != 0 {
+		t.Fatalf("ordered tries: %+v, %d/%d", r.Tries, a.asked, b.asked)
 	}
 }

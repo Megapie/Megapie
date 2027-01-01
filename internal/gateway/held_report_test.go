@@ -20,9 +20,9 @@ import (
 func TestUnroutedHeldReportSaved(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	unroutedLimits(t, 50*time.Millisecond, time.Second)
-	s, release := heldBeforeRoute(t)
+	s, h, release := heldBeforeRoute(t)
 	defer release()
-	srv := httptest.NewServer(s.Handler())
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 	// #4300: the client reads the 504, which says Connection: close, and
 	// closes; its request's context ends, and the wait it was
@@ -47,7 +47,7 @@ func TestUnroutedHeldReportSaved(t *testing.T) {
 	t.Cleanup(func() { heldAnswered.Store(nil) })
 
 	const secret = "hunter2-held-report-secret"
-	body := chat("write tests "+secret+" aGVsbG8=", nil, 0, "")
+	body := heldChat("write tests " + secret + " aGVsbG8=")
 	c := &http.Client{Timeout: 20 * time.Second}
 	resp, err := c.Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(body))
 	if err != nil {
@@ -65,7 +65,7 @@ func TestUnroutedHeldReportSaved(t *testing.T) {
 	// the 504 goes first, and the report is saved as it is answered
 	var rs []Route
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		rs = routesOf(s, "group/r")
+		rs = routesOf(s, "probe/text")
 		if len(rs) == 1 && rs[0].Held != "" {
 			break
 		}
@@ -82,7 +82,7 @@ func TestUnroutedHeldReportSaved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("its report %q: %v", rs[0].Held, err)
 	}
-	for _, want := range []string{"POST /v1/chat/completions", "group/r", phaseSlot, "(under way)", "body room:", "goroutine profile:"} {
+	for _, want := range []string{"POST /v1/chat/completions", "probe/text", phaseSlot, "(under way)", "body room:", "goroutine profile:"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the report doesn't say %q:\n%.2000s", want, text)
 		}

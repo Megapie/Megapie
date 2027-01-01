@@ -134,16 +134,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await overflow(page), []);
         shots.push([lang + "-monitor", await page.screenshot()]);
 
-        // a model picked by itself: Models' Routing settings
         await type(page, autoModel);
-        assert(await seen(page, "#busyLoadRow"), `"${autoModel}" shows Busy models last`);
-        assert(await seen(page, "#contextCapRow"), `"${autoModel}" shows Longest context, under the same Routing`);
-        assert.equal(await seen(page, "#themeSegs"), false, "not Appearance");
-        // with a setting that has the words themselves (English's web
-        // search row says "auto", "select" and "model"), no line
-        assert.match(await line(page), lang === "en" ? /^$/ : /^near: /);
+        assert.equal(await page.locator("#setPage-models, #busyLoadRow, #contextCapRow").count(), 0);
         assert.deepEqual(await overflow(page), []);
-        shots.push([lang + "-auto-model", await page.screenshot()]);
 
         // a word a setting has is found as before, with no line
         await type(page, "currency");
@@ -165,7 +158,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.keyboard.press("Escape");
         await page.waitForTimeout(100);
         assert.equal(await line(page), "");
-        assert(await seen(page, "#setTabs"), "the tabs back");
+        assert(await seen(page, "#side .nav-sub[data-view=settings] .nav-s"), "the tabs back");
 
         assert.equal(await page.locator("#view-settings").evaluate((v) => v.scrollTop), 0, "searching scrolls nothing");
         assert.deepEqual(posts, [], "searching posts nothing");

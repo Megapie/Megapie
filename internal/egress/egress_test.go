@@ -37,11 +37,11 @@ func fakeTrace(t *testing.T, loc *atomic.Value, status *atomic.Int32) *atomic.In
 	TraceURL, Client = srv.URL, srv.Client()
 	t.Cleanup(func() { TraceURL, Client = was, wasClient })
 	mu.Lock()
-	results = map[string]Result{}
+	result = Result{}
 	mu.Unlock()
 	t.Cleanup(func() {
 		mu.Lock()
-		results = map[string]Result{}
+		result = Result{}
 		mu.Unlock()
 	})
 	return &asked
@@ -122,15 +122,18 @@ func TestCheckReadsTheTrace(t *testing.T) {
 	var status atomic.Int32
 	loc.Store("cn")
 	fakeTrace(t, &loc, &status)
-	r := Check(context.Background(), "direct")
+	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
+		t.Fatal(err)
+	}
+	r := Check(context.Background())
 	if r.State != Unsupported || r.Loc != "CN" || r.Via != "direct" {
 		t.Fatalf("got %+v", r)
 	}
-	if got := Of("direct"); got.State != Unsupported {
-		t.Fatalf("Of kept %+v", got)
+	if got := Current(); got.State != Unsupported {
+		t.Fatalf("Current kept %+v", got)
 	}
 	loc.Store("JP")
-	if r := Check(context.Background(), "direct"); r.State != OK || r.Loc != "JP" {
+	if r := Check(context.Background()); r.State != OK || r.Loc != "JP" {
 		t.Fatalf("got %+v", r)
 	}
 }
@@ -144,19 +147,19 @@ func TestFailedLookupIsUnknown(t *testing.T) {
 	var status atomic.Int32
 	loc.Store("CN")
 	fakeTrace(t, &loc, &status)
-	if r := Check(context.Background(), ""); r.State != Unsupported {
+	if r := Check(context.Background()); r.State != Unsupported {
 		t.Fatalf("got %+v", r)
 	}
 	status.Store(503)
-	if r := Check(context.Background(), ""); r.State != Unknown || r.Error == "" {
+	if r := Check(context.Background()); r.State != Unknown || r.Error == "" {
 		t.Fatalf("a 503 read as %+v", r)
 	}
-	if err := Hold(context.Background(), ""); err != nil {
+	if err := Hold(context.Background()); err != nil {
 		t.Fatalf("an unknown way out held: %v", err)
 	}
 	// and one that can't be reached at all
 	TraceURL = "http://127.0.0.1:1/cdn-cgi/trace"
-	if r := Check(context.Background(), ""); r.State != Unknown {
+	if r := Check(context.Background()); r.State != Unknown {
 		t.Fatalf("an unreachable trace read as %+v", r)
 	}
 }
@@ -167,12 +170,12 @@ func TestHoldOnlyWhenTurnedOnAndUnsupported(t *testing.T) {
 	var status atomic.Int32
 	loc.Store("CN")
 	asked := fakeTrace(t, &loc, &status)
-	Check(context.Background(), "")
-	if err := Hold(context.Background(), ""); err != nil {
+	Check(context.Background())
+	if err := Hold(context.Background()); err != nil {
 		t.Fatalf("held with the hold off: %v", err)
 	}
 	holdOn(t)
-	err := Hold(context.Background(), "")
+	err := Hold(context.Background())
 	var he *HeldError
 	if !errors.As(err, &he) || !strings.HasPrefix(err.Error(), HeldWords) || !strings.Contains(err.Error(), "CN") {
 		t.Fatalf("not held: %v", err)
@@ -186,25 +189,25 @@ func TestHoldOnlyWhenTurnedOnAndUnsupported(t *testing.T) {
 	// the request goes
 	before := asked.Load()
 	mu.Lock()
-	r := results[""]
+	r := result
 	r.At = time.Now().Add(-time.Minute)
-	results[""] = r
+	result = r
 	mu.Unlock()
 	loc.Store("US")
-	if err := Hold(context.Background(), ""); err != nil {
+	if err := Hold(context.Background()); err != nil {
 		t.Fatalf("held after the proxy came back: %v", err)
 	}
 	if asked.Load() != before+1 {
 		t.Fatalf("looked up %d times, want 1", asked.Load()-before)
 	}
-	// a choice never looked up goes, and is looked up for the next one
-	if err := Hold(context.Background(), "socks5://127.0.0.1:9"); err != nil {
-		t.Fatalf("a choice not looked up yet held: %v", err)
+	Forget()
+	if err := Hold(context.Background()); err != nil {
+		t.Fatalf("an unknown exit held: %v", err)
 	}
 	select {
 	case <-kick:
 	default:
-		t.Fatal("a choice not looked up yet wasn't asked for")
+		t.Fatal("an unknown exit wasn't asked for")
 	}
 }
 
@@ -221,25 +224,25 @@ func TestKeepLooksUpOnChange(t *testing.T) {
 	Poll = 5 * time.Millisecond
 	var net atomic.Value
 	net.Store("wifi-a")
-	fingerprint = func(cs []string) string { return net.Load().(string) + strings.Join(cs, ",") }
+	fingerprint = func() string { return net.Load().(string) }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); Keep(ctx, func() []string { return []string{"", "direct"} }) }()
+	go func() { defer close(done); Keep(ctx, func() bool { return true }) }()
 	t.Cleanup(func() { cancel(); <-done })
-	waitFor(t, func() bool { return asked.Load() == 2 })
+	waitFor(t, func() bool { return asked.Load() == 1 })
 	// polls with nothing changed ask nothing
 	time.Sleep(50 * time.Millisecond)
-	if n := asked.Load(); n != 2 {
-		t.Fatalf("asked %d times with nothing changed, want 2", n)
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("asked %d times with nothing changed, want 1", n)
 	}
 	loc.Store("CN")
 	net.Store("wifi-b")
-	waitFor(t, func() bool { return Of("direct").State == Unsupported && Of("").State == Unsupported })
-	if n := asked.Load(); n != 4 {
-		t.Fatalf("asked %d times after one change, want 4", n)
+	waitFor(t, func() bool { return Current().State == Unsupported })
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("asked %d times after one change, want 2", n)
 	}
 	Again()
-	waitFor(t, func() bool { return asked.Load() == 6 })
+	waitFor(t, func() bool { return asked.Load() == 3 })
 }
 
 // The gateway's Keep and the window's run one at a time: one lookup per
@@ -253,7 +256,7 @@ func TestKeepOneAtATime(t *testing.T) {
 	wasPoll, wasFP := Poll, fingerprint
 	t.Cleanup(func() { Poll, fingerprint = wasPoll, wasFP })
 	Poll = 5 * time.Millisecond
-	fingerprint = func(cs []string) string { return strings.Join(cs, ",") }
+	fingerprint = func() string { return "wifi" }
 	var polled [2]atomic.Int32
 	ctx := [2]context.Context{}
 	cancel := [2]context.CancelFunc{}
@@ -263,7 +266,7 @@ func TestKeepOneAtATime(t *testing.T) {
 		done[i] = make(chan struct{})
 		go func() {
 			defer close(done[i])
-			Keep(ctx[i], func() []string { polled[i].Add(1); return []string{"direct"} })
+			Keep(ctx[i], func() bool { polled[i].Add(1); return true })
 		}()
 		t.Cleanup(func() { cancel[i](); <-done[i] })
 	}
@@ -285,7 +288,7 @@ func TestKeepOneAtATime(t *testing.T) {
 }
 
 // No Claude account, no lookup.
-func TestKeepAsksNothingWithoutChoices(t *testing.T) {
+func TestKeepAsksNothingWithoutAccounts(t *testing.T) {
 	sandbox(t)
 	var loc atomic.Value
 	var status atomic.Int32
@@ -297,13 +300,13 @@ func TestKeepAsksNothingWithoutChoices(t *testing.T) {
 	// nor is the network looked at: the system proxy in it is a scutil
 	// run on macOS, every Poll
 	var looked atomic.Int32
-	fingerprint = func(cs []string) string { looked.Add(1); return strings.Join(cs, ",") }
+	fingerprint = func() string { looked.Add(1); return "wifi" }
 	var polled atomic.Int32
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Keep(ctx, func() []string { polled.Add(1); return nil })
+		Keep(ctx, func() bool { polled.Add(1); return false })
 	}()
 	waitFor(t, func() bool { return polled.Load() >= 5 })
 	cancel()
@@ -316,29 +319,8 @@ func TestKeepAsksNothingWithoutChoices(t *testing.T) {
 	}
 }
 
-func TestWorst(t *testing.T) {
-	sandbox(t)
-	var loc atomic.Value
-	var status atomic.Int32
-	loc.Store("US")
-	fakeTrace(t, &loc, &status)
-	Check(context.Background(), "")
-	if r := Worst([]string{"", "direct"}); r.State != Unknown {
-		t.Fatalf("one not looked up: %+v", r)
-	}
-	Check(context.Background(), "direct")
-	if r := Worst([]string{"", "direct"}); r.State != OK {
-		t.Fatalf("both fine: %+v", r)
-	}
-	loc.Store("RU")
-	Check(context.Background(), "direct")
-	if r := Worst([]string{"", "direct"}); r.State != Unsupported || r.Via != "direct" {
-		t.Fatalf("one unsupported: %+v", r)
-	}
-}
-
 func TestRedactErr(t *testing.T) {
-	got := redactErr(`proxyconnect tcp: dial http://bob:hunter2@10.0.0.1:8080: refused`, "")
+	got := redactErr(`proxyconnect tcp: dial http://bob:hunter2@10.0.0.1:8080: refused`)
 	if strings.Contains(got, "hunter2") {
 		t.Fatalf("the password is in %q", got)
 	}
@@ -384,7 +366,7 @@ func TestLookupAsksClaudesHost(t *testing.T) {
 	was := Client
 	Client = &http.Client{Transport: tr}
 	t.Cleanup(func() { Client = was; Forget() })
-	if r := Check(context.Background(), "direct"); r.State != Unknown {
+	if r := Check(context.Background()); r.State != Unknown {
 		t.Fatalf("a refused lookup read %+v", r)
 	}
 	mu.Lock()

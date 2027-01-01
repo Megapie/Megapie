@@ -583,9 +583,6 @@ type settingsJSON struct {
 	// couldn't be set again with when sharing changed (agent.Rekey), or
 	// any agent when a key was asked of this computer's (agent.SetKeyHere)
 	Rekeyed string `json:"rekeyed,omitempty"`
-	// NoAccountsEnv is MAGPIE_NO_ACCOUNTS set, which keeps account
-	// discovery off for this run whatever Settings has (#1535)
-	NoAccountsEnv bool `json:"noAccountsEnv,omitempty"`
 	// whether the page is in gateway mode and why (gatewayMode); Web says
 	// it is served by magpie web, where the mode can be set
 	GatewayOn  bool   `json:"gatewayOn,omitempty"`
@@ -595,10 +592,8 @@ type settingsJSON struct {
 	Web           bool `json:"web,omitempty"`
 	// the proxy vendor requests go through now, and where it came from:
 	// settings, environment, system, off or none
-	// SavedProxies are the named proxies, without their passwords
-	SavedProxies []savedProxyJSON `json:"proxies"`
-	ProxyNow     string           `json:"proxyNow"`
-	ProxySource  string           `json:"proxySource"`
+	ProxyNow    string `json:"proxyNow"`
+	ProxySource string `json:"proxySource"`
 	// whether magpie opens at login: the system's record, not a setting;
 	// LoginAllow, the record is there but the user switched it off in
 	// System Settings › Login Items, which is where it's allowed again
@@ -740,8 +735,6 @@ func settingsState() settingsJSON {
 	}
 	s.FX = currentFX()
 	s.ProxyNow, s.ProxySource = netproxy.Describe()
-	s.Settings.Proxies, s.SavedProxies = nil, savedProxies() // passwords stay on disk
-	s.NoAccountsEnv = settings.AccountDiscoveryOff() && !s.NoAccountDiscovery
 	login := loginState()
 	s.Login, s.LoginAllow = login != autostart.Off, login == autostart.NeedsAllowing
 	if s.LAN || s.OnNetwork {
@@ -1704,25 +1697,6 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		out.settingsJSON = settingsState()
 		writeJSON(rw, out)
 	})
-	// whether agents' sign-ins are read and served as subscriptions
-	// (#1535): saved, the accounts read before are forgotten at once
-	mux.HandleFunc("POST /api/settings/account-discovery", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Off bool `json:"off"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			fail(rw, err)
-			return
-		}
-		s := settings.Load()
-		s.NoAccountDiscovery = in.Off
-		if err := settings.Save(s); err != nil {
-			fail(rw, err)
-			return
-		}
-		provider.ForgetAccounts()
-		writeJSON(rw, settingsState())
-	})
 	mux.HandleFunc("POST /api/settings/plain-names", func(rw http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Mode string
@@ -1749,24 +1723,6 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		if err := provider.SetBareIDs(in.On, in.Only); err != nil {
 			fail(rw, err)
 			return
-		}
-		writeJSON(rw, settingsState())
-	})
-	// the load over which a model its plugin says is busy goes behind
-	// the others (settings.BusyLoad, axelburks on Discord): 0 for off
-	mux.HandleFunc("POST /api/settings/busy-load", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ At int }
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			fail(rw, err)
-			return
-		}
-		s := settings.Load()
-		if s.BusyLoad != in.At {
-			s.BusyLoad = in.At
-			if err := settings.Save(s); err != nil {
-				fail(rw, err)
-				return
-			}
 		}
 		writeJSON(rw, settingsState())
 	})
@@ -1887,34 +1843,6 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
-	// the longest context window any model is told (settings.ContextCap):
-	// At 0 takes the cap away; a model's or provider's own window stays
-	mux.HandleFunc("POST /api/settings/context-cap", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ At int }
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			fail(rw, err)
-			return
-		}
-		if err := provider.SetContextCap(in.At); err != nil {
-			fail(rw, err)
-			return
-		}
-		writeJSON(rw, settingsState())
-	})
-	// whether that longest context also holds a window the user set
-	// (settings.ContextCapAll)
-	mux.HandleFunc("POST /api/settings/context-cap-mode", func(rw http.ResponseWriter, r *http.Request) {
-		var in struct{ All bool }
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-			fail(rw, err)
-			return
-		}
-		if err := provider.SetContextCapAll(in.All); err != nil {
-			fail(rw, err)
-			return
-		}
-		writeJSON(rw, settingsState())
-	})
 	// an agent's own Long conversations (settings.AgentCompacts): Own
 	// false follows the one for every agent again
 	mux.HandleFunc("POST /api/settings/agent-compact", func(rw http.ResponseWriter, r *http.Request) {
@@ -2026,11 +1954,7 @@ func Handler(w Windows, gw *gateway.Server) http.Handler {
 		}
 		writeJSON(rw, settingsState())
 	})
-	// Settings › Proxy's Test (#2076): the address Cloudflare sees a request
-	// from through the proxy in force, and without it
-	mux.HandleFunc("POST /api/proxy/check", handleProxyCheck)
 	mux.HandleFunc("POST /api/egress/check", handleEgressCheck)
-	proxyRoutes(mux)
 	// the model each account was answered by (servedcheck.go)
 	mux.HandleFunc("POST /api/served/stats", handleServedStats)
 	mux.HandleFunc("POST /api/served/check", handleServedCheck)
@@ -2611,7 +2535,7 @@ func held(h http.Handler) http.Handler {
 // disk (settingsState), for /api/state, which is polled, and the start's
 // read of the last one (lastKnown), which puts today's settings in it
 func stateSettings(s settings.Settings) settings.Settings {
-	s.Proxies, s.LANKey, s.GitHubToken = nil, "", ""
+	s.LANKey, s.GitHubToken = "", ""
 	return s
 }
 
@@ -3003,15 +2927,6 @@ func fail(rw http.ResponseWriter, err error) {
 			out["code"], out["blocked"] = "config_blocked", b
 		}
 	}
-	// a proxy's failure magpie can explain (netproxy.Why), said in the
-	// reader's language, Go's words beside it
-	var why *netproxy.Why
-	if errors.As(err, &why) {
-		out["code"], out["why"], out["addr"], out["was"], out["now"] = "proxy_why", why.Why, why.Addr, why.Was, why.Now
-		if why.Err != nil {
-			out["detail"] = redactProxyErr(why.Err.Error())
-		}
-	}
 	// a remote MCP server whose sign-in magpie never got an answer from:
 	// the network, said in the reader's language with the way it went,
 	// not Go's words alone (CHENGJIAHEGOXIS on X)
@@ -3228,7 +3143,7 @@ var bunSaid = map[string]string{
 // {proxy} and {detail} filled from the reply
 var unreachableSaid = map[bool]string{
 	false: "MegaPie got no answer from {host}, going direct with no proxy, so the sign-in couldn't start. The server's sign-in isn't the problem: the network between this computer and {host} is. Give MegaPie a proxy in Settings › Network and sharing, or try another network, then click Sign in again ({detail})",
-	true:  "MegaPie got no answer from {host} through the proxy {proxy}, so the sign-in couldn't start. The server's sign-in isn't the problem: the way to {host} is. Check that the proxy reaches {host}, or pick another in Settings › Network and sharing, then click Sign in again ({detail})",
+	true:  "MegaPie got no answer from {host} through the proxy {proxy}, so the sign-in couldn't start. The server's sign-in isn't the problem: the way to {host} is. Check that the proxy reaches {host}, then click Sign in again ({detail})",
 }
 
 const otherResourceSaid = "The sign-in offered by {host} belongs to {resource}. MegaPie stopped the sign-in. Check the server address with the provider."

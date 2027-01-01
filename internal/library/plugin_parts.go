@@ -1,6 +1,7 @@
 package library
 
 import (
+	"slices"
 	"strings"
 	"sync"
 
@@ -11,10 +12,32 @@ var plainWord = lazyre.New(`^[A-Za-z0-9_./:@%+,-]+$`)
 
 // ---- the plugins installed -----------------------------------------------------
 
+// pluginParts is what a plugin's files say of it beside the items the
+// Library has of it.
 type pluginParts struct {
-	whole  bool
-	claude []ClaudePart
-	left   []PluginLeft
+	whole  bool         // it can go to an agent as its folder (nativeWhole)
+	claude []ClaudePart // what Claude Code alone runs of it, given it whole
+	left   []PluginLeft // what no agent is given
+}
+
+// given is what Claude Code runs of them and what is left out, with the
+// plugin given to it whole or not.
+func (p pluginParts) given(whole bool) (claude []ClaudePart, left []PluginLeft) {
+	left = slices.Clone(p.left)
+	if whole {
+		return p.claude, left
+	}
+	for _, c := range p.claude {
+		what := c.Kind + " " + c.Name
+		if !leftNamed(left, what) {
+			left = append(left, PluginLeft{What: what, Why: wholeOnly})
+		}
+	}
+	return nil, left
+}
+
+func leftNamed(ls []PluginLeft, what string) bool {
+	return slices.ContainsFunc(ls, func(x PluginLeft) bool { return x.What == what })
 }
 
 var pluginPartsRead sync.Map
@@ -32,9 +55,8 @@ func partsOfPlugin(b *Plugin) (pluginParts, bool) {
 	if err != nil {
 		return pluginParts{}, false // read again the next time
 	}
-	r := pluginParts{whole: pl.whole, claude: pl.claude, left: pl.left}
-	pluginPartsRead.Store(key, r)
-	return r, true
+	pluginPartsRead.Store(key, pl.pluginParts)
+	return pl.pluginParts, true
 }
 
 func partArgs(hm map[string]any) ([]string, bool) {

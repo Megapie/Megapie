@@ -87,7 +87,7 @@ func burstAlike(routing string, g *provider.Group, cs []candidate, order []Weigh
 	if a.Rest != nil || a.Aside || a.Reserve > 0 || c0.capped != nil || ci.capped != nil {
 		return false
 	}
-	if b.Rest != nil || b.Aside || b.Reserve > 0 || b.Barred || b.Held || standsIn(order, i) || lastBehind(order, i) || busyBehind(order, i) || spent[i] {
+	if b.Rest != nil || b.Aside || b.Reserve > 0 || b.Barred || b.Held || standsIn(order, i) || lastBehind(order, i) || spent[i] {
 		return false
 	}
 	if a.Fallback != b.Fallback || a.Fit != b.Fit || a.Speaks != b.Speaks || c0.noURL != ci.noURL || !slices.Equal(a.Via, b.Via) {
@@ -110,34 +110,4 @@ func burstAlike(routing string, g *provider.Group, cs []candidate, order []Weigh
 
 	}
 	return false
-}
-
-// burstTier is routes.seatTier of a weighed seat: 0 with room, 1 near
-// its cap, 2 all but used up; 0 for an account set to spend its credits
-// first, and for a week alone that low.
-func burstTier(w Weighed) int {
-	switch {
-	case w.CreditsFirst:
-		return 0
-	case w.Used >= usedShare:
-		return 2
-	case w.Used >= lowShare && !w.WeekLow:
-		return 1
-	}
-	return 0
-}
-
-// paceAlike says whether two paces are in a band of routes.Pace: within a
-// tenth of each other, or neither one's (a key has none).
-func paceAlike(a, b float64) bool {
-	hi, lo := max(a, b), min(a, b)
-	return hi <= 0 || lo >= 0.9*hi
-}
-
-// sameBalance says whether two seats told the same of a wallet, or none.
-func sameBalance(a, b Weighed) bool {
-	if a.Balance == nil || b.Balance == nil {
-		return a.Balance == nil && b.Balance == nil
-	}
-	return *a.Balance == *b.Balance
 }

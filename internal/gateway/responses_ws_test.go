@@ -120,7 +120,7 @@ func sockServerOn(t *testing.T, held *heldEnd) (*Server, *httptest.Server) {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		s.sockets.drain(ctx)
+		s.drainSockets(ctx)
 	})
 	return s, ts
 }
@@ -458,6 +458,10 @@ func TestResponsesSocketUpstreamError(t *testing.T) {
 	u.reply = func(w http.ResponseWriter, r *http.Request, n int) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Request-Id", "req-bad")
+		w.Header().Set("Request-Id", "req-bad-alt")
+		w.Header().Set("X-Should-Retry", "false")
+		w.Header().Set("X-Codex-Secret-Limit-Token", "private-data")
+		w.Header().Set("Set-Cookie", "private-data")
 		w.WriteHeader(http.StatusBadRequest)
 		io.WriteString(w, `{"error":{"type":"invalid_request_error","code":"context_length_exceeded","message":"too long for this model"}}`)
 	}
@@ -471,6 +475,9 @@ func TestResponsesSocketUpstreamError(t *testing.T) {
 	e := last(got)
 	if e.Get("type").String() != "error" || e.Get("status").Int() != 400 || !strings.Contains(e.Get("error.message").String(), "too long") {
 		t.Fatalf("%v", got)
+	}
+	if e.Get("headers.x-request-id").String() != "req-bad" || e.Get("headers.request-id").String() != "req-bad-alt" || e.Get("headers.x-should-retry").String() != "false" || strings.Contains(e.Raw, "private-data") {
+		t.Errorf("error frame: %s", e.Raw)
 	}
 	u.mu.Lock()
 	u.reply = nil
@@ -680,7 +687,7 @@ func TestResponsesSocketDrains(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	s.sockets.drain(ctx)
+	s.drainSockets(ctx)
 	if ctx.Err() != nil {
 		t.Fatal("drain waited out")
 	}
@@ -881,13 +888,16 @@ func TestHeldTurnOwnsItsInput(t *testing.T) {
 	prior := []json.RawMessage{json.RawMessage(`{"type":"message","role":"user","content":"before"}`)}
 	reply := []json.RawMessage{json.RawMessage(`{"type":"message","role":"assistant","content":"ok"}`)}
 	rs := &responsesSocket{}
-	rs.keep("resp_1", prior, fresh, reply)
+	rs.keep("resp_1", groupAccount{}, prior, fresh, reply)
 	want := `[{"type":"message","role":"user","content":"before"},{"type":"message","role":"user","content":"hi"},{"type":"message","role":"user","content":"again"},{"type":"message","role":"assistant","content":"ok"}]`
 	for i := range frame {
 		frame[i] = 'x'
 	}
-	items, ok := rs.held("resp_1")
-	if got, _ := json.Marshal(items); !ok || string(got) != want {
+	turn := rs.held("resp_1")
+	if turn == nil {
+		t.Fatal("reply not held")
+	}
+	if got, _ := json.Marshal(turn.items); string(got) != want {
 		t.Fatalf("held after the frame was written over: %s", got)
 	}
 }

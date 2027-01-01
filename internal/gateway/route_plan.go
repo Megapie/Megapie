@@ -39,7 +39,7 @@ func (m *modelRoute) generationModel(r *http.Request, p *provider.Provider, clie
 }
 
 func (m *modelRoute) plan(r *http.Request, from provider.Protocol, body []byte, p *provider.Provider, model string, g *provider.Group, members []provider.Member) ([]candidate, planned) {
-	if g != nil || p.CapCareful || len(p.Fallback) > 0 {
+	if g != nil || p.CapCareful {
 		if ps, models := carefulOf(*p, model, members); anyCareful(ps) {
 			readCareful(r.Context(), ps, models)
 		}
@@ -51,22 +51,7 @@ func (m *modelRoute) plan(r *http.Request, from provider.Protocol, body []byte, 
 		}
 		return planGroupFor(*g, members, from, request)
 	}
-	// Codex has already tried its own sign-in. Plan the remaining groups
-	// once so their account rotation advances just once for this request.
-	handed := handedOnOf(r) != nil
-	if handed {
-		if q := groupsAfter(*p, model); q != nil {
-			p = q
-		}
-	}
 	cs, pl := planFor(p, model, from, request)
-	if handed {
-		cs, pl = fallbacksOnly(cs, pl, p.ID, model)
-	} else if len(cs) == 0 && len(pl.capped) != 0 && !p.CapStop && !namedProvider(r, m.named) {
-		if q := groupsAfter(*p, model); q != nil {
-			cs, pl = planFor(q, model, from, request)
-		}
-	}
 	id := p.ID + "/" + model
 	if provider.IsFastPick(m.agent, id) {
 		fastPick(cs, pl, p.ID, model, provider.IsUltraPick(m.agent, id))
@@ -120,12 +105,15 @@ func inputCandidates(cs []candidate, order []Weighed, supports func(*candidate) 
 	return kept, weighed
 }
 
-func (s *Server) acceptsImage(c *candidate) (known, accepts bool) {
-	in := c.imageInput()
-	if !s.blindTo(c.p.ID, c.model, in) {
-		return true, true
+func acceptsImage(c *candidate) (known, accepts bool) {
+	if in := c.imageInput(); in != nil {
+		return true, *in
 	}
-	return in != nil || s.sightRefused(c.p.ID, c.model), false
+	e, ok := provider.ServedEntryOf(c.p.ID + "/" + c.model)
+	if ok && !e.Images {
+		return false, false
+	}
+	return true, true
 }
 
 func acceptsVideo(c *candidate) (known, accepts bool) {

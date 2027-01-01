@@ -1916,11 +1916,6 @@ func command(ctx context.Context, name string, args ...string) *exec.Cmd {
 // env is the plugins' environment: magpie's, with its proxy.
 func env() []string { return netproxy.Env(os.Environ()) }
 
-// dlEnv is env for a program that downloads plugins (bun add, update and
-// remove, git): plugin downloads' proxy where Settings sets one
-// (netproxy.EnvDownloads), never the one a plugin's requests take.
-func dlEnv() []string { return netproxy.EnvDownloads(os.Environ()) }
-
 // InstalledAt is a best-effort install time for a plugin whose Entry.AddedAt
 // wasn't recorded yet: the older of its target folder/file and package.json
 // mtime. Zero when unavailable.

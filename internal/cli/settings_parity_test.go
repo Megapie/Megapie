@@ -24,13 +24,7 @@ func guiSettingsKeys(t *testing.T) []string {
 	t.Helper()
 	assets := filepath.Join("..", "gui", "assets")
 	key := regexp.MustCompile(`[{,]\s*([A-Za-z_]\w*)\s*[:,}]`)
-	// a proxy row (app.js's proxyRow) saves its own key, as
-	// savePrefs({ ...keep, [o.key]: … }): the keys pluginproxy.js draws its
-	// rows for, each ["key", itsState, …] (#10120: syncProxy is sent by its
-	// row alone, out of prefsKeep)
-	rowKey := regexp.MustCompile(`\[\s*"([A-Za-z_]\w*)",\s*\w+State\b`)
-	var keys, rows []string
-	rowsSave := false
+	var keys []string
 	add := func(src string) {
 		for _, m := range key.FindAllStringSubmatch(src, -1) {
 			keys = append(keys, m[1])
@@ -45,12 +39,6 @@ func guiSettingsKeys(t *testing.T) []string {
 			return err
 		}
 		src := string(b)
-		rowsSave = rowsSave || strings.Contains(src, "savePrefs({ ...keep, [o.key]:")
-		if strings.Contains(src, "proxyRow(") {
-			for _, m := range rowKey.FindAllStringSubmatch(src, -1) {
-				rows = append(rows, m[1])
-			}
-		}
 		if i := strings.Index(src, "function prefsKeep(s) {"); i >= 0 {
 			body := src[i:]
 			body = body[strings.Index(body, "return {")+len("return"):]
@@ -69,10 +57,6 @@ func guiSettingsKeys(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !rowsSave {
-		t.Fatalf("proxyRow no longer saves its row's key as savePrefs({ ...keep, [o.key]: … }): read its rows' keys where it saves them (%v)", rows)
-	}
-	keys = append(keys, rows...)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
 	if len(keys) < len(settingsapi.Keys)-len(ownRoute) {
@@ -220,7 +204,6 @@ var cliForRoute = map[string]string{
 	"GET /api/settings":                    "megapie settings list",
 	"GET /api/ram":                         "megapie heap",
 	"POST /api/settings":                   "megapie settings set",
-	"POST /api/settings/account-discovery": "megapie accounts discovery",
 	"POST /api/sync":                       "megapie sync",
 	"POST /api/backup/export":              "megapie backup",
 	"POST /api/backup/import":              "megapie restore",
@@ -262,8 +245,6 @@ var cliForRoute = map[string]string{
 	"POST /api/settings/agent-compact-pct": "megapie model compact-pct",
 	"POST /api/settings/agent-contexts":    "megapie model window",
 	"POST /api/settings/agent-suffix":      "megapie model suffix",
-	"POST /api/settings/context-cap":       "megapie model context-cap",
-	"POST /api/settings/context-cap-mode":  "megapie model context-cap",
 	"GET /api/model-price":                 "megapie model price",
 	"POST /api/model-price":                "megapie model price",
 	"GET /api/model-price/models":          "megapie model price <model> like",
@@ -312,16 +293,11 @@ var notYet = map[string]string{
 	"POST /api/cli":                              A,  // api.go
 	"POST /api/cli-behind/quiet":                 W,  // api.go
 	"POST /api/gateway/held/reveal":              W,  // api.go
-	"POST /api/proxy/check":                      S2, // api.go
 	"POST /api/egress/check":                     P,  // proxycheck.go: the Providers list's Check again, where the Claude accounts' way out is
-	"POST /api/proxies/save":                     S2, // proxies.go: Settings › Network's saved proxies
-	"POST /api/proxies/delete":                   S2, // proxies.go
-	"POST /api/proxies/test":                     S2, // proxies.go
 	"POST /api/set":                              S2, // api.go
 	"POST /api/settings/agent-telemetry":         A,  // api.go
 	"POST /api/settings/allowips":                S2, // api.go
 	"POST /api/settings/bare-ids":                S2, // api.go
-	"POST /api/settings/busy-load":               S2, // api.go
 	"POST /api/settings/claude-cache":            S2, // tune.go
 	"POST /api/settings/claude-attribution":      S2, // tune.go
 	"POST /api/settings/claude-warm-at":          S2, // api.go
@@ -369,10 +345,6 @@ var notYet = map[string]string{
 	"POST /api/settings/archive/clear":           S2, // archive.go
 	"GET /api/web-page":                          W,  // apppage.go
 	"POST /api/web-page":                         W,  // apppage.go
-	"GET /api/passkeys":                          W,  // passkey.go: a browser's passkeys, made in that browser
-	"POST /api/passkeys/options":                 W,  // passkey.go
-	"POST /api/passkeys/add":                     W,  // passkey.go
-	"POST /api/passkeys/remove":                  W,  // passkey.go
 	"GET /api/plugins/builtin":                   P,  // builtins.go
 	"POST /api/plugins/builtin":                  P,  // builtins.go
 	"GET /api/plugins/counts":                    P,  // plugins_counts.go: Discover's installs and likes

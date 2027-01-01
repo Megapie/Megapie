@@ -624,6 +624,7 @@ func (c *rowChunk) writable() *rowChunk {
 	}
 	next := *d
 	next.Rows, next.Strings, next.Shapes = slices.Clone(d.Rows), slices.Clone(d.Strings), slices.Clone(d.Shapes)
+	next.estimates = slices.Clone(d.estimates)
 	next.shapeIDs = nil
 	next.dict = make(map[string]uint32, len(next.Strings))
 	for i, s := range next.Strings {

@@ -77,35 +77,23 @@ func unlistedArgon(t *testing.T, lists map[string][]string, refuse func() (int, 
 // a 404 NOT_FOUND from Code Assist.
 const codeAssistNotFound = `{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}`
 
-// An account whose list names the model refuses it as one it isn't given,
-// and the subscription's other account, whose list was fetched before it
-// was given the model, serves it: the request goes on to that account,
-// not back to the agent with the first one's 404 (01huadalang on Discord:
-// Gemini 4 on one Antigravity account of several). The Routing page has
-// it asked, not "unlisted, skipped", and the first rests for that model.
-func TestUnlistedAccountAskedAfterModelRefused(t *testing.T) {
+func TestUnlistedAccountNotAskedAfterModelRefused(t *testing.T) {
 	s, turn, asked := unlistedArgon(t, map[string][]string{
 		"a@example.com": {"gemini-3.8-flash", "gemini-4-argon"},
 		"b@example.com": {"gemini-3.8-flash"},
 	}, func() (int, string) { return 404, codeAssistNotFound })
 	code, out := turn()
-	if code != 200 || !strings.Contains(out, "from b@example.com") {
-		t.Fatalf("got %d %s, want b's answer", code, out)
-	}
-	if got := asked(); !slices.Equal(got, []string{"a@example.com", "b@example.com"}) {
-		t.Errorf("asked %v, want a then b", got)
+	checkReply(t, code, out, 404, "Requested entity was not found")
+	if got := asked(); !slices.Equal(got, []string{"a@example.com"}) {
+		t.Fatalf("asked %v", got)
 	}
 	rt := lastRoute(s)
-	if !slices.ContainsFunc(rt.Order, func(w Weighed) bool { return w.Who == "b@example.com" && !w.Unlisted }) {
-		t.Errorf("b is not in the route's order: %+v", rt.Order)
+	if slices.ContainsFunc(rt.Order, func(w Weighed) bool { return w.Who == "b@example.com" && !w.Unlisted }) || !slices.ContainsFunc(rt.Left, func(w Weighed) bool { return w.Who == "b@example.com" }) {
+		t.Errorf("unlisted account: order %+v left %+v", rt.Order, rt.Left)
 	}
-	if slices.ContainsFunc(rt.Left, func(w Weighed) bool { return w.Who == "b@example.com" }) {
-		t.Errorf("b is still left out as unlisted: %+v", rt.Left)
+	if len(rt.Tries) != 1 || rt.Tries[0].Status != 404 || rt.Tries[0].Rest != nil {
+		t.Errorf("tries: %+v", rt.Tries)
 	}
-	if n := len(rt.Tries); n != 2 || rt.Tries[0].Rest == nil {
-		t.Errorf("tries %+v, want a's rested and b's", rt.Tries)
-	}
-	// a's other models aren't rested by it
 	if _, ok := restOf("gemini@a@example.com"); ok {
 		t.Error("a's refusal of Gemini 4 rested the whole account")
 	}
@@ -157,9 +145,7 @@ func TestUnlistedAccountHeldFromKey(t *testing.T) {
 	}
 }
 
-// The unlisted account is asked before the provider's Fallback: it is the
-// same model on the same subscription, which the fallback is not.
-func TestUnlistedAccountBeforeFallback(t *testing.T) {
+func TestUnlistedAccountAndOldFallbackAreNotAsked(t *testing.T) {
 	_, turn, asked := unlistedArgon(t, map[string][]string{
 		"a@example.com": {"gemini-3.8-flash", "gemini-4-argon"},
 		"b@example.com": {"gemini-3.8-flash"},
@@ -168,10 +154,8 @@ func TestUnlistedAccountBeforeFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out := turn()
-	if code != 200 || !strings.Contains(out, "from b@example.com") || !strings.Contains(out, "gemini-4-argon") {
-		t.Fatalf("got %d %s, want b's Gemini 4", code, out)
-	}
-	if got := asked(); !slices.Equal(got, []string{"a@example.com", "b@example.com"}) {
-		t.Errorf("asked %v, want a then b, the fallback not reached", got)
+	checkReply(t, code, out, 404, "Requested entity was not found")
+	if got := asked(); !slices.Equal(got, []string{"a@example.com"}) {
+		t.Errorf("asked %v", got)
 	}
 }

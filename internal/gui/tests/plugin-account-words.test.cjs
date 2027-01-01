@@ -12,8 +12,8 @@ const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const assets = process.env.MAGPIE_ASSETS || path.resolve(__dirname, "../assets");
 const W = {
-  en: { keys: "Keys", accounts: "Accounts", addKey: "Add another key", addAccount: "Add another Fixture account", note: "The gateway tries the ticked accounts that list the model first, in order, and moves on to the next when one is out of quota or fails." },
-  zh: { keys: "密钥", accounts: "账号", addKey: "添加另一个密钥", addAccount: "添加另一个 Fixture 账号", note: "网关先按顺序使用已勾选且列出该模型的账号，额度用完或出错时换下一个。" },
+  en: { keys: "Keys", accounts: "Accounts", addKey: "Add another key", addAccount: "Add another Fixture account", note: "The gateway prefers selected accounts that list the model. Only a routing group can switch accounts after a quota error." },
+  zh: { keys: "密钥", accounts: "账号", addKey: "添加另一个密钥", addAccount: "添加另一个 Fixture 账号", note: "网关优先选择已勾选且列出该模型的账号。只有路由组在确认账号额度耗尽后才会换号。" },
 };
 function serve(lang) {
   const base = { name: "Fixture", icon: "generic", chat: "plugin://fixture/v1", responses: "", anthropic: "", catalog: "", models: [{ id: "gpt", name: "GPT", on: true }, { id: "claude", name: "Claude", on: true }], agents: [], fallback: [], headers: {}, keyList: [], key: {}, proxy: "", maxConcurrency: null };

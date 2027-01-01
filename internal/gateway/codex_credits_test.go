@@ -68,8 +68,8 @@ func TestCodexNoCreditsEveryAccount(t *testing.T) {
 	if tried, _ := b.seen(); code != 429 || tried != "" {
 		t.Fatalf("%d tried %q: %s", code, tried, body)
 	}
-	// the wait is hours away, so Codex is told it as a used-up allowance that ends the turn (far_reset.go)
-	for _, want := range []string{"usage_limit_reached", "set in MegaPie not to spend its credits", "me@example.com", "spare@example.com", "if an account holds credits, let it spend them", "quota credits"} {
+	for _, want := range []string{"usage limit reached:", "set in MegaPie not to spend its credits", "me@example.com", "spare@example.com", "if an account holds credits, let it spend them", "quota credits"} {
+
 		if !strings.Contains(body, want) {
 			t.Errorf("no %q in %s", want, body)
 		}
@@ -100,13 +100,7 @@ func TestCodexNoCreditsEveryAccount(t *testing.T) {
 	}
 }
 
-// Codex's one account, its week used up and credits left, set not to
-// spend them and to spend its resets by itself: relayed as it came it
-// would answer on its credits; routed, it is held, and with nobody else
-// left a reset is spent first and the turn goes through on the windows
-// started again — the trace says so. Without leave to spend resets, it is
-// refused, and nothing is spent.
-func TestCodexNoCreditsSpendsAReset(t *testing.T) {
+func TestCodexNoCreditsDoesNotSpendAReset(t *testing.T) {
 	codexSignedIn(t)
 	b := newResetBackend(t)
 	b.week["acct-1"], b.held["acct-1"] = 100, 1 // answers all the same: credits
@@ -119,36 +113,28 @@ func TestCodexNoCreditsSpendsAReset(t *testing.T) {
 	if tried, spent := b.seen(); code != 429 || !strings.Contains(body, "not to spend its credits") || tried != "" || spent != "" {
 		t.Fatalf("no auto-reset: %d %s tried %q spent %q", code, body, tried, spent)
 	}
-
 	if err := provider.SetCodexAutoReset("me@example.com", true); err != nil {
 		t.Fatal(err)
 	}
 	code, body = resetPost(t, srv)
-	if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" || spent != "acct-1" {
+	if tried, spent := b.seen(); code != 429 || !strings.Contains(body, "not to spend its credits") || tried != "" || spent != "" {
 		t.Fatalf("auto-reset: %d %s tried %q spent %q", code, body, tried, spent)
 	}
-	if got := resetsTraced(srv); len(got) != 1 || got[0] != "me@example.com: 2 windows started again" {
+	if got := resetsTraced(srv); len(got) != 0 {
 		t.Fatalf("traced %v", got)
 	}
-	// the account it was spent on is in the trace's order, tried, not
-	// left out; the first request, refused before routing, has a row of
-	// its own beside it
 	routes := srv.Trace(t.Context(), 0, 0).Routes
-	i := slices.IndexFunc(routes, func(r Route) bool { return r.Status == 200 })
-	if i < 0 || len(routes) != 2 {
-		t.Fatalf("routes %+v; want the refused one and the answered one", routes)
+	if len(routes) != 2 {
+		t.Fatalf("want both refusals: %+v", routes)
 	}
-	r := routes[i]
-	if len(r.Order) != 1 || r.Order[0].Who != "me@example.com" || r.Order[0].Capped != 0 || len(r.Left) != 0 {
-		t.Fatalf("order %+v left %+v", r.Order, r.Left)
+	for _, r := range routes {
+		if r.Status != 429 || len(r.Tries) != 0 {
+			t.Fatalf("blocked call reached upstream: %+v", r)
+		}
 	}
 }
 
-// The account Codex is signed in to is out of its allowance, its credits
-// spent or none, and the only other is held as it won't spend its credits,
-// its week used up, with leave to spend its resets: once the first is
-// refused, the held one spends a reset and answers.
-func TestCodexNoCreditsResetAfterTheLastRefusal(t *testing.T) {
+func TestCodexNoCreditsKeepsResetAfterRefusal(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	b := newResetBackend(t, "acct-1")
 	b.held["acct-1"] = 0
@@ -161,13 +147,7 @@ func TestCodexNoCreditsResetAfterTheLastRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := New()
-	code, body := resetPost(t, srv)
-	if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-2" || spent != "acct-2" {
-		t.Fatalf("%d %s tried %q spent %q", code, body, tried, spent)
-	}
-	if got := resetsTraced(srv); len(got) != 1 || got[0] != "spare@example.com: 2 windows started again" {
-		t.Fatalf("traced %v", got)
-	}
+	b.checkDirectLimit(t, srv, 1)
 }
 
 // creditsUsage is capUsage for Codex accounts whose five hours and week
@@ -200,36 +180,18 @@ func triesOf(srv *Server) []Try {
 	return out
 }
 
-// Zhenzhen on Discord: a Codex account that holds credits used up its
-// allowance mid-session, and the turn that ran it out was refused
-// (usage_limit_reached) while the next session answered on its credits.
-// The refused turn is asked again of the same account at once, and
-// answers: the session doesn't end. Codex's one account goes through the
-// relay, two or more through routing; each asks again once a request.
-func TestCodexCreditsAskedAgainAtTheEdge(t *testing.T) {
+func TestCodexCreditsDoNotReplayAtTheEdge(t *testing.T) {
 	t.Run("relayed", func(t *testing.T) {
 		codexSignedIn(t)
 		b := newResetBackend(t, "acct-1")
 		b.credits["acct-1"], b.edge["acct-1"] = true, 1
 		creditsUsage(t, map[string]float64{"me@example.com": 100}, "me@example.com")
 		srv := New()
-		code, body := resetPost(t, srv)
-		if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-1" || spent != "" {
-			t.Fatalf("%d %s tried %s spent %s", code, body, tried, spent)
-		}
-		if ts := triesOf(srv); len(ts) == 0 || !ts[0].Credits {
-			t.Fatalf("not traced as asked again onto its credits: %+v", ts)
-		}
-		// refused again: told as it came, not asked a third time
+		b.checkDirectLimit(t, srv, 1)
 		b.mu.Lock()
-		b.tried, b.edge["acct-1"] = nil, 2
+		b.edge["acct-1"] = 2
 		b.mu.Unlock()
-		if code, _ := resetPost(t, srv); code != 429 {
-			t.Fatalf("refused twice: %d", code)
-		}
-		if tried, _ := b.seen(); tried != "acct-1,acct-1" {
-			t.Fatalf("refused twice, tried %s", tried)
-		}
+		b.checkDirectLimit(t, srv, 2)
 	})
 	t.Run("routed", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
@@ -240,14 +202,7 @@ func TestCodexCreditsAskedAgainAtTheEdge(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		code, body := resetPost(t, srv)
-		if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-1" {
-			t.Fatalf("%d %s tried %s", code, body, tried)
-		}
-		ts := triesOf(srv)
-		if len(ts) != 2 || !ts[0].Credits || ts[0].Rest != nil || ts[1].Status != 200 {
-			t.Fatalf("traced %+v", ts)
-		}
+		b.checkDirectLimit(t, srv, 1)
 	})
 	t.Run("set not to spend them", func(t *testing.T) {
 		codexSignedIn(t)
@@ -266,13 +221,7 @@ func TestCodexCreditsAskedAgainAtTheEdge(t *testing.T) {
 	})
 }
 
-// 豆子 on Discord: a Codex account out of its allowance that holds credits
-// still answers on them, so it isn't benched until its window renews —
-// neither when ChatGPT refuses it as out of its allowance (it rests a
-// minute, and its usage is read again) nor when it fails otherwise with
-// its windows full (it rests as any account that failed does). One with
-// no credits still rests until its allowance is back.
-func TestCodexCreditsNoLongRest(t *testing.T) {
+func TestCodexCreditsDoNotChangeRouteOnRefusal(t *testing.T) {
 	t.Run("refused as out", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
 		b := newResetBackend(t, "acct-1")
@@ -282,17 +231,7 @@ func TestCodexCreditsNoLongRest(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		code, body := resetPost(t, srv)
-		if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-1,acct-2" {
-			t.Fatalf("%d %s tried %s", code, body, tried)
-		}
-		ts := triesOf(srv)
-		if len(ts) != 3 || !ts[0].Credits || ts[1].Rest == nil {
-			t.Fatalf("traced %+v", ts)
-		}
-		if r := ts[1].Rest; r.By != "credits" || r.Why != failQuota || time.Until(r.Until) > fallbackCooldown {
-			t.Fatalf("rests %s for %s until %v", r.By, r.Why, r.Until)
-		}
+		b.checkDirectLimit(t, srv, 1)
 	})
 	t.Run("failed otherwise", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
@@ -303,11 +242,11 @@ func TestCodexCreditsNoLongRest(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		if code, body := resetPost(t, srv); code != 200 || !strings.Contains(body, "pong") {
-			t.Fatalf("%d %s", code, body)
+		code, body := resetPost(t, srv)
+		if tried, spent := b.seen(); code != 500 || !strings.Contains(body, "something went wrong") || tried != "acct-1" || spent != "" {
+			t.Fatalf("%d %s tried %q spent %q", code, body, tried, spent)
 		}
-		ts := triesOf(srv)
-		if len(ts) == 0 || ts[0].Rest == nil || ts[0].Rest.By != "backoff" || time.Until(ts[0].Rest.Until) > longestRetry {
+		if ts := triesOf(srv); len(ts) != 1 || ts[0].Credits || ts[0].Rest != nil || ts[0].Status != 500 {
 			t.Fatalf("traced %+v", ts)
 		}
 	})
@@ -319,16 +258,7 @@ func TestCodexCreditsNoLongRest(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		if code, _ := resetPost(t, srv); code != 200 {
-			t.Fatalf("%d", code)
-		}
-		if tried, _ := b.seen(); tried != "acct-1,acct-2" {
-			t.Fatalf("tried %s", tried)
-		}
-		ts := triesOf(srv)
-		if len(ts) == 0 || ts[0].Credits || ts[0].Rest == nil || time.Until(ts[0].Rest.Until) < time.Hour {
-			t.Fatalf("traced %+v", ts)
-		}
+		b.checkDirectLimit(t, srv, 1)
 	})
 }
 
@@ -352,24 +282,12 @@ func TestCodexCreditsFirstOfTheSpent(t *testing.T) {
 	}
 }
 
-// The account on its credits is asked only once the one at 99% is
-// refused (#8141): that turn goes on to it at once, and the next goes
-// to it first while the refused one rests.
-func TestCodexCreditsOnlyAfterTheEdgeIsRefused(t *testing.T) {
+func TestCodexRefusalDoesNotMoveToPaidAccount(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	b := newResetBackend(t, "acct-1") // refused: its allowance is out
 	b.credits["acct-2"] = true
 	creditsUsage(t, map[string]float64{"me@example.com": 99, "spare@example.com": 100}, "spare@example.com")
 	srv := New()
-	code, body := resetPost(t, srv)
-	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-2" {
-		t.Fatalf("%d %s tried %s", code, body, tried)
-	}
-	b.mu.Lock()
-	b.tried = nil
-	b.mu.Unlock()
-	code, body = resetPost(t, srv)
-	if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-2" || spent != "" {
-		t.Fatalf("after the refusal: %d %s tried %s, reset spent on %q", code, body, tried, spent)
-	}
+	b.checkDirectLimit(t, srv, 1)
+	b.checkDirectLimit(t, srv, 2)
 }

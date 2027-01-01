@@ -605,14 +605,14 @@ function routingPage(part) {
   const API = { anthropic: "Anthropic", chat: "OpenAI", responses: "OpenAI Responses", gemini: "Gemini" };
   const MODES = {
     "": ["Quota first", "Quota first: the account whose allowance renews soonest goes first, by its week; one at 90% of its five hours goes last."],
-    order: ["In order", "In order: the first answers everything until it can't; then the next."],
+    order: ["In order", "Use the first available account or key."],
     // the unit that goes round is the user's message (Wing8Aqua on X)
     rotate: ["In turn", "Each new turn goes to the next provider, account or key. Tool calls stay on the same one. DeepSeek may reuse a cached conversation."],
   };
   const modeOf = (r) => MODES[r] || MODES[""];
-  const GROUP_ORDER = "In order: member by member, the first model the group names until it can't answer, each over its own accounts or keys as its provider routes them.";
+  const GROUP_ORDER = "Use the first available member in group order. Each provider selects its own account or key.";
 
-  const KEYS_SMART = "Quota first: keys that suit the request go first — one made for the model's own API — then in their order. One resting after a failure goes last.";
+  const KEYS_SMART = "Use keys that match the model’s API first, then follow their listed order.";
   // MODE_SAYS: what a routing does in one short line, under the stage's
   // head beside its name (Dark_Modest on Discord: the line read as a
   // paragraph). The whole of it is the line's title; "keys" is Quota first
@@ -4688,10 +4688,6 @@ function routingPage(part) {
       // it, read from that magpie when opened (thereFold; enocxzlw on X)
       if (tr.done && tr.remote) items.push([thereWhy(r, tr), "aside there", thereOf(r, tr), tried(r, tr)]);
     });
-    // the request ended on a provider's refusal with nothing set to take
-    // over: said where it ended, with the way to set something
-    const lone = fallbackWanted(r);
-    if (lone) items.push([t("{name} has no fallback, so nothing took over.", { name: lone.name }), "aside fallback-none", { model: lone.id }, lone.w]);
     const heldSaid = r.done && !r.tries.length && capHeldSaid(r.capHeld, r.capHeld && who(r.capHeld));
     if (heldSaid) items.push([heldSaid.long, "bad"]);
     else if (r.done && !r.tries.length) items.push([t("Nothing was tried: {error}", { error: r.error || r.status }), "bad"]);
@@ -4743,7 +4739,6 @@ function routingPage(part) {
       if (c === "swap") li.prepend(swapTag(tr), " ");
       if (c === "aside time") li.replaceChildren(timeElement(tr));
       if (c === "aside held") li.append(" ", ...heldActions(tr.model));
-      if (c === "aside fallback-none") li.append(" ", fallbackAction(tr.model));
       if (c === "aside there" && tr.there) thereFold(li, tr.there);
       return li;
     }));
@@ -4819,44 +4814,6 @@ function routingPage(part) {
     : /^remote MegaPie didn't take this key/.test(e) ? t("That computer's MegaPie didn't take this key — use one of its gateway keys in this provider")
     : /^couldn't reach the remote MegaPie/.test(e) ? t("Couldn't reach that computer's MegaPie — check that it is running and its address")
     : t("Couldn't read the routing there: {error}", { error: e });
-
-  // fallbackWanted is the provider a request ended on, when it ended on
-  // an error a fallback takes — rate limited, out of quota or credit,
-  // overloaded, down, slow — with no fallback set for it, the agent having
-  // asked for its model, not a group: null otherwise. jimlee0824v2 on X:
-  // OpenCode Zen Free's DeepSeek ran out after a few requests, the agent
-  // stopped on the 429, and the backup they asked for, a group to go on
-  // to, is the provider's Fallback, under Advanced, where they didn't
-  // find it.
-  const FALLS_OVER = new Set(["rate", "quota", "credit", "overloaded", "slow"]);
-  function fallbackWanted(r) {
-    const tr = r.tries.at(-1);
-    if (!r.done || r.group || !tr?.done || tryOk(tr) || tr.gone) return null;
-    if (!(tr.status === 429 || tr.status >= 500 || FALLS_OVER.has(tr.fail))) return null;
-    if ([...r.order, ...(r.left || [])].some((x) => x.fallback)) return null;
-    const w = tried(r, tr);
-    if (!w || w.fallback || !w.provider) return null;
-    // as the provider is now: one given a fallback since asks for none
-    const p = providers?.providers?.find((x) => x.id === w.provider);
-    if (providers && (!p || p.fallback?.length || decideOnly(p))) return null;
-    return { id: w.provider, name: p?.name || w.name || w.provider, w };
-  }
-  // fallbackAction opens the provider's editor at its Fallback, Advanced
-  // open, where a model or a routing group is picked
-  function fallbackAction(id) {
-    const b = el("button", "link", t("Set a fallback"));
-    b.onclick = async () => {
-      advanced = { of: id, open: true };
-      await toProvider(id);
-      // an editor first drawn waits for advgroups.js (app.js advMod)
-      await advMod();
-      if (editing !== id) return;
-      const q = document.querySelector(".editor .fallback input");
-      q?.scrollIntoView({ block: "center" });
-      q?.focus(NO_SCROLL);
-    };
-    return b;
-  }
 
   // heldActions are a held request's report's buttons: Copy Report, and
   // the folder it is kept in, on this computer only
@@ -7324,13 +7281,13 @@ function routingPage(part) {
   }
   // what a strategy does with a conversation and its cache (affinity.go)
   const GROUP_HOW = {
-    "": "A new conversation uses the quota that resets first, then stays on that account to keep its cache. When the quota is nearly used up, the next turn moves on before a request fails. An error or an expired cache moves it too.",
-    order: "Always uses the first provider. When none of its accounts can take a request, the next provider takes over, and the turn after it recovers goes back. Changing account or provider may rebuild the cache.",
+    "": "Prefer available quota that resets soonest. Keep the same account for the conversation when possible.",
+    order: "Use the first available member in list order.",
     rotate: "Every turn goes to the next provider. Tool calls stay within the same turn. Each change may rebuild the cache and use more quota.",
   };
   const POOL_HOW = {
-    "": "a conversation keeps its account until its quota runs low, a request fails or the cache expires",
-    order: "uses the first, moves on when it fails and goes back once it recovers",
+    "": "keeps the conversation on its account while quota and cache allow",
+    order: "uses the first available account or key",
     rotate: "used directly, changes account every turn, which may rebuild the cache",
   };
   const routeName = (routing) => t((ROUTINGS.find(([id]) => id === (routing || "")) || ROUTINGS[0])[1]);
@@ -7412,7 +7369,7 @@ function routingPage(part) {
     hubEl.title = t("Replay");
     hubEl.setAttribute("aria-label", hubEl.title);
     flow.append(hubEl, lines);
-    details.append(meta, rule, el("p", "sg-how", t(GROUP_HOW[g.routing || ""])), flow);
+    details.append(meta, rule, el("p", "sg-how", t(GROUP_HOW[g.routing || ""]) + " " + t("Only confirmed account quota exhaustion can switch a request to another account in this group, once, before the reply starts. All other errors go to the client.")), flow);
     for (const id of members) {
       const line = el("div", "sg-line"), name = el("label"), check = el("input");
       check.type = "checkbox";
@@ -7424,13 +7381,13 @@ function routingPage(part) {
       if (pool) who.append(el("small", "sub", poolCount(pool) + " · " + routeName(pool.routing)));
       name.append(check, icon(info.get(id)?.icon || "generic"), who);
       const { pips, seats } = seatPips(g, id, pool);
-      const node = { label: name, seats, mode: pool?.routing || "", took: el("span", "sg-took"), out: el("span", "sg-out") };
+      const node = { label: name, seats, mode: pool?.routing || "", took: el("span", "sg-took") };
       // one the gateway wouldn't try now has no route to draw: it says why
       const routed = seats.length > 0;
       if (check.checked && routed) nodes.set(id, node);
       else line.classList.add("off");
       if (check.checked && !routed) node.took.textContent = info.get(id)?.off ? t("switched off") : t("unavailable now");
-      line.append(name, pips, node.out, node.took);
+      line.append(name, pips, node.took);
       for (const d of [-1, 1]) {
         const button = el("button", "text", d < 0 ? "↑" : "↓");
         button.setAttribute("aria-label", t(d < 0 ? "Move up" : "Move down") + " " + label(id));

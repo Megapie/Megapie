@@ -162,15 +162,12 @@ func TestClaudeTUILateMessagePromptNotTold(t *testing.T) {
 	}
 	wantBilled(t, u, 8, 829, 1154857)
 }
-
-// The translated route's tries (#5115): Gemini answering with only its
-// reasoning, asked again three times, and a cut reply's continuation.
-func TestRetriedReplyTellsLastPrompt(t *testing.T) {
+func TestEmptyReplyBillsOnePrompt(t *testing.T) {
 	gem := func(text string, thought bool) string {
 		return fmt.Sprintf(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":%q,"thought":%t}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500000,"cachedContentTokenCount":380000,"candidatesTokenCount":10}}`+"\n\n", text, thought)
 	}
 	for _, a := range []struct{ name, path, body string }{
-		{"chat", "/v1/chat/completions", `{"model":"gem/gemini-3.8-flash","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"chat", "/v1/chat/completions", `{"model":"gem/gemini-3.8-flash","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`},
 		{"anthropic", "/v1/messages", `{"model":"gem/gemini-3.8-flash","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		t.Run(a.name, func(t *testing.T) {
@@ -180,7 +177,7 @@ func TestRetriedReplyTellsLastPrompt(t *testing.T) {
 				io.ReadAll(r.Body)
 				calls++
 				w.Header().Set("Content-Type", "text/event-stream")
-				if calls <= 3 {
+				if calls == 1 {
 					io.WriteString(w, gem("Let me see.", true))
 					return
 				}
@@ -189,19 +186,26 @@ func TestRetriedReplyTellsLastPrompt(t *testing.T) {
 			t.Cleanup(up.Close)
 			saveGem(t, up.URL, "gemini-3.8-flash")
 			code, body := post(t, a.path, a.body)
-			if code != 200 || calls != 4 || !strings.Contains(body, "hello") {
-				t.Fatalf("not asked past three empty replies: %d calls, %d %s", calls, code, body)
+			if code != 200 || calls != 1 || !strings.Contains(body, "empty reply") || strings.Contains(body, "hello") {
+				t.Fatalf("empty reply: %d calls, %d %s", calls, code, body)
+			}
+			if rows := usage.Load(time.Time{}); len(rows) != 1 || rows[0].Input != 120000 || rows[0].CacheRead != 380000 || rows[0].Output != 10 || rows[0].RetriedRequest() {
+				t.Fatalf("empty reply: %+v", rows)
+			}
+			code, body = post(t, a.path, a.body)
+			if code != 200 || calls != 2 || !strings.Contains(body, "hello") {
+				t.Fatalf("new request: %d calls, %d %s", calls, code, body)
 			}
 			if a.name == "chat" {
 				if u := chatUsageOf(body); u["prompt_tokens"] != 500000.0 {
-					t.Errorf("client prompt_tokens %v, want the last try's 500000, not the four tries' sum", u["prompt_tokens"])
+					t.Errorf("client prompt_tokens %v, want 500000 for this request", u["prompt_tokens"])
 				}
 			} else {
 				wantPrompt(t, anthUsageOf(t, body), 120000, 0, 380000)
 			}
 			records := usage.Load(time.Time{})
-			if len(records) != 1 || records[0].Input != 4*120000 || records[0].CacheRead != 4*380000 {
-				t.Errorf("ledger %+v, want each of the four tries billed", records)
+			if len(records) != 2 || records[1].Input != 120000 || records[1].CacheRead != 380000 || records[1].Output != 10 || records[1].RouteID == records[0].RouteID {
+				t.Errorf("two separately billed requests: %+v", records)
 			}
 		})
 	}
@@ -209,7 +213,7 @@ func TestRetriedReplyTellsLastPrompt(t *testing.T) {
 
 // A later try or round whose prompt reads nothing from the cache tells its
 // own zero, not the earlier request's reads, which are billed once.
-func TestLaterTryZeroCacheReadNotTold(t *testing.T) {
+func TestLaterRequestZeroCacheReadNotTold(t *testing.T) {
 	start := func(input, read int) string {
 		return fmt.Sprintf(`{"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"output_tokens":0}}}`, input, read)
 	}
@@ -219,16 +223,20 @@ func TestLaterTryZeroCacheReadNotTold(t *testing.T) {
 			whole: []string{start(11, 0), anthText("lo"), anthStop(4)},
 		}
 		body := continuationChatServer(t, "m", f)
+		if f.calls() != 1 || !strings.Contains(body, "hel") || !strings.Contains(body, "error") {
+			t.Fatalf("cut: %s, calls %d", body, f.calls())
+		}
+		body = chatClientRequest(t, "m")
 		if f.calls() != 2 {
 			t.Fatalf("calls = %d, want 2", f.calls())
 		}
 		u := chatUsageOf(body)
 		details, _ := u["prompt_tokens_details"].(map[string]any)
 		if u["prompt_tokens"] != 11.0 || details["cached_tokens"] != 0.0 {
-			t.Errorf("client told %v, want the continuation's prompt 11 with nothing cached", u)
+			t.Errorf("client told %v, want the new request's prompt 11 with nothing cached", u)
 		}
-		if r := usage.Load(time.Time{}); len(r) != 1 || r[0].Input != 18 || r[0].CacheRead != 100 {
-			t.Errorf("ledger %+v, want input 7+11, the cut try's 100 reads once", r)
+		if r := usage.Load(time.Time{}); len(r) != 2 || r[0].Input != 7 || r[0].CacheRead != 100 || r[1].Input != 11 || r[1].CacheRead != 0 || r[0].RouteID == r[1].RouteID {
+			t.Fatalf("separate input and reads: %+v", r)
 		}
 	})
 }

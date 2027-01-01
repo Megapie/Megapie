@@ -91,10 +91,7 @@ func (u *staleUpstream) serve(c net.Conn) {
 	}
 }
 
-// A request that finds the vendor's keep-alive connection dropped is sent
-// again at once on a new one, by the transport, as one try: not failed as
-// a 502 and asked again after a second's pause (#2136).
-func TestDroppedKeepAliveIsAskedAgainAtOnce(t *testing.T) {
+func TestDroppedKeepAliveReturns502Once(t *testing.T) {
 	fresh(t)
 	up := newStaleUpstream(t)
 	if err := provider.Save(provider.Provider{ID: "a", Name: "A", Key: "k", Models: []string{"m"}, Responses: "http://" + up.ln.Addr().String() + "/v1"}); err != nil {
@@ -103,7 +100,7 @@ func TestDroppedKeepAliveIsAskedAgainAtOnce(t *testing.T) {
 	s := New()
 	gw := httptest.NewServer(s.Handler())
 	t.Cleanup(gw.Close)
-	ask := func() {
+	ask := func(want int, word string) {
 		t.Helper()
 		res, err := http.Post(gw.URL+"/v1/responses", "application/json", strings.NewReader(`{"model":"a/m","stream":false,"input":"hi"}`))
 		if err != nil {
@@ -111,24 +108,51 @@ func TestDroppedKeepAliveIsAskedAgainAtOnce(t *testing.T) {
 		}
 		b, _ := io.ReadAll(res.Body)
 		res.Body.Close()
-		if res.StatusCode != 200 || !strings.Contains(string(b), "hello") {
+		if res.StatusCode != want || !strings.Contains(string(b), word) {
 			t.Fatalf("got %d %s", res.StatusCode, b)
 		}
 	}
-	ask() // the connection's first request: answered, and kept alive
-	ask() // goes on the kept connection, which drops it
-	if got := up.asked.Load(); got != 3 {
-		t.Fatalf("upstream asked %d times, want 3 (the dropped one again on a new connection)", got)
+	ask(200, "hello")
+	ask(502, "error")
+	if got := up.asked.Load(); got != 2 {
+		t.Fatalf("upstream saw %d requests, want two", got)
 	}
 	if up.keyed.Load() {
-		t.Fatal("the vendor was sent an X-Idempotency-Key: the mark is for Go's transport only")
+		t.Fatal("injected X-Idempotency-Key")
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 1 {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 502 {
 		var said []string
 		for _, tr := range r.Tries {
 			said = append(said, fmt.Sprintf("%d %s", tr.Status, tr.Error))
 		}
-		t.Fatalf("the dropped connection took %d tries (%s), want 1: sent again by the transport at once", len(r.Tries), strings.Join(said, "; "))
+		t.Fatalf("the dropped connection took %d tries (%s), want 1 with 502", len(r.Tries), strings.Join(said, "; "))
+	}
+}
+
+func TestCallerIdempotencyKeyDoesNotReplayDroppedUpload(t *testing.T) {
+	fresh(t)
+	up := newStaleUpstream(t)
+	s := New()
+	t.Cleanup(s.client.CloseIdleConnections)
+	for turn := range 2 {
+		req, err := http.NewRequestWithContext(t.Context(), "POST", "http://"+up.ln.Addr().String()+"/v1/responses", strings.NewReader("one turn"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if turn == 1 {
+			req.Header.Set("X-Idempotency-Key", "client-token")
+		}
+		res, err := s.client.Do(req)
+		if res != nil {
+			io.Copy(io.Discard, res.Body)
+			res.Body.Close()
+		}
+		if turn == 0 && (err != nil || res == nil || res.StatusCode != 200) {
+			t.Fatalf("initial request: %v, %v", res, err)
+		}
+		if turn == 1 && (err == nil || !up.keyed.Load() || up.asked.Load() != 2) {
+			t.Fatalf("connection lost: err=%v, keyed=%v, received %d turns for two calls", err, up.keyed.Load(), up.asked.Load())
+		}
 	}
 }

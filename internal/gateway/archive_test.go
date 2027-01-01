@@ -167,8 +167,6 @@ type longVendor struct{}
 
 func (longVendor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	b, _ := io.ReadAll(r.Body)
-	// Words that don't repeat: the same few words over and over with no
-	// break is a loop the loop guard ends (#1489).
 	var sb strings.Builder
 	for i := 0; sb.Len() < 450_000; i++ {
 		fmt.Fprintf(&sb, "word%d ", i)

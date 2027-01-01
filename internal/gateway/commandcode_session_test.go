@@ -144,41 +144,24 @@ func TestCommandCodeSessionHeader(t *testing.T) {
 	})
 }
 
-// #10934: HTTP 400 {"error":{"code":"session_id_required"}} fails over to
-// another provider in a routing group (even across protocol translation),
-// tries other providers ahead of same-provider mates, rests no key, and on a
-// lone provider returns immediately without retrying in place.
-func TestCommandCodeSessionIDRequiredGroupFailover(t *testing.T) {
+func TestCommandCodeSessionIDRequiredGoesToClient(t *testing.T) {
 	const errBody = `{"error":{"code":"session_id_required","message":"Missing CommandCode-Session-Id header"}}`
 
-	// Classifier precision
-	if !sessionIDRequired(400, []byte(errBody)) {
-		t.Fatal("400 error.code=session_id_required not classified")
-	}
-	if !sessionIDRequired(400, []byte(`{"type":"error","error":{"type":"session_id_required","message":"missing"}}`)) {
-		t.Fatal("400 error.type=session_id_required not classified")
-	}
 	for _, tc := range []struct {
 		code int
 		body string
 	}{
+		{400, `{"type":"error","error":{"type":"session_id_required","message":"missing"}}`},
 		{400, `{"error":{"code":"invalid_request_error","message":"bad param"}}`},
-		{403, errBody},
-		{500, errBody},
-		{400, `not json`},
+		{403, errBody}, {500, errBody}, {400, "not json"},
 	} {
-		if sessionIDRequired(tc.code, []byte(tc.body)) {
-			t.Fatalf("falsely classified %d %s", tc.code, tc.body)
-		}
+		checkErrorOutput(t, tc.code, []byte(tc.body))
 	}
-	// passing() must NOT retry session_id_required in place on the same candidate
-	if _, ok := readError([]byte(errBody)).passing(400, http.Header{}, 0); ok {
-		t.Fatal("passing() wants to retry session_id_required in place")
-	}
+	checkErrorOutput(t, 400, []byte(errBody))
 
 	// Group failover: [commandcode key1, commandcode key2, backup/m]
 	// -> backup answers immediately before trying commandcode key2, and no commandcode key rests.
-	t.Run("group failover skips mates and rests nobody", func(t *testing.T) {
+	t.Run("group returns the first error", func(t *testing.T) {
 		fresh(t)
 		var mu sync.Mutex
 		var ccKeys []string
@@ -202,26 +185,21 @@ func TestCommandCodeSessionIDRequiredGroupFailover(t *testing.T) {
 		}
 		b := &scripted{replies: []reply{{200, "", chatOK}}}
 		scriptedOn(t, "backup", provider.Chat, b)
-		if err := provider.SaveGroup(provider.Group{
-			Name:    "cc-fallback",
-			Members: []string{"cc/m1", "backup/m"},
-			Routing: provider.Ordered,
-		}); err != nil {
-			t.Fatal(err)
-		}
+		change(t, "backup", func(p *provider.Provider) { p.Models = []string{"m1"} })
+		orderedTestGroup(t, "m1", "cc/m1", "backup/m1")
 		s := New()
-		code, body := postAs(t, s, "", `{"model":"group/cc-fallback","messages":[{"role":"user","content":"hi"}]}`)
+		code, body := postAs(t, s, "", `{"model":"auto/m1","messages":[{"role":"user","content":"hi"}]}`)
 		mu.Lock()
 		nCC := len(ccKeys)
 		mu.Unlock()
-		if code != http.StatusOK || b.n != 1 || nCC != 1 {
+		if code != 400 || body != errBody || b.n != 0 || nCC != 1 {
 			t.Fatalf("group: %d %s (cc asked %d times, backup %d)", code, body, nCC, b.n)
 		}
 		r := lastRoute(s)
-		if len(r.Tries) != 2 || r.Tries[0].Status != http.StatusBadRequest || r.Status != http.StatusOK {
+		if len(r.Tries) != 1 || r.Tries[0].Status != 400 || r.Status != 400 {
 			t.Fatalf("route %d, tries %+v", r.Status, r.Tries)
 		}
-		if f := r.Tries[0]; f.Rest != nil && f.Rest.By != "off" {
+		if f := r.Tries[0]; f.Rest != nil {
 			t.Fatalf("cc try rested %+v", f.Rest)
 		}
 		for _, rid := range restingNow(t) {
@@ -231,52 +209,19 @@ func TestCommandCodeSessionIDRequiredGroupFailover(t *testing.T) {
 		}
 	})
 
-	// Cross-protocol translation: Anthropic client -> Command Code Chat 400 session_id_required -> Anthropic backup
-	t.Run("cross-protocol translation preserves session_id_required failover", func(t *testing.T) {
+	t.Run("translation keeps session_id_required", func(t *testing.T) {
 		fresh(t)
-		ccUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			io.ReadAll(r.Body)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			io.WriteString(w, errBody)
-		}))
-		defer ccUp.Close()
-		anthUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			io.ReadAll(r.Body)
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, `{"id":"msg_ok","type":"message","role":"assistant","model":"m2","content":[{"type":"text","text":"fallback ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}`)
-		}))
-		defer anthUp.Close()
-		if err := provider.Save(provider.Provider{
-			ID: "cc", Name: "Command Code", Preset: "commandcode", Key: "k1",
-			Chat: ccUp.URL + "/provider/v1", Models: []string{"m1"},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := provider.Save(provider.Provider{
-			ID: "anth", Name: "Anthropic", Key: "k2",
-			Anthropic: anthUp.URL, Models: []string{"m2"},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := provider.SaveGroup(provider.Group{
-			Name:    "cc-anth",
-			Members: []string{"cc/m1", "anth/m2"},
-			Routing: provider.Ordered,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		s := New()
-		req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"group/cc-anth","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
-		req.Header.Set("Content-Type", "application/json")
-		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "fallback ok") {
-			t.Fatalf("translated group: %d %s", rec.Code, rec.Body.String())
+		cc := &scripted{replies: []reply{{400, "application/json", errBody}}}
+		spare := &scripted{replies: []reply{{200, "application/json", chatOK}}}
+		scriptedOn(t, "cc", provider.Chat, cc)
+		change(t, "cc", func(p *provider.Provider) { p.Preset = "commandcode" })
+		scriptedOn(t, "anth", provider.Anthropic, spare)
+		orderedTestGroup(t, "m", "cc/m", "anth/m")
+		code, body := sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)
+		if code != 400 || !strings.Contains(body, "session_id_required") || !strings.Contains(body, "Missing CommandCode-Session-Id header") || cc.n != 1 || spare.n != 0 {
+			t.Fatalf("HTTP %d, cc=%d spare=%d: %s", code, cc.n, spare.n, body)
 		}
 	})
-
-	// Lone provider: returns 400 immediately, asked once, rests nobody
 	t.Run("lone provider returns immediately without retry or rest", func(t *testing.T) {
 		fresh(t)
 		asked := 0

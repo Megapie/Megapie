@@ -66,11 +66,7 @@ func sendTo(s *Server, path, body string) (int, string) {
 
 const codexAsk = `{"model":"group/g","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
 
-// Codex asking a group whose first member's safety filter refuses with
-// nothing said gets the next member's answer, not an empty reply it asks
-// again for five times (#248); the member that refused doesn't rest, and
-// what its refusal cost is logged as failed.
-func TestRefusalFailsOverToTheNextMember(t *testing.T) {
+func TestRefusalPreservesUsageWithoutSwitching(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", anthropicRefusal}}}
 	b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
@@ -84,47 +80,41 @@ func TestRefusalFailsOverToTheNextMember(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	refusalGroup(t, "a/m", "b/m")
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(codexAsk))
+	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(strings.Replace(codexAsk, "group/g", "auto/m", 1)))
 	req.Header.Set(SessionHeader, "override-session")
 	req.Header.Set("Session_id", "native-session")
 	s.Handler().ServeHTTP(rec, req)
 	code, body := rec.Code, rec.Body.String()
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "content_filter") || a.n != 1 || b.n != 1 {
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "content_filter") || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Usage) != 2 || r.Usage[0].Provider != "a" || r.Usage[0].CacheRead != 237000 || r.Usage[0].CacheWrite != 47000 || r.Usage[0].Output != 2 || r.Usage[1].Provider != "b" || r.Usage[1].Output != 4 {
+	if len(r.Usage) != 1 || r.Usage[0].Provider != "a" || r.Usage[0].CacheRead != 237000 || r.Usage[0].CacheWrite != 47000 || r.Usage[0].Output != 2 {
 		t.Fatalf("refusal and answer accounting: %+v", r.Usage)
 	}
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[0].Status != 400 || r.Status != 200 {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[0].Status != 200 || r.Status != 200 {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 	if _, ok := restOf("a"); ok || s.resting("a") {
 		t.Fatal("a refusal set the member aside")
 	}
 	recs := usage.Load(time.Time{})
-	if len(recs) != 2 || recs[0].Provider != "a" || recs[0].Status != 400 || recs[0].CacheRead != 237000 || recs[0].Output != 2 ||
-		recs[1].Provider != "b" || recs[1].Status != 200 {
+	if len(recs) != 1 || recs[0].Provider != "a" || recs[0].Status != 200 || recs[0].CacheRead != 237000 || recs[0].Output != 2 {
 		t.Fatalf("usage: %+v", recs)
 	}
 
-	if recs[0].Error == "" || recs[0].Error != keepMsg(r.Tries[0].Error) || recs[1].Error != "" {
-		t.Fatalf("refusal reason missing or leaked into the successful attempt: %+v", recs)
-	}
-
 	for i, r := range recs {
-		if r.Session != "override-session" || r.NativeSession != "native-session" || r.RequestID != []string{"req-a", "req-b"}[i] || r.Endpoint != "/v1/responses → /v1/messages" {
+		if r.Session != "override-session" || r.NativeSession != "native-session" || r.RequestID != "req-a" || r.Endpoint != "/v1/responses → /v1/messages" {
 			t.Fatalf("attempt %d lost request identity: %+v", i, r)
 		}
 	}
 
-	if recs[0].ResponseID != "" || recs[1].ResponseID != "resp_m2" {
-		t.Fatalf("only the delivered reply has a client response ID: %+v", recs)
+	if recs[0].ResponseID == "" || recs[0].ResponseID == "resp_m2" {
+		t.Fatalf("missing delivered response ID: %+v", recs)
 	}
-
 	for _, rec := range recs {
 		if rec.RouteID != r.ID || rec.RouteID == 0 {
 			t.Fatalf("usage route %d, want %d", rec.RouteID, r.ID)
@@ -137,9 +127,9 @@ func TestRefusalFailsOverToTheNextMember(t *testing.T) {
 	b = &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "a/m", "b/m")
-	code, body = sendTo(New(), "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"refusal"`) || a.n != 1 || b.n != 1 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body = sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, `"refusal"`) || a.n != 1 || b.n != 0 {
 		t.Fatalf("messages: %d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 
@@ -149,16 +139,14 @@ func TestRefusalFailsOverToTheNextMember(t *testing.T) {
 	b = &scripted{replies: []reply{{200, "", `{"id":"m2","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"from b"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "a/m", "b/m")
-	code, body = sendTo(New(), "/v1/messages", `{"model":"group/g","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"refusal"`) || a.n != 1 || b.n != 1 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body = sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, `"refusal"`) || a.n != 1 || b.n != 0 {
 		t.Fatalf("whole: %d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 }
 
-// OpenAI's content_filter, by Chat Completions' finish_reason or a
-// Responses reply incomplete for it, fails over the same way.
-func TestContentFilterFailsOver(t *testing.T) {
+func TestContentFilterGoesToClient(t *testing.T) {
 	for _, x := range []struct {
 		name  string
 		setup func(t *testing.T, s *scripted)
@@ -168,7 +156,7 @@ func TestContentFilterFailsOver(t *testing.T) {
 	}{
 		{"chat to codex", func(t *testing.T, s *scripted) { scriptedOn(t, "a", provider.Chat, s) }, chatFiltered, "/v1/responses", codexAsk},
 		{"chat to chat", func(t *testing.T, s *scripted) { scriptedOn(t, "a", provider.Chat, s) }, chatFiltered, "/v1/chat/completions",
-			`{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+			`{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
 		{"responses to codex", func(t *testing.T, s *scripted) { responsesOn(t, "a", s) }, responsesFiltered, "/v1/responses", codexAsk},
 		{"responses failed", func(t *testing.T, s *scripted) { responsesOn(t, "a", s) },
 			sse(`event: response.created`+"\n"+`data: {"type":"response.created","response":{"id":"resp_1"}}`,
@@ -176,7 +164,7 @@ func TestContentFilterFailsOver(t *testing.T) {
 			"/v1/responses", codexAsk},
 		{"chat whole", func(t *testing.T, s *scripted) { scriptedOn(t, "a", provider.Chat, s) },
 			`{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":null},"finish_reason":"content_filter"}]}`, "/v1/chat/completions",
-			`{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`},
+			`{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			fresh(t)
@@ -188,10 +176,10 @@ func TestContentFilterFailsOver(t *testing.T) {
 			b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 			x.setup(t, a)
 			scriptedOn(t, "b", provider.Anthropic, b)
-			refusalGroup(t, "a/m", "b/m")
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
-			code, body := sendTo(s, x.path, x.ask)
-			if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "content_filter") || a.n != 1 || b.n != 1 {
+			code, body := sendTo(s, x.path, strings.Replace(x.ask, "group/g", "auto/m", 1))
+			if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "content_filter") || a.n != 1 || b.n != 0 {
 				t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 			}
 			if r := s.trace.routes[len(s.trace.routes)-1]; r.Tries[0].Fail != failRefused {
@@ -220,26 +208,20 @@ var chatStreamsAnswer = sse(`data: {"id":"c2","choices":[{"index":0,"delta":{"ro
 	`data: {"id":"c2","choices":[],"usage":{"prompt_tokens":44,"completion_tokens":5}}`,
 	`data: [DONE]`)
 
-// A vendor's finish code saying content_filter after its own canned
-// refusal line went out as the content (#5075) still says the turn was
-// never answered: the next member answers in the same stream, as a
-// refusal after reasoning does (refusalHandover), the line that went out
-// first staying as the reasoning of a handed-over try does. The member
-// isn't set aside: the request was refused, not the account (#248).
-func TestCannedRefusalFinishFailsOver(t *testing.T) {
+func TestCannedRefusalFinishGoesToClient(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", chatCannedRefusal}}}
 	b := &scripted{replies: []reply{{200, "text/event-stream", chatStreamsAnswer}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	refusalGroup(t, "a/m", "b/m")
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || a.n != 1 || b.n != 1 || !strings.Contains(body, "a pool is a container") || strings.Contains(body, "content_filter") {
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || a.n != 1 || b.n != 0 || body != chatCannedRefusal {
 		t.Fatalf("chat: %d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Tries[1].Fail != "" {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 	if s.resting("a") {
@@ -261,32 +243,28 @@ func TestFilterFinishAfterACallStays(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", chatStreamsAnswer}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	refusalGroup(t, "a/m", "b/m")
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if code != 200 || a.n != 1 || b.n != 0 || !strings.Contains(body, "call_1") || strings.Contains(body, "a pool is a container") {
 		t.Fatalf("chat: %d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 }
 
-// With nobody else to ask, the agent is told it was refused, as a request
-// not to send again as it is — not handed an empty reply that looks whole —
-// and the usage says it failed. An agent on Anthropic's API has the
-// vendor's refusal itself, which says so in its own words.
-func TestRefusalWithNobodyLeftIsAnError(t *testing.T) {
+func TestRefusalStaysInTheOriginalStream(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", anthropicRefusal}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
-	refusalGroup(t, "a/m")
+
 	s := New()
-	code, body := sendTo(s, "/v1/responses", codexAsk)
-	if code != 400 || !strings.Contains(body, "m refused this request (safety filter") || strings.Contains(body, "response.incomplete") || a.n != 1 {
+	code, body := sendTo(s, "/v1/responses", strings.Replace(codexAsk, "group/g", "a/m", 1))
+	if code != 200 || !strings.Contains(body, "content_filter") || !strings.Contains(body, "response.incomplete") || a.n != 1 {
 		t.Fatalf("%d %s (a %d)", code, body, a.n)
 	}
-	if recs := usage.Load(time.Time{}); len(recs) != 1 || recs[0].Status != 400 || recs[0].CacheRead != 237000 {
+	if recs := usage.Load(time.Time{}); len(recs) != 1 || recs[0].Status != 200 || recs[0].CacheRead != 237000 {
 		t.Fatalf("usage: %+v", recs)
 	}
-	if r := s.trace.routes[len(s.trace.routes)-1]; r.Status != 400 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
+	if r := s.trace.routes[len(s.trace.routes)-1]; r.Status != 200 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 		t.Fatalf("route: %+v", r)
 	}
 
@@ -305,8 +283,8 @@ func TestRefusalWithNobodyLeftIsAnError(t *testing.T) {
 	fresh(t)
 	a = &scripted{replies: []reply{{200, "text/event-stream", chatFiltered}}}
 	scriptedOn(t, "a", provider.Chat, a)
-	code, body = sendTo(New(), "/v1/chat/completions", `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 400 || !strings.Contains(body, "safety filter: content_filter") || a.n != 1 {
+	code, body = sendTo(New(), "/v1/chat/completions", `{"model":"a/m","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || body != chatFiltered || a.n != 1 {
 		t.Fatalf("chat: %d %s (a %d)", code, body, a.n)
 	}
 }
@@ -325,15 +303,15 @@ func TestRefusalAfterContentPassesThrough(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "a/m", "b/m")
-	code, body := sendTo(New(), "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || body != namedAs(late, "group/g") || b.n != 0 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body := sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || body != namedAs(late, "auto/m") || a.n != 1 || b.n != 0 {
 		t.Fatalf("messages: %d %s (b %d)", code, body, b.n)
 	}
 	// translated for Codex, it is the incomplete reply it was
 	a.n = 0
-	code, body = sendTo(New(), "/v1/responses", codexAsk)
-	if code != 200 || !strings.Contains(body, "half") || !strings.Contains(body, `"content_filter"`) || b.n != 0 {
+	code, body = sendTo(New(), "/v1/responses", strings.Replace(codexAsk, "group/g", "auto/m", 1))
+	if code != 200 || !strings.Contains(body, "half") || !strings.Contains(body, `"content_filter"`) || a.n != 1 || b.n != 0 {
 		t.Fatalf("responses: %d %s (b %d)", code, body, b.n)
 	}
 
@@ -342,15 +320,15 @@ func TestRefusalAfterContentPassesThrough(t *testing.T) {
 	a = &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "a/m", "b/m")
-	code, body = sendTo(New(), "/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || body != namedAs(anthropicAnswer, "group/g") || b.n != 0 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body = sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || body != namedAs(anthropicAnswer, "auto/m") || a.n != 1 || b.n != 0 {
 		t.Fatalf("answer: %d %s (b %d)", code, body, b.n)
 	}
 	whole := `{"id":"m2","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"whole"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`
 	a.replies = []reply{{200, "", whole}}
-	code, body = sendTo(New(), "/v1/messages", `{"model":"group/g","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || strings.TrimSpace(body) != namedAs(whole, "group/g") || b.n != 0 {
+	code, body = sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || strings.TrimSpace(body) != namedAs(whole, "auto/m") || a.n != 2 || b.n != 0 {
 		t.Fatalf("whole: %d %s (b %d)", code, body, b.n)
 	}
 }
@@ -369,9 +347,9 @@ func TestRefusalMidReplyRestsNobody(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	refusalGroup(t, "a/m", "b/m")
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if code != 200 || !strings.Contains(body, "half") || !strings.Contains(body, "content_filter") || b.n != 0 {
 		t.Fatalf("chat: %d %s (b %d)", code, body, b.n)
 	}

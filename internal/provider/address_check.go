@@ -11,9 +11,9 @@ import (
 // AddressCheck carries connection options only. A check must never use a
 // provider's key, headers, client identity or alternate addresses.
 type AddressCheck struct {
-	Base, API, Proxy, ServerCA, ServerPin string
-	Remote, HTTP1, InsecureTLS            bool
-	Resolve                               map[string][]string
+	Base, API, ServerCA, ServerPin string
+	Remote, HTTP1, InsecureTLS     bool
+	Resolve                        map[string][]string
 }
 
 func (a AddressCheck) Probe(ctx context.Context) (status int, ms int64, err error) {
@@ -25,7 +25,7 @@ func (a AddressCheck) Probe(ctx context.Context) (status int, ms int64, err erro
 	if err != nil || u.Hostname() == "" || u.Scheme != "http" && u.Scheme != "https" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return 0, 0, errors.New("Invalid address")
 	}
-	p := Provider{Chat: base, Proxy: a.Proxy, HTTP1: a.HTTP1, Resolve: a.Resolve,
+	p := Provider{Chat: base, HTTP1: a.HTTP1, Resolve: a.Resolve,
 		ServerCA: a.ServerCA, ServerPin: a.ServerPin, InsecureTLS: a.InsecureTLS}
 	if a.Remote {
 		p.Preset = RemoteMagpiePreset

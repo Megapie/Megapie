@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/yetone/magpie/internal/netproxy"
 )
 
 // connectTo is an HTTP proxy that tunnels every CONNECT to addr, whatever
@@ -96,7 +94,8 @@ func TestPluginHTTP2TakesTheProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	fetch := func(proxy string) (int, string) {
-		res, err := Fetch(netproxy.With(ctx, proxy), FetchRequest{Provider: "fakeco", Model: "fake-1", NPM: "@ai-sdk/openai-compatible",
+		setPluginSystemProxy(t, proxy)
+		res, err := Fetch(ctx, FetchRequest{Provider: "fakeco", Model: "fake-1", NPM: "@ai-sdk/openai-compatible",
 			URL: "https://h2vendor.invalid:8443/v1/chat/completions", Method: "POST", Body: []byte(`{}`)})
 		if err != nil {
 			t.Fatal(err)
@@ -112,7 +111,7 @@ func TestPluginHTTP2TakesTheProxy(t *testing.T) {
 		t.Fatalf("the proxy was asked for %v, want h2vendor.invalid:8443", got)
 	}
 	if code, b := fetch("direct"); code != 502 || carried.Load() != 1 {
-		t.Fatalf("a provider set to direct: %d %q; the proxy carried %d, want it untouched", code, b, carried.Load())
+		t.Fatalf("in direct mode: %d %q; the proxy carried %d, want it untouched", code, b, carried.Load())
 	}
 	dead := "http://" + closedPort(t)
 	if code, b := fetch(dead); code != 502 || !strings.Contains(b, "proxyconnect tcp: dial tcp 127.0.0.1:") {

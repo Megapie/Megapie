@@ -141,7 +141,7 @@ func setSIWCLoginOn(user string, on bool) error {
 // account's own proxy, as its sign-in and requests did (#1663), read
 // before the account is forgotten.
 func forgetSIWCLogin(user string) error {
-	via := ViaLogin(context.Background(), ChatGPTAPIID, user)
+	via := context.Background()
 	return forgetSideLogin(ChatGPTAPIID, user, siwcSide(), func(l savedLogin) {
 		if c, ok := siwcSaved(l); ok {
 			go func() {

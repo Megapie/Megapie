@@ -119,11 +119,7 @@ func typedList(models ...string) string {
 	return `{"object":"list","data":[` + strings.Join(rows, ",") + `]}`
 }
 
-// JJ-Lin's relay (#2822), its three GPTs in the words its list used: only
-// the Chat URL was filled in, and every Codex turn with tools was OpenAI's
-// 400 of tools on Chat. A Codex turn is relayed on Responses, at the same
-// /v1, from the first try; a Chat and a Claude Code client's reach it too.
-func TestListedResponsesAskedAtTheChatURL(t *testing.T) {
+func TestListedResponsesDoesNotRedirectChatRefusals(t *testing.T) {
 	f := &typedRelay{list: typedList(
 		"gpt-6.1-sol", `["openai","chat","responses"]`,
 		"gpt-6-astra", `["openai","openai-chat","openai-response"]`,
@@ -137,15 +133,15 @@ func TestListedResponsesAskedAtTheChatURL(t *testing.T) {
 			{"/v1/messages", `{"model":"relay/` + m + `","max_tokens":100,"stream":true,"tools":[{"name":"shell","input_schema":{"type":"object","properties":{}}}],"messages":[{"role":"user","content":"hi"}]}`},
 		} {
 			code, body := postTo(t, s, x.path, x.body)
-			if code != 200 || !strings.Contains(body, "ok from responses") {
-				t.Errorf("%s %s: %d %s", m, x.path, code, body)
+			want := "/chat/completions"
+			if x.path == "/v1/responses" {
+				want = "/responses"
+				checkReply(t, code, body, 200, "ok from responses")
+			} else {
+				checkReply(t, code, body, 400, "function tools conflict")
 			}
-			got := f.took()
-			if len(got) == 0 || got[len(got)-1] != "/responses" {
-				t.Errorf("%s %s asked %v, want /responses last", m, x.path, got)
-			}
-			if x.path == "/v1/responses" && !slices.Equal(got, []string{"/responses"}) {
-				t.Errorf("%s: Codex's turn asked %v, want /responses alone", m, got)
+			if got := f.took(); !slices.Equal(got, []string{want}) {
+				t.Errorf("%s %s asked %v, want %s once", m, x.path, got, want)
 			}
 		}
 	}
@@ -202,10 +198,6 @@ func TestListedOnResponsesAlone(t *testing.T) {
 	}
 }
 
-// A list that promises more than the relay, or the channel it picked,
-// serves: a Codex turn turned away on Responses is asked on Chat, as before
-// the list was read, and the next goes straight there. One with no tools,
-// which OpenAI's Chat takes.
 func TestListedResponsesNotServed(t *testing.T) {
 	plain := `{"model":"relay/gpt-6.1-sol","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
 	for _, x := range []struct {
@@ -221,9 +213,10 @@ func TestListedResponsesNotServed(t *testing.T) {
 			f := &typedRelay{list: typedList("gpt-6.1-sol", `["openai","openai-response"]`), noResponses: x.says, status: x.status}
 			typedRelayOn(t, f, nil)
 			s := New()
-			for i, want := range [][]string{{"/responses", "/chat/completions"}, {"/chat/completions"}} {
+			for i := range 2 {
+				want := []string{"/responses"}
 				code, body := postTo(t, s, "/v1/responses", plain)
-				if got := f.took(); code != 200 || !strings.Contains(body, "ok from chat") || !slices.Equal(got, want) {
+				if got := f.took(); code != x.status || body != x.says || !slices.Equal(got, want) {
 					t.Fatalf("turn %d: %d, asked %v, want %v: %s", i+1, code, got, want, body)
 				}
 			}
@@ -233,7 +226,7 @@ func TestListedResponsesNotServed(t *testing.T) {
 	f := &typedRelay{list: typedList("gpt-6.1-sol", `["openai","openai-response"]`), noResponses: `404 page not found`, status: 404}
 	typedRelayOn(t, f, func(p *provider.Provider) { p.Responses = p.Chat })
 	code, body := postTo(t, New(), "/v1/responses", plain)
-	if got := f.took(); code == 200 || slices.Contains(got, "/chat/completions") {
+	if got := f.took(); code != 404 || body != "404 page not found" || !slices.Equal(got, []string{"/responses"}) {
 		t.Errorf("a Responses URL given: %d, asked %v: %s", code, got, body)
 	}
 }

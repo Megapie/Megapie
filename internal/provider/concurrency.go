@@ -325,6 +325,15 @@ func (p *Provider) SessionLimit() int {
 	return min(max(n, 0), MaxSessionsLimit)
 }
 
+// AccountLimited says whether p's account is held to a limit by magpie
+// before its vendor holds it: on its requests at once, a minute, its
+// conversations at once, or a share of its allowance (HoldCaps). Routing
+// alone keeps a request to one.
+func (p *Provider) AccountLimited() bool {
+	a := p.Account
+	return a != nil && (p.LaneLimit() > 0 || p.RPMLimit() > 0 || p.SessionLimit() > 0 || HoldCaps(*p, a.Agent, a.User).Holds())
+}
+
 // CheckSessions says what is wrong with a limit on conversations at once,
 // nil when nothing is.
 func CheckSessions(n int) error {

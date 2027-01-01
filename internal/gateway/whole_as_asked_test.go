@@ -104,10 +104,7 @@ func TestTranslatedWholeAskedWhole(t *testing.T) {
 	}
 }
 
-// A backend that turns a request for one body away ("Stream must be set
-// to true") is asked streamed at once, and from then on, as a relayed
-// request to it is (TestWholeReplyFromAStreamOnlyBackend).
-func TestTranslatedWholeRefusedAsksStreamed(t *testing.T) {
+func TestTranslatedWholeRefusalDoesNotSwitchToStreaming(t *testing.T) {
 	fresh(t)
 	f := &wholeRelay{streamed: "done", refuse: true}
 	up := httptest.NewServer(f)
@@ -120,12 +117,12 @@ func TestTranslatedWholeRefusedAsksStreamed(t *testing.T) {
 	for i := range 2 {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", c.path, strings.NewReader(c.body)))
-		if rec.Code != 200 || gjson.Get(rec.Body.String(), c.text).String() != "the streamed answer" {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Stream must be set to true") {
 			t.Fatalf("ask %d: HTTP %d: %s", i, rec.Code, rec.Body.String())
 		}
 	}
-	if asks := f.asks(); len(asks) != 3 || asks[0] || !asks[1] || !asks[2] {
-		t.Fatalf("the relay was asked %v (stream per ask), want refused whole once, then streamed", asks)
+	if asks := f.asks(); len(asks) != 2 || asks[0] || asks[1] {
+		t.Fatalf("the relay was asked %v (stream per ask), want two whole requests", asks)
 	}
 }
 

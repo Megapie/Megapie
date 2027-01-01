@@ -26,28 +26,27 @@ func TestCodexCompactCommandCodeInput(t *testing.T) {
 	for _, tc := range []struct {
 		name, items, reply string
 		status             int
-		retry              bool
 	}{
-		{"agent", user + agent, commandCodeInputOnly, 400, true},
-		{"one hop", user + agent, strings.Replace(commandCodeInputOnly, " (HTTP 400)", "", 1), 400, true},
-		{"reference with text", user + ref, commandCodeInputOnly, 400, true},
-		{"custom tool call", user + patch, commandCodeInputOnly, 400, true},
-		{"function call", user + call, commandCodeInputOnly, 400, true},
-		{"value", user + agent, commandCodeInputValue, 400, true},
-		{"another MegaPie's 502", user + agent, commandCodeInputValue, 502, true},
-		{"an item of the input", user + agent, strings.Replace(commandCodeInputOnly, "param: input", "param: input[1].type", 1), 400, true},
-		{"provider renamed", user + agent, strings.Replace(commandCodeInputOnly, "Command Code: ", "CC (mine): ", 1), 400, true},
-		{"no provider named", user + agent, strings.Replace(commandCodeInputOnly, "Command Code: ", "", 1), 400, true},
-		{"message alone", user, commandCodeInputOnly, 400, false},
-		{"words inside a message", `{"type":"message","role":"user","content":"agent_message item_reference"},`, commandCodeInputOnly, 400, false},
-		{"empty history after flattening", ref, commandCodeInputOnly, 400, false},
-		{"nonempty code", user + agent, strings.Replace(commandCodeInputOnly, `"type":"invalid_request_error"`, `"type":"invalid_request_error","code":"invalid_image"`, 1), 400, false},
-		{"image in a message", user + agent, strings.Replace(commandCodeInputOnly, "param: input", "param: input[0].content[1].image_url", 1), 400, false},
-		{"another parameter", user + agent, strings.Replace(commandCodeInputOnly, "param: input", "param: tools", 1), 400, false},
-		{"another input failure", user + agent, `{"error":{"message":"Invalid input","type":"invalid_request_error","param":"input"}}`, 400, false},
-		{"unauthorized", user + agent, commandCodeInputOnly, 401, false},
-		{"forbidden", user + agent, commandCodeInputOnly, 403, false},
-		{"limited", user + agent, commandCodeInputOnly, 429, false},
+		{"agent", user + agent, commandCodeInputOnly, 400},
+		{"one hop", user + agent, strings.Replace(commandCodeInputOnly, " (HTTP 400)", "", 1), 400},
+		{"reference with text", user + ref, commandCodeInputOnly, 400},
+		{"custom tool call", user + patch, commandCodeInputOnly, 400},
+		{"function call", user + call, commandCodeInputOnly, 400},
+		{"value", user + agent, commandCodeInputValue, 400},
+		{"another MegaPie's 502", user + agent, commandCodeInputValue, 502},
+		{"an item of the input", user + agent, strings.Replace(commandCodeInputOnly, "param: input", "param: input[1].type", 1), 400},
+		{"provider renamed", user + agent, strings.Replace(commandCodeInputOnly, "Command Code: ", "CC (mine): ", 1), 400},
+		{"no provider named", user + agent, strings.Replace(commandCodeInputOnly, "Command Code: ", "", 1), 400},
+		{"message alone", user, commandCodeInputOnly, 400},
+		{"words inside a message", `{"type":"message","role":"user","content":"agent_message item_reference"},`, commandCodeInputOnly, 400},
+		{"empty history after flattening", ref, commandCodeInputOnly, 400},
+		{"nonempty code", user + agent, strings.Replace(commandCodeInputOnly, `"type":"invalid_request_error"`, `"type":"invalid_request_error","code":"invalid_image"`, 1), 400},
+		{"image in a message", user + agent, strings.Replace(commandCodeInputOnly, "param: input", "param: input[0].content[1].image_url", 1), 400},
+		{"another parameter", user + agent, strings.Replace(commandCodeInputOnly, "param: input", "param: tools", 1), 400},
+		{"another input failure", user + agent, `{"error":{"message":"Invalid input","type":"invalid_request_error","param":"input"}}`, 400},
+		{"unauthorized", user + agent, commandCodeInputOnly, 401},
+		{"forbidden", user + agent, commandCodeInputOnly, 403},
+		{"limited", user + agent, commandCodeInputOnly, 429},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fake{t: t, reply: wholeSummary(provider.Responses)}
@@ -60,44 +59,28 @@ func TestCodexCompactCommandCodeInput(t *testing.T) {
 			setup(t, provider.Responses, f)
 			body := `{"model":"fake/m1","stream":true,"store":false,"prompt_cache_key":"compact-input","input":[` + tc.items + `{"type":"compaction_trigger"}]}`
 			s := New()
-			if !tc.retry {
+			for i := range 4 {
 				rec := codexPostTo(s, body)
-				// The gateway may itself retry a rate limit. It must never
-				// turn any of these into a text summary.
-				if rec.Code != tc.status || strings.Contains(string(f.got), "This is the conversation so far") || tc.status == 400 && f.calls != 1 {
-					t.Fatalf("HTTP %d, %d calls, want original %d", rec.Code, f.calls, tc.status)
+				if rec.Code != tc.status || rec.Body.String() != tc.reply || f.calls != i+1 || strings.Contains(string(f.got), "This is the conversation so far") {
+					t.Fatalf("turn %d: %d %s after %d calls", i+1, rec.Code, rec.Body, f.calls)
 				}
-				return
-			}
-			for i := range compactFailsMost + 1 {
-				rec := codexPostTo(s, body)
-				// a 502 is asked again as a server's failure first
-				if rec.Code != 200 || compactedText(t, rec.Body.String()) != "SUMMARY" || tc.status == 400 && f.calls != 2*(i+1) {
-					t.Fatalf("try %d: HTTP %d, %d calls, want the model's summary after one retry", i+1, rec.Code, f.calls)
+				if strings.Contains(tc.items, agent) && !strings.Contains(string(f.got), "Keep the count.") {
+					t.Fatalf("lost the task: %s", f.got)
 				}
-			}
-			if !commandCodeTakes(t, f.got) || !strings.Contains(string(f.got), "Two red apples.") || strings.Contains(tc.items, agent) && !strings.Contains(string(f.got), "Keep the count.") {
-				t.Fatalf("lost the task or kept a refused item: %s", f.got)
 			}
 		})
 	}
 }
 
-// A Codex subagent's own turn carries its task as an agent_message, and
-// Command Code refuses it in the same words: the turn is asked as a
-// translated one, and so are the next. A turn without such an item is the
-// refusal's to tell.
-func TestCommandCodeSubagentTurnTranslated(t *testing.T) {
+func TestCommandCodeSubagentRefusalReachesEachTurn(t *testing.T) {
 	const agent = `{"type":"agent_message","author":"/root","recipient":"/root/research","content":[{"type":"input_text","text":"Count the red apples."}]}`
 	const user = `{"type":"message","role":"user","content":[{"type":"input_text","text":"Count the red apples."}]}`
 	for _, tc := range []struct {
 		name, items, reply string
-		asked              []int // asks in all after each of two turns
-		code               int
 	}{
-		{"subagent", agent, commandCodeInputOnly, []int{2, 3}, 200},
-		{"subagent of an OpenAI model", agent, commandCodeInputValue, []int{2, 3}, 200},
-		{"no agent_message", user, commandCodeInputOnly, []int{1, 2}, 400},
+		{"subagent", agent, commandCodeInputOnly},
+		{"subagent of an OpenAI model", agent, commandCodeInputValue},
+		{"no agent_message", user, commandCodeInputOnly},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fresh(t)
@@ -105,7 +88,7 @@ func TestCommandCodeSubagentTurnTranslated(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				b, _ := io.ReadAll(r.Body)
 				asked = append(asked, b)
-				if tc.code == 400 || !commandCodeTakes(t, b) {
+				if tc.items == user || !commandCodeTakes(t, b) {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(400)
 					io.WriteString(w, tc.reply)
@@ -118,10 +101,11 @@ func TestCommandCodeSubagentTurnTranslated(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := New()
-			for i, want := range tc.asked {
+			for i := range 2 {
+				want := i + 1
 				rec := httptest.NewRecorder()
 				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"cc/m","stream":true,"store":false,"input":[`+tc.items+`]}`)))
-				if rec.Code != tc.code {
+				if rec.Code != 400 || rec.Body.String() != tc.reply {
 					t.Fatalf("turn %d: %d %s", i+1, rec.Code, rec.Body)
 				}
 				if len(asked) != want {

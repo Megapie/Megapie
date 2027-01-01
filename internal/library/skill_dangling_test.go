@@ -51,11 +51,18 @@ func TestLinkedInSkillWhoseSourceIsGone(t *testing.T) {
 	if _, err := SkillAgents("grilling", []string{"claude", "codex"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{cl, filepath.Join(h, ".codex/skills/grilling")} {
-		if _, err := os.Lstat(p); err == nil {
-			t.Errorf("%s: an agent still has a link to the gone skill", p)
+	noLink := func(after string) {
+		t.Helper()
+		for _, p := range []string{cl, filepath.Join(h, ".codex/skills/grilling")} {
+			if _, err := os.Lstat(p); err == nil {
+				t.Errorf("%s: after %s an agent has a link to the gone skill", p, after)
+			}
 		}
 	}
+	noLink("a change")
+	// nor does the sync of a start, one agent's part at a time, give one
+	ok(t)(Sync())
+	noLink("the start")
 	if _, err := os.Stat(filepath.Join(shared, "keeper/SKILL.md")); err != nil {
 		t.Errorf("another skill of the user's was touched: %v", err)
 	}

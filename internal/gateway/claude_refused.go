@@ -169,7 +169,7 @@ type begunReply struct {
 // fail ends the stream with an error, noting the status it would have been
 // answered with before the stream began, and is the status the client has.
 func (b *begunReply) fail(w http.ResponseWriter, code int, said string) int {
-	b.enc.event(Event{Kind: KError, Text: saysPassing(code, said), Status: code})
+	b.enc.event(Event{Kind: KError, Text: said, Status: code})
 	noteSaidStatus(w, code)
 	return http.StatusOK
 }

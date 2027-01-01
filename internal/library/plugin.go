@@ -96,12 +96,10 @@ type plSkill struct {
 // plLoaded is a plugin as read from its folder.
 type plLoaded struct {
 	name, description, version string
-	whole                      bool
 	skills                     []plSkill
 	servers                    []*Server
 	extensions                 []string // a Pi package's, relative to its folder
-	left                       []PluginLeft
-	claude                     []ClaudePart // Claude Code's alone (plugin_claude.go)
+	pluginParts
 }
 
 func (p *plLoaded) parts() int {
@@ -237,6 +235,17 @@ func isPlugin(dir string) bool {
 	return false
 }
 
+// notGiven are the kinds of a plugin's parts MegaPie gives no agent, each
+// with the manifest keys and the files at a plugin's root that hold it.
+var notGiven = []struct {
+	kind string
+	at   []string
+}{
+	{"commands", []string{"commands"}},
+	{"subagents", []string{"agents", "agents.json"}},
+	{"hooks", []string{"hooks", "hooks.json"}},
+}
+
 // readPlugin reads the plugin in dir. over are the fields a marketplace's
 // entry gives for it, which a plugin.json overrides; hint is the name the
 // marketplace calls it by. Its name is force when that is set (a
@@ -245,16 +254,6 @@ func isPlugin(dir string) bool {
 // ${CLAUDE_PLUGIN_ROOT} in its parts is replaced with that folder.
 func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error) {
 	man := map[string]any{}
-	hasRetired := func(m map[string]any) bool {
-		return m["hooks"] != nil || m["agents"] != nil || m["commands"] != nil
-	}
-	removed := hasRetired(over)
-	for _, part := range []string{"agents", "hooks", "commands", "hooks.json", "agents.json"} {
-		if _, err := os.Lstat(filepath.Join(dir, part)); !errors.Is(err, fs.ErrNotExist) {
-			removed = true
-			break
-		}
-	}
 	claudeMan := false
 	var claudeKeys map[string]any // Claude Code's manifest, as it reads it
 	if m, err := readJSONFile(filepath.Join(dir, ".claude-plugin", "plugin.json")); err == nil {
@@ -267,15 +266,14 @@ func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error)
 	}
 	// Codex's own manifest (#7255) names the same parts the same way: skills,
 	// mcpServers. Claude Code's fields win where both name one.
-	if cx, err := readJSONFile(filepath.Join(dir, ".codex-plugin", "plugin.json")); err == nil {
-		removed = removed || hasRetired(cx)
-		for k, v := range cx {
-			if _, ok := man[k]; !ok && k != "hooks" {
-				man[k] = v
-			}
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	cx, err := readJSONFile(filepath.Join(dir, ".codex-plugin", "plugin.json"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
+	}
+	for k, v := range cx {
+		if _, ok := man[k]; !ok && k != "hooks" {
+			man[k] = v
+		}
 	}
 	ag, _, err := agyManifest(dir)
 	if err != nil {
@@ -327,8 +325,19 @@ func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error)
 	leave := func(what, why string) { p.left = append(p.left, PluginLeft{What: what, Why: why}) }
 	// whole is whether Claude Code is given it as its folder (nativeWhole):
 	// it then runs what no other agent does (plugin_claude.go)
-	p.whole = claudeMan && len(p.extensions) == 0 && !removed && !hasRetired(ag) && !hasRetired(man)
-	whole := p.whole
+	p.whole = claudeMan && len(p.extensions) == 0
+	for _, k := range notGiven {
+		own := slices.ContainsFunc(k.at, func(at string) bool {
+			_, err := os.Lstat(filepath.Join(dir, at))
+			return !errors.Is(err, fs.ErrNotExist) || claudeKeys[at] != nil || cx[at] != nil || ag[at] != nil
+		})
+		// what the marketplace says is in none of its files, which can go whole
+		said := slices.ContainsFunc(k.at, func(at string) bool { return over[at] != nil })
+		if own || said {
+			leave(k.kind, partsGiven)
+		}
+		p.whole = p.whole && !own
+	}
 	// skills
 	seen := map[string]bool{}
 	for _, rel := range append([]string{"skills"}, pathsOf(man["skills"])...) {
@@ -376,7 +385,7 @@ func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error)
 	for _, v := range manifestList(man["mcpServers"]) {
 		switch x := v.(type) {
 		case string:
-			if whole && mcpBundle(x) {
+			if claudeMan && mcpBundle(x) {
 				continue // Claude Code's: claudeOwn names it
 			}
 			// a manifest naming ./.mcp.json names the file already read
@@ -418,7 +427,7 @@ func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error)
 	}
 	// what Claude Code alone takes, from the plugin whole, and what no agent
 	// here does
-	if whole {
+	if claudeMan {
 		p.claude = append(p.claude, claudeOwn(dir, claudeKeys, p.servers, sub, name)...)
 		said := map[ClaudePart]bool{} // a file read twice says it once
 		p.claude = slices.DeleteFunc(p.claude, func(x ClaudePart) bool {
@@ -428,7 +437,7 @@ func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error)
 		})
 	}
 	for _, k := range []string{"lspServers", "outputStyles", "themes", "monitors"} {
-		if man[k] != nil && (!whole || claudeKeys[k] == nil) {
+		if man[k] != nil && claudeKeys[k] == nil {
 			leave(k, noAgentReads)
 		}
 	}
@@ -438,7 +447,7 @@ func readPlugin(dir, hint, force string, over map[string]any) (*plLoaded, error)
 		leave("sidecars", "programs Antigravity keeps running in the background: MegaPie gives it none")
 	}
 	if ag != nil {
-		for _, f := range []string{"agents.json", "rules.json", "skills.json", "auth.json", "remote_auth.json"} {
+		for _, f := range []string{"rules.json", "skills.json", "auth.json", "remote_auth.json"} {
 			if isFile(filepath.Join(dir, f)) {
 				leave(f, "Antigravity's own file, which MegaPie doesn't read")
 			}
@@ -812,9 +821,10 @@ func marketSource(s map[string]any) (Source, string) {
 }
 
 func candidateOf(pl *plLoaded, dir string, over map[string]any) PluginCandidate {
+	claude, left := pl.given(pl.whole)
 	return PluginCandidate{Name: pl.name, Description: pl.description, Version: pl.version,
 		Skills: len(pl.skills), MCP: len(pl.servers), Extensions: len(pl.extensions),
-		Left: pl.left, ClaudeOnly: pl.claude, dir: dir, over: over}
+		Left: left, ClaudeOnly: claude, dir: dir, over: over}
 }
 
 var pluginProbes = struct {
@@ -1146,9 +1156,12 @@ func installPlugin(l *Library, pl *plLoaded, dir, input, pick, entry string, age
 		b.Left = append(b.Left, PluginLeft{What: what, Why: why})
 		skipped = append(skipped, Problem{What: "plugin:" + pl.name, Error: what + ": " + why})
 	}
-	b.Left = append(b.Left, pl.left...)
-	for _, k := range pl.left {
-		skipped = append(skipped, Problem{What: "plugin:" + pl.name, Error: k.What + ": " + k.Why})
+	_, left := pl.given(pl.whole)
+	b.Left = append(b.Left, left...)
+	if old == nil || old.Hash != b.Hash || old.Entry != b.Entry { // the files it had leave out what they did
+		for _, k := range left {
+			skipped = append(skipped, Problem{What: "plugin:" + pl.name, Error: k.What + ": " + k.Why, Unfit: true})
+		}
 	}
 	// a name another item has is given this plugin's name before it
 	free := func(name, key string, previous map[string][]string, taken func(string) bool, ok func(string) bool) (string, bool) {
@@ -1472,26 +1485,27 @@ func (l *Library) pluginsView() []PluginView {
 			// magpie's own install of it is Native's
 			v.ClaudeNative = id
 		}
-		// the parts the user took out one by one aren't listed as its
+		// the parts the user took out one by one aren't listed as its, nor
+		// are a closed section's
+		noSkill := func(n string) bool { s := l.skill(n); return s == nil || s.Bundle != b.Name }
+		noServer := func(n string) bool { s := l.server(n); return s == nil || s.Bundle != b.Name }
 		c := *b
-		c.Skills = slices.DeleteFunc(slices.Clone(b.Skills), func(n string) bool {
-			s := l.skill(n)
-			gone := s == nil || s.Bundle != b.Name
-			if gone {
+		c.Skills = slices.DeleteFunc(slices.Clone(b.Skills), noSkill)
+		c.MCP = slices.DeleteFunc(slices.Clone(b.MCP), noServer)
+		v.Plugin = &c
+		back := l.whole()
+		for _, n := range b.Skills {
+			if noSkill(n) {
 				v.Missing = append(v.Missing, "skill "+n)
 			}
-			return gone
-		})
-		c.MCP = slices.DeleteFunc(slices.Clone(b.MCP), func(n string) bool {
-			s := l.server(n)
-			gone := s == nil || s.Bundle != b.Name
-			if gone {
+		}
+		for _, n := range b.MCP {
+			if noServer(n) {
 				v.Missing = append(v.Missing, "MCP server "+n)
 			}
-			return gone
-		})
-		v.Plugin = &c
-		v.claudeView()
+		}
+		back()
+		v.partsView()
 		out = append(out, v)
 	}
 	return out

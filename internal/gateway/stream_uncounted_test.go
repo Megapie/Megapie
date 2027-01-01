@@ -50,8 +50,8 @@ func TestUncountedEmptyReplyFails(t *testing.T) {
 			if !strings.Contains(msg+body, "empty reply") {
 				t.Errorf("failure says %q, want the empty reply's words", msg)
 			}
-			if n.Load() < 2 {
-				t.Errorf("asked %d times, want it asked again before failing", n.Load())
+			if n.Load() != 1 {
+				t.Errorf("asked %d times, want one failure with no retry", n.Load())
 			}
 		})
 	}
@@ -66,8 +66,8 @@ func TestUncountedResponsesReplyFails(t *testing.T) {
 	if code == 200 && (!strings.Contains(body, "empty reply") || strings.Contains(body, "message_stop")) {
 		t.Fatalf("status %d, want the empty reply's error and no message_stop: %s", code, body)
 	}
-	if n.Load() < 2 {
-		t.Errorf("asked %d times, want it asked again before failing", n.Load())
+	if n.Load() != 1 {
+		t.Errorf("asked %d times, want one failure with no retry", n.Load())
 	}
 }
 

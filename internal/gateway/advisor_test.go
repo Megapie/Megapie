@@ -283,15 +283,7 @@ func TestAdvisorNamedByAGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, g := range []provider.Group{
-		{ID: "mine", Name: "Mine", Members: []string{"ds/deepseek-v4.1-flash", "relay/claude-opus-5-5", "other/claude-opus-5-5"}, Routing: provider.Ordered},
-		{ID: "elsewhere", Name: "Elsewhere", Members: []string{"other/claude-opus-5-5"}, Routing: provider.Ordered},
-		{ID: "vendor", Name: "Vendor", Members: []string{"relay/claude-sonnet-5-5", "ds/deepseek-v4.1-flash"}, Routing: provider.Ordered},
-	} {
-		if err := provider.SaveGroup(g); err != nil {
-			t.Fatal(err)
-		}
-	}
+	orderedTestGroup(t, "claude-opus-5-5", "relay/claude-opus-5-5", "other/claude-opus-5-5")
 	found := "group/" + provider.AutoGroupID("claude-opus-5-5")
 	if _, ms, ok := provider.FindGroup(found); !ok || len(ms) < 2 {
 		t.Fatalf("no found group for claude-opus-5-5: %v %v", ok, ms)
@@ -302,10 +294,10 @@ func TestAdvisorNamedByAGroup(t *testing.T) {
 		{"a found group's lead and advisor", "auto/claude-opus-5-5", "auto/claude-opus-5-5", "claude-opus-5-5"},
 		{"a found group's advisor, 1M", "relay/claude-sonnet-5-5", "auto/claude-opus-5-5[1m]", "claude-opus-5-5"},
 		{"a found group's advisor at an effort", "relay/claude-sonnet-5-5", "auto/claude-opus-5-5:high", "claude-opus-5-5"},
-		{"a group's Claude member on the provider", "relay/claude-sonnet-5-5", "group/mine", "claude-opus-5-5"},
-		{"a group's first Claude member there", "relay/claude-opus-5-5", "group/vendor", "claude-sonnet-5-5"},
-		{"a group with no member on the provider", "relay/claude-sonnet-5-5", "group/elsewhere", ""},
-		{"a group's advisor for a vendor's model", "ds/deepseek-v4.1-flash", "group/mine", ""},
+		{"a group's Claude member on the provider", "relay/claude-sonnet-5-5", found, "claude-opus-5-5"},
+		{"a group's first Claude member there", "relay/claude-opus-5-5", found, "claude-opus-5-5"},
+		{"a group with no member on the provider", "ds/deepseek-v4.1-flash", found, ""},
+		{"a group's advisor for a vendor's model", "ds/deepseek-v4.1-flash", "auto/claude-opus-5-5", ""},
 	} {
 		var start string
 		for _, effort := range []string{"high", "low", "max"} {

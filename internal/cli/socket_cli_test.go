@@ -53,9 +53,9 @@ func TestProviderSetCodexSocketEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range []struct {
-		value, want  string
-		socket, shun bool
-	}{{"off", "off", false, false}, {"auto", "auto", true, true}, {"on", "on", true, false}, {"default", "", true, true}} {
+		value, want string
+		socket      bool
+	}{{"off", "off", false}, {"auto", "auto", true}, {"on", "on", true}, {"default", "", true}} {
 		out, err := runOut(t, "provider", "set", "codex", "socket="+c.value)
 		if err != nil {
 			t.Errorf("socket=%s: %v (%s)", c.value, err, out)
@@ -69,8 +69,8 @@ func TestProviderSetCodexSocketEntry(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if socket, shun := provider.SocketTurn(req); socket != c.socket || shun != c.shun {
-			t.Errorf("socket=%s: transport %v, shun %v, want %v and %v", c.value, socket, shun, c.socket, c.shun)
+		if socket := provider.SocketTurn(req); socket != c.socket {
+			t.Errorf("socket=%s: transport %v, want %v", c.value, socket, c.socket)
 		}
 		if provider.SocketRelay(req) {
 			t.Errorf("socket=%s: ChatGPT was treated as a relay", c.value)

@@ -141,7 +141,7 @@ const WIDE = () => {
 const stops = [
   ["agents"], ["providers"], ["routing"], ["groups"], ["discover"], ["gateway"], ["library"], ["plugins"],
   ["usage", 0], ["usage", 1], ["usage", 2],
-  ...["general", "usage", "network", "models", "privacy", "sync", "plugins", "about"].map((s) => ["settings", s]),
+  ...["general", "usage", "network", "privacy", "sync", "plugins", "about"].map((s) => ["settings", s]),
 ];
 
 const runs = [...["en", "zh"].map((lang) => [lang, 375]), ["en", 390], ["en", 430]];

@@ -71,15 +71,8 @@ type Route struct {
 	imageTurn     string
 	imageCaller   string
 	imageProvider string
-	// turn: a request of an agent's turn, for the notification that it is
-	// done (turns); dirOf, the folder its body says, read once as a turn
-	// starts; tools, whether its reply called a tool; offFeed, it left
-	// the trace unfinished (drop, trim) and the route-events feed was
-	// told it went, so it hears no more of it
-	turn    bool
-	offFeed bool
-	dirOf   func() string
-	tools   *toolScan
+	offFeed       bool
+	dirOf         func() string
 	// window: the context window of the model the try under way went to,
 	// known as it goes out, so a request still answering shows how full
 	// its window is (livePrompt) and not only once it is done
@@ -143,12 +136,7 @@ type Route struct {
 	// set on it (Call.CapHeld), for the page to say in the reader's
 	// language which window, its use and the cap, and where to change it
 	CapHeld *Weighed `json:"capHeld,omitempty"`
-	// Fail: why the failure the agent was told failed (toldFail), set
-	// when it was an earlier try's than the last (Try.Earlier, or every
-	// account after it passed over by a middleware): the request's row
-	// pairs Status with it, not with the last try's own Fail (danzi002 on
-	// Discord: an earlier account's 529 server_is_overloaded read
-	// "529 · quota used up" beside the last account's usage limit)
+	// Preserved for older records that returned an earlier failure.
 	Fail string `json:"fail,omitempty"`
 	// Canceled: the agent canceled the request before it was answered
 	// (usage.CanceledBy). Its agent saw no error, so it isn't one of
@@ -504,10 +492,6 @@ type Weighed struct {
 	// place up, nil while each has a request out (saidSessionsFull)
 	SessionsFull int        `json:"sessionsFull,omitempty"`
 	SessionsFree *time.Time `json:"sessionsFree,omitempty"`
-	// Busy: the load its plugin reported for the model, a percent over
-	// the user's settings.BusyLoad, so it was tried after every ready
-	// candidate that isn't (restLast)
-	Busy float64 `json:"busy,omitempty"`
 	// CreditsFirst: such an account (Credits) the user set to spend its
 	// credits before another account: all but used up, it keeps its
 	// place, new conversations and kept ones included
@@ -634,11 +618,6 @@ type Try struct {
 	Reviewed string `json:"reviewed,omitempty"`
 	Rest     *Rest  `json:"rest,omitempty"`  // how long it now sits out; none when it was the last to try
 	Again    int64  `json:"again,omitempty"` // ms waited before it was tried again, the last one left
-	// Passed: it failed with others left, and its provider passes errors
-	// to the agent as they come (provider.Provider.PassErrors): nobody
-	// else was asked and nobody rests for that setting, whatever the
-	// error was
-	Passed bool `json:"passed,omitempty"`
 	// Kept: Again was waited though others were left, because the
 	// conversation is kept on this one for what its vendor cached of it,
 	// so it is asked once more before it moves (keptAgain, jiabubu)
@@ -819,9 +798,6 @@ func weighedAt(c *candidate, p *provider.Provider, wg *weighing, fallback bool, 
 	if n, ok := wg.window[c.restID()]; ok {
 		w.Context = n
 	}
-	if sinks(p.Sink, p.Routing) {
-		markSunk(&w, c)
-	}
 	return w
 }
 
@@ -838,8 +814,6 @@ type trace struct {
 	// bodies are the last requests' masked bodies, for their prompts'
 	// text (PromptText): in memory only, never in the history
 	bodies []keptBody
-	// toolRuns are the turns running a tool, for Keep awake (busy.go)
-	toolRuns toolRuns
 	// folders: each session's folder, as its requests said it last, for
 	// the requests that don't say it (a title, a topic check)
 	folders map[string]sessionFolder
@@ -967,6 +941,12 @@ func callerKeyOf(ctx context.Context) (id, name string) {
 		return "", ""
 	}
 	return who.KeyID, who.KeyName
+}
+
+func dirOf(proto provider.Protocol, body []byte) func() string {
+	return func() string {
+		return factsOf(proto, body).dir
+	}
 }
 
 func (t *trace) begin(r Route) *Route {
@@ -1160,12 +1140,6 @@ func (t *trace) update(r *Route, f func(r *Route)) {
 		if (r.Status >= 400 || r.Error != "") && !r.Canceled {
 			t.totals.Errors++
 		}
-		t.toolRuns.end(r, time.Now())
-		// read: the scan's context is its request's, which keeps the
-		// request on it (inflight's unrouted watch) and so its body; a
-		// socket turn's is the whole conversation, in memory, and 60
-		// routes are kept
-		r.tools = nil
 		if keepsRoutes() {
 			go saveRoute(r.snapshot())
 		}

@@ -13,38 +13,30 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// unreachable answers every request as a relay does that can't reach its
-// own upstream (heng91 on #1894: a relay behind a proxy that was off).
-type unreachable struct{ n atomic.Int32 }
-
-func (u *unreachable) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	io.ReadAll(r.Body)
-	u.n.Add(1)
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusServiceUnavailable)
-	io.WriteString(w, `{"error":{"type":"api_error","message":"upstream connect error or disconnect/reset before headers"}}`)
-}
-
-// An agent closed while magpie waits to ask a failing upstream again (#1894,
-// heng91: the Claude Code or Codex window closed while its relay was down)
-// ends the request there: the upstream is asked nothing more, the route is
-// over with nothing in flight, and its last try says the agent left in the
-// pause, so the Routing page doesn't end its story on a retry that never
-// came. Both pauses: the last one left asked again, and a group's members
-// asked again in turn (pauseAlive).
-func TestAgentGoneInTheRetryPause(t *testing.T) {
+func TestAgentGoneDuringUpstreamRequest(t *testing.T) {
 	for _, group := range []bool{false, true} {
-		name := "last one left"
+		name := "direct"
 		if group {
-			name = "group replan"
+			name = "group"
 		}
 		t.Run(name, func(t *testing.T) {
 			fresh(t)
-			old := retryPause
-			retryPause = 2 * time.Second // the pause the agent leaves in
-			t.Cleanup(func() { retryPause = old })
-			up := &unreachable{}
-			srv := httptest.NewServer(up)
+			var sends atomic.Int32
+			started, closed := make(chan struct{}), make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				if sends.Add(1) != 1 {
+					w.WriteHeader(503)
+					return
+				}
+				close(started)
+				select {
+				case <-r.Context().Done():
+					close(closed)
+				case <-time.After(5 * time.Second):
+					t.Error("client cancellation did not reach upstream")
+				}
+			}))
 			t.Cleanup(srv.Close)
 			model := "a/m"
 			for _, id := range []string{"a", "b"} {
@@ -52,12 +44,9 @@ func TestAgentGoneInTheRetryPause(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := int32(1)
 			if group {
-				if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-					t.Fatal(err)
-				}
-				model, want = "group/g", 2
+				orderedTestGroup(t, "m", "a/m", "b/m")
+				model = "auto/m"
 			}
 			s := New()
 			gw := httptest.NewServer(s.Handler())
@@ -76,21 +65,18 @@ func TestAgentGoneInTheRetryPause(t *testing.T) {
 				}
 			}()
 			// every candidate has failed once: magpie is in its pause
-			deadline := time.Now().Add(10 * time.Second)
-			for up.n.Load() < want && time.Now().Before(deadline) {
-				time.Sleep(5 * time.Millisecond)
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("request never reached upstream")
 			}
-			if up.n.Load() != want {
-				t.Fatalf("upstream asked %d times before the pause, want %d", up.n.Load(), want)
-			}
-			// and its answer has been read: the last try says how long the
-			// pause is (a fixed sleep here cancelled the last try still in
-			// flight on a loaded runner)
-			if !inPause(s, int(want), 10*time.Second) {
-				t.Fatal("the last try never started its pause")
-			}
-			cancel() // the agent's window is closed
+			cancel()
 			<-ended
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("upstream still open")
+			}
 			// the route ends at once, not when the pause would have
 			var r Route
 			for wait := time.Now().Add(time.Second); ; time.Sleep(5 * time.Millisecond) {
@@ -102,10 +88,8 @@ func TestAgentGoneInTheRetryPause(t *testing.T) {
 					break
 				}
 			}
-			// and nobody is asked again once the pause has gone by
-			time.Sleep(3 * retryPause)
-			if n := up.n.Load(); n != want {
-				t.Errorf("upstream asked %d times after the agent left, want %d", n, want)
+			if n := sends.Load(); n != 1 || len(r.Tries) != 1 {
+				t.Fatalf("after cancellation: %d upstream calls and %d attempts", n, len(r.Tries))
 			}
 			if !r.Done || r.Status != 499 {
 				t.Fatalf("route done %v status %d, want done 499", r.Done, r.Status)
@@ -115,31 +99,9 @@ func TestAgentGoneInTheRetryPause(t *testing.T) {
 					t.Errorf("a try still in flight: %+v", tr)
 				}
 			}
-			last := r.Tries[len(r.Tries)-1]
-			if last.Again == 0 || !last.Gone {
-				t.Errorf("last try %+v: want its pause and that the agent left in it", last)
-			}
-			if group && last.Replan == 0 {
-				t.Errorf("last try %+v: want the group's replan", last)
+			if last := r.Tries[0]; last.Status != 499 || last.Again != 0 || last.Replan != 0 {
+				t.Fatalf("canceled attempt: %+v", last)
 			}
 		})
 	}
-}
-
-// inPause tells whether the last route's tries number n and the last of
-// them waits to be asked again, polled for up to within.
-func inPause(s *Server, n int, within time.Duration) bool {
-	for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		s.trace.mu.Lock()
-		ok := false
-		if k := len(s.trace.routes); k > 0 {
-			tries := s.trace.routes[k-1].Tries
-			ok = len(tries) == n && tries[n-1].Again > 0
-		}
-		s.trace.mu.Unlock()
-		if ok {
-			return true
-		}
-	}
-	return false
 }

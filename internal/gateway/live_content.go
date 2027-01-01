@@ -15,15 +15,15 @@ import (
 // so it would read more events as more written. Content is counted in the
 // agent's protocol, translated replies too, as what the agent received.
 //
-// Only a stream is counted: a whole JSON reply arrives at once and has
-// nothing to show while it is out, and counting it would hold a copy of
-// it. An event is decoded and dropped; only its content's length stays,
-// so it is decoded by decodeJSONFacts, which reads a plain string in
-// place: every event of every stream is read here, and json.Unmarshal
-// cost a Chat chunk ~16 allocations. What isn't known counts 0.
+// An event is decoded and dropped; only its content's length stays, so it
+// is decoded by decodeJSONFacts, which reads a plain string in place: every
+// event of every stream is read here, and json.Unmarshal cost a Chat chunk
+// ~16 allocations. What isn't known counts 0. A whole JSON reply arrives at
+// once and has nothing to show while it is out: it is kept as it came, and
+// read once it is asked what its content came to (content).
 
-// liveLineMost is the longest SSE line kept across writes: one longer is
-// not counted rather than held.
+// liveLineMost is the longest SSE line kept across writes, and the longest
+// whole reply: one longer is not counted rather than held.
 const liveLineMost = 1 << 20
 
 // liveContentCounter counts a reply's content bytes, event by event.
@@ -31,12 +31,14 @@ type liveContentCounter struct {
 	proto provider.Protocol
 	// known: the first write said whether this is a stream (sse)
 	known, sse bool
-	// part: a line cut by the end of a write, until its end comes
+	// part: a line cut by the end of a write, until its end comes; all that
+	// came of a whole reply
 	part []byte
 	// data: the data lines of the event being read
 	data []byte
 	// skip: the line being read is too long, and is passed over to its end
-	skip  bool
+	skip bool
+	// total is a stream's content so far, 0 for a whole reply
 	total int64
 }
 
@@ -55,16 +57,13 @@ func (c *liveContentCounter) add(p []byte) {
 		c.sse = p[i] != '{' && p[i] != '['
 	}
 	if !c.sse {
+		c.keep(p)
 		return
 	}
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
-			if !c.skip && len(c.part)+len(p) <= liveLineMost {
-				c.part = append(c.part, p...)
-			} else {
-				c.part, c.skip = c.part[:0], true
-			}
+			c.keep(p)
 			return
 		}
 		line := p[:i]
@@ -83,6 +82,16 @@ func (c *liveContentCounter) add(p []byte) {
 		}
 		c.line(bytes.TrimSuffix(line, []byte{'\r'}))
 		c.part = c.part[:0]
+	}
+}
+
+// keep adds p to what is held until its end comes, no more than
+// liveLineMost.
+func (c *liveContentCounter) keep(p []byte) {
+	if !c.skip && len(c.part)+len(p) <= liveLineMost {
+		c.part = append(c.part, p...)
+	} else {
+		c.part, c.skip = c.part[:0], true
 	}
 }
 
@@ -126,6 +135,23 @@ func (c *liveContentCounter) flush() {
 	c.part = nil
 	c.event()
 	c.data = nil
+}
+
+// content is what the content of the reply came to, a stream's or a whole
+// one's, once no more of it comes.
+func (c *liveContentCounter) content() int64 {
+	if c.sse {
+		c.flush()
+		return c.total
+	}
+	if c.proto == provider.Gemini { // whole, it is one chunk
+		return int64(liveContentOf(c.proto, bytes.TrimSpace(c.part)))
+	}
+	n := 0
+	for _, e := range wholeEvents(c.proto, c.part) {
+		n += liveContentOf(c.proto, raw(e.data))
+	}
+	return int64(n)
 }
 
 // liveContentOf is the content bytes of one event, read by its protocol.

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/yetone/magpie/internal/proc"
 )
 
 // heldInstance is the open lock file of the magpie that holds its
@@ -95,8 +97,9 @@ func retakeInstance() {
 	}
 }
 
-// handoffAlive is whether the process pid runs.
+// handoffAlive is whether the process pid runs. One that has ended can be
+// signalled until its starter collects it, which some never do.
 func handoffAlive(pid int) bool {
 	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
+	return errors.Is(err, syscall.EPERM) || err == nil && proc.StartStamp(pid) != ""
 }

@@ -250,7 +250,7 @@ func (l *Library) putPlugins(in []*CarriedPlugin, stage string) (fetch []*Carrie
 			fail(err)
 			continue
 		}
-		problems = append(problems, skipped...)
+		problems = append(problems, Failed(skipped)...)
 		if p := l.plugin(c.Name); p != nil {
 			if c.Version != "" {
 				p.Version = c.Version
@@ -307,7 +307,7 @@ func fetchPlugins(in []*CarriedPlugin, res *Result) {
 			}
 		}
 		res.Problems = append(res.Problems, r.Problems...)
-		res.Problems = append(res.Problems, r.Skipped...)
+		res.Problems = append(res.Problems, Failed(r.Skipped)...)
 	}
 }
 

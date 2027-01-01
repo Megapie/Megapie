@@ -71,7 +71,7 @@ func serveHub(in io.Reader, out io.Writer, base, id string) error {
 	// no timeout of the bridge's own: the router ends a call at its
 	// server's call timeout, and holds one while the user is asked
 	c := &http.Client{Transport: direct()}
-	b := &bridge{base: base, path: gateway.HubMCPPath + url.PathEscape(id), title: "MegaPie's MCP router", stream: true, client: c, out: out, most: 96 << 20, keepSession: true}
+	b := &bridge{base: base, path: gateway.HubMCPPath + url.PathEscape(id), title: "MegaPie's MCP router", stream: true, client: c, out: out, keepSession: true}
 	var once sync.Once
 	b.initialized = func(sid string) {
 		once.Do(func() { events.Go(func() { hubEvents(ctx, b, sid) }) })

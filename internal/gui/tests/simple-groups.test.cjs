@@ -123,7 +123,7 @@ for (const engine of ["chromium","webkit"]) test("An open group plays its own ac
   await group.waitFor();
   assert.equal(await page.getByRole("button",{name:/路由示例|Routing example/}).count(),0);
   await watchPips(page);
-  const took=(...rows)=>rows.map(r=>(zh?"第 "+r.join("、")+" 轮":"Turn "+r.join(", ")));
+  const took=(...rows)=>rows.map(r=>!r.length?"":(zh?"第 "+r.join("、")+" 轮":"Turn "+r.join(", ")));
   const played=async(expected,...rows)=>{
     await page.waitForFunction(n=>lit.length>=n&&!document.querySelector(".sg-flow .ps-dot"),expected.split(" ").length,{timeout:20000});
     assert.equal(await page.evaluate(()=>lit.splice(0).join(" ")),expected);
@@ -133,12 +133,16 @@ for (const engine of ["chromium","webkit"]) test("An open group plays its own ac
   await group.locator(".sg-title").click();
   await group.getByText(zh?"快用完":"nearly used up",{exact:true}).first().waitFor();
   await played("A2 A2! A1 A1! B1",[1,2,3],[4]);
+  assert.equal(await group.locator(".ps-wire").first().evaluate(e=>getComputedStyle(e).stroke!=="none" && e.getTotalLength()>0),true);
+  assert.equal(await group.locator(".ps-wires").evaluate(e=>getComputedStyle(e).pointerEvents),"none");
   // the turns were made up: the accounts say their own quota again
   const quota=zh?["1\n5 天后重置","2\n2 天后重置"]:["1\nresets in 5d","2\nresets in 2d"];
   assert.deepEqual((await group.locator(".sg-pips").first().locator(".sg-pip").allInnerTexts()).map(s=>s.replace(/\s*\n\s*/g,"\n")),quota);
-  assert.match(await group.locator(".sg-how").innerText(),zh?/留在原账号，保住缓存/:/stays on that account to keep its cache/);
+  const how=await group.locator(".sg-how").innerText();
+assert.match(how,zh?/同一对话尽量沿用原账号/:/Keep the same account for the conversation/);
+assert.match(how,zh?/确认账号额度耗尽、回复尚未开始.*组内换一次账号.*其他错误直接返回给客户端/:/Only confirmed account quota exhaustion.*once, before the reply starts.*All other errors go to the client/);
   await group.locator('[data-seg="order"]').click();
-  await played("A2 A2x A1 A1x B1 A2",[1,2,4],[3]);
+  await played("A2",[1,2,3,4],[]);
   await group.locator('[data-seg="rotate"]').click();
   await played("A2 B1 A2! A1 B2",[1,3],[2,4]);
   // read again, it stays where it ended; with motion reduced it never moves
@@ -163,6 +167,7 @@ for (const engine of ["chromium","webkit"]) test("A ticked provider the gateway 
   await page.reload();
   await page.locator(".sg-title").click();
   await page.getByText("已关闭",{exact:true}).waitFor();
+  await page.waitForFunction(()=>!document.querySelector(".sg-details").getAnimations().length);
   assert.deepEqual((await page.locator(".sg-took").allInnerTexts()).slice(1),["已关闭","当前不可用"]);
   assert.equal(await page.locator(".sg-flow .ps-wire").count(),1);
   assert.deepEqual(errors,[]);

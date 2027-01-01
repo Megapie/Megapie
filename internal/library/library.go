@@ -38,6 +38,9 @@ type Library struct {
 	// Applied is what magpie wrote into each agent, so that what it takes
 	// away is only ever its own.
 	Applied map[string]*Applied `json:"applied,omitempty"`
+	// Replaced are the servers of the agents' own that one of the Library's
+	// by the same name has the place of (own_entries.go)
+	Replaced []ownEntry `json:"replaced,omitempty"`
 	// Icons are the icons of the servers added from the market, by what
 	// each runs, for the page to show them by
 	Icons map[string]string `json:"icons,omitempty"`
@@ -345,6 +348,32 @@ func loadSections(state sections.State) (*Library, error) {
 	if !state.Enabled {
 		return nil, ErrDisabled
 	}
+	l, err := loadWhole()
+	if err != nil {
+		return nil, err
+	}
+	l.restrict(state)
+	return l, nil
+}
+
+// loadOpen is load for what the agents have by their own commands, which is
+// taken out of them once the Library is closed: there is nothing in it then.
+func loadOpen() (*Library, error) {
+	state, err := sections.Read()
+	if err != nil {
+		return nil, err
+	}
+	l, err := loadWhole()
+	if err != nil {
+		return nil, err
+	}
+	l.restrict(state)
+	return l, nil
+}
+
+// loadWhole is the library for a change to work on and a sync to write:
+// what the closed sections hold is in it (withheld).
+func loadWhole() (*Library, error) {
 	l, err := readSaved()
 	if err != nil {
 		return nil, err
@@ -363,7 +392,6 @@ func loadSections(state sections.State) (*Library, error) {
 	for _, p := range l.Projects {
 		l.pruneSkillsOff(p) // a project's off of a skill no longer on for that agent (project_scope.go, #8592)
 	}
-	l.restrict(state)
 	noteRouterName(l) // the router's skill's name, for the Sessions page (skill_router.go)
 	return l, nil
 }
@@ -529,12 +557,13 @@ func changeAs(f func(l *Library) error, mcp bool) (*Result, error) {
 }
 
 func changeLocked(f func(l *Library) error, mcp bool) (*Result, error) {
-	if mcp && !sections.On("mcp") {
-		return nil, ErrDisabled
-	}
 	mu.Lock()
 	defer mu.Unlock()
-	l, err := load()
+	state := sections.Current()
+	if !state.Enabled || mcp && !state.Allows("mcp") {
+		return nil, ErrDisabled
+	}
+	l, err := loadWhole()
 	if err != nil {
 		return nil, err
 	}
@@ -545,7 +574,9 @@ func changeLocked(f func(l *Library) error, mcp bool) (*Result, error) {
 	if err := f(l); err != nil {
 		return nil, err
 	}
-	l.foldBeside() // a skill that went in beside itself (skill_beside.go)
+	if state.Allows("skills") {
+		l.foldBeside() // a skill that went in beside itself (skill_beside.go)
+	}
 	l.heal()
 	if err := l.save(); err != nil {
 		return nil, err
@@ -553,12 +584,13 @@ func changeLocked(f func(l *Library) error, mcp bool) (*Result, error) {
 	pruneServerIcons(l) // a server's own icon it no longer has (server_icon.go)
 	var res *Result
 	if mcp && was != nil && bytes.Equal(was, l.beyondMCP()) {
-		res = l.syncMCPOnly()
+		res = l.syncMCPOnly(state)
 	} else {
-		res = l.sync()
+		res = l.sync(state)
 	}
 	// a plugin given to or taken from an agent with plugins of its own
 	// is installed or taken out there in the background (plugin_native.go)
+	l.restrict(state)
 	l.kickNative()
 	return res, l.save()
 }

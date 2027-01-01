@@ -484,7 +484,7 @@ const claudeExploreEnv = "CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP"
 // (gateway.AutoModeAnswered: a Claude model on Anthropic's own API or the
 // Claude subscription): each one shown to the agents in catalogs (Claude
 // Code, Claude Desktop whose Code tab is Claude Code, T3 Code's instance of
-// it), each member of a routing group, each provider's fallback, and each
+// it), each member of a routing group, and each
 // of models (those it is set to), judged where it resolves to. One that
 // isn't turns the review off, as /model can take a session there, and
 // 2.1.322 with its telemetry off then has no check at all.
@@ -494,14 +494,7 @@ func claudeReviewed(catalogs []string, models ...string) bool {
 		shown, _ := provider.CatalogFor(c)
 		entries = append(entries, shown...)
 	}
-	answered := func(p provider.Provider, model string) bool {
-		if !gateway.AutoModeAnswered(p, model) {
-			return false
-		}
-		return !slices.ContainsFunc(provider.FallbackModels(p), func(m provider.Member) bool {
-			return !gateway.AutoModeAnswered(m.Provider, m.Model)
-		})
-	}
+	answered := gateway.AutoModeAnswered
 	every := func(ms []provider.Member) bool {
 		return len(ms) > 0 && !slices.ContainsFunc(ms, func(m provider.Member) bool { return !answered(m.Provider, m.Model) })
 	}
@@ -1074,7 +1067,7 @@ func claudeAt(at place, path string, stale *string) *Agent {
 			return false
 		}
 		was := strings.TrimSuffix(stashShared()[mainKey], "[1m]")
-		return was != "" && isMagpie(was) && strings.TrimSuffix(mainModel(), "[1m]") == was
+		return strings.Contains(was, "/") && strings.TrimSuffix(mainModel(), "[1m]") == was
 	}
 
 	// the value shown: the catalog ref while routed, else Claude's own model.
@@ -2433,6 +2426,11 @@ func claudeAt(at place, path string, stale *string) *Agent {
 		forgetValues(peeked)
 		return nil
 	}
+	// stray says a model v kept from beside the endpoint base is one an
+	// older magpie left there (dropStray), not the user's to get back
+	// (roswellcsy on X: it came back as their ANTHROPIC_MODEL with every
+	// Disconnect). An endpoint of the user's own may name its models so.
+	stray := func(base, v string) bool { return base == "" && claudeMagpieModel(v) }
 	// unroute takes magpie's endpoint and models out of Claude Code's env
 	// and puts back the endpoint and token the stash kept from before magpie
 	// was wired in; it answers the model Claude Code was on then, for
@@ -2464,18 +2462,9 @@ func claudeAt(at place, path string, stale *string) *Agent {
 		if err := putClouds(); err != nil {
 			return "", err
 		}
-		if !routed() {
-			// magpie's, left at a gateway address since changed: its
-			// endpoint, key and models all go, as set("") takes them
-			if keyOurs() {
-				keys := make([]string, len(claudeEnv))
-				for i, k := range claudeEnv {
-					keys[i] = "env." + k
-				}
-				if err := edit.DelJSON(path, keys...); err != nil {
-					return "", err
-				}
-			}
+		// magpie's key at an address the gateway has left is as much
+		// magpie's: what the user had comes back in its place
+		if !routed() && !keyOurs() {
 			return "", dropStray()
 		}
 		// the alias magpie wrote for its main model (mainWord) means a tier
@@ -2524,18 +2513,19 @@ func claudeAt(at place, path string, stale *string) *Agent {
 			stashKeys = append(stashKeys, at.key("claude.env."+k))
 		}
 		peeked := peek(stashKeys...)
-		was := peeked[at.key("claude.model")]
+		base, was := peeked[at.key("claude.base_url")], peeked[at.key("claude.model")]
+		if stray(base, was) {
+			was = ""
+		}
 		var back []edit.KV
 		for _, k := range claudeOwnEnv {
 			// one the user set again since is theirs as it is
-			// one of magpie's kept by an older magpie as the user's is no
-			// model of their endpoint's (roswellcsy on X)
-			if v := peeked[at.key("claude.env."+k)]; v != "" && rawEnv(k) == "" && !(contains(claudeModelEnv, k) && claudeMagpieModel(v)) {
+			if v := peeked[at.key("claude.env."+k)]; v != "" && rawEnv(k) == "" && !(contains(claudeModelEnv, k) && stray(base, v)) {
 				back = append(back, edit.KV{Path: "env." + k, Value: v})
 			}
 		}
-		if u := peeked[at.key("claude.base_url")]; u != "" {
-			back = append(back, edit.KV{Path: "env.ANTHROPIC_BASE_URL", Value: u})
+		if base != "" {
+			back = append(back, edit.KV{Path: "env.ANTHROPIC_BASE_URL", Value: base})
 		}
 		if t := peeked[at.key("claude.auth_token")]; t != "" {
 			back = append(back, edit.KV{Path: "env.ANTHROPIC_AUTH_TOKEN", Value: t})
@@ -2603,12 +2593,9 @@ func claudeAt(at place, path string, stale *string) *Agent {
 						at.key("claude.auth_token"): env("ANTHROPIC_AUTH_TOKEN"),
 					}
 					for _, k := range claudeOwnEnv {
-						// as the user wrote it, never respelled; one of
-						// magpie's own left there is not theirs to get back
-						// (roswellcsy on X: it came back as their
-						// ANTHROPIC_MODEL with every Disconnect)
+						// as the user wrote it, never respelled
 						v := rawEnv(k)
-						if contains(claudeModelEnv, k) && claudeMagpieModel(v) {
+						if contains(claudeModelEnv, k) && stray(env("ANTHROPIC_BASE_URL"), v) {
 							v = ""
 						}
 						kept[at.key("claude.env."+k)] = v
@@ -2856,9 +2843,17 @@ func claudeAt(at place, path string, stale *string) *Agent {
 		return writeCaps(models...)
 	}
 
+	// on: Claude Code sends its requests to magpie's gateway, has the key
+	// magpie gave it for one since moved, or, both written over since, is
+	// left on the main model magpie wrote
+	on := func() bool {
+		main := stashShared()[mainKey]
+		return routed() || keyOurs() || main != "" && claudeSameModel(provider.ClaudeRead(get()), main)
+	}
 	fields := []Field{{
 		Key: "model", Label: "model",
 		Get: get,
+		on:  on,
 		// a session asks for the model it began with, or its /model's, in
 		// a request that doesn't say which: the gateway can't give an open
 		// one the new model without undoing a pick made in it. So it's
@@ -3349,6 +3344,10 @@ func claudeAt(at place, path string, stale *string) *Agent {
 		// installed, on Anthropic's endpoint, where this brings back the
 		// endpoint, token and model the user had
 		Unwire: func() error {
+			// the model there is magpie's as magpie wrote it, or by its
+			// provider/model name, in the catalog now or not; any other
+			// was picked since, and stays
+			mine := on() && (model() == "" || wroteWord() || strings.Contains(get(), "/"))
 			was, err := unroute()
 			if err != nil {
 				return err
@@ -3371,13 +3370,13 @@ func claudeAt(at place, path string, stale *string) *Agent {
 					return err
 				}
 			}
-			// the model left alone where magpie had none to take over
 			switch {
-			case was != "" && !isMagpie(was):
+			case !mine:
+			case was != "":
 				if err := edit.SetJSON(path, edit.KV{Path: "model", Value: was}); err != nil {
 					return err
 				}
-			case isMagpie(get()):
+			default:
 				if err := edit.DelJSON(path, "model"); err != nil {
 					return err
 				}

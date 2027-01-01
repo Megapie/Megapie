@@ -8,7 +8,7 @@ function libraryMCP(shared) {
     glyph, haveIcons, inHub, intro, loadCheck, logo, mark, market, mcpAgents, membersOf, menuButton,
     modPick, nameOf, nativeSection, noteBox, noteHint, noteSub, onPartsLine, openFoundCheck, openLib,
     openPart, opened, partCount, partIcon, partsBar, pathLink, pathMenu, pickBar, pickButton, pickRow,
-    pickingFor, projectMCPAgents, quietLoad, reaches, removeEveryButton, render, report, rowName,
+    pickingFor, projectMCPAgents, quietLoad, reaches, removeEveryButton, render, replacedSaid, report, rowName,
     runsLabel, sheetPick, shownAgents, skillAgents, splitChosen, sseBlocked, t, tag, take, tilde, toggle,
     twinRows, withCheck, withGone, withPlugin,
   } = shared;
@@ -1033,14 +1033,18 @@ function libraryMCP(shared) {
       const mine = (a) => membersOf(a).some((id) => ids.includes(id));
       const named = hubAgents().filter(mine);
       try {
-        take(await api("library/servers/agents-all", { agents: ids, on }));
+        const v = await api("library/servers/agents-all", { agents: ids, on });
+        take(v);
         changed = true;
         const now = hubAgents().filter(mine);
         const failed = now.filter((a) => on ? a.hub !== "on" : a.hub === "on");
         if (failed.length) status(t("{agent} couldn't be connected", { agent: failed.map((a) => a.name).join(", ") }), "warn", 8000);
         else if (!on) status(t("{agent} no longer has the library's servers — restart it to read the change", { agent: named[0]?.name || "" }), "ok");
-        else if (named.length === 1) status(t("{agent} is connected — restart it to use MegaPie's tools", { agent: named[0].name }), "ok");
-        else status(t("{n} agents are connected — restart them to use MegaPie's tools", { n: named.length }), "ok");
+        else {
+          const own = replacedSaid(v.result);
+          status((named.length === 1 ? t("{agent} is connected — restart it to use MegaPie's tools", { agent: named[0].name })
+            : t("{n} agents are connected — restart them to use MegaPie's tools", { n: named.length })) + (own && " · " + own), own ? "warn" : "ok", own ? 12000 : undefined);
+        }
         render();
       } catch (e) {
         status(e.message, "err", 6000);
@@ -2813,13 +2817,15 @@ function libraryMCP(shared) {
     const go = button(label(), "primary", async () => {
       go.disabled = true;
       let last = null;
+      const replaced = {};
       for (const f of found.filter((x) => pick.has(x.name))) {
         try {
           last = await api("library/servers/save", { old: "", server: { ...f, agents: who.filter((id) => reaches(f)(agentOf(id))) } });
+          Object.assign(replaced, last.result?.replaced);
         } catch (e) { err.textContent = f.name + ": " + e.message; go.disabled = false; if (last) { take(last); render(); } return; }
       }
       take(last);
-      report(ui.lib.result, t("Added {n} servers", { n: pick.size }));
+      report({ ...ui.lib.result, replaced }, t("Added {n} servers", { n: pick.size }));
       closeLibModal(true);
       render();
     });
@@ -2933,7 +2939,7 @@ function libraryMCP(shared) {
     if (x.description) ed.append(forAll(descIn("mk-about", x)));
     if (x.signIn) ed.append(el("p", "mk-hint", t("Each agent asks you to sign in, in the browser, the first time it uses it.")));
     if (x.name === "magpie-settings") {
-      ed.append(el("p", "mk-hint", t("Pick the agents that may read how MegaPie is set up and change an agent's model or a model setting.")));
+      ed.append(el("p", "mk-hint", t("Pick the agents that may read how MegaPie is set up and change a connected agent's model or reasoning effort.")));
     }
     // one of magpie's own that can't answer yet says why, and is added all
     // the same: it answers once that is set up, its tools saying how

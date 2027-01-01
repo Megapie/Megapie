@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -207,22 +209,27 @@ var gens atomic.Uint64
 // kept past one read, is built again when it moved.
 func Gen() uint64 { return gens.Load() }
 
-// Look has the file at path looked at on its next read, even while a
-// request holds what was read (Hold): another magpie may have written it,
-// which Forget, moved on by this one's writes alone, can't know of.
+// Look has the file at path, or each in the folder at path, looked at on its
+// next read, even while a request holds what was read (Hold): another magpie
+// may have written it, which Forget, moved on by this one's writes alone,
+// can't know of.
 func Look(path string) {
 	mu.Lock()
 	defer mu.Unlock()
 	looked[path]++
 	moveTurn()
 	for k, e := range seen {
-		if k.path == path && e.checked != 0 {
+		if e.checked != 0 && (k.path == path || filepath.Dir(k.path) == path) {
 			e.checked = 0
 			seen[k] = e
 		}
 	}
-	delete(missing, path)
+	maps.DeleteFunc(missing, func(p string, _ missingFile) bool { return p == path || filepath.Dir(p) == path })
 }
+
+// looksAt is how many times the file at path was asked to be looked at, by
+// itself or with its folder; mu is held.
+func looksAt(path string) uint64 { return looked[path] + looked[filepath.Dir(path)] }
 
 // Read is parse of the file at path, from what it gave last time when the
 // file has the same size and time as then (and, written just now, the same
@@ -268,7 +275,7 @@ func read[T any](kind, path string, parse func([]byte) (T, error), held bool) (T
 		mu.Unlock()
 		return zero, m.err
 	}
-	at := asOf{gen, looked[path]}
+	at := asOf{gen, looksAt(path)}
 	mu.Unlock()
 	fi, err := statFile(path)
 	if err != nil {
@@ -337,7 +344,7 @@ type asOf struct{ gen, looked uint64 }
 // way: no write of magpie's came since it began, nor a Look, whose caller
 // asks for the file as it is from then on. mu is held.
 func (a asOf) holds(path string) bool {
-	return holds > 0 && a.gen == gen && a.looked == looked[path]
+	return holds > 0 && a.gen == gen && a.looked == looksAt(path)
 }
 
 // settle drops e's bytes once its file's time is old enough to tell a

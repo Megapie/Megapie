@@ -112,8 +112,6 @@ func TestUploadStillUnderwayIsNotCutByHealthPing(t *testing.T) {
 	vendor := h2Vendor(t, func(w http.ResponseWriter, r *http.Request) {
 		n, err := io.Copy(io.Discard, r.Body)
 		if err != nil {
-			// the try the lost ping cut, given up for the one sent again;
-			// it ends when the path closes, after the test (#4033)
 			return
 		}
 		fmt.Fprintf(w, "%s %d", r.Proto, n)
@@ -147,10 +145,7 @@ func TestUploadStillUnderwayIsNotCutByHealthPing(t *testing.T) {
 	}
 }
 
-// After the first lost ping under a large body, the large bodies after it
-// go out unpinged at once, without a try lost first: one request reaches
-// the vendor per turn.
-func TestSlowUplinkSkipsTheLostTry(t *testing.T) {
+func TestSlowUplinkSendsEachUploadOnce(t *testing.T) {
 	fresh(t)
 	body := []byte(`{"model":"gemini-4-argon","messages":[{"role":"user","content":"` +
 		strings.Repeat("a", 256<<10) + `"}]}`)
@@ -183,21 +178,18 @@ func TestSlowUplinkSkipsTheLostTry(t *testing.T) {
 	if err := send(); err != nil {
 		t.Fatalf("first large body: %v", err)
 	}
-	if n := tries.Load(); n != 2 {
-		t.Fatalf("the vendor saw %d tries of the first body, want 2: one cut by the ping, one unpinged", n)
+	if n := tries.Load(); n != 1 {
+		t.Fatalf("first upload reached the vendor %d times", n)
 	}
 	if err := send(); err != nil {
 		t.Fatalf("second large body: %v", err)
 	}
-	if n := tries.Load(); n != 3 {
-		t.Errorf("the vendor saw %d tries in all, want 3: the second body went unpinged at once", n)
+	if n := tries.Load(); n != 2 {
+		t.Errorf("two uploads reached the vendor %d times", n)
 	}
 }
 
-// A large body keeps #2843's check: on a connection gone silent, whose
-// kernel takes the body whole, it is not left waiting the 10-minute header
-// wait, but cut by the ping and sent again on a new connection.
-func TestLargeBodyOnSilentConnectionIsSentAgain(t *testing.T) {
+func TestLargeBodyOnSilentConnectionIsNotReplayed(t *testing.T) {
 	fresh(t)
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"` +
 		strings.Repeat("a", 128<<10) + `"}]}`)
@@ -227,10 +219,10 @@ func TestLargeBodyOnSilentConnectionIsSentAgain(t *testing.T) {
 		t.Fatalf("first request: %q, %v; want %q", got, err, want)
 	}
 	path.hush()
-	if got, err := ask(); err != nil || got != want {
-		t.Fatalf("a large body on the silent connection: %q, %v; want %q on a new connection", got, err, want)
+	if got, err := ask(); err == nil || got != "" {
+		t.Fatalf("silent connection returned %q, %v", got, err)
 	}
-	if n := path.conns(); n != 2 {
-		t.Errorf("%d connections dialled, want 2: the silent one and a new one", n)
+	if n := path.conns(); n != 1 {
+		t.Errorf("dialled %d connections, want 1", n)
 	}
 }

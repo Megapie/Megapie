@@ -28,7 +28,7 @@ const copilot = {
   id: "copilot", name: "Copilot", icon: "githubcopilot", chat: "", responses: "", anthropic: "", catalog: "", host: "github.com",
   models: [{ id: "gpt-5", name: "GPT-5", on: true }, { id: "claude-sonnet-4.5", name: "Claude Sonnet 4.5", on: true }], agents: [], fallback: [], headers: {}, keyList: [],
   account: { agent: "copilot", agentName: "Copilot", user: "octo", plan: "PRO", logins: [{ user: "octo", plan: "PRO", active: true, on: true }] },
-  proxy: "http://10.0.20.1:7890", takesLimitRestOff: true, takesPassErrors: true,
+  proxy: "http://10.0.20.1:7890", takesLimitRestOff: true, takesStreamOff: true,
 };
 const serve = (lang, web) => async (route) => {
   const url = new URL(route.request().url());

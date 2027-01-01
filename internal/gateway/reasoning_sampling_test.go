@@ -200,12 +200,7 @@ func TestOpenAIReasoningModelSentNoSampling(t *testing.T) {
 	}
 }
 
-// A request naming no effort, to a model with a none level, whose default
-// OpenAI doesn't say: sent as asked, and OpenAI's "Only the default (1)
-// value is supported" read as the model turning the field away. It is
-// asked once more without, and from then on at its default effort, while
-// a turn at effort none still sends the client's sampling (#7867).
-func TestOnlyDefaultSamplingRememberedForTheEffort(t *testing.T) {
+func TestOnlyDefaultSamplingRefusalDoesNotChangeTheNextRequest(t *testing.T) {
 	s, up := sampled(t)
 	if p, err := provider.Find("oa"); err != nil || !slices.Contains(p.Known("gpt-6-luna"), "none") {
 		t.Fatalf("gpt-6-luna's levels %v (%v), want none among them", p.Known("gpt-6-luna"), err)
@@ -218,16 +213,15 @@ func TestOnlyDefaultSamplingRememberedForTheEffort(t *testing.T) {
 		}
 		code, reply := sampledAsk(t, s, "/v1/chat/completions", body+`}`)
 		sent := up.took()
-		if code != 200 {
+		if effort == "" && (code != 400 || reply != openAIOnlyDefaultTemperature) || effort != "" && code != 200 {
 			t.Fatalf("effort %q: %d %s (sent %v)", effort, code, reply, sent)
 		}
 		return sent
 	}
-	if sent := ask(""); len(sent) != 2 || sent[0].temp == nil || sent[1].temp != nil {
-		t.Errorf("first: sent %v, want the refusal and once more without temperature", sent)
-	}
-	if sent := ask(""); len(sent) != 1 || sent[0].temp != nil {
-		t.Errorf("second: sent %v, want once, without temperature", sent)
+	for turn := range 2 {
+		if sent := ask(""); len(sent) != 1 || sent[0].temp == nil || *sent[0].temp != 0.1 {
+			t.Errorf("turn %d: sent %v, want one request with temperature 0.1", turn, sent)
+		}
 	}
 	if sent := ask("none"); len(sent) != 1 || sent[0].temp == nil || *sent[0].temp != 0.1 {
 		t.Errorf("at none: sent %v, want once, with the client's temperature", sent)
@@ -301,34 +295,6 @@ func TestOpenAIReasoningSamplingScope(t *testing.T) {
 	}
 }
 
-// OpenAI's "Only the default (1) value is supported" is the field's
-// refusal, in its envelope or a relay's prose around it; a value out of a
-// range the model takes (#9114) is still the value's.
-func TestOnlyDefaultSamplingRead(t *testing.T) {
-	request := []byte(`{"model":"gpt-6-luna","temperature":0.1,"top_p":0.8}`)
-	for _, tt := range []struct {
-		name, reply string
-		want        []string
-	}{
-		{"openai", openAIOnlyDefaultTemperature, []string{"temperature"}},
-		{"top-p", `{"error":{"message":"Unsupported value: 'top_p' does not support 0.8 with this model. Only the default (1) value is supported.","type":"invalid_request_error","param":"top_p","code":"unsupported_value"}}`, []string{"top_p"}},
-		{"relay-prose", `upstream error 400: {"error":{"message":"Unsupported value: 'temperature' does not support 0.1 with this model. Only the default (1) value is supported."}}`, []string{"temperature"}},
-		{"double-quoted", `{"error":{"message":"Unsupported value: \"temperature\" does not support 0.1 with this model. Only the default (1) value is supported."}}`, []string{"temperature"}},
-		{"range", outOfRangeTemperature, nil},
-		{"value-without-default", `{"error":{"message":"Unsupported value: 'temperature' does not support 0.1 with this model.","param":"temperature","code":"unsupported_value"}}`, nil},
-		{"not-sent", `{"error":{"message":"Unsupported value: 'top_k' does not support 3 with this model. Only the default (1) value is supported."}}`, nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := refusedSampling(400, []byte(tt.reply), request); !slices.Equal(got, tt.want) {
-				t.Errorf("refused %v, want %v", got, tt.want)
-			}
-			if got := refusedSampling(429, []byte(tt.reply), request); got != nil {
-				t.Errorf("a 429 refused %v", got)
-			}
-		})
-	}
-}
-
 // copilotGPT6 is a Copilot account serving gpt-6-luna and grok-4.7 on
 // Responses alone, its list read, as Copilot's /models gives them
 // (testdata/copilot-models-2026-08-01.json); gpt-6-luna turns away any
@@ -398,26 +364,18 @@ const (
 	copilotPlain    = `{"model":"copilot/gpt-6-luna","max_tokens":2000,"stream":true,"temperature":0.2,"top_p":0.9,"messages":[{"role":"user","content":"hi"}]}`
 )
 
-// #6388 (Suaig, become2026 on X): a Messages client asked a Copilot
-// account's gpt-6-luna with temperature, translated to Responses, and
-// Copilot turned the whole request away: "Unsupported parameter:
-// 'temperature' is not supported with this model." Thinking at a budget,
-// it reasons, and is sent no sampling the first time; with no effort,
-// where models.dev says nothing of it, it is asked again without and from
-// then on; Copilot's Grok, another vendor's model, keeps it.
-func TestCopilotGPT6SentNoSampling(t *testing.T) {
+func TestCopilotGPT6SamplingRefusalIsFinal(t *testing.T) {
 	s, took := copilotGPT6(t, "gho_temp6388", "")
 	copilotAsk(t, s, took, copilotThinking)
 	if got := took(); got != "/responses gpt-6-luna none" {
 		t.Errorf("thinking: Copilot was asked %q, want once without sampling", got)
 	}
-	copilotAsk(t, s, took, copilotPlain)
-	if got := took(); got != "/responses gpt-6-luna sampling|/responses gpt-6-luna none" {
-		t.Errorf("no effort: Copilot was asked %q, want the refusal and once more without", got)
-	}
-	copilotAsk(t, s, took, copilotPlain)
-	if got := took(); got != "/responses gpt-6-luna none" {
-		t.Errorf("no effort again: Copilot was asked %q, want once without", got)
+	for turn := range 2 {
+		code, reply := sampledAsk(t, s, "/v1/messages", copilotPlain)
+		checkReply(t, code, reply, 400, "temperature")
+		if got := took(); got != "/responses gpt-6-luna sampling" {
+			t.Errorf("turn %d: Copilot was asked %q, want once with sampling", turn, got)
+		}
 	}
 	copilotAsk(t, s, took, strings.Replace(copilotThinking, "copilot/gpt-6-luna", "copilot/grok-4.7", 1))
 	if got := took(); got != "/responses grok-4.7 sampling" {

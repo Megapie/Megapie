@@ -46,6 +46,8 @@ import (
 
 // Account is the signed-in agent behind a provider.
 type Account struct {
+	codexWorkspace string
+
 	Agent string `json:"agent"`          // the agent's id: codex, copilot
 	User  string `json:"user"`           // who is signed in: an email, a GitHub login
 	Plan  string `json:"plan,omitempty"` // the subscription, when the agent says
@@ -246,9 +248,6 @@ func (p *Provider) ListedAPIs(model string) []Protocol {
 // Sign authenticates a request to the provider, refreshing what needs it.
 // Plain providers get their key; accounts get the agent's tokens.
 func (p *Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, body []byte) error {
-	if p.Account != nil && settings.AccountDiscoveryOff() && !p.publicAccount() {
-		return errAccountDiscoveryOff
-	}
 	ctx = p.Via(ctx) // a sign-in refreshed on the way goes through its proxy
 	// the agent's own headers the provider lists (PassHeaders), before an
 	// account's signing, which has the last word on its own
@@ -817,9 +816,6 @@ func readClaudeCredential() (claudeCredentials, claudeCredentialLocation, bool) 
 // and nothing was read in its place: what Claude Code is signed in to is
 // unknown then, not none (#9846).
 func readClaudeCredentialErr() (claudeCredentials, claudeCredentialLocation, bool, error) {
-	if settings.AccountDiscoveryOff() {
-		return claudeCredentials{}, claudeCredentialLocation{}, false, nil
-	}
 	var mine claudeKeychainItem
 	var unread error
 	if claudeKeychain {
@@ -845,7 +841,7 @@ func readClaudeCredentialErr() (claudeCredentials, claudeCredentialLocation, boo
 		}
 	}
 	path := claudeCredentialsPath()
-	if b, err := readAccountFile(path); err == nil {
+	if b, err := os.ReadFile(path); err == nil {
 		// as Claude Code reads it, after a keychain it couldn't read too
 		if c, ok := parseClaudeCredentials(b); ok {
 			return c, claudeCredentialLocation{path: path}, true, nil
@@ -991,7 +987,7 @@ func keychainText(out []byte) ([]byte, bool) {
 func claudeCredential() (claudeCredentials, claudeCredentialLocation, bool) {
 	// kept apart from Claude Code, its sign-in is none of magpie's to read
 	// (claude_isolated.go)
-	if settings.AccountDiscoveryOff() || ClaudeIsolated() {
+	if ClaudeIsolated() {
 		return claudeCredentials{}, claudeCredentialLocation{}, false
 	}
 	claudeCacheMu.Lock()
@@ -1038,7 +1034,7 @@ var claudeKeychainUnread atomic.Bool
 
 // claudeKeychainUnknown is claudeKeychainUnread on a Mac.
 func claudeKeychainUnknown() bool {
-	return claudeKeychain && claudeKeychainUnread.Load() && !settings.AccountDiscoveryOff()
+	return claudeKeychain && claudeKeychainUnread.Load()
 }
 
 func cacheClaudeCredential(c claudeCredentials, loc claudeCredentialLocation) {
@@ -1071,9 +1067,6 @@ func saveClaudeCredential(loc claudeCredentialLocation, c claudeCredentials) err
 
 // writeClaudeCredential writes c where loc says, leaving the cache alone.
 func writeClaudeCredential(loc claudeCredentialLocation, c claudeCredentials) error {
-	if discoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	b, err := c.marshal()
 	if err != nil {
 		return err
@@ -1163,9 +1156,6 @@ func claudeIdentity() (user, plan string, signedOut bool) {
 
 // askClaudeStatus runs `claude auth status`; ok is false when it gave no answer.
 func askClaudeStatus() (user, plan string, signedOut, ok bool) {
-	if settings.AccountDiscoveryOff() {
-		return "", "", false, false
-	}
 	if claudeKeychain && settings.KeychainOff() {
 		// `claude auth status` reads Claude Code's keychain item itself:
 		// with the keychain left alone (MAGPIE_NO_KEYCHAIN) it isn't run
@@ -1318,9 +1308,6 @@ func codexRefreshFailed(status int, b []byte) error {
 
 // Accounts lists the signed-in agents as providers.
 func Accounts() []Provider {
-	if settings.AccountDiscoveryOff() {
-		return pluginAccounts() // the public plugins' alone (publicPlugin)
-	}
 	rememberLogins(false)
 	home, _ := os.UserHomeDir()
 	cfg := appdir.Getenv("XDG_CONFIG_HOME")
@@ -1379,7 +1366,7 @@ func placeMoved(out, plugins []Provider) []Provider {
 }
 
 func readJSON(path string, v any) bool {
-	b, err := readAccountFile(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
@@ -1463,9 +1450,6 @@ type codexAuth struct {
 }
 
 func codexAccount(home string) (Provider, bool) {
-	if settings.AccountDiscoveryOff() {
-		return Provider{}, false
-	}
 	dir := appdir.CodexHomeIn(home)
 	// where Codex's config.toml keeps it: auth.json, or the macOS
 	// keychain item (#2367)
@@ -1475,7 +1459,7 @@ func codexAccount(home string) (Provider, bool) {
 		return codexStandInAccount()
 	}
 	id := jwtClaims(a.Tokens.IDToken)
-	acct := &Account{Agent: "codex", Stream: true,
+	acct := &Account{Agent: "codex", Stream: true, codexWorkspace: codexAccountID(a),
 		User: codexUser(id), Plan: claimString(id, "https://api.openai.com/auth", "chatgpt_plan_type")}
 	if acct.User == "" {
 		acct.User = "ChatGPT"
@@ -2527,4 +2511,37 @@ func (p *Provider) copilotListPrice(own string) (catalog.Price, bool) {
 		}
 	}
 	return catalog.Price{}, false
+}
+
+// SeparateAllowance excludes aliases and different logins in one workspace.
+func (a *Account) SeparateAllowance(b *Account) bool {
+	if a == nil || b == nil || a.Agent == "" || a.Agent != b.Agent || a.unnamed || b.unnamed || a.User == "" || b.User == "" || strings.EqualFold(a.User, b.User) {
+		return false
+	}
+	if a.Agent == "codex" {
+		user, workspace := a.codexQuotaOwner()
+		other, id := b.codexQuotaOwner()
+		return user != "" && other != "" && !strings.EqualFold(user, other) && workspace != "" && id != "" && workspace != id
+	}
+	if a.Agent == "plugin" {
+		return a.plugin != nil && b.plugin != nil && a.plugin.ID != "" && a.plugin.ID == b.plugin.ID &&
+			a.pluginKey != "" && b.pluginKey != "" && a.pluginKey != b.pluginKey
+	}
+	return true
+}
+
+func (a *Account) codexQuotaOwner() (string, string) {
+	if a.token == nil {
+		user, _, _ := strings.Cut(a.User, " · ")
+		if user == "ChatGPT" {
+			return "", ""
+		}
+		return user, a.codexWorkspace
+	}
+	for _, l := range sharedLogins() {
+		if l.Agent == "codex" && strings.EqualFold(l.User, a.User) {
+			return codexWho(l.Auth)
+		}
+	}
+	return "", ""
 }

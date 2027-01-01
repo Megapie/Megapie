@@ -45,24 +45,18 @@ func qwenBusyTimes(n int, body string) *scripted {
 	return a
 }
 
-// The Qwen Token Plan's concurrency 429 is asked again on the same
-// account after a jittered moment, before anything reaches the agent, and
-// the account doesn't rest when it then answers.
-func TestQwenPlanConcurrencyIsAskedAgain(t *testing.T) {
+func TestQwenPlanConcurrencyIsReturned(t *testing.T) {
 	for _, said := range qwenPlanBusyBodies {
 		fresh(t)
 		a := qwenBusyTimes(2, said)
 		scriptedAs(t, "qwen", "Qwen Token Plan", "qwen-token-plan", a)
 		s := New()
 		code, body := postAs(t, s, "", `{"model":"qwen/m","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "hello") || a.n != 3 {
-			t.Errorf("%s: %d after %d tries: %s", said, code, a.n, body)
-			continue
+		if code != 429 || a.n != 1 || body != said {
+			t.Fatalf("first: %d %s after %d asks", code, body, a.n)
 		}
-		r := s.trace.routes[len(s.trace.routes)-1]
-		// (Again is the pause in whole milliseconds, 0 for a jittered
-		// pause under one at the tests' 1ms retryPause)
-		if len(r.Tries) != 3 || r.Tries[0].Fail != failRate || r.Tries[1].Fail != failRate || r.Tries[0].Rest != nil || r.Tries[1].Rest != nil {
+		r := lastRoute(s)
+		if len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil || r.Tries[0].Fail != failRate {
 			t.Errorf("%s: tries %+v", said, r.Tries)
 		}
 		restingUntil.Lock()
@@ -72,62 +66,52 @@ func TestQwenPlanConcurrencyIsAskedAgain(t *testing.T) {
 			t.Errorf("%s: %d rests after it answered", said, rests)
 		}
 
-		// never clears: asked again as a rate limit is, its same-one
-		// retries then its patience's rounds, and the agent has the 429
+		for i := range 2 {
+			code, body = postAs(t, s, "", `{"model":"qwen/m","messages":[{"role":"user","content":"hi"}]}`)
+			if a.n != i+2 || i == 0 && (code != 429 || body != said) || i == 1 && (code != 200 || !strings.Contains(body, "hello")) {
+				t.Fatalf("client turn %d got %d %s after %d asks", i+2, code, body, a.n)
+			}
+		}
 		fresh(t)
 		a = qwenBusyTimes(99, said)
 		scriptedAs(t, "qwen", "Qwen Token Plan", "qwen-token-plan", a)
 		code, body = postAs(t, New(), "", `{"model":"qwen/m","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 429 || a.n != 1+rateRetries+replanRounds || !strings.Contains(body, "Allocated quota exceeded") {
+		if code != 429 || a.n != 1 || !strings.Contains(body, "Allocated quota exceeded") {
 			t.Errorf("%s never clearing: %d after %d tries: %s", said, code, a.n, body)
 		}
 	}
 }
 
-// In a group, the Qwen Token Plan member is asked again in place a few
-// times; still turned away, the group moves on to its next member, the
-// member resting as for a rate limit, not as out of quota.
 func TestQwenPlanConcurrencyInAGroup(t *testing.T) {
 	said := qwenPlanBusyBodies[0]
 	group := func(t *testing.T, a *scripted) (*scripted, *Server) {
 		b := &scripted{replies: []reply{{200, "", chatOK}}}
 		scriptedAs(t, "qwen", "Qwen Token Plan", "qwen-token-plan", a)
 		scriptedOn(t, "b", provider.Chat, b)
-		if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"qwen/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-			t.Fatal(err)
-		}
+		orderedTestGroup(t, "m", "qwen/m", "b/m")
 		return b, New()
 	}
 
-	fresh(t)
-	a := qwenBusyTimes(2, said)
-	b, s := group(t, a)
-	if code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`); code != 200 || a.n != 3 || b.n != 0 {
-		t.Fatalf("cleared: %d (qwen %d, b %d): %s", code, a.n, b.n, body)
-	}
-
-	fresh(t)
-	a = qwenBusyTimes(99, said)
-	b, s = group(t, a)
-	if code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`); code != 200 || a.n != 1+rateRetries || b.n != 1 {
-		t.Fatalf("never clearing: %d (qwen %d, b %d): %s", code, a.n, b.n, body)
-	}
-	r := s.trace.routes[len(s.trace.routes)-1]
-	var rest *Rest
-	for _, try := range r.Tries {
-		if try.Rest != nil {
-			rest = try.Rest
+	for _, busy := range []int{2, 99} {
+		fresh(t)
+		a := qwenBusyTimes(busy, said)
+		b, s := group(t, a)
+		for turn := range 3 {
+			code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+			if turn < busy {
+				if code != 429 || body != said {
+					t.Fatalf("turn %d: %d %s", turn, code, body)
+				}
+			} else {
+				checkReply(t, code, body, 200, "hello")
+			}
+			if r := lastRoute(s); a.n != turn+1 || b.n != 0 || len(r.Tries) != 1 || r.Tries[0].Rest != nil || len(liveRests()) != 0 {
+				t.Fatalf("turn %d: qwen %d b %d tries %+v", turn, a.n, b.n, r.Tries)
+			}
 		}
-	}
-	if rest == nil || rest.Why != failRate {
-		t.Fatalf("the member rests %+v, want a rate limit's; tries %+v", rest, r.Tries)
 	}
 }
 
-// Another vendor's 429 in the same words is as it was: DashScope's
-// pay-as-you-go limit per minute, Bailian's Token Plan, a relay that
-// isn't Alibaba's. None is asked again in place; the plain provider's
-// agent has the 429 at once, a group's next member is asked at once.
 func TestOtherVendorsAllocatedQuotaUnchanged(t *testing.T) {
 	said := qwenPlanBusyBodies[0]
 	for _, x := range []struct{ name, preset string }{
@@ -138,7 +122,7 @@ func TestOtherVendorsAllocatedQuotaUnchanged(t *testing.T) {
 		fresh(t)
 		a := qwenBusyTimes(2, said)
 		scriptedAs(t, "a", x.name, x.preset, a)
-		if code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); code != 429 || a.n != 1 {
+		if code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); body != said || code != 429 || a.n != 1 {
 			t.Errorf("%s alone: %d after %d tries: %s", x.name, code, a.n, body)
 		}
 
@@ -147,10 +131,8 @@ func TestOtherVendorsAllocatedQuotaUnchanged(t *testing.T) {
 		b := &scripted{replies: []reply{{200, "", chatOK}}}
 		scriptedAs(t, "a", x.name, x.preset, a)
 		scriptedOn(t, "b", provider.Chat, b)
-		if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-			t.Fatal(err)
-		}
-		if code, body := postAs(t, New(), "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`); code != 200 || a.n != 1 || b.n != 1 {
+		orderedTestGroup(t, "m", "a/m", "b/m")
+		if code, body := postAs(t, New(), "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`); code != 429 || body != said || a.n != 1 || b.n != 0 {
 			t.Errorf("%s in a group: %d (a %d, b %d): %s", x.name, code, a.n, b.n, body)
 		}
 	}
@@ -184,17 +166,8 @@ func TestQwenPlanBusyScope(t *testing.T) {
 			t.Errorf("%s %d %s: %v, want %v", x.p.Host(), x.status, x.body, got, x.want)
 		}
 	}
-	for d := retryPause; d <= 8*retryPause; d *= 2 {
-		for range 50 {
-			if j := jittered(d); j < d/2 || j >= d/2+d {
-				t.Fatalf("jittered(%v) = %v", d, j)
-			}
-		}
-	}
 }
 
-// On the plan's Anthropic endpoint (/apps/anthropic) Claude Code's
-// request is asked again the same, the 429 in Anthropic's error shape.
 func TestQwenPlanConcurrencyOnAnthropic(t *testing.T) {
 	fresh(t)
 	ok := `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
@@ -208,7 +181,7 @@ func TestQwenPlanConcurrencyOnAnthropic(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, body := postTo(t, New(), "/v1/messages", `{"model":"qwen/m","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 2 {
+	if code != 429 || !strings.Contains(body, "Allocated quota exceeded") || a.n != 1 {
 		t.Fatalf("%d after %d tries: %s", code, a.n, body)
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"hash"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -110,8 +109,6 @@ func classifierClientCache(from provider.Protocol, body []byte) bool {
 		autoModeClassifierAsk(body)
 }
 
-// selected reports the mapping as soon as run selection is known. Starting
-// Claude Code or waiting for its first output must not hold keepalives.
 func (c *clientCache) selected(fresh bool) {
 	if c == nil {
 		return
@@ -123,25 +120,11 @@ func (c *clientCache) selected(fresh bool) {
 	}
 }
 
-// cacheReportTry scopes the report and selection hold to this candidate.
 // A non-Claude try leaves no report from an earlier subscription try.
 func cacheReportTry(hw *holdWriter, req *Request) {
 	hw.w.Header().Del("X-Magpie-Cache-Marks-Dropped")
-	hw.alive.cacheReportUntil = time.Time{}
 	if req != nil {
-		hw.alive.cacheReportUntil = time.Now().Add(2 * time.Second)
 		cacheDropped(hw, req)
-	}
-}
-
-func cacheReportReady(w http.ResponseWriter, req *Request) {
-	cacheDropped(w, req)
-	if hw, ok := w.(*holdWriter); ok {
-		hw.mu.Lock()
-		if hw.alive != nil {
-			hw.alive.cacheReportUntil = time.Time{}
-		}
-		hw.mu.Unlock()
 	}
 }
 

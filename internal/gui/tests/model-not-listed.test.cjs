@@ -68,7 +68,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const L = {};
         for (const k of ["Model settings", "Not in its list", "Serves Fast", "Restore default",
           "The reasoning levels {id} takes, in place of the ones its provider's list gives; none ticked: the list's",
-          "Codex is offered Fast on {id}, and the Fast an agent asks for is sent; turned away, the request goes again once at the usual speed and the same effort"]) {
+          "Offer Fast on {id} in Codex. If the provider rejects Fast, the agent receives the error."]) {
           L[k] = await say(page, lang, k);
           assert.ok(L[k], `${k} has its ${lang}`);
         }
@@ -94,7 +94,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await ticked("gpt-6.2-astra"), ["none"]);
         assert.equal(await fast("gpt-6.2-astra").isChecked(), false);
         assert.equal(await fold("gpt-6.2-astra").locator(".mlevels").getAttribute("title"), L["The reasoning levels {id} takes, in place of the ones its provider's list gives; none ticked: the list's"].replace("{id}", "gpt-6.2-astra"));
-        assert.equal(await fold("gpt-6.2-astra").locator(".mfast").getAttribute("title"), L["Codex is offered Fast on {id}, and the Fast an agent asks for is sent; turned away, the request goes again once at the usual speed and the same effort"].replace("{id}", "gpt-6.2-astra"));
+        assert.equal(await fold("gpt-6.2-astra").locator(".mfast").getAttribute("title"), L["Offer Fast on {id} in Codex. If the provider rejects Fast, the agent receives the error."].replace("{id}", "gpt-6.2-astra"));
         assert.deepEqual(await ticked("gpt-6.2-sol"), ["low", "high"], "the user's, not the list's");
         assert.equal(await fast("gpt-6.2-sol").isChecked(), true);
         const [r, f] = [await row("gpt-6.2-astra").boundingBox(), await fold("gpt-6.2-astra").boundingBox()];

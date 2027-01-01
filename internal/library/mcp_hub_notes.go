@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"sync/atomic"
-	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
 )
@@ -84,12 +83,12 @@ func (n *callNotes) take(m *rpcMsg) {
 	n.note(m.Method, m.Params)
 }
 
-// answerServer answers a request the server made of magpie, m, with send,
+// answerServer answers a request the server made of magpie, m, with tell,
 // off the goroutine that reads the server: ping, and a question for the
 // user (gateway.HubAsked) asked of the agent of the call it is about
 // (whose; nil when it can't be told), when it can be asked. Anything else
 // is a method magpie doesn't offer, as before (#6137).
-func answerServer(m *rpcMsg, whose func() *callNotes, send func(context.Context, []byte) error) {
+func answerServer(m *rpcMsg, whose func() *callNotes, tell func([]byte)) {
 	id := json.RawMessage(bytes.TrimSpace(m.ID))
 	method, params := m.Method, m.Params
 	var n *callNotes
@@ -121,8 +120,6 @@ func answerServer(m *rpcMsg, whose func() *callNotes, send func(context.Context,
 			refuse("MegaPie's hub doesn't offer " + method)
 		}
 		out, _ := json.Marshal(reply)
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = send(ctx, out)
+		tell(out)
 	}()
 }

@@ -64,7 +64,7 @@ func (d *decider) all() []decisionHit {
 }
 
 // decidingProviders saves an OpenAI API key (reached through the
-// provider's proxy, so its host is OpenAI's own), an Azure OpenAI
+// system proxy, so its host is OpenAI's own), an Azure OpenAI
 // resource and a relay that lists gpt-6-luna among its chat models.
 func decidingProviders(t *testing.T) (*decider, *decider) {
 	t.Helper()
@@ -75,7 +75,8 @@ func decidingProviders(t *testing.T) (*decider, *decider) {
 	openai := &decider{}
 	ou := httptest.NewServer(openai)
 	t.Cleanup(ou.Close)
-	if err := provider.Save(provider.Provider{ID: "openai", Name: "OpenAI", Key: "sk-openai", Chat: "http://api.openai.com/v1", Proxy: ou.URL, Models: []string{"gpt-6-sol"}}); err != nil {
+	t.Setenv("ALL_PROXY", ou.URL)
+	if err := provider.Save(provider.Provider{ID: "openai", Name: "OpenAI", Key: "sk-openai", Chat: "http://api.openai.com/v1", Models: []string{"gpt-6-sol"}}); err != nil {
 		t.Fatal(err)
 	}
 	other := &decider{}

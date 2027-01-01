@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/lastgood"
@@ -32,7 +33,10 @@ import (
 // (applied.json, beside the stash) and says when that no longer holds —
 // Drift — with the way to set it again.
 
-var appliedMu sync.Mutex
+// appliedMu is held over each change of applied.json, read to written, by one
+// magpie at a time, as stashMu is of the stash's. A look alone goes without:
+// the file is only ever replaced whole.
+var appliedMu = filelock.Mutex{Path: func() string { return appliedPath() + ".lock" }}
 
 // applied is what magpie last set on one agent, and when.
 type applied struct {
@@ -70,9 +74,9 @@ func appliedSave(m map[string]applied) {
 		return
 	}
 	b, _ := json.MarshalIndent(m, "", "  ")
-	os.MkdirAll(filepath.Dir(appliedPath()), 0o755)
-	os.WriteFile(appliedPath(), b, 0o600)
-	filememo.Look(appliedPath())
+	if err := writeOwn(appliedPath(), b); err != nil {
+		log.Printf("applied.json wasn't written: %v", err)
+	}
 }
 
 // appliedOf is what magpie set on agent id. Every look at an agent's
@@ -82,8 +86,6 @@ func appliedOf(id string) applied {
 	if isGenKey(id) {
 		return genAppliedOf(id)
 	}
-	appliedMu.Lock()
-	defer appliedMu.Unlock()
 	m, _ := filememo.Read("applied", appliedPath(), func(b []byte) (map[string]applied, error) {
 		out := map[string]applied{}
 		json.Unmarshal(b, &out)
@@ -527,6 +529,28 @@ func magpieValueIn(a *Agent, f Field, v string, vals map[string]string, opts fie
 	return false
 }
 
+// ours reports whether v, a value of f read from the agent's config or put
+// down when it was there, is MegaPie's: MegaPie itself, or a model spelled as
+// one of its provider's (megapie/…), whether or not the catalog has it now
+// (its provider removed, or providers.json unreadable). Only a value that
+// doesn't say whose it is is asked of the catalog (magpieValue).
+func (a *Agent) ours(f Field, v string, vals map[string]string) bool {
+	if v == magpieID {
+		return true
+	}
+	m, _, one := a.split(v)
+	return one && prefixed(m) && !f.owns(v) || magpieValue(a, f, v, vals)
+}
+
+// fieldOn reports whether f is on MegaPie in the agent's config, vals its
+// fields there now.
+func (a *Agent) fieldOn(f Field, vals map[string]string) bool {
+	if f.on != nil {
+		return f.on()
+	}
+	return a.ours(f, vals[f.Key], vals)
+}
+
 // refIn is the model a field's value v names, without the agent's own
 // suffix or its spelling of magpie as the provider: "" for several.
 func (a *Agent) refIn(v string) string {
@@ -717,12 +741,7 @@ func (a *Agent) Wired() bool {
 		return !a.handWired()
 	}
 	vals := a.Values()
-	for _, f := range a.Fields {
-		if v := vals[f.Key]; v == magpieID || magpieValue(a, f, v, vals) {
-			return !a.handWired()
-		}
-	}
-	return false
+	return slices.ContainsFunc(a.Fields, func(f Field) bool { return a.fieldOn(f, vals) }) && !a.handWired()
 }
 
 // Connected reports whether a Disconnect has something to take out: magpie
@@ -1093,9 +1112,11 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
 		if f.owns(v) {
 			continue
 		}
-		// set by magpie: as it set it, or its group by the model's name
-		set := v != "" && (rec.Fields[f.Key] == v || sameGroup(rec.Fields[f.Key], v)) && before[f.Key] == v
-		if v == "" || !set && v != magpieID && !magpieValue(a, f, v, vals) {
+		// set by magpie: as it set it, or its group by the model's name. One
+		// that says itself whether it is on MegaPie is asked: what Unwire put
+		// back can be a model of the user's own by the same name
+		set := f.on == nil && v != "" && (rec.Fields[f.Key] == v || sameGroup(rec.Fields[f.Key], v)) && before[f.Key] == v
+		if v == "" || !set && !a.fieldOn(f, vals) {
 			continue
 		}
 		if f.Back != nil && was[f.Key] != "" {
@@ -1120,7 +1141,7 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
 		} else if after[f.Key] != "" {
 			continue
 		}
-		if w := was[f.Key]; w != "" && w != magpieID && !magpieValue(a, f, w, was) {
+		if w := was[f.Key]; w != "" && !a.ours(f, w, was) {
 			if err := put(w); err != nil {
 				return before, fmt.Errorf("%s: %w", f.Label, err)
 			}
@@ -1141,7 +1162,7 @@ func (a *Agent) takeOff(rec applied) (map[string]string, error) {
 func (a *Agent) wasOn() (was map[string]string) {
 	json.Unmarshal([]byte(unstashPeek(a.ID+".connect.was")), &was)
 	for _, f := range a.Fields {
-		if w := was[f.Key]; w == magpieID || magpieValue(a, f, w, was) {
+		if a.ours(f, was[f.Key], was) {
 			return nil
 		}
 	}
@@ -1240,7 +1261,7 @@ func (a *Agent) Disconnect() (err error) {
 	for _, f := range a.Fields {
 		if v := before[f.Key]; v != left.Left[f.Key] {
 			left.Magpie[f.Key] = v
-			if v == magpieID || magpieValue(a, f, v, before) {
+			if a.ours(f, v, before) {
 				left.Routed = append(left.Routed, f.Key)
 			}
 		}

@@ -46,7 +46,8 @@ func TestVercelDecisionsForward(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Key, p.Proxy, p.Chat = "vercel-key", up.URL, "http://ai-gateway.vercel.sh/v1"
+	t.Setenv("ALL_PROXY", up.URL)
+	p.Key, p.Chat = "vercel-key", "http://ai-gateway.vercel.sh/v1"
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +108,8 @@ func TestVercelDecisionsSystemOne(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p.Key, p.Proxy, p.Chat = "vercel-key", up.URL, "http://ai-gateway.vercel.sh/v1"
+	t.Setenv("ALL_PROXY", up.URL)
+	p.Key, p.Chat = "vercel-key", "http://ai-gateway.vercel.sh/v1"
 	// the preset's Decisions base, over http to reach the test server
 	p.Decide = p.Chat + "/decisions"
 	if err := provider.Save(p); err != nil {

@@ -536,12 +536,9 @@ func codexKeychainUnread(err error) bool {
 // nothing is saved over it (saveCodexLogin).
 func readCodexLogin(home string, fresh bool) ([]byte, codexStore, error) {
 	st := codexStore{home: home}
-	if discoveryOff() {
-		return nil, st, errAccountDiscoveryOff
-	}
 	s, err := readCodexStoreSetting(home)
 	if err != nil {
-		b, err := readAccountFile(st.file())
+		b, err := os.ReadFile(st.file())
 		return b, st, err
 	}
 	cfg := filepath.Join(home, "config.toml")
@@ -562,7 +559,7 @@ func readCodexLogin(home string, fresh bool) ([]byte, codexStore, error) {
 		}
 		// auto: the file, as Codex falls back to it on no item and on an
 		// item it couldn't load
-		b, err := readAccountFile(st.file())
+		b, err := os.ReadFile(st.file())
 		if err != nil && !errors.Is(kerr, fs.ErrNotExist) {
 			// Codex, which the item lets in, may well be signed in
 			return nil, st, &codexStoreError{Setting: s, Config: cfg, Cause: kerr}
@@ -573,13 +570,13 @@ func readCodexLogin(home string, fresh bool) ([]byte, codexStore, error) {
 	case s.Mode == "auto":
 		// a store magpie doesn't read: auth.json is there only when Codex
 		// is on its fallback (a save to the store removes it)
-		b, err := readAccountFile(st.file())
+		b, err := os.ReadFile(st.file())
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, st, &codexStoreError{Setting: s, Config: cfg}
 		}
 		return b, st, err
 	}
-	b, err := readAccountFile(st.file())
+	b, err := os.ReadFile(st.file())
 	return b, st, err
 }
 
@@ -587,9 +584,6 @@ func readCodexLogin(home string, fresh bool) ([]byte, codexStore, error) {
 // other field as it was. The keychain item takes it on one line, as Codex
 // writes it; `security -w` prints one with a newline as hex (#70).
 func (s codexStore) write(b []byte) error {
-	if discoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	if !s.keychain {
 		// the user's own sign-in, which Codex CLI and the Codex app
 		// read: written beside it, flushed and renamed in, never
@@ -615,9 +609,6 @@ func (s codexStore) write(b []byte) error {
 // left beside a keychain item is left to Codex, which removes it at its
 // next save; the item goes first when it reads.
 func saveCodexLogin(home string, b []byte) error {
-	if discoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	s, err := readCodexStoreSetting(home)
 	if err != nil {
 		return fmt.Errorf("where Codex keeps its sign-in isn't known (%v); nothing was changed", err)
@@ -658,9 +649,6 @@ func saveCodexLogin(home string, b []byte) error {
 // for this home and auth.json both go (auto would fall back to the file).
 // The item not removed, the file is left too.
 func deleteCodexLogin(home string) error {
-	if discoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	s, err := readCodexStoreSetting(home)
 	if err != nil {
 		return fmt.Errorf("where Codex keeps its sign-in isn't known (%v); nothing was changed", err)
@@ -705,7 +693,7 @@ func CodexSignInKnown(dir string) (b []byte, ok, known bool) {
 	b, _, err := readCodexLogin(dir, false)
 	if err != nil {
 		var se *codexStoreError
-		gone := errors.Is(err, fs.ErrNotExist) || errors.Is(err, errAccountDiscoveryOff) ||
+		gone := errors.Is(err, fs.ErrNotExist) ||
 			errors.As(err, &se) && se.Cause == nil
 		return nil, false, gone
 	}

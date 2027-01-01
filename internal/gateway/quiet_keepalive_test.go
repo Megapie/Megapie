@@ -20,9 +20,7 @@ import (
 func quietFast(t *testing.T) {
 	t.Helper()
 	keepFast(t, keepaliveGap, 40*time.Millisecond, keepaliveLongest)
-	k, w := keepHeldAfter, watchEvery
-	keepHeldAfter, watchEvery = 40*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { keepHeldAfter, watchEvery = k, w })
+	watchFast(t)
 }
 
 const (
@@ -86,12 +84,6 @@ func askChatAfter(t *testing.T, s *Server, model string, heard chan struct{}, af
 	return resp.StatusCode, readQuiet(resp.Body, heard, after), headers
 }
 
-// readQuiet reads a stream to its end, closing heard at its first
-// keepalive once after has come in it. A keepalive may come before the
-// vendor's first words as well, the vendor slow to send them, or the try
-// slow to read them, with the stream held and nothing of it sent: that is
-// the held stream's (TestSilentHeldStreamKeptAlive), and says nothing of a
-// quiet after them.
 func readQuiet(r io.Reader, heard chan struct{}, after string) string {
 	var once sync.Once
 	var body strings.Builder
@@ -121,13 +113,7 @@ func aliveAfter(body, after string) int {
 	return i + j
 }
 
-// A vendor that sent its 200 and response.created, then nothing while it
-// reasoned: the stream was held for its first content with nothing sent,
-// and with no event to scan, the agent heard nothing — no headers — until
-// the vendor spoke again; Cloudflare in front of a remote magpie ended it
-// at 125s (#947, jorben's repro). The agent now gets the stream's 200 and
-// comments meanwhile, and the reply after them.
-func TestSilentHeldStreamKeptAlive(t *testing.T) {
+func TestHeartbeatAfterUpstreamCreated(t *testing.T) {
 	fresh(t)
 	quietFast(t)
 	heard := make(chan struct{})
@@ -159,10 +145,7 @@ func TestQuietStreamMidReplyKeptAlive(t *testing.T) {
 	}
 }
 
-// Kept alive while held, the try is still one another member may answer:
-// the comments say nothing of it, and a failure before its first content
-// goes to the next, whose reply follows in the same stream.
-func TestSilentHeldStreamStillFailsOver(t *testing.T) {
+func TestOpenStreamFailureStaysOnOriginalAccount(t *testing.T) {
 	fresh(t)
 	quietFast(t)
 	heard := make(chan struct{})
@@ -173,10 +156,10 @@ func TestSilentHeldStreamStillFailsOver(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "b", Name: "B", Key: "k", Models: []string{"gpt-test"}, Responses: up.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	refusalGroup(t, "a/gpt-test", "b/gpt-test")
-	code, body, _ := askChat(t, New(), "G", heard)
+	orderedTestGroup(t, "gpt-test", "a/gpt-test", "b/gpt-test")
+	code, body, _ := askChat(t, New(), "auto/gpt-test", heard)
 	alive := strings.Index(body, ": keepalive")
-	if code != 200 || alive < 0 || !strings.Contains(body[alive:], "from b") || strings.Contains(body, "overloaded") || b.n != 1 {
+	if code != 200 || alive < 0 || strings.Contains(body, "from b") || !strings.Contains(body[alive:], "overloaded") || b.n != 0 {
 		t.Fatalf("%d %q (b %d)", code, body, b.n)
 	}
 	if strings.Count(body, `"role":"assistant"`) > 1 {
@@ -184,11 +167,6 @@ func TestSilentHeldStreamStillFailsOver(t *testing.T) {
 	}
 }
 
-// A vendor quiet for longer than translatedQuietLongest, which both the
-// held stream's comments (keepQuiet) and a translated stream's own
-// (keepThroughSilence) cover, is let go: the client is told so as its
-// stream's error, not left with comments that stop and then silence
-// (Wing8Aqua on X; TestQuietClaudeStreamStuckEndsWithAnError).
 func TestQuietKeptAliveOnlySoLong(t *testing.T) {
 	fresh(t)
 	quietFast(t)
@@ -314,40 +292,25 @@ func TestQuietStreamsKeptAliveEveryProtocol(t *testing.T) {
 	}
 }
 
-// A vendor slow to answer at all gets its stream's agent kept alive from
-// watch's goroutine while the try, once the vendor answers, copies the
-// vendor's headers in: keepAlive reads only magpie's notes until the try
-// has its status, so the two never touch one map (a race, and in a build
-// without -race "concurrent map iteration and map write").
-func TestKeepAliveBeforeTheVendorsHeaders(t *testing.T) {
+func TestHeadersStayPrivateUntilUpstreamReplies(t *testing.T) {
 	quietFast(t)
 	rec := httptest.NewRecorder()
-	h := newHoldWriter(rec, true)
-	h.streams, h.alive = true, &keptAlive{proto: provider.Responses}
+	h := newHoldWriter(rec)
+	h.streams, h.proto = true, provider.Responses
 	r := httptest.NewRequest("POST", "/v1/responses", nil)
 	noteMember(h, r, provider.Provider{ID: "q"}, "m")
 	end := h.watch()
-	// the vendor's headers come in as passthrough copies them, the first
-	// comment going out meanwhile
-	deadline := time.Now().Add(5 * time.Second)
-	for i := 0; ; i++ {
+	for i := range 100 {
 		h.Header().Set("X-Vendor", strconv.Itoa(i))
-		h.mu.Lock()
-		sent := h.alive.sent
-		h.mu.Unlock()
-		if sent && i > 100 || time.Now().After(deadline) {
-			break
-		}
 		time.Sleep(100 * time.Microsecond)
 	}
 	end()
-	if !h.alive.sent {
-		t.Fatal("no comment went out")
+	if rec.Flushed || rec.Body.Len() != 0 || len(rec.Header()) != 0 {
+		t.Fatalf("premature reply: %v %q", rec.Header(), rec.Body)
 	}
-	if got := rec.Header().Get(providerHeader); got != "q" {
-		t.Fatalf("the stream's headers before its reply lack MegaPie's notes: %q", got)
-	}
-	if !strings.Contains(rec.Body.String(), ": keepalive") {
-		t.Fatalf("body: %q", rec.Body.String())
+	h.Header().Set("Content-Type", "application/json")
+	h.WriteHeader(403)
+	if rec.Code != 403 || rec.Header().Get(providerHeader) != "q" || rec.Header().Get("X-Vendor") != "99" {
+		t.Fatalf("lost reply headers: %d %v", rec.Code, rec.Header())
 	}
 }

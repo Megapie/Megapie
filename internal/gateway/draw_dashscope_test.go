@@ -204,7 +204,7 @@ func TestDashScopeSaysWhy(t *testing.T) {
 	s, d := dashScoped(t, provider.Provider{ID: "qwen", Name: "Qwen Token Plan", Preset: "qwen-token-plan", Models: []string{"qwen3.8-max", "qwen-image-3.0-pro"}})
 	d.answer, d.status = `{"request_id":"1","code":"InvalidParameter","message":"The size is not match the allowed size"}`, 400
 	code, _, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"qwen/qwen-image-3.0-pro","prompt":"a","size":"9000x9000"}`)
-	if code != 400 || !strings.Contains(raw, "The size is not match the allowed size (InvalidParameter)") {
+	if code != 400 || raw != d.answer {
 		t.Fatalf("%d %s", code, raw)
 	}
 	d.answer, d.status = `{"status_code":200,"request_id":"2","code":"","message":"","output":{"choices":[{"finish_reason":"content_filter","message":{"role":"assistant","content":[]}}]}}`, 0

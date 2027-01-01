@@ -2,40 +2,32 @@
 // conversation's turns, from magpie to a provider and on to the account
 // that takes them.
 
-// memberTurns: where each turn of a conversation goes. nodes are the
-// group's providers and seats their accounts, both in the order the gateway
-// would try them (seatJSON, groups.go). An account is kept while the
-// conversation stays at its provider (affine, affinity.go). A turn is
-// { node, seat, limited: seats that refused it, spent: the one it left
-// before asking, back: those out have recovered }.
+// Each simulated turn starts with the group's eligible accounts in plan order.
+// A known quota window may run low between turns.
 function memberTurns(mode, nodes) {
-  const ready = (n) => n.seats.filter((s) => !s.state);
-  const some = nodes.some((n) => ready(n).length);
-  const ways = nodes.map((node) => ({ node, seats: some ? ready(node) : node.seats })).filter((w) => w.seats.length);
+  const ways = nodes.map((node) => ({ node, seats: node.seats.filter((s) => !s.state) })).filter((w) => w.seats.length);
   if (!ways.length) return [];
-  // Quota first leaves an account nearly used up before asking it; one it
-  // has no quota for, and any In order, is left once it refuses
-  const leave = (way, seat) => seat.resets && way.node.mode !== "order" && mode !== "order"
-    ? { spent: seat } : { limited: [{ node: way.node, seat }] };
-  const turn = (way, seat, why) => ({ node: way.node, seat, limited: [], ...why });
   const turns = [];
   if (mode === "rotate") {
     const rounds = Math.min(3, Math.max(2, ...ways.map((w) => w.seats.length)));
-    for (let k = 0; k < rounds; k++) for (const w of ways) {
-      const n = w.seats.length;
-      if (w.node.mode === "rotate") turns.push(turn(w, w.seats[k % n]));
-      else turns.push(turn(w, w.seats[Math.min(k, n - 1)], k && k < n ? leave(w, w.seats[k - 1]) : null));
+    for (let k = 0; k < rounds; k++) for (const { node, seats } of ways) {
+      if (node.mode === "rotate") turns.push({ node, seat: seats[k % seats.length] });
+      else if (k && k < seats.length && seats[k - 1].resets && !node.mode)
+        turns.push({ node, seat: seats[k], spent: seats[k - 1] });
+      else turns.push({ node, seat: seats[0] });
     }
     return turns;
   }
-  const [w, next] = ways, last = w.seats.at(-1);
-  turns.push(turn(w, w.seats[0]));
-  if (!mode) turns.push(turn(w, w.seats[0])); // stays, for its cache
-  w.seats.slice(1).forEach((s, i) => turns.push(turn(w, s, leave(w, w.seats[i]))));
-  if (!next) return turns;
-  const why = leave(w, last);
-  turns.push(turn(next, next.seats[0], why));
-  if (why.limited) turns.push(turn(w, w.seats[w.node.mode === "rotate" ? 1 % w.seats.length : 0], { back: true }));
+  const [first, next] = ways;
+  const { node, seats } = first;
+  if (mode === "order" || node.mode || !seats[0].resets)
+    return Array.from({ length: 4 }, () => ({ node, seat: seats[0] }));
+  turns.push({ node, seat: seats[0] }, { node, seat: seats[0] });
+  for (let i = 1; i < seats.length; i++) {
+    if (!seats[i - 1].resets) return turns;
+    turns.push({ node, seat: seats[i], spent: seats[i - 1] });
+  }
+  if (next && seats.at(-1).resets) turns.push({ node: next.node, seat: next.seats[0], spent: seats.at(-1) });
   return turns;
 }
 
@@ -89,20 +81,13 @@ function memberFlow(box, hub, mode, nodes) {
   const nth = (key, ns) => t(key, { n: ns.join(document.documentElement.lang.startsWith("zh") ? "、" : ", ") });
   const clear = (...cls) => { for (const n of nodes) for (const p of pipsOf(n)) p.classList.remove(...cls); };
   function reset() {
-    clear("on", "used", "limited", "spent");
+    clear("on", "used", "spent");
     for (const n of nodes) {
       n.turns = [];
-      n.refused = [];
-      n.took.textContent = n.out.textContent = "";
+      n.took.textContent = "";
       for (const s of n.seats) s.say?.(s.state);
     }
     lay();
-  }
-  function refuse({ node, seat }, i) {
-    seat.pip?.classList.remove("on");
-    seat.pip?.classList.add("limited");
-    if (!node.refused.includes(i + 1)) node.refused.push(i + 1);
-    node.out.textContent = nth("Turn {n} limited", node.refused);
   }
   function spend(seat) {
     seat.pip?.classList.remove("on");
@@ -118,7 +103,6 @@ function memberFlow(box, hub, mode, nodes) {
 
   // the turns were made up: once told, each account says how it really is
   function settle() {
-    clear("limited");
     for (const n of nodes) for (const s of n.seats) s.say?.(s.state);
     lay();
   }
@@ -131,9 +115,7 @@ function memberFlow(box, hub, mode, nodes) {
     reset();
     if (!moving) {
       turns.forEach((x, i) => {
-        if (x.back) clear("limited");
         if (x.spent) spend(x.spent);
-        for (const l of x.limited) refuse(l, i);
         take(x, i);
       });
       settle();
@@ -154,17 +136,17 @@ function memberFlow(box, hub, mode, nodes) {
         if (k < 1) requestAnimationFrame(step); else res();
       });
     });
-    let at = null, here = null; // the node the dot is at, and where
+    let here = null;
     const put = (p) => {
       here = { x: p.x, y: p.y };
       dot.setAttribute("cx", p.x);
       dot.setAttribute("cy", p.y);
       dot.removeAttribute("visibility");
     };
-    const along = async (w, ms, back) => {
+    const along = async (w, ms) => {
       const L = w.getTotalLength();
       w.classList.add("on");
-      await run(ms, (e) => put(w.getPointAtLength((back ? 1 - e : e) * L)));
+      await run(ms, (e) => put(w.getPointAtLength(e * L)));
       w.classList.remove("on");
     };
     const glide = async (n, to, ms) => {
@@ -174,40 +156,22 @@ function memberFlow(box, hub, mode, nodes) {
       n.bus.classList.remove("on");
     };
     const goTo = async (n, seat) => {
-      if (at !== n) await along(n.wire, 460);
-      at = n;
+      await along(n.wire, 460);
       if (!seat.pip || !live()) return;
       // past the provider's name, not over it
       const to = mid(seat.pip), x = mid(n.label).r + GAP;
       if (here.x < x && x < to.x) put({ x, y: to.y });
       await glide(n, to, 340);
     };
-    const home = async (n, seat) => {
-      const x = mid(n.label).r + GAP;
-      if (seat.pip && x < here.x) await glide(n, { x, y: here.y }, 260);
-      if (live()) await along(n.wire, 340, true);
-      at = null;
-    };
     await run(260);
     for (let i = 0; i < turns.length && live(); i++) {
       const x = turns[i];
-      dot.classList.remove("ok", "bad");
+      dot.classList.remove("ok");
       dot.style.opacity = 1;
       hub.classList.add("busy");
-      if (x.back) clear("limited");
       if (x.spent) {
         spend(x.spent);
         await run(700);
-      }
-      at = null;
-      for (const l of x.limited) {
-        await goTo(l.node, l.seat);
-        if (!live()) return;
-        dot.classList.add("bad");
-        refuse(l, i);
-        await run(420);
-        if (l.node !== x.node) await home(l.node, l.seat);
-        dot.classList.remove("bad");
       }
       await goTo(x.node, x.seat);
       if (!live()) return;

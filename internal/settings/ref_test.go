@@ -34,9 +34,9 @@ func TestRefIsTheOneKeptUntilTheFileChanges(t *testing.T) {
 	if s := Shared(); !reflect.DeepEqual(s, *a) {
 		t.Error("Shared says otherwise than Ref")
 	}
-	writeRaw(t, `{"proxy":"http://127.0.0.1:7890"}`)
+	writeRaw(t, `{"proxy":""}`)
 	c := Ref()
-	if c.Proxy != "http://127.0.0.1:7890" || c.AgentOrder != nil {
+	if c.Proxy != "" || c.AgentOrder != nil {
 		t.Errorf("a change isn't read: %q %v", c.Proxy, c.AgentOrder)
 	}
 	if a.Proxy != "direct" || len(a.AgentOrder) != 1 {
@@ -124,8 +124,8 @@ func TestRefWhileTheFileIsSaved(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	save := func(i int) {
 		s := Load()
-		s.Proxy = fmt.Sprintf("http://127.0.0.1:%d", 7000+i)
-		s.AgentOrder = []string{s.Proxy}
+		s.RouterNote = fmt.Sprintf("note-%d", i)
+		s.AgentOrder = []string{s.RouterNote}
 		if err := Save(s); err != nil {
 			t.Error(err)
 		}
@@ -141,8 +141,8 @@ func TestRefWhileTheFileIsSaved(t *testing.T) {
 					return
 				default:
 				}
-				if s := Ref(); len(s.AgentOrder) != 1 || s.AgentOrder[0] != s.Proxy {
-					t.Errorf("half of one file: %q %q", s.Proxy, s.AgentOrder)
+				if s := Ref(); len(s.AgentOrder) != 1 || s.AgentOrder[0] != s.RouterNote {
+					t.Errorf("half of one file: %q %q", s.RouterNote, s.AgentOrder)
 					return
 				}
 			}
@@ -153,7 +153,7 @@ func TestRefWhileTheFileIsSaved(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
-	if got := Ref().Proxy; got != "http://127.0.0.1:7040" {
+	if got := Ref().RouterNote; got != "note-40" {
 		t.Errorf("after the last save: %q", got)
 	}
 }

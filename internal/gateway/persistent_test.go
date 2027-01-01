@@ -230,14 +230,14 @@ func TestPersistentOnOtherVendorsModels(t *testing.T) {
 // was sent max for Codex's Persistent. Given it by hand (Model settings,
 // --reasoning-override), it is sent as Codex sends it on Responses; asked
 // on Chat after, which has no word for it, its strongest level goes, and a
-// model nobody gave it goes as before. A vendor that turns it away is
-// asked again at the strongest level it names, and from then on.
+// model nobody gave it goes as before.
 func TestPersistentGivenByHandIsSent(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	levels := []string{"low", "medium", "high", "xhigh", "max"}
 	var mu sync.Mutex
 	var refused []string
+	const refusal = `{"error":{"message":"Invalid value: 'disabled'. Supported values are: 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":"reasoning.effort","code":"invalid_value"}}`
 	vendor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		e := gjson.GetBytes(b, "reasoning.effort").String()
@@ -247,7 +247,7 @@ func TestPersistentGivenByHandIsSent(t *testing.T) {
 		if e == "disabled" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(400)
-			io.WriteString(w, `{"error":{"message":"Invalid value: 'disabled'. Supported values are: 'low', 'medium', 'high', and 'xhigh'.","type":"invalid_request_error","param":"reasoning.effort","code":"invalid_value"}}`)
+			io.WriteString(w, refusal)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -275,14 +275,14 @@ func TestPersistentGivenByHandIsSent(t *testing.T) {
 	up := &programsUpstream{}
 	s := New()
 	s.client = &http.Client{Transport: up}
-	ask := func(s *Server, model string) {
+	ask := func(s *Server, model string, want int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"`+model+`","input":"Keep going.","stream":true,"reasoning":{"effort":"disabled"}}`))
 		req.Header.Set("User-Agent", "codex_cli_rs/0.177.3 (Mac OS 26.2.0; arm64)")
 		req.Header.Set("Originator", "codex_cli_rs")
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 {
+		if rec.Code != want || want == 400 && rec.Body.String() != refusal {
 			t.Fatalf("%s: %d %s", model, rec.Code, rec.Body)
 		}
 	}
@@ -295,18 +295,18 @@ func TestPersistentGivenByHandIsSent(t *testing.T) {
 		if err := providertest.SetModelAPI(c.model, c.api); err != nil {
 			t.Fatal(err)
 		}
-		ask(s, c.model)
+		ask(s, c.model, 200)
 		u, sent := up.last(t)
 		if got := gjson.GetBytes(sent, c.field).String(); !strings.HasSuffix(u, c.path) || got != c.want {
 			t.Errorf("%s on %q: %s sent %q, want %q at %s", c.model, c.api, u, got, c.want, c.path)
 		}
 	}
 	real := New()
-	ask(real, "strict/house-day")
-	ask(real, "strict/house-day")
+	ask(real, "strict/house-day", 400)
+	ask(real, "strict/house-day", 400)
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(refused, []string{"disabled", "xhigh", "xhigh"}) {
+	if !slices.Equal(refused, []string{"disabled", "disabled"}) {
 		t.Errorf("a vendor that refuses it was asked %v", refused)
 	}
 }

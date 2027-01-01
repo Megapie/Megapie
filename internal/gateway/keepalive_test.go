@@ -204,9 +204,9 @@ func TestTranslatedStreamKeepsClientAlive(t *testing.T) {
 func TestTranslatedSilenceKeptAliveForABound(t *testing.T) {
 	const every, bound = 20 * time.Millisecond, time.Second
 	keepFast(t, 10*time.Millisecond, every, 100*time.Millisecond)
-	k, w, q, p, l := keepHeldAfter, watchEvery, agentQuietMost, pingEvery, translatedQuietLongest
-	keepHeldAfter, watchEvery, agentQuietMost, pingEvery, translatedQuietLongest = 30*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond, every, bound
-	t.Cleanup(func() { keepHeldAfter, watchEvery, agentQuietMost, pingEvery, translatedQuietLongest = k, w, q, p, l })
+	w, p, l := watchEvery, pingEvery, translatedQuietLongest
+	watchEvery, pingEvery, translatedQuietLongest = 10*time.Millisecond, every, bound
+	t.Cleanup(func() { watchEvery, pingEvery, translatedQuietLongest = w, p, l })
 	for _, c := range []struct {
 		name, path, body, alive string
 		upChat                  bool // the provider speaks Chat, else Responses
@@ -286,10 +286,6 @@ func TestTranslatedSilenceKeptAliveForABound(t *testing.T) {
 					t.Fatalf("a silent provider's client heard %d of %q, want it kept alive", n, c.alive)
 				}
 			}
-			// Let go: the stream ends by itself. How many more are heard
-			// first says nothing: the held stream keeps a Chat client with
-			// the same comments for a bound of its own after the translated
-			// one's, ~95 in all, more on a loaded machine.
 			until = time.After(20 * time.Second)
 			for next(until) {
 			}
@@ -390,22 +386,13 @@ func TestAnthropicKeepaliveBeforeStartIsAComment(t *testing.T) {
 	}
 }
 
-// TestQueuedUpstreamKeepsResponsesClientAlive: a Chat provider that sends
-// its 200 and then only SSE comments, no event of its reply, for far
-// longer than agentQuietMost, keepaliveLongest and translatedQuietLongest
-// before it answers. The Qoder plugin does this while Qoder's queue (code
-// 10605) holds a request, for up to the hour Qoder's own client waits
-// (plugins#807). A Responses client, whose idle timeout counts events and
-// never a comment (Codex, 300s), must hear an event within its timeout
-// all along: the held stream flows at agentQuietMost, and each comment
-// after is response.in_progress, the provider's comments renewing
-// translatedQuietLongest. Times are scaled: Codex's 300s is idleFor,
-// agentQuietMost's 4 minutes is 200ms.
+// Qoder can send only SSE comments while a request is queued (#807).
+// Codex counts events towards its idle timeout and ignores comments.
 func TestQueuedUpstreamKeepsResponsesClientAlive(t *testing.T) {
 	keepFast(t, 10*time.Millisecond, 20*time.Millisecond, 100*time.Millisecond)
-	k, w, q, l := keepHeldAfter, watchEvery, agentQuietMost, translatedQuietLongest
-	keepHeldAfter, watchEvery, agentQuietMost, translatedQuietLongest = 30*time.Millisecond, 10*time.Millisecond, 200*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { keepHeldAfter, watchEvery, agentQuietMost, translatedQuietLongest = k, w, q, l })
+	w, l := watchEvery, translatedQuietLongest
+	watchEvery, translatedQuietLongest = 10*time.Millisecond, 300*time.Millisecond
+	t.Cleanup(func() { watchEvery, translatedQuietLongest = w, l })
 	const idleFor = 600 * time.Millisecond
 	fresh(t)
 	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "fixture", Models: []string{"m1"}, Chat: "http://fake/v1"}); err != nil {
@@ -548,9 +535,9 @@ func TestTranslatedReaderReadsNoKeepaliveLater(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	p := provider.Provider{ID: "q", Name: "Q", Key: "k", Models: []string{"m"}, Chat: up.URL + "/v1"}
 	ctx, cancel := context.WithCancel(context.Background())
-	events, code, msg := New().askTranslated(p, provider.Chat, "m", http.Header{}, http.Header{})(ctx, &Request{MaxTokens: 16, Messages: []Message{{Role: "user", Parts: []Part{{Kind: Text, Text: "hi"}}}}})
-	if events == nil {
-		t.Fatalf("asked: %d %s", code, msg)
+	events, failure := New().askTranslated(p, provider.Chat, "m", http.Header{})(ctx, &Request{MaxTokens: 16, Messages: []Message{{Role: "user", Parts: []Part{{Kind: Text, Text: "hi"}}}}})
+	if failure != nil || events == nil {
+		t.Fatalf("asked: %+v", failure)
 	}
 	for ev := range events {
 		if ev.Kind == KText {

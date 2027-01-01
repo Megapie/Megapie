@@ -80,12 +80,7 @@ func askOn(s *Server, proto provider.Protocol, model string, stream bool) *httpt
 	return rec
 }
 
-// A group member that answers 200 with a web page, with nothing at all or
-// with something sent as JSON that isn't, has failed before its reply
-// began: the next member answers, on every API, streamed or not, and the
-// log says why the first one didn't (#1012: Codex on group/medium was
-// handed a relay's text/html page, logged 200 with nothing in or out).
-func TestNotAnAPIReplyFailsOver(t *testing.T) {
+func TestNotAnAPIReplyFailsWithoutSwitching(t *testing.T) {
 	bad := []struct {
 		name string
 		r    reply
@@ -111,16 +106,14 @@ func TestNotAnAPIReplyFailsOver(t *testing.T) {
 					b := &scripted{replies: []reply{goodReply(proto, stream)}}
 					notAPIOn(t, "a", proto, a)
 					notAPIOn(t, "b", proto, b)
-					if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-						t.Fatal(err)
-					}
+					orderedTestGroup(t, "m", "a/m", "b/m")
 					s := New()
-					rec := askOn(s, proto, "group/g", stream)
-					if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from b") || strings.Contains(rec.Body.String(), "Just a moment") || a.n != 1 || b.n != 1 {
+					rec := askOn(s, proto, "auto/m", stream)
+					if rec.Code != 502 || !strings.Contains(rec.Body.String(), x.why) || strings.Contains(rec.Body.String(), "<html") || a.n != 1 || b.n != 0 {
 						t.Fatalf("%d %s (a %d, b %d)", rec.Code, rec.Body.String(), a.n, b.n)
 					}
 					calls := s.Recent()
-					if len(calls) == 0 || calls[0].Status != 200 || !strings.Contains(calls[0].Fallback, x.why) {
+					if len(calls) != 1 || calls[0].Status != 502 || calls[0].Fallback != "" || !strings.Contains(calls[0].Error, x.why) {
 						t.Fatalf("log: %+v", calls)
 					}
 				})
@@ -138,11 +131,11 @@ func TestNotAnAPIReplyAlone(t *testing.T) {
 	s := New()
 	rec := askOn(s, provider.Responses, "a/m", true)
 	body := rec.Body.String()
-	if strings.Contains(body, "<html") || !strings.Contains(body, "A: answered 200 OK with a web page (text/html), not an API reply: “Just a moment...”") {
+	if rec.Code != 502 || a.n != 1 || strings.Contains(body, "<html") || !strings.Contains(body, "answered 200 OK with a web page (text/html), not an API reply: “Just a moment...”") {
 		t.Fatalf("%d %s", rec.Code, body)
 	}
 	calls := s.Recent()
-	if len(calls) == 0 || calls[0].Status != http.StatusBadGateway || !strings.Contains(calls[0].Error, "with a web page") {
+	if len(calls) != 1 || calls[0].Status != http.StatusBadGateway || !strings.Contains(calls[0].Error, "A: answered 200 OK with a web page") {
 		t.Fatalf("log: %+v", calls)
 	}
 }

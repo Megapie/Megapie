@@ -146,8 +146,6 @@ func TestReplyHeadersPassedOn(t *testing.T) {
 	}
 }
 
-// A request magpie took to a second provider after the first refused it
-// carries the second's headers alone (#4145).
 func TestReplyHeadersOfTheReplyGiven(t *testing.T) {
 	fresh(t)
 	noRests()
@@ -158,7 +156,14 @@ func TestReplyHeadersOfTheReplyGiven(t *testing.T) {
 		provider.Chat, vendorReply(provider.Chat, 200, "second"))
 	rec := httptest.NewRecorder()
 	body := `{"model":"ag/sol","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`
-	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
+	s := New()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
+	if rec.Code != 429 || rec.Body.String() != `{"type":"error","error":{"type":"invalid_request_error","message":"bad request, first"}}` || len(lastRoute(s).Tries) != 1 {
+		t.Fatalf("first refusal: %d %s", rec.Code, rec.Body)
+	}
+	checkPassed(t, rec.Header(), "first")
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(strings.Replace(body, "ag/sol", "spare/sol", 1))))
 	if rec.Code != 200 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
@@ -166,7 +171,6 @@ func TestReplyHeadersOfTheReplyGiven(t *testing.T) {
 	if h.Get("X-Request-Id") != "xr-second" || h.Get("X-Oneapi-Request-Id") != "oneapi-second" {
 		t.Errorf("ids %q %q, want the second's", h.Get("X-Request-Id"), h.Get("X-Oneapi-Request-Id"))
 	}
-	// spare lists nothing: the first provider's listed header went with its try
 	if got := h.Get("X-Trace-Token"); got != "" {
 		t.Errorf("X-Trace-Token = %q, from a reply not given", got)
 	}

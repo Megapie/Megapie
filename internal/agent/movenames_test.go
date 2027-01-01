@@ -1,18 +1,26 @@
 package agent
 
 import (
+	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/legacy"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
@@ -111,6 +119,203 @@ func moveOffTheOldName(t *testing.T, connect bool) {
 		}
 		return nil
 	})
+}
+
+// TestNamesMoveStart is a start of its own for the tests below: ended, or
+// held until its input ends, once it says MAGPIE_NAMES_AT.
+func TestNamesMoveStart(t *testing.T) {
+	if os.Getenv("MAGPIE_NAMES_MOVE") == "" {
+		t.Skip("run by the tests of a move")
+	}
+	if at := os.Getenv("MAGPIE_NAMES_AT"); at != "" {
+		log.SetOutput(sayAt(at))
+	}
+	StartNames()
+}
+
+type sayAt string
+
+func (at sayAt) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), string(at)) {
+		os.Stdout.WriteString("\nthere\n")
+		io.Copy(io.Discard, os.Stdin)
+	}
+	return len(p), nil
+}
+
+// startNames starts one, and waits until it says at. It goes on once in is
+// closed.
+func startNames(t *testing.T, at string) (start *exec.Cmd, in io.Closer) {
+	t.Helper()
+	start = exec.Command(os.Args[0], "-test.run=^TestNamesMoveStart$", "-test.count=1")
+	start.Env = append(os.Environ(), "MAGPIE_NAMES_MOVE=1", "MAGPIE_NAMES_AT="+at)
+	in, err := start.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := start.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := start.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { start.Process.Kill(); start.Wait() })
+	if at != "" {
+		for lines := bufio.NewScanner(out); lines.Text() != "there"; {
+			if !lines.Scan() {
+				t.Fatalf("the start never said %q", at)
+			}
+		}
+	}
+	return start, in
+}
+
+const ownStepCode = "defaultProvider = \"mine\"\ndefaultModel = \"own\"\n"
+
+// onOldNames is a home with the agents on magpie, each with settings of the
+// user's own to go back to, and asked to be moved. Of OpenCode's the user
+// picked the small model once it was on magpie.
+func onOldNames(t *testing.T, ids ...string) (home string) {
+	t.Helper()
+	home = syncHome(t)
+	if err := provider.Save(provider.Provider{ID: "p", Name: "P", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m"}}); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, openCodeIn(home), `{"model":"anthropic/claude-sonnet-4-5"}`)
+	writeFile(t, stepCodeIn(home), ownStepCode)
+	defer useID(legacy.Agents)()
+	for _, id := range ids {
+		a, err := Find(id)
+		if err == nil {
+			err = a.Connect()
+		}
+		if err == nil {
+			err = a.Apply("model", "magpie/p/m")
+		}
+		if err != nil {
+			t.Fatal(id, err)
+		}
+	}
+	if err := edit.SetJSON(openCodeIn(home), edit.KV{Path: "small_model", Value: "anthropic/claude-haiku-4-5"}); err != nil {
+		t.Fatal(err)
+	}
+	TakeNames()
+	return home
+}
+
+func openCodeIn(home string) string {
+	return filepath.Join(home, ".config", "opencode", "opencode.json")
+}
+func stepCodeIn(home string) string { return filepath.Join(home, ".stepcode", "config.toml") }
+
+// areMoved checks that the agents are on MegaPie's name, on the model they
+// were on, and that a Disconnect leaves what the user had.
+func areMoved(t *testing.T, home string, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		a, err := Find(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := a.Values()["model"]; got != "megapie/p/m" {
+			t.Errorf("%s is on %q once moved, want megapie/p/m", a.Name, got)
+		}
+		if err := a.Disconnect(); err != nil {
+			t.Errorf("%s: %v", a.Name, err)
+		}
+	}
+	var got map[string]any
+	json.Unmarshal([]byte(readFile(openCodeIn(home))), &got)
+	if p, _ := got["provider"].(map[string]any); got["model"] != "anthropic/claude-sonnet-4-5" || got["small_model"] != "anthropic/claude-haiku-4-5" || len(p) != 0 {
+		t.Errorf("OpenCode disconnected isn't on the user's own models, and those alone: %v", got)
+	}
+	if got := readFile(stepCodeIn(home)); got != ownStepCode {
+		t.Errorf("StepCode disconnected has %q, want the user's own %q", got, ownStepCode)
+	}
+}
+
+// A start ended the moment an agent's config is off the old name, or on the
+// new one with that not noted yet, leaves the next one to finish: the agent
+// is on the model it was on, and a Disconnect gives back what was the
+// user's.
+func TestNamesMoveGoesOnAfterAKill(t *testing.T) {
+	t.Run("off the old name", func(t *testing.T) {
+		home := onOldNames(t, "opencode")
+		start, _ := startNames(t, "")
+		for end := time.Now().Add(30 * time.Second); strings.Contains(readFile(openCodeIn(home)), "magpie/"); {
+			if time.Now().After(end) {
+				t.Fatal("the start never took OpenCode off the old name")
+			}
+		}
+		start.Process.Kill()
+		start.Wait()
+		StartNames()
+		areMoved(t, home, "opencode")
+	})
+	for _, id := range []string{"opencode", "stepcode"} {
+		t.Run(id+" on the new", func(t *testing.T) {
+			home := onOldNames(t, id)
+			start, _ := startNames(t, "names megapie now")
+			start.Process.Kill()
+			start.Wait()
+			StartNames()
+			areMoved(t, home, id)
+		})
+	}
+}
+
+// Two starts at once, as an agent's `megapie mcp hub` beside the app: the
+// second leaves the agents to the first.
+func TestNamesMovedByOneStartOnly(t *testing.T) {
+	home := onOldNames(t, "opencode", "stepcode")
+	first, in := startNames(t, "names megapie now")
+	defer provider.Hold()()
+	done := make(chan struct{})
+	go func() { StartNames(); close(done) }()
+	select {
+	case <-done:
+		t.Error("the second start didn't wait for the first")
+	case <-time.After(300 * time.Millisecond):
+	}
+	in.Close()
+	if err := first.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	areMoved(t, home, "opencode", "stepcode")
+}
+
+// What two MegaPies set on their agents at once is all recorded.
+func TestRecordsOfTwoProcessesAreAllKept(t *testing.T) {
+	const n = 40
+	set := func(id string) {
+		for i := range n {
+			record(id, fmt.Sprint("field", i), "megapie/m")
+		}
+	}
+	if os.Getenv("MAGPIE_TEST_OTHER_RECORDS") != "" {
+		set("other")
+		return
+	}
+	syncHome(t)
+	other := exec.Command(os.Args[0], "-test.run=^TestRecordsOfTwoProcessesAreAllKept$")
+	other.Env = append(os.Environ(), "MAGPIE_TEST_OTHER_RECORDS=1")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(30 * time.Second); appliedOf("other").Fields == nil && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
+	set("mine")
+	if err := other.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"mine", "other"} {
+		if got := len(appliedOf(id).Fields); got != n {
+			t.Errorf("%d of the %d fields set on %s are recorded", got, n, id)
+		}
+	}
 }
 
 // The Code tab's folder of the Claude Desktop MegaPie runs keeps its MCP

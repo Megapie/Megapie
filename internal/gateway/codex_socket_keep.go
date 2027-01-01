@@ -113,7 +113,6 @@ type codexKept struct {
 	said    []codexSaid
 	replyID string
 	copilot bool // Copilot's socket (copilotCreate)
-	relay   bool // a relay's (provider.SocketRelay)
 
 	// what tells a live socket from a dead one (codex_socket_alive.go)
 	wire    *codexWire

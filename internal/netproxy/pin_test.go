@@ -56,7 +56,7 @@ func TestPinOnlyThatCertificate(t *testing.T) {
 	if _, err := body(t, c, ctx, other.URL); !certRefused(err) {
 		t.Fatalf("another host under the same ctx: %v", err)
 	}
-	if _, err := body(t, c, With(ctx, ""), own.URL); !certRefused(err) {
+	if _, err := body(t, c, WithoutProvider(ctx), own.URL); !certRefused(err) {
 		t.Fatalf("made for another provider: %v", err)
 	}
 	var mis *PinMismatchError

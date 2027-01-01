@@ -259,7 +259,7 @@ func (s *Server) recallsReasoning(p provider.Provider, to provider.Protocol, mod
 	if chatReplaysReasoning(host, model) {
 		return true
 	}
-	return chatReplaysReasoning(host, wire) || !s.fits(p.ID, thinkingBackNeeded(wire), to)
+	return chatReplaysReasoning(host, wire)
 }
 
 // recalledReasoning is body with the reasoning remembered for its tool

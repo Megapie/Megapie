@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -58,8 +59,7 @@ func TestReadingBesideServeAsksItsRestAgain(t *testing.T) {
 	}
 	o, g := rest(opus), rest(gemini)
 	held := func(c *candidate) bool {
-		ok := holdsFor([]candidate{*c}).timed
-		return ok
+		return slices.Contains(easedModels(agent, user), c.model)
 	}
 	child := func(mode string) {
 		t.Helper()
@@ -145,7 +145,7 @@ func TestReadingsWordsReachTheServingMagpie(t *testing.T) {
 	t.Cleanup(func() { tellOwner.Store(false) })
 	far := time.Now().Add(5 * time.Hour).Truncate(time.Second)
 	for _, tc := range []struct{ told, by string }{
-		{"renewed", "window"},
+		{"renewed", "resets"},
 		{"started", "resets"},
 		{"credits", "resets"},
 		{"moved", "resets"},
@@ -170,8 +170,8 @@ func TestReadingsWordsReachTheServingMagpie(t *testing.T) {
 			if !ToldOwner(10 * time.Second) {
 				t.Fatal("never told in 10s")
 			}
-			if _, ok := restOf(id); ok {
-				t.Fatalf("told %s, the serving MegaPie kept the rest", tc.told)
+			if _, ok := restOf(id); ok != (tc.told == "renewed") {
+				t.Fatalf("told %s, held=%v", tc.told, ok)
 			}
 		})
 	}

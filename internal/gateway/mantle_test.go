@@ -161,33 +161,16 @@ func TestBedrockMantleRoutes(t *testing.T) {
 		t.Fatalf("claude: %v %v", c.head, c.body)
 	}
 
-	// a maker the rule doesn't know, served at /openai/v1: asked there
-	// again, and remembered
-	n = up.count()
-	if code, body := ask("/v1/chat/completions", chat("newmaker.model-1")); code != 200 || !strings.Contains(body, "from chat") {
-		t.Fatalf("newmaker: %d %s", code, body)
-	}
-	if got := up.paths(n); !same(got, "/v1/chat/completions", "/openai/v1/chat/completions") {
-		t.Fatalf("newmaker asked at %v", got)
-	}
-	n = up.count()
-	if code, body := ask("/v1/chat/completions", chat("newmaker.model-1")); code != 200 || !strings.Contains(body, "from chat") {
-		t.Fatalf("newmaker again: %d %s", code, body)
-	}
-	if got := up.paths(n); !same(got, "/openai/v1/chat/completions") {
-		t.Fatalf("newmaker not remembered: %v", got)
-	}
-
-	// served at neither: Mantle's refusal for its route, and nothing
-	// learned from it
-	for range 2 {
-		n = up.count()
-		code, body := ask("/v1/chat/completions", chat("ghost.model-1"))
-		if code != 400 || !strings.Contains(body, "isn't supported on this route") {
-			t.Fatalf("ghost: %d %s", code, body)
-		}
-		if got := up.paths(n); len(got) < 2 || got[0] != "/v1/chat/completions" || got[1] != "/openai/v1/chat/completions" {
-			t.Fatalf("ghost asked at %v", got)
+	for _, name := range []string{"newmaker.model-1", "ghost.model-1"} {
+		for range 2 {
+			n = up.count()
+			code, body := ask("/v1/chat/completions", chat(name))
+			if code != 400 || !strings.Contains(body, name) || !strings.Contains(body, "model_not_supported") || !strings.Contains(body, "isn't supported on this route") {
+				t.Fatalf("%s: %d %s", name, code, body)
+			}
+			if got := up.paths(n); !same(got, "/v1/chat/completions") {
+				t.Fatalf("%s asked at %v", name, got)
+			}
 		}
 	}
 }

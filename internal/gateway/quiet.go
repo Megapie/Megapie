@@ -26,9 +26,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// quietTo is whether pid/model is known not to think: magpie has a word on
-// it, and that word says no reasoning. Like blindTo, it asks the served
-// entry, so a provider kept unlisted still answers.
+// Served entries include unlisted providers.
 func quietTo(pid, model string) bool {
 	e, ok := provider.ServedEntryOf(pid + "/" + model)
 	return ok && e.Quiet()

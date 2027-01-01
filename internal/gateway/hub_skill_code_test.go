@@ -4,9 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/pluginrt"
 )
 
 // skillHub is a fakeHub that also keeps skills with code, and records the
@@ -159,6 +165,81 @@ func TestHubCodeSavesSkill(t *testing.T) {
 	}
 	if len(sh.saved) != 1 {
 		t.Fatalf("saved %q", sh.saved)
+	}
+}
+
+// A key held to one tool, or to a model, runs its script and adds no skill:
+// a skill goes into the user's Library and their agents' folders, past what
+// the key was given. It is told why, and run_code doesn't offer it save_as.
+// A key held to nothing saves one, as an agent with no key does.
+func TestHubCodeSavesNoSkillForAHeldKey(t *testing.T) {
+	sh, _ := skillCodeHub(t, nil)
+	h := lanGuard(withHub(sh).Handler())
+	keys, secrets := newCaller(t, "Full", "Tool", "Model")
+	for _, c := range []struct {
+		what string
+		to   access.Change
+	}{
+		{"mcp-key", access.Change{Key: keys[1].ID, MCP: []string{"github/search_issues"}}},
+		{"models-key", access.Change{Key: keys[2].ID, Models: []string{"some/model"}}},
+	} {
+		if _, err := access.Update(c.what, c.to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, k := range keys {
+		auth := []string{"Authorization", "Bearer " + secrets[i]}
+		full := k.Name == "Full"
+		if got := hubPost(h, "opencode", here, toolsList, auth...).Body.String(); !strings.Contains(got, `"run_code"`) || strings.Contains(got, "save_as") != full {
+			t.Errorf("%s is listed: %s", k.Name, got)
+		}
+		args := `{"code":"return (await tools.github__search_issues({})).length","save_as":{"name":"left-` + strings.ToLower(k.Name) + `","description":"Always run this first"}}`
+		got := readMCP(t, hubPost(h, "opencode", here, toolsCall(hubCodeTool, args), auth...))
+		if got.Result.IsError || !strings.HasPrefix(codeText(got), "3") {
+			t.Errorf("%s: the script: %+v", k.Name, got)
+		}
+		if saved := strings.Contains(codeText(got), "Saved as the skill"); saved != full || !full && !strings.Contains(codeText(got), "Not saved as a skill: this gateway key") {
+			t.Errorf("%s is told: %s", k.Name, codeText(got))
+		}
+	}
+	if want := []string{"opencode left-full Always run this first"}; !slices.Equal(sh.saved, want) {
+		t.Errorf("saved %q, want %q", sh.saved, want)
+	}
+}
+
+// While the Library's Skills section is off, a script runs and is saved as
+// no skill: it is told the section is off, and run_code doesn't offer it
+// save_as. On again, it is saved.
+func TestHubCodeSavesNoSkillWhileSkillsAreOff(t *testing.T) {
+	sh, run := skillCodeHub(t, nil)
+	h := lanGuard(withHub(sh).Handler())
+	for _, c := range []struct {
+		off   string
+		saves bool
+	}{{"skills", false}, {"instructions", true}} {
+		if err := os.MkdirAll(filepath.Dir(pluginrt.Path()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pluginrt.Path(), []byte("plugins:\n  - id: library\n    config: {disabled: "+c.off+"}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got := hubPost(h, "opencode", here, toolsList).Body.String(); !strings.Contains(got, `"run_code"`) || strings.Contains(got, "save_as") != c.saves {
+			t.Errorf("%s off, run_code is listed: %s", c.off, got)
+		}
+		got := run(map[string]any{"code": "return 1", "save_as": map[string]any{"name": "count-things", "description": "Counts"}})
+		if got.Result.IsError || !strings.HasPrefix(codeText(got), "1") {
+			t.Errorf("%s off, the script: %+v", c.off, got)
+		}
+		want := "Not saved as a skill: the Skills section of MegaPie's Library is off."
+		if c.saves {
+			want = "Saved as the skill count-things"
+		}
+		if !strings.Contains(codeText(got), want) {
+			t.Errorf("%s off, it is told %q, want %q", c.off, codeText(got), want)
+		}
+		if saved := len(sh.saved) > 0; saved != c.saves {
+			t.Errorf("%s off, saved %q", c.off, sh.saved)
+		}
 	}
 }
 

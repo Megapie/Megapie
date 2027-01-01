@@ -7,15 +7,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Coordinate_siwu on X: two ChatGPT subscription accounts of different
-// emails, one answers 529 (overloaded) to the model however often it is
-// asked, the other serves it. The turn goes to the other account.
-func TestCodexOverloadedAccountFailsOverToOther(t *testing.T) {
+func TestCodexOverloadedAccountReportsItsError(t *testing.T) {
 	const turn = `"messages":[{"role":"user","content":"ping"}]`
 	said := map[string]reply{
 		"529":        {529, "application/json", overloadedStatus},
@@ -52,7 +48,7 @@ func TestCodexOverloadedAccountFailsOverToOther(t *testing.T) {
 		"messages":    {"/v1/messages", `{"model":"codex/gpt-5.5","max_tokens":50,` + turn + `}`},
 		"messages s":  {"/v1/messages", `{"model":"codex/gpt-5.5","max_tokens":50,"stream":true,` + turn + `}`},
 	}
-	for _, routing := range []string{"", provider.Ordered, provider.Rotate, provider.Drain} {
+	for _, routing := range []string{"", provider.Ordered, provider.Rotate} {
 		for sn, x := range said {
 			for dn, door := range doors {
 				t.Run(routing+"/"+sn+"/"+dn, func(t *testing.T) {
@@ -86,13 +82,15 @@ func TestCodexOverloadedAccountFailsOverToOther(t *testing.T) {
 					was := provider.CodexBase
 					provider.CodexBase = up.URL + "/backend-api/codex"
 					t.Cleanup(func() { provider.CodexBase = was })
-					pause := retryPause
-					retryPause = time.Millisecond
-					t.Cleanup(func() { retryPause = pause })
 					code, body := post(New(), door[0], door[1])
 					mu.Lock()
 					defer mu.Unlock()
-					if code != 200 || seen["acct-2"] == 0 {
+					want := x.code
+					if x.code == 200 && (dn == "chat whole" || dn == "messages") {
+						want = 529
+					}
+					if len(seen) != 1 || seen["acct-1"] != 1 || code != want || strings.Contains(body, "hello") ||
+						(dn == "codex" && x.code >= 400 && body != x.body) || (x.code == 200 && !strings.Contains(body, "overloaded")) {
 						t.Fatalf("%d %.200s (asked %v)", code, body, seen)
 					}
 				})
@@ -101,10 +99,7 @@ func TestCodexOverloadedAccountFailsOverToOther(t *testing.T) {
 	}
 }
 
-// A conversation kept on the account that answered its first turn
-// (affinity) moves to the other when that account is overloaded
-// however often it is asked, as a first turn does.
-func TestCodexKeptConversationMovesOffOverloadedAccount(t *testing.T) {
+func TestCodexKeptConversationReportsOverload(t *testing.T) {
 	const turn = `"messages":[{"role":"user","content":"ping"}]`
 	for dn, door := range map[string][2]string{
 		"codex":       {CodexPath + "/responses", oneAccountTurn},
@@ -141,9 +136,6 @@ func TestCodexKeptConversationMovesOffOverloadedAccount(t *testing.T) {
 			was := provider.CodexBase
 			provider.CodexBase = up.URL + "/backend-api/codex"
 			t.Cleanup(func() { provider.CodexBase = was })
-			pause := retryPause
-			retryPause = time.Millisecond
-			t.Cleanup(func() { retryPause = pause })
 			s := New()
 			post := func() (int, string) {
 				rec := httptest.NewRecorder()
@@ -167,16 +159,14 @@ func TestCodexKeptConversationMovesOffOverloadedAccount(t *testing.T) {
 			code, body := post()
 			mu.Lock()
 			defer mu.Unlock()
-			if code != 200 {
+			if code != 529 || len(seen) != 1 || seen[first] != 1 || !strings.Contains(body, "overloaded") {
 				t.Fatalf("second turn %d %.200s (asked after: %v, first %s)", code, body, seen, first)
 			}
 		})
 	}
 }
 
-// Codex's own way to the gateway is a WebSocket: a turn on the account
-// that is overloaded goes on to the other account's, as an HTTP turn does.
-func TestCodexSocketOverloadedAccountFailsOver(t *testing.T) {
+func TestCodexSocketOverloadedAccountReportsError(t *testing.T) {
 	for name, x := range map[string]reply{
 		"529":        {529, "application/json", overloadedStatus},
 		"503":        {503, "application/json", `{"error":{"message":"The model is overloaded. Please try again later.","type":"server_error"}}`},
@@ -208,9 +198,6 @@ func TestCodexSocketOverloadedAccountFailsOver(t *testing.T) {
 			was := provider.CodexBase
 			provider.CodexBase = up.URL + "/backend-api/codex"
 			t.Cleanup(func() { provider.CodexBase = was })
-			pause := retryPause
-			retryPause = time.Millisecond
-			t.Cleanup(func() { retryPause = pause })
 			_, ts := sockServer(t)
 			h := http.Header{"Authorization": {"Bearer chatgpt-token"}, "Chatgpt-Account-Id": {"acct-1"},
 				"Openai-Beta": {"responses_websockets=2026-02-06"}, "User-Agent": {"codex_cli_rs/0.166.0"}}
@@ -221,7 +208,9 @@ func TestCodexSocketOverloadedAccountFailsOver(t *testing.T) {
 			got := c.turn(`{"type":"response.create","model":"gpt-5.5","stream":true,"store":false,"input":[` + userHi + `]}`)
 			mu.Lock()
 			defer mu.Unlock()
-			if last(got).Get("type").String() != "response.completed" || seen["acct-2"] == 0 {
+			end := last(got)
+			if len(seen) != 1 || seen["acct-1"] != 1 || !strings.Contains(end.Raw, "overloaded") ||
+				(x.code != 200 && end.Get("status").Int() != int64(x.code)) || (x.code == 200 && end.Get("type").String() != "response.failed") {
 				t.Fatalf("%v (asked %v)", got, seen)
 			}
 		})

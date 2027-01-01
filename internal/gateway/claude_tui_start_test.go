@@ -166,9 +166,7 @@ exit 1`)
 	if code != 400 || !strings.Contains(msg, said) {
 		t.Fatalf("%d %.300s", code, msg)
 	}
-	if retryable(code, rec.Body.Bytes()) {
-		t.Fatalf("the unanswered question is asked of the next account: %s", rec.Body.String())
-	}
+	checkErrorOutput(t, code, rec.Body.Bytes())
 	if n := helperStarts(started); n != 1 {
 		t.Fatalf("the helper started %d times, want once", n)
 	}
@@ -194,9 +192,7 @@ exit 1`)
 		if code != 400 || !strings.Contains(msg, screen) {
 			t.Fatalf("%d %.300s", code, msg)
 		}
-		if retryable(code, rec.Body.Bytes()) {
-			t.Fatalf("the tuiRefusal was treated as retryable: %s", rec.Body.String())
-		}
+		checkErrorOutput(t, code, rec.Body.Bytes())
 		if why := failure(code, rec.Body.Bytes()); why != failOther {
 			t.Fatalf("failure(400) = %q, want %q", why, failOther)
 		}

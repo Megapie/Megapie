@@ -108,32 +108,29 @@ func TestCodexBackgroundKeepsUnspecifiedEffort(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	if rec := codexTitleOn(s, "fx/m1"); rec.Code != 200 {
+	if rec := codexTitleOn(s, "fx/m1"); rec.Code != 400 || rec.Body.String() != effortRequiredBody {
 		t.Fatalf("title: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := up.efforts(); len(got) != 2 || got[0] != "" || got[1] != "low" {
+	if got := up.efforts(); len(got) != 1 || got[0] != "" {
 		t.Fatalf("the upstream was asked at %q", got)
 	}
-	if rec := codexAsks(s, "fx/m1", "guardian", leadAsk); rec.Code != 200 {
+	if rec := codexAsks(s, "fx/m1", "guardian", leadAsk); rec.Code != 400 || rec.Body.String() != effortRequiredBody {
 		t.Fatalf("auto-review: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := up.efforts(); len(got) != 4 || got[2] != "" || got[3] != "low" {
+	if got := up.efforts(); len(got) != 2 || got[0] != "" || got[1] != "" {
 		t.Fatalf("the upstream was asked at %q", got)
 	}
 }
 
-// A model whose levels magpie doesn't know, turning a request with no
-// effort away as needing one, is asked again once at low, on Responses
-// and on Chat Completions.
-func TestEffortRequiredRefusalAskedAgainAtLow(t *testing.T) {
+func TestEffortRequiredPassesWithoutChoosingALevel(t *testing.T) {
 	for _, chat := range []bool{false, true} {
 		fresh(t)
 		up := needsEffortOn(t, "fx", chat, effortRequiredBody)
 		s := New()
-		if rec := codexTitleOn(s, "fx/m1"); rec.Code != 200 {
+		if rec := codexTitleOn(s, "fx/m1"); rec.Code != 400 || !strings.Contains(rec.Body.String(), "Reasoning effort is required for this model") || !strings.Contains(rec.Body.String(), "reasoning.effort") {
 			t.Fatalf("chat %v: title: %d %s", chat, rec.Code, rec.Body.String())
 		}
-		if got := up.efforts(); len(got) != 2 || got[0] != "" || got[1] != "low" {
+		if got := up.efforts(); len(got) != 1 || got[0] != "" {
 			t.Fatalf("chat %v: the upstream was asked at %q", chat, got)
 		}
 	}
@@ -151,31 +148,6 @@ func TestOtherBadRequestNotAskedAgainAtLow(t *testing.T) {
 		}
 		if got := up.efforts(); len(got) != 1 {
 			t.Fatalf("chat %v: the upstream was asked %d times, at %q", chat, len(got), got)
-		}
-	}
-}
-
-func TestEffortRequiredWords(t *testing.T) {
-	for _, m := range []string{
-		"Reasoning effort is required for this model",
-		"Missing required parameter: 'reasoning.effort'.",
-		"This model requires a reasoning effort",
-		"reasoning_effort is mandatory",
-		"Reasoning is mandatory for this endpoint and cannot be disabled.",
-		"reasoning cannot be disabled for this model",
-	} {
-		if !effortRequired.MatchString(m) {
-			t.Errorf("%q not read as an effort required", m)
-		}
-	}
-	for _, m := range []string{
-		"Unsupported parameter: 'reasoning.effort' is not supported with this model.",
-		"Reasoning effort 'none' is not supported for this model. Supported values are: 'low', 'medium', 'high'.",
-		"max_output_tokens is too large",
-		"This model does not support reasoning",
-	} {
-		if effortRequired.MatchString(m) {
-			t.Errorf("%q read as an effort required", m)
 		}
 	}
 }

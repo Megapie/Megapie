@@ -2,17 +2,7 @@
 // The owner (11-02): Settings' lines that explain a setting are hidden, and
 // shown on hover, so the page reads as its names and controls ("很简洁，很有
 // 呼吸感"). In the window, in both engines, at 1100px and 420px, in every
-// language, on Settings › Models:
-// - at rest a row's explanation is out of sight (Image recognition MCP
-//   server's, Image generation's), but still in the page, for a screen
-//   reader and the search;
-// - the pointer resting on the row shows it whole in a card under or over
-//   the row, not over its name, and no row on the page moves;
-// - the pointer leaving the row takes the card away;
-// - a key reaching the row's control shows it too;
-// - an error (a picked model that's gone) and a warning (the image model
-//   picked is unticked in its provider) stay in sight at rest;
-// - a search shows the explanations in place, and finds a row by them.
+// language, on Settings › Usage.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -27,13 +17,6 @@ function settings(lang) {
     theme: "light", lang, tray: "panel", currency: "usd", textSize: 100, proxy: "", proxyNow: "none", proxySource: "none",
     redact: true, redactPersonal: true, redactWords: [], version: "0.1.400", dir: "~/.config/magpie", gateway: "http://127.0.0.1:3425",
     lanURLs: [], searchVendors: [], searchAPIs: [],
-    // the picked model is gone: Image recognition says so, in red
-    vision: "zz/gone", visionMissing: "zz/gone", visionAuto: "codex/gpt-5",
-    visionModels: [{ id: "codex/gpt-5", name: "GPT-5", provider: "codex", providerName: "Codex" }],
-    // the image model picked is unticked in its provider: a warning
-    imageGen: "codex/gpt-image-2", imageGenHidden: true, imageGenAuto: "codex/gpt-image-2",
-    imageGenModels: [{ id: "codex/gpt-image-2", name: "GPT Image", provider: "codex", providerName: "Codex", icon: "openai", vendorPicks: true }],
-    fx: { rate: 7.2, at: new Date().toISOString(), stale: false },
   };
 }
 
@@ -58,7 +41,7 @@ function serve(lang) {
 }
 
 // every row's box on the part shown, to tell that none moved
-const boxes = () => [...document.querySelectorAll("#setPage-models .row.pref")].map((r) => {
+const boxes = () => [...document.querySelectorAll("#setPage-usage .row.pref")].map((r) => {
   const b = r.getBoundingClientRect();
   return [Math.round(b.top), Math.round(b.height)].join(",");
 });
@@ -80,28 +63,27 @@ for (const engine of engines) {
         await page.addInitScript(() => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }));
         await page.route("**/*", serve(lang));
         await watchSettingsReads(page);
-        await page.goto("http://magpie.test/?view=settings&tab=models");
+        await page.goto("http://magpie.test/?view=settings&tab=usage");
         await settingsDrawn(page);
-        await openPart(page, "models");
-        const mcp = page.locator("#visionMcpRow");
-        await mcp.waitFor();
-        const hint = mcp.locator(":scope > .who > .sub").first();
+        await openPart(page, "usage");
+        const row = page.locator("#quotaReadsRow");
+        await row.waitFor();
+        const hint = row.locator(":scope > .who > .sub").first();
         const text = (await hint.textContent()).trim();
-        assert.ok(text.length > 20, "the MCP server row has its explanation");
+        assert.ok(text.length > 20, "the allowance row has its explanation");
 
         // at rest: out of sight, but in the page
         assert.equal(await hint.evaluate(inSight), false, "the explanation shows at rest");
         assert.equal(await hint.evaluate((e) => e.isConnected && !e.hidden), true);
         // an error and a warning stay in sight
-        const err = page.locator("#imagesList .vision-missing");
-        await err.waitFor({ state: "attached" });
-        assert.equal(await err.evaluate(inSight), true, "the gone model's error is out of sight");
-        const warn = page.locator("#imagesList .image-gen-hidden");
-        await warn.waitFor({ state: "attached" });
-        assert.equal(await warn.evaluate(inSight), true, "the unticked image model's warning is out of sight");
-        // a line with something to press in it stays in sight, as it is
-        // drawn: given a link, the MCP line shows; the link gone, it rests
-        // again (settingshints.js marks it .acts; Safari 15.0 has no :has())
+        await hint.evaluate((e) => e.classList.add("err"));
+        assert.equal(await hint.evaluate(inSight), true, "errors are visible");
+        await hint.evaluate((e) => {
+          e.classList.remove("err");
+          e.append(Object.assign(document.createElement("span"), { className: "warn", textContent: "Warning" }));
+        });
+        assert.equal(await hint.evaluate(inSight), true, "warnings are visible");
+        await hint.evaluate((e) => e.querySelector(".warn").remove());
         await hint.evaluate((e) => e.append(Object.assign(document.createElement("a"), { href: "#", textContent: "Open" })));
         await page.waitForFunction((e) => { const b = e.getBoundingClientRect(); return b.height > 4 && b.width > 4; }, await hint.elementHandle());
         await hint.evaluate((e) => e.querySelector("a").remove());
@@ -112,14 +94,14 @@ for (const engine of engines) {
         // wheeled into sight, as a reader would: the app puts back a scroll
         // by code, so at 420px, where the row starts below the
         // window, the pointer landed on the row above (#6353)
-        await reach(page, mcp.locator(":scope > .who > .name"));
+        await reach(page, row.locator(":scope > .who > .name"));
         await page.mouse.move(1, 1);
         const before = await page.evaluate(boxes);
-        await mcp.locator(":scope > .who > .name").hover();
+        await row.locator(":scope > .who > .name").hover();
         const card = page.locator(".set-hint.on");
         await card.waitFor();
         assert.equal((await card.textContent()).includes(text), true, "the card doesn't say the row's line");
-        const name = await mcp.locator(":scope > .who > .name").boundingBox(), cb = await card.boundingBox();
+        const name = await row.locator(":scope > .who > .name").boundingBox(), cb = await card.boundingBox();
         assert.ok(cb.y >= name.y + name.height || cb.y + cb.height <= name.y, "the card covers the row's name");
         assert.ok(cb.x >= 15 && cb.x + cb.width <= width - 15, `the card runs out of the window: ${JSON.stringify(cb)}`);
         // the card starts at the pointer (11-11, mmmg_btc on X: it stood at the far left of the row)
@@ -133,29 +115,29 @@ for (const engine of engines) {
         await page.locator(".set-hint").waitFor({ state: "hidden" });
 
         // a key reaching the row's control shows it
-        const ctl = mcp.locator(":scope > .val button").first();
+        const ctl = row.locator("#quotaReadsSegs button").first();
         await ctl.focus();
         // (WebKit's Tab passes buttons by, as Safari's does; Option-Tab doesn't)
         const tab = engine === "webkit" ? "Alt+Tab" : "Tab";
         await page.keyboard.press("Shift+" + tab);
         await page.keyboard.press(tab);
-        assert.equal(await mcp.evaluate((r) => r.contains(document.activeElement)), true, "Tab didn't come back to the row's copy button");
+        assert.equal(await row.evaluate((r) => r.contains(document.activeElement)), true, "Tab didn't come back to the row's copy button");
         await card.waitFor();
         assert.equal((await card.textContent()).includes(text), true, "focus showed another row's card");
-        // asked by a key, its text starts where the row's name does (11-11, mmmg_btc on X: "设置里面的提示也没有对齐"),
-        // where the window leaves room for the card's padding to the left of it
-        {
-          const nm = await mcp.locator(":scope > .who > .name").boundingBox(), line = await card.locator("p").first().boundingBox();
-          if (nm.x >= 16 + 12) assert.ok(Math.abs(line.x - nm.x) <= 1, `the card's text is at x=${line.x}, the row's name at x=${nm.x}`);
-          else assert.ok(line.x >= nm.x - 1, `the card's text is at x=${line.x}, left of the row's name at x=${nm.x}`);
-        }
+        const nameBox = await row.locator(":scope > .who > .name").boundingBox();
+        const textBox = await card.locator("p").first().boundingBox();
+        const box = await card.boundingBox();
+        const inset = textBox.x - box.x;
+        const left = Math.max(16, Math.min(nameBox.x - inset, width - 16 - box.width));
+        assert.ok(Math.abs(left - box.x) <= 1, `card at ${box.x}, expected ${left}`);
+        assert.ok(box.x + box.width <= width - 15, "the explanation fits in the window");
         await page.mouse.move(1, 1);
 
         // the search: explanations in place, and a row found by one
         const words = text.split(/\s+/).find((w) => w.length > 5 && !/[<>:]/.test(w)) || text.slice(0, 6);
         await page.locator("#setQ").fill(words.toLowerCase());
         await page.locator("#view-settings.set-searching").waitFor();
-        await mcp.waitFor();
+        await row.waitFor();
         assert.equal(await hint.evaluate(inSight), true, "a search keeps the explanation out of sight");
         assert.deepEqual(errors, []);
         await ctx.close();

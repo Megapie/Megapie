@@ -38,9 +38,11 @@ package gateway
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -52,7 +54,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
+
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -185,18 +187,11 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 	call.Status, call.Millis = res.StatusCode, time.Since(start).Milliseconds()
 	if res.StatusCode >= 400 {
 		call.Error = fmt.Sprintf("%s answered %d", p.Name, res.StatusCode)
-		if res.StatusCode == http.StatusUnauthorized && r.Context().Err() == nil {
-			at := candidateOf(p, call.Model)
-			s.restSuspendedSide(&at, res.StatusCode, call.Error)
-		}
+		copyErrorHeaders(w.Header(), res.Header)
 	} else {
 		at := candidateOf(p, call.Model)
 		servedSideKey(&at)
 	}
-	s.record(*call)
-	rec := call.usageRecord(billedOn(&p, call.Model), 1)
-	rec.Operation = "native"
-	appendUsage(r, rec)
 	for _, k := range []string{"Content-Type", "Cache-Control", "X-Request-Id"} {
 		if v := res.Header.Get(k); v != "" {
 			w.Header().Set(k, v)
@@ -204,18 +199,41 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	w.WriteHeader(res.StatusCode)
 	// a stream goes on as it comes
+	cut := copyNative(w, r, res.Body, nil)
+	if cut != nil {
+		call.Error = cmp.Or(call.Error, cutMidReply(p.Name, cut))
+	}
+	s.record(*call)
+	rec := call.usageRecord(billedOn(&p, call.Model), 1)
+	rec.Operation = "native"
+	appendUsage(r, rec)
+	if cut != nil {
+		breakOff()
+	}
+}
+
+// copyNative copies the vendor's body to r's client as it comes, never held
+// whole, each read flushed and told to sn. It gives what cut the body short,
+// nil when the client left.
+func copyNative(w http.ResponseWriter, r *http.Request, body io.Reader, sn *usageSniffer) error {
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
-		n, err := res.Body.Read(buf)
+		n, err := body.Read(buf)
 		if n > 0 {
+			if sn != nil {
+				sn.write(buf[:n])
+			}
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
+				return nil
 			}
 			rc.Flush()
 		}
-		if err != nil { // io.EOF, or the vendor gone
-			return
+		switch {
+		case err == io.EOF, err != nil && r.Context().Err() != nil:
+			return nil
+		case err != nil:
+			return err
 		}
 	}
 }
@@ -428,14 +446,7 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		fail(http.StatusBadGateway, err.Error())
 		return
 	}
-	if proto == provider.Gemini {
-		p.ResolveRetryDefaults(settings.Ref())
-	}
-	transport := p.Transport(s.client)
-	res, err := transport.Do(req)
-	if err == nil && proto == provider.Gemini {
-		res, err = p.RetryProtocol(proto, req, res, transport.Do)
-	}
+	res, err := p.Transport(s.client).Do(req)
 	if err != nil {
 		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
 		fail(code, err.Error())
@@ -454,32 +465,10 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		return k == "Proxy-Authenticate" || k != "Content-Length" && hopHeader(k)
 	})
 	w.WriteHeader(res.StatusCode)
-	// as it comes, never held whole: a stream flushed as it arrives, a
-	// large file copied through
-	rc := http.NewResponseController(w)
-	buf := make([]byte, 32<<10)
-	for {
-		n, err := res.Body.Read(buf)
-		if n > 0 {
-			if sn != nil {
-				sn.write(buf[:n])
-			}
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				break
-			}
-			rc.Flush()
-		}
-		if err != nil { // io.EOF, or the vendor gone
-			break
-		}
-	}
+	cut := copyNative(w, r, res.Body, sn)
 	call.Status, call.Millis = res.StatusCode, time.Since(start).Milliseconds()
 	if res.StatusCode >= 400 {
 		call.Error = fmt.Sprintf("%s answered %d", p.Name, res.StatusCode)
-		if res.StatusCode == http.StatusUnauthorized && r.Context().Err() == nil {
-			at := candidateOf(p, call.Model)
-			s.restSuspendedSide(&at, res.StatusCode, call.Error)
-		}
 	} else {
 		at := candidateOf(p, call.Model)
 		servedSideKey(&at)
@@ -489,12 +478,18 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		u = sn.usage()
 	}
 	call.Usage = u
+	if cut != nil {
+		call.Error = cmp.Or(call.Error, cutMidReply(p.Name, cut))
+	}
 	s.record(*call)
 	to := billedOn(&p, call.Model)
 	to.offset = timing.written().sentAt(start).Sub(start)
 	rec := call.usageRecord(to, 1)
 	rec.Operation = "native"
 	appendAdvised(r, rec, u)
+	if cut != nil {
+		breakOff()
+	}
 }
 
 // nativeAnswerKey holds, in a native request's context, a func(*http.Response)

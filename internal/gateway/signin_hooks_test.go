@@ -24,9 +24,12 @@ func TestRevokedAccountToldToHooksOnce(t *testing.T) {
 	t.Setenv("MAGPIE_BUN", testenv.Bun(t))
 	t.Cleanup(plugin.Settle)
 	access := codexAccessToken(t)
-	revokedUpstream(t, access)
-	if rec := codexPostTo(New(), `{"model":"gpt-5.5","stream":true,"input":"ping"}`); rec.Code != 200 {
+	tried := revokedUpstream(t, access)
+	if rec := codexPostTo(New(), `{"model":"gpt-5.5","stream":true,"input":"ping"}`); rec.Code != 401 || !strings.Contains(rec.Body.String(), "token_revoked") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	if ids := tried(false); len(ids) != 1 || ids[0] != "acct-1" {
+		t.Fatalf("revoked login called %v", ids)
 	}
 	if got := codexLapsed(t, "me@example.com"); got == "" {
 		t.Fatal("the revoked account isn't marked")

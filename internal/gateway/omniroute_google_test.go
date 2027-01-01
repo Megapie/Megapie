@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+
 	"sync"
 	"testing"
 
@@ -117,9 +117,6 @@ func callExtra(b map[string]any) string {
 
 const codexReasoning = `"reasoning":{"effort":"high","summary":"auto"},`
 
-// A Chat client's own history on the same route (passthrough): magpie
-// gives its unsigned call Gemini's skip signature, which Poe turns away.
-// Asked again once without, and from then on sent without.
 func TestChatCallsAfterGoogleRefused(t *testing.T) {
 	o := &omniRoute{nested: func(w http.ResponseWriter) {
 		w.WriteHeader(400)
@@ -140,41 +137,12 @@ func TestChatCallsAfterGoogleRefused(t *testing.T) {
 		"tools":[{"type":"function","function":{"name":"web_search","parameters":{"type":"object"}}}]}`
 	for turn := 1; turn <= 2; turn++ {
 		code, out := postTo(t, s, "/v1/chat/completions", body)
-		if code != 200 || !strings.Contains(out, "example.com is reserved by IANA.") {
+		if code != 400 || out != poeGoogleRefusal {
 			t.Fatalf("turn %d: %d %s", turn, code, out)
 		}
 	}
 	after := o.afterSearch()
-	if len(after) != 3 || callExtra(after[0]) == "" || callExtra(after[1]) != "" || callExtra(after[2]) != "" {
-		t.Fatalf("want one ask with the signature, refused, then each without; got %d: %v", len(after), after)
-	}
-}
-
-// Only a refusal of the google field itself is read as the backend taking
-// none; Google's own errors, and a refusal of thinking_config alone,
-// aren't.
-func TestRefusesGoogleFields(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		status int
-		body   string
-		want   bool
-	}{
-		{"poe plain", 400, poeGoogleRefusal, true},
-		{"poe behind omniroute", 400, `OmniRoute: 400 Bad Request: ` + poeGoogleRefusal, true},
-		{"poe json", 400, `{"error":{"message":"` + poeGoogleRefusal + `"}}`, true},
-		{"poe as 500", 500, poeGoogleRefusal, false},
-		{"reporter's 500", 500, `{"error":{"message":"Internal server error","type":"server_error"}}`, false},
-		{"extra_body", 400, `{"error":{"message":"Unrecognized request argument supplied: extra_body"}}`, false},
-		{"gemini missing signature", 400, `{"error":{"code":400,"message":"Function call is missing a thought_signature in functionCall parts.","status":"INVALID_ARGUMENT"}}`, false},
-		{"gemini bad signature", 400, `{"error":{"code":400,"message":"Thought signature is not valid.","status":"INVALID_ARGUMENT"}}`, false},
-		{"gemini nested name", 400, `{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \"google\" at 'messages[1].tool_calls[0].extra_content': Cannot find field.","status":"INVALID_ARGUMENT"}}`, false},
-		{"google link", 400, `{"error":{"message":"Invalid argument. See https://ai.google.dev/gemini-api/docs"}}`, false},
-		{"empty", 400, ``, false},
-		{"cut short", 400, `{"error":{"message":"This bot does not supp`, false},
-	} {
-		if got := refusesGoogleFields(c.status, []byte(c.body)); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
-		}
+	if len(after) != 2 || callExtra(after[0]) == "" || callExtra(after[0]) != callExtra(after[1]) {
+		t.Fatalf("want each original signature once, got %v", after)
 	}
 }

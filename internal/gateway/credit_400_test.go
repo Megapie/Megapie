@@ -35,33 +35,19 @@ func TestCreditRefusalIsRetryableAtAnyStatus(t *testing.T) {
 			if f := failure(status, []byte(body)); f != failCredit {
 				t.Fatalf("%d: failure %q, want credit", status, f)
 			}
-			if !retryable(status, []byte(body)) {
-				t.Errorf("%d %s: not retryable, though failure reads it as out of credit", status, body)
-			}
+			checkErrorOutput(t, status, []byte(body))
 		}
 	}
-	if shapeRefused(400, wordsOf([]byte(`{"error":{"message":"Unknown parameter: 'x'. 请充值后重试"}}`))) {
-		t.Errorf("a shape refusal that says to top up rests nobody")
-	}
 	// what isn't credit is as before
-	if retryable(400, []byte(`{"error":{"message":"messages: field required"}}`)) {
-		t.Errorf("a plain bad request is retryable")
-	}
+	checkErrorOutput(t, 400, []byte(`{"error":{"message":"messages: field required"}}`))
 }
 
-// mycf_711 (#4095): of three SuperMagic accounts, the one asked answered
-// 400 「可用积分已不足」 and that went to the agent, though another had
-// 6,467 points. The next account is asked and answers, and the empty one
-// rests as out of credit, so the next request goes past it.
-func TestCredit400MovesToTheNextAccount(t *testing.T) {
+func TestCredit400DoesNotChangeAPIKeys(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
 	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
 	restingUntil.Unlock()
-	routed.Lock()
-	routed.failures = map[string]int{}
-	routed.Unlock()
 	var mu sync.Mutex
 	var seen []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -94,20 +80,17 @@ func TestCredit400MovesToTheNextAccount(t *testing.T) {
 			strings.NewReader(`{"model":"magicrew/m1","messages":[{"role":"user","content":"hi"}]}`)))
 		return rec.Code, rec.Body.String()
 	}
-	if code, body := send(); code != 200 || !strings.Contains(body, "from-k-full") {
-		t.Fatalf("%d %s; tried %v", code, body, seen)
-	}
-	if strings.Join(seen, ",") != "k-empty,k-full" {
-		t.Fatalf("tried %v", seen)
-	}
-	r, ok := RestOf(saved.RestKey(saved.KeyList()[0]))
-	if !ok || r.Why != failCredit || r.Status != 400 {
-		t.Fatalf("the empty account's rest: %+v %v", r, ok)
-	}
-	mu.Lock()
-	seen = nil
-	mu.Unlock()
-	if code, body := send(); code != 200 || !strings.Contains(body, "from-k-full") || strings.Join(seen, ",") != "k-full" {
-		t.Fatalf("next: %d %s, tried %v", code, body, seen)
+	for turn := 1; turn <= 2; turn++ {
+		code, body := send()
+		mu.Lock()
+		got := strings.Join(seen, ",")
+		seen = nil
+		mu.Unlock()
+		if code != 400 || body != superMagicBrokeBody() || got != "k-empty" {
+			t.Fatalf("turn %d: %d %s tried %s", turn, code, body, got)
+		}
+		for _, k := range saved.KeyList() {
+			checkNoAccountPenalty(t, saved.RestKey(k))
+		}
 	}
 }

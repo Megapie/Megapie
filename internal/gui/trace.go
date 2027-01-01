@@ -368,7 +368,7 @@ func publicRoute(r gateway.Route, pub func(string) string) gateway.Route {
 // panel's Routing tab asks for it, Masking on one request's record (key)
 // when a masked call's badge there does, or the Usage page's Requests on one
 // provider or agent when its Usage tab does, its Overview (the allowances)
-// when a menu-bar cell's click does, or Plugins' Discover, looking for what
+// when an allowance opens it, or Plugins' Discover, looking for what
 // the panel's add sheet found nothing by (q), when its More in Plugins
 // does. Anything but an id, a name of the kind a provider or an agent has,
 // or a line of text to look for, is dropped.

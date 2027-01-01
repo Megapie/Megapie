@@ -2542,6 +2542,7 @@ func foundServers(l *Library) []Found { return foundServersOf(l, Targets()) }
 
 // foundServersOf is foundServers among these agents.
 func foundServersOf(l *Library, targets []*Target) []Found {
+	defer l.whole()()
 	byName := map[string]*Found{}
 	var names []string
 	for _, t := range targets {

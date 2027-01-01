@@ -88,7 +88,7 @@ func TestChainedMagpieDeltaReplacesEstimate(t *testing.T) {
 	const tools = `"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object"}}}]`
 	for _, c := range []struct{ name, path, request string }{
 		// Pi talks openai-completions to the first magpie
-		{"Pi, Chat", "/v1/chat/completions", `{"model":"fake/m1","stream":true,` + tools + `,"messages":[{"role":"user","content":"read the readme"}]}`},
+		{"Pi, Chat", "/v1/chat/completions", `{"model":"fake/m1","stream":true,"stream_options":{"include_usage":true},` + tools + `,"messages":[{"role":"user","content":"read the readme"}]}`},
 		// a Messages client is relayed the stream as it came; the ledger
 		// reads it
 		{"Messages", "/v1/messages", `{"model":"fake/m1","max_tokens":100,"stream":true,"tools":[{"name":"read","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"read the readme"}]}`},
@@ -135,7 +135,7 @@ func TestDeltaWithNoPromptKeepsStart(t *testing.T) {
 			setup(t, provider.Anthropic, &fake{reply: stream})
 			rec := httptest.NewRecorder()
 			New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-				strings.NewReader(`{"model":"fake/m1","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+				strings.NewReader(`{"model":"fake/m1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`)))
 			if rec.Code != 200 {
 				t.Fatalf("gateway: %d %s", rec.Code, rec.Body)
 			}

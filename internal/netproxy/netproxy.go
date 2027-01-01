@@ -3,22 +3,18 @@
 // HTTPS_PROXY in its environment, so without this every call to a vendor
 // that is only reachable through a proxy hangs until the agent gives up.
 //
-// In order: the proxy set in magpie's settings (or "direct" for none), the
-// usual *_PROXY variables, the system's proxy (macOS network settings,
-// Windows Internet Options, a Linux desktop's GNOME gsettings or KDE
-// kioslaverc), then the login shell's *_PROXY (shell.go). Loopback is
-// never proxied, nor, unless a provider has a proxy of its own, a host on
-// the user's own network (lan.go).
+// Direct disables the proxy. Follow system uses the process environment and
+// OS settings. Loopback and LAN destinations are reached directly.
 package netproxy
 
 import (
 	"context"
 	"crypto/tls"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -28,9 +24,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// Install routes http.DefaultTransport (and so http.DefaultClient) through
-// Func, and http.DefaultClient's requests made on a provider's behalf
-// (With) through a transport of that provider's proxy (Dispatch). Its
+// Install routes the default client through the global proxy settings. Its
 // HTTP/2 connections are checked by Go's own pings (HTTP2Health), and
 // the requests magpie sends on its own are written down (probelog).
 func Install() {
@@ -73,16 +67,14 @@ func HTTP2Health() *http.HTTP2Config {
 	return &http.HTTP2Config{SendPingTimeout: PingAfter, PingTimeout: PingWait}
 }
 
-// Func is an http.Transport Proxy function: the proxy the request's
-// context names (With), or else the global one, which a host on the
-// user's own network goes around (onLAN).
+// Func is the proxy for a transport, excluding loopback and LAN destinations.
 func Func(req *http.Request) (*url.URL, error) {
 	p, _, err := ForRequest(req)
 	return p, err
 }
 
 // ForRequest picks the same proxy as Func and says whether it came from
-// an explicit provider or magpie setting.
+// an explicit environment variable.
 func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 	if err := Held(req.Context()); err != nil {
 		return nil, false, err
@@ -90,26 +82,12 @@ func ForRequest(req *http.Request) (p *url.URL, configured bool, err error) {
 	if loopback(req.URL.Hostname()) {
 		return nil, false, nil
 	}
-	if c := choiceOf(req.Context()); c != "" {
-		p, err := forChoice(c)
-		return p, p != nil, err
-	}
-	c := strings.TrimSpace(settings.Ref().Proxy)
-	p, err = forURL(req.URL, c)
+	p, configured, err = proxyForURL(req.URL)
 	if p != nil && onLAN(req.URL.Hostname()) {
 		return nil, false, nil
 	}
-	if p == nil {
-		return nil, false, err
-	}
-	if c != "" {
-		return p, true, err
-	}
-	ep, _ := fromEnv(req.URL)
-	return p, ep != nil, err
+	return p, configured, err
 }
-
-type choiceKey struct{}
 
 type holdKey struct{}
 
@@ -131,24 +109,8 @@ func Held(ctx context.Context) error {
 	return err
 }
 
-// With is ctx for requests made on behalf of one provider, whose own proxy
-// is choice (issue #237: Codex through a proxy, a vendor at home without):
-// "" follows the global one, "direct" goes through none, anything else is
-// the proxy's address (http://, https://, socks5://; host:port means
-// http). Requests made with it through Func, or through a transport
-// Dispatch made, take that proxy. A choice ctx already names is replaced,
-// "" too: a request magpie makes for one provider while serving another's
-// (a web search asked of Codex in a turn served by a provider set to
-// "direct", #1522) goes through its own provider's proxy, never the one
-// it was made under. A provider's leave not to check its certificate
-// (WithUncheckedTLS) goes the same way: it is the outer provider's, and
-// dropped here, and so is its ask for HTTP/1.1 (WithHTTP1), its own
-// TLS identity (WithClientCert) and its host rules (WithResolve).
-func With(ctx context.Context, choice string) context.Context {
-	if choice = strings.TrimSpace(choice); choice == "" && choiceOf(ctx) == "" && uncheckedOf(ctx) == nil && http1Of(ctx) == nil && clientCertOf(ctx) == nil && resolveOf(ctx) == nil {
-		return ctx
-	}
-	ctx = context.WithValue(ctx, choiceKey{}, choice)
+// WithoutProvider drops host-specific TLS, HTTP and DNS settings at a provider boundary.
+func WithoutProvider(ctx context.Context) context.Context {
 	if clientCertOf(ctx) != nil {
 		ctx = context.WithValue(ctx, clientCertKey{}, (*clientCert)(nil))
 	}
@@ -164,57 +126,6 @@ func With(ctx context.Context, choice string) context.Context {
 	return ctx
 }
 
-// Downloads is ctx for magpie's downloads of plugins — the plugins list,
-// npm's registry, GitHub, the plugins repo's dist branch, Bun itself —
-// which go through the proxy Settings sets for them (PluginProxy) when it
-// names one (JonahFu on X: GitHub reached only through a proxy, the
-// vendors without). Its "" leaves ctx as it is, so they follow the
-// global proxy as every other request does.
-func Downloads(ctx context.Context) context.Context {
-	if c := strings.TrimSpace(settings.Ref().PluginProxy); c != "" {
-		return With(ctx, c)
-	}
-	return ctx
-}
-
-// EnvDownloads is Env for a program magpie starts to download plugins
-// (bun add and update, git): plugin downloads' proxy (Downloads), or,
-// when that names none, Env's.
-func EnvDownloads(env []string) []string { return EnvWith(settings.Ref().PluginProxy, env) }
-
-// Choice is the proxy ctx names (With), "" when it names none — for a CLI
-// run on a provider's behalf, whose *_PROXY is set from it (EnvWith).
-func Choice(ctx context.Context) string { return choiceOf(ctx) }
-
-func choiceOf(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	c, _ := ctx.Value(choiceKey{}).(string)
-	return c
-}
-
-// Resolve is a proxy choice as the proxy it stands for: a saved proxy
-// (settings.NamedProxy, "@id") as its address with its login, any other
-// choice as it is. A reference to a proxy that isn't there is kept as it
-// is, and Parse refuses it: a request meant for a proxy never goes
-// direct for want of one.
-func Resolve(choice string) string {
-	choice = strings.TrimSpace(choice)
-	if a, ok := settings.ResolveProxy(choice); ok {
-		return a
-	}
-	return choice
-}
-
-// forChoice is the proxy a provider's own choice names; nil for "direct".
-func forChoice(c string) (*url.URL, error) {
-	if c == "direct" {
-		return nil, nil
-	}
-	return Parse(c)
-}
-
 // HTTP1 says a request to u goes over HTTP/1.1 only, whatever its
 // transport offers. internal/provider sets it to the ChatGPT backend's
 // host, which Codex itself speaks HTTP/1.1 to; nil leaves every request to
@@ -228,12 +139,7 @@ var HTTP1 func(u *url.URL) bool
 // leaves every request to its transport.
 var Elsewhere func(req *http.Request) (res *http.Response, ok bool, err error)
 
-// Dispatch is a RoundTripper sending a request through base, unless its
-// context names a provider's own proxy (With): then through a clone of
-// base kept for that proxy alone. Connections are so reused among the
-// requests going through one proxy and never carried to another — HTTP/2
-// ones, which a transport shares by host whatever proxy they were dialled
-// through, among them. A move of the global proxy (the settings) drops
+// Dispatch isolates transports by TLS and HTTP settings. A proxy change drops
 // the idle connections the old one dialled, which a transport, pooling
 // by target host alone, would have carried over the switch (#4523). A
 // request HTTP1 names, one to a host its provider asked HTTP/1.1 of
@@ -267,10 +173,9 @@ type dispatch struct {
 }
 
 // route is what a request needs of its transport other than base: a
-// provider's own proxy, HTTP/1.1 only, the host:port whose certificate is
+// HTTP/1.1 only, the host:port whose certificate is
 // not checked, a connection no other upload is on, or any of them together.
 type route struct {
-	choice    string
 	h1        bool
 	whole     bool // wholeRecords
 	unchecked string
@@ -285,15 +190,6 @@ func (d *dispatch) RoundTrip(req *http.Request) (*http.Response, error) {
 			return res, err
 		}
 	}
-	if g, ms, ok := groupFor(req); ok {
-		return throughGroup(req, g, ms, d.sendAt)
-	}
-	return d.sendAt(req)
-}
-
-// sendAt is send at each of a remote's addresses in turn (failingOver),
-// or at its one.
-func (d *dispatch) sendAt(req *http.Request) (*http.Response, error) {
 	if res, ok, err := failingOver(req, d.send); ok {
 		return res, err
 	}
@@ -306,7 +202,7 @@ func (d *dispatch) send(req *http.Request) (*http.Response, error) {
 		d.CloseIdleConnections()
 	}
 	broken := h2BrokenFor(req)
-	r := route{choice: Resolve(choiceOf(req.Context())), h1: HTTP1 != nil && HTTP1(req.URL) || http1Asked(req) || overHTTP1(req.Context()) || broken, whole: broken, unchecked: uncheckedHost(req), client: clientRoute(req), resolve: resolveRoute(req)}
+	r := route{h1: HTTP1 != nil && HTTP1(req.URL) || http1Asked(req) || overHTTP1(req.Context()) || broken, whole: broken, unchecked: uncheckedHost(req), client: clientRoute(req), resolve: resolveRoute(req)}
 	t := d.base
 	if r != (route{}) {
 		t = d.transport(r)
@@ -353,29 +249,25 @@ func (d *dispatch) sendOn(t *http.Transport, r route, req *http.Request) (*http.
 	return res, err
 }
 
-// Watch is a check a transport of its own makes before each request: it
-// says the global proxy in magpie's settings moved since the check's last
-// call, and the caller closes its transport's idle connections, which
-// would carry the request after a switch through the old proxy. The
-// setting is read at dial time (Func), but a transport pools by target
-// host, and its HTTP/2 connections by the authority alone, so a
-// connection dialled through the old proxy carries the requests after a
-// switch too, until it is dropped. Dropping the idle connections sends
-// the request after it through the proxy in force; one a request is
-// still reading is left to finish. Each check keeps its own last value,
-// so each transport sees, and answers, a move on the first request it
-// sends after it (#4523, #4824). The first call sees no move.
+// Watch detects proxy changes so a transport can retire pooled HTTP/2
+// connections to the old exit (#4523).
 func Watch() func() bool {
 	var mu sync.Mutex
-	var proxy string
+	var last Proxy
 	var seen bool
 	return func() bool {
-		// Shared, not Load: this runs on every request
-		now := Resolve(settings.Ref().Proxy)
+		now := Proxy{URL: settings.Ref().Proxy}
+		if now.URL == "" {
+			if all := envOf("ALL_PROXY", "all_proxy"); all != "" {
+				now.URL = all
+			} else {
+				now = System()
+			}
+		}
 		mu.Lock()
 		defer mu.Unlock()
-		moved := seen && proxy != now
-		proxy, seen = now, true
+		moved := seen && (last.URL != now.URL || !slices.Equal(last.Bypass, now.Bypass))
+		last, seen = now, true
 		return moved
 	}
 }
@@ -394,17 +286,6 @@ func (d *dispatch) transport(r route) *http.Transport {
 		}
 	}
 	t := d.base.Clone()
-	if c := r.choice; c != "" {
-		t.Proxy = func(req *http.Request) (*url.URL, error) {
-			if err := Held(req.Context()); err != nil {
-				return nil, err
-			}
-			if loopback(req.URL.Hostname()) {
-				return nil, nil
-			}
-			return forChoice(c)
-		}
-	}
 	if r.h1 {
 		http1Only(t)
 	}
@@ -477,83 +358,44 @@ func (d *dispatch) CloseIdleConnections() {
 
 // For is the proxy a request to u goes through; nil means direct.
 func For(u *url.URL) (*url.URL, error) {
-	return forURL(u, strings.TrimSpace(settings.Ref().Proxy))
+	p, _, err := proxyForURL(u)
+	return p, err
 }
 
-func forURL(u *url.URL, s string) (*url.URL, error) {
-	switch s {
-	case "direct":
-		return nil, nil
-	case "":
-	default:
-		return Parse(s)
+func proxyForURL(u *url.URL) (*url.URL, bool, error) {
+	if settings.Ref().Proxy == "direct" {
+		return nil, false, nil
 	}
 	if p, err := fromEnv(u); p != nil || err != nil {
-		return p, err
+		return p, p != nil, err
 	}
-	sys, _ := liveSystem()
-	if sys.URL == "" {
-		return fromShell(u), nil
+	sys := System()
+	if sys.URL == "" || bypassed(u.Hostname(), sys.Bypass) {
+		return nil, false, nil
 	}
-	if bypassed(u.Hostname(), sys.Bypass) {
-		return nil, nil
-	}
-	return Parse(sys.URL)
+	p, err := Parse(sys.URL)
+	return p, false, err
 }
 
-// Env is env (the process's own when nil) for an agent's CLI that magpie
-// starts — a sign-in, or a subscription's run — told to use the proxy
-// magpie's own requests would: the CLI reads only *_PROXY, which an app
-// started from the Dock or the Start menu doesn't have, so a proxy set in
-// magpie or the system's alone left it trying the vendor directly. A
-// proxy set in magpie replaces any in env and "direct" drops them; the
-// system's is only added where env names none. Loopback never goes
-// through it, since a CLI calls back to magpie there.
-func Env(env []string) []string { return EnvWith("", env) }
-
-// EnvWith is Env for a CLI run on one provider's behalf, whose own proxy
-// is choice (see With): "" is Env's.
-func EnvWith(choice string, env []string) []string {
+// Env applies the global network setting to a child process.
+func Env(env []string) []string {
 	if env == nil {
 		env = os.Environ()
 	}
-	var p string
-	var bypass []string
-	s := strings.TrimSpace(choice)
-	if s == "" {
-		s = strings.TrimSpace(settings.Ref().Proxy)
-	}
-	if settings.IsProxyRef(s) {
-		// a saved proxy that is gone: the CLI goes nowhere, not direct
-		if _, ok := settings.ResolveProxy(s); !ok {
-			return withProxy(env, DeadProxy, nil)
-		}
-	}
-	switch s {
-	case "direct":
+	if settings.Ref().Proxy == "direct" {
 		return withProxy(env, "", nil)
-	case "":
-		for _, e := range env {
-			k, v, _ := strings.Cut(e, "=")
-			if proxyVar(k) && !strings.EqualFold(k, "NO_PROXY") && strings.TrimSpace(v) != "" {
-				return env
-			}
-		}
-		sys, _ := liveSystem()
-		p, bypass = sys.URL, sys.Bypass
-		if p == "" {
-			if p, bypass = shellProxy(); p == "" {
-				return env
-			}
-		}
-	default:
-		u, err := Parse(s)
-		if err != nil {
+	}
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		if proxyVar(k) && !strings.EqualFold(k, "NO_PROXY") && strings.TrimSpace(v) != "" {
 			return env
 		}
-		p = u.String()
 	}
-	return withProxy(env, p, bypass)
+	sys := System()
+	if sys.URL == "" {
+		return env
+	}
+	return withProxy(env, sys.URL, sys.Bypass)
 }
 
 func proxyVar(k string) bool {
@@ -589,23 +431,9 @@ func withProxy(env []string, p string, bypass []string) []string {
 		"ALL_PROXY="+p, "all_proxy="+p, "NO_PROXY="+nos, "no_proxy="+nos)
 }
 
-// DeadProxy is where a CLI is sent for a saved proxy that is gone: a port
-// nothing listens on, so its requests fail where a missing proxy would
-// have sent them straight out.
-const DeadProxy = "http://127.0.0.1:9"
-
-// Parse reads a proxy address; a bare host:port is an HTTP proxy. A saved
-// proxy ("@id") is read as the address it stands for, its login in it;
-// one that is gone is an error.
+// Parse reads a proxy address. A bare host:port means HTTP.
 func Parse(s string) (*url.URL, error) {
 	s = strings.TrimSpace(s)
-	if settings.IsProxyRef(s) {
-		a, ok := settings.ResolveProxy(s)
-		if !ok {
-			return nil, fmt.Errorf("the saved proxy %q isn't on this computer (deleted, or never synced here); pick another in Settings", settings.ProxyLabel(settings.ProxyID(s)))
-		}
-		s = a
-	}
 	if !strings.Contains(s, "://") {
 		s = "http://" + s
 	}
@@ -615,28 +443,16 @@ func Parse(s string) (*url.URL, error) {
 // Describe says, for the settings page, what a request to u would use.
 func Describe() (proxy, source string) {
 	defer func() { proxy = Redact(proxy) }()
-	switch s := strings.TrimSpace(settings.Ref().Proxy); s {
-	case "direct":
+	if settings.Ref().Proxy == "direct" {
 		return "", "off"
-	case "":
-	default:
-		return s, "settings"
 	}
 	u, _ := url.Parse("https://chatgpt.com")
 	if p, _ := fromEnv(u); p != nil {
 		return p.String(), "environment"
 	}
-	sys, dead := liveSystem()
+	sys := System()
 	if sys.URL != "" {
 		return sys.URL, "system"
-	}
-	if p := fromShell(u); p != nil {
-		return p.String(), "environment"
-	}
-	if dead != "" {
-		// the system's proxy is set, but nothing listens on its port:
-		// requests go direct until something does (liveSystem)
-		return dead, "down"
 	}
 	return "", "none"
 }
@@ -652,14 +468,6 @@ func Redact(raw string) string {
 	if err != nil {
 		return ""
 	}
-	if settings.IsProxyRef(raw) {
-		if a := sshShown(raw); a != "" {
-			return a
-		}
-		// a saved proxy shown as its address, with no login
-		u.User = nil
-		return u.String()
-	}
 	if u.User == nil {
 		return raw
 	}
@@ -669,18 +477,6 @@ func Redact(raw string) string {
 		address = strings.TrimPrefix(address, "http://")
 	}
 	return address
-}
-
-// sshShown is how a saved SSH proxy (a reference) is shown: its server's
-// address, not the tunnel's on loopback; "" for any other proxy.
-func sshShown(ref string) string {
-	id := settings.ProxyID(ref)
-	for _, p := range settings.Ref().Proxies {
-		if p.ID == id && p.IsSSH() {
-			return strings.TrimSpace(p.URL)
-		}
-	}
-	return ""
 }
 
 // fromEnv is the proxy the environment names for u: HTTPS_PROXY or
@@ -812,29 +608,6 @@ func System() Proxy {
 	sysCache.Lock()
 	defer sysCache.Unlock()
 	return sysCache.p
-}
-
-// liveSystem is System as Auto takes it, for magpie's own requests and
-// the CLIs and plugin hosts it starts: a system proxy on this computer's
-// loopback that nothing listens on is none, and dead is its address. A
-// VPN or proxy app that quits without clearing Windows' Internet Options
-// (or the system's on macOS and Linux) leaves 127.0.0.1:port there, and
-// every request failed with "proxy not reachable", a restart of magpie
-// too, until the user set the proxy Off (@bitssly on X). The login
-// shell's proxy is taken so already (shell.go). The environment's
-// *_PROXY, set for this process by whoever started it, and a proxy set
-// in magpie are never taken around: a dead one fails, so it shows. A
-// port is looked at again within 2 seconds while down (listening), so
-// the proxy app coming back is followed at once.
-func liveSystem() (p Proxy, dead string) {
-	p = System()
-	if p.URL == "" {
-		return p, ""
-	}
-	if u, err := Parse(p.URL); err == nil && u.Hostname() != "" && !listening(u) {
-		return Proxy{}, p.URL
-	}
-	return p, ""
 }
 
 // refreshSystem reads the system proxy into sysCache, then closes done.

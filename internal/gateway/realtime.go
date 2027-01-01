@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/gwbudget"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/usage"
 )
@@ -204,7 +205,6 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 		turnAway(code, msg)
 		return
 	}
-	tries = probeOne(tries) // of those resting, only the one back soonest (#1799)
 
 	// the session lives past the handshake: its context ends when the
 	// handler returns
@@ -212,50 +212,31 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	offered := realtimeSubprotocols(r.Header)
 	var up *websocket.Conn
-	var c candidate
-	var skipped []string
-	for i, try := range tries {
-		last := i == len(tries)-1
-		call.Provider, call.Model = try.p.ID, asked
-		u, why := realtimeURL(try.p, try.p.OwnModelID(try.model))
-		if geminiLive(r.Context()) {
-			u, why = geminiLiveURL(try.p)
+	c := tries[0]
+	call.Provider, call.Model = c.p.ID, asked
+	sent := c.p.OwnModelID(c.model)
+	u, why := realtimeURL(c.p, sent)
+	if geminiLive(r.Context()) {
+		u, why = geminiLiveURL(c.p)
+	}
+	var err error
+	code = http.StatusBadRequest
+	if why == "" && isOpenRouter(c.p) {
+		if u, err = openRouterOptions(u, r); err != nil {
+			why, code = err.Error(), http.StatusForbidden
 		}
-		var err error
-		code := http.StatusBadRequest
-		if why == "" && isOpenRouter(try.p) {
-			if u, err = openRouterOptions(u, r); err != nil {
-				why, code = err.Error(), http.StatusForbidden
-			}
-		}
-		if why != "" {
-			err = errors.New(why)
-		} else {
-			up, code, err = s.dialRealtime(provider.WithModel(ctx, try.p.ID, try.model), r, try.p, u, offered)
-		}
-		if err == nil {
-			servedSideKey(&try)
-
-			c = try
-			break
-		}
-		if why == "" && r.Context().Err() == nil {
-			s.restSuspendedSide(&try, code, err.Error())
-		}
-		if !last && r.Context().Err() == nil {
-			skipped = append(skipped, try.label()+": "+err.Error())
-			continue
-		}
-		call.Fallback = strings.Join(skipped, "; ")
-		msg := err.Error()
-		if len(skipped) > 0 {
-			msg += " (tried first: " + call.Fallback + ")"
-		}
-		code, err = agentLeft(r, code, errors.New(msg))
+	}
+	if why != "" {
+		err = errors.New(why)
+	} else {
+		up, code, err = s.dialRealtime(provider.WithModel(ctx, c.p.ID, c.model), r, c.p, u, offered)
+	}
+	if err != nil {
+		code, err = agentLeft(r, code, err)
 		refuse(code, err.Error())
 		return
 	}
-	call.Fallback = strings.Join(skipped, "; ")
+	servedSideKey(&c)
 	defer up.CloseNow()
 	up.SetReadLimit(realtimeReadLimit)
 
@@ -264,7 +245,7 @@ func (s *Server) realtime(w http.ResponseWriter, r *http.Request) {
 		sess.live, sess.host = true, provider.HostOf(c.p.Gemini)
 	}
 	sess.heldBack, _ = r.Context().Value(realtimeHeldBack{}).(*atomic.Bool)
-	sess.done = func(status int, u Usage) { recordRealtime(r, &c, asked, status, u) }
+	sess.done = func(status int, u Usage) { recordRealtime(r, &c, asked, sent, status, u) }
 	if !keyLevels(r.Context()).Open() {
 		sess.levels = func(b []byte) []byte { return s.realtimeWithinKeyLevels(r.Context(), b, c.p, c.model) }
 	}
@@ -308,36 +289,61 @@ func (s *Server) relayRealtime(ctx context.Context, w http.ResponseWriter, r *ht
 	}
 	defer s.realtimes.remove(client)
 
-	// a session opened with a gateway key ends once the key isn't on, or
-	// its limit is spent (keyLimited let it in while it had some left)
-	if keyWho := access.Caller(r.Context()); keyWho.KeyID != "" {
+	check := newStreamCheck(r)
+	if check.who.KeyID != "" {
+		checking, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		defer func() { cancel(); <-done }()
 		go func() {
+			defer close(done)
 			t := time.NewTicker(keyCheck)
 			defer t.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-checking.Done():
 					return
 				case <-t.C:
-					if !access.Current(keyWho) {
-						log.Printf("realtime: the gateway key %s is no longer on, so its session to %s is closed", keyWho.KeyName, sess.to)
-						sess.stop(client, up, "the gateway key this session was opened with is no longer on")
+					if why := sess.refused(check); why != "" {
+						log.Printf("realtime: closing %s's session to %s: %s", check.who.KeyName, sess.to, why)
+						sess.stop(client, up, trimReason(why))
 						return
-					}
-					if keyWho.Limited() {
-						release, _, err := reserveFor(keyWho, 0, sess.asked, limitClock())
-						if err != nil {
-							log.Printf("realtime: the gateway key %s can't spend more (%v), so its session to %s is closed", keyWho.KeyName, err, sess.to)
-							sess.stop(client, up, trimReason(err.Error()))
-							return
-						}
-						release()
 					}
 				}
 			}
 		}()
 	}
 	return sess.pipe(ctx, client, up)
+}
+
+func (rs *realtimeSession) refused(check *streamCheck) string {
+	if !check.reachable() {
+		return "MegaPie no longer accepts requests from this address"
+	}
+	now, on := access.Lately(check.who)
+	if !on {
+		return "the gateway key this session was opened with is no longer on"
+	}
+	// A session.update can already have selected a second model, such as
+	// a transcription model. Reopen with the new filters (heldFrame).
+	old := check.who.BeforeAgent()
+	if now.ReadOnly || now.ModelsOff() || rs.asked == "" && heldKey(now) ||
+		!slices.Equal(old.Models, now.Models) && !now.AllowsAllModelsOf(rs.to) ||
+		!slices.Equal(old.Accounts, now.Accounts) && len(now.Accounts) > 0 ||
+		old.Efforts != now.Efforts && !now.Efforts.Open() {
+		return "the gateway key's permissions changed; reopen the session"
+	}
+	if now.Limited() {
+		release, _, err := reserveFor(now, 0, 0, rs.asked, limitClock())
+		var refused gwbudget.Refusal
+		if errors.As(err, &refused) && refused.Held() {
+			return "" // the session's own hold isn't spend
+		}
+		if err != nil {
+			return err.Error()
+		}
+		release()
+	}
+	return ""
 }
 
 // realtimeUpgrade: r opens a realtime session, or joins Codex's voice call
@@ -803,12 +809,15 @@ func (rs *realtimeSession) heard(kind string, b []byte) {
 	}
 }
 
-// recordRealtime counts one response of r's session on c as a call of its
-// own in the usage ledger.
-func recordRealtime(r *http.Request, c *candidate, asked string, status int, u Usage) {
+// recordRealtime counts one response of r's session on c, its model asked for
+// as sent, as a call of its own in the usage ledger.
+func recordRealtime(r *http.Request, c *candidate, asked, sent string, status int, u Usage) {
 	who := callerOf(r)
 	call := Call{Time: time.Now(), Agent: who.agent, Via: who.via, Model: asked, Status: status, Usage: u}
 	rec := call.usageRecord(billedOn(&c.p, c.model), 1)
 	rec.Operation = "realtime"
+	if sent != c.model {
+		rec.Wire = sent
+	}
 	appendUsage(r, rec)
 }

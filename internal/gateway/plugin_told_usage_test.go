@@ -60,7 +60,7 @@ func TestPluginToldUsageBooksEachCallOnce(t *testing.T) {
 		{"Claude Code, streamed", "", "/v1/messages", streamed, agyStream, `"cache_read_input_tokens":153330`},
 		// a translated request is always streamed from the vendor
 		{"translated for a Chat client", "", "/v1/chat/completions", chat, agyStream, `"prompt_tokens":153330`},
-		{"translated, streamed", "", "/v1/chat/completions", strings.Replace(chat, `"messages"`, `"stream":true,"messages"`, 1), agyStream, `"prompt_tokens":153330`},
+		{"translated, streamed", "", "/v1/chat/completions", strings.Replace(chat, `"messages"`, `"stream":true,"stream_options":{"include_usage":true},"messages"`, 1), agyStream, `"prompt_tokens":153330`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fake{ctype: "application/json", reply: agyCallJSON}

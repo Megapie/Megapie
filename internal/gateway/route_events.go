@@ -332,18 +332,31 @@ func newStreamCheck(r *http.Request) *streamCheck {
 	return &streamCheck{r: r, who: access.Caller(r.Context()), remote: !local(r)}
 }
 
+func (c *streamCheck) reachable() bool {
+	if !c.remote {
+		return true
+	}
+	_, _, ok := allowed(c.r)
+	return ok && keyedFrom(c.r)
+}
+
+func (c *streamCheck) current() (access.Identity, bool) {
+	if !c.reachable() {
+		return access.Identity{}, false
+	}
+	if c.who.KeyID == "" {
+		return c.who, true
+	}
+	return access.Lately(c.who)
+}
+
 func (c *streamCheck) ok() bool {
 	if time.Since(c.checked) < routeEventsRecheck {
 		return true
 	}
 	c.checked = time.Now()
-	if c.who.KeyID != "" {
-		now, on := access.Lately(c.who)
-		if !on || heldKey(now) && !heldKey(c.who) {
-			return false
-		}
-	}
-	return !c.remote || keyedFrom(c.r)
+	now, on := c.current()
+	return on && (!heldKey(now) || heldKey(c.who))
 }
 
 // now reads it again, however lately it was read: an idle stream's

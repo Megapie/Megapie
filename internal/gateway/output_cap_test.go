@@ -68,12 +68,7 @@ func askedMax(t *testing.T, body []byte) int {
 	return q.MaxTokens
 }
 
-// A turn asking for more than a custom provider's gateway takes is turned
-// away once; magpie learns the limit the refusal says and asks again
-// within it, and its later turns go fitted at once. Another model of the
-// same provider, which the refusal said nothing about, keeps the limit it
-// asks for.
-func TestReplyLimitOverVendorsAskedAgainWithinIt(t *testing.T) {
+func TestReplyLimitRejectedWithoutChangingLaterTurns(t *testing.T) {
 	fresh(t)
 	up := &replyCapped{most: ebaoMost, name: "deepseek-v4.1-flash"}
 	srv := httptest.NewServer(up)
@@ -82,59 +77,15 @@ func TestReplyLimitOverVendorsAskedAgainWithinIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	turn := func(model string) {
-		t.Helper()
+	for i, model := range []string{"deepseek-v4.1-flash", "deepseek-v4.1-flash", "glm-5.3"} {
 		body := `{"model":"ebao/` + model + `","messages":[{"role":"user","content":"hi"}],"max_tokens":384000}`
-		if code, raw := postJSON(t, s, "/v1/chat/completions", body); code != 200 {
-			t.Fatalf("%s: the turn failed: %d %.400s", model, code, raw)
+		code, raw := postJSON(t, s, "/v1/chat/completions", body)
+		if model == up.name && (code != 422 || raw != ebaoCap) || model != up.name && code != 200 {
+			t.Fatalf("%s: got %d %.400s", model, code, raw)
 		}
-	}
-	turn("deepseek-v4.1-flash")
-	calls := up.calls()
-	if len(calls) != 2 {
-		t.Fatalf("asked %d times", len(calls))
-	}
-	if got := askedMax(t, calls[1]); got != ebaoMost {
-		t.Fatalf("asked again within %d, not %d", got, ebaoMost)
-	}
-	// the cap is learned: the next turn goes fitted, asked once
-	turn("deepseek-v4.1-flash")
-	if calls = up.calls(); len(calls) != 3 {
-		t.Fatalf("the next turn was asked %d times", len(calls)-2)
-	}
-	if got := askedMax(t, calls[2]); got != ebaoMost {
-		t.Fatalf("the next turn asked %d, not fitted", got)
-	}
-	// a sibling model the refusal said nothing about keeps its own limit
-	turn("glm-5.3")
-	if calls = up.calls(); len(calls) != 4 {
-		t.Fatalf("the sibling was asked %d times", len(calls)-3)
-	}
-	if got := askedMax(t, calls[3]); got != 384000 {
-		t.Fatalf("the sibling asked %d, not 384000", got)
-	}
-}
-
-// The limit a refusal names, in each vendor's words: the figure beside the
-// field, past the ask when both are named, and none from a refusal that
-// names no figure or doesn't name the field at all.
-func TestStatedOutputCap(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		body  string
-		asked int
-		want  int
-	}{
-		{"pydantic, the ask beside its cap", ebaoCap, 384000, ebaoMost},
-		{"OpenAI, the cap before the field", `{"error":{"message":"max_tokens is too large: 200000. This model supports at most 16384 completion tokens, whereas you provided 200000 tokens.","type":"invalid_request_error"}}`, 200000, 16384},
-		{"Anthropic, the ask past the cap", `{"type":"error","error":{"type":"invalid_request_error","message":"max_tokens: 200000 > 64000, which is the maximum allowed number of output tokens for claude-sonnet-4-5"}}`, 200000, 64000},
-		{"a range", `{"error":{"message":"the valid range of max_tokens is [1, 8192]"}}`, 16000, 8192},
-		{"a window beside it", `{"error":{"message":"max_tokens 200000 exceeds the maximum allowed 64000 tokens for this model (context 128000)"}}`, 200000, 64000},
-		{"no figure", `{"error":{"message":"max_tokens must be a positive integer"}}`, 16000, 0},
-		{"the window's own refusal", `{"error":{"message":"This model's maximum context length is 1000000 tokens. However, you requested 1100000 tokens"}}`, 384000, 0},
-	} {
-		if got := statedOutputCap(wordsOf([]byte(c.body)), c.asked); got != c.want {
-			t.Errorf("%s: %d, want %d", c.name, got, c.want)
+		calls := up.calls()
+		if len(calls) != i+1 || askedMax(t, calls[i]) != 384000 {
+			t.Fatalf("%s: original limit not sent once, %d total calls", model, len(calls))
 		}
 	}
 }

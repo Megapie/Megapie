@@ -35,20 +35,22 @@ func TestSaveKeepsTheClockZone(t *testing.T) {
 		t.Fatalf("an unchanged time moved to %q", got)
 	}
 	// magpie settings set claudeWarmAts 10:00
-	body, err := Body(in, "claudeWarmAts", json.RawMessage(`["10:00"]`))
-	if err != nil {
-		t.Fatal(err)
+	set := func(key, value string) settings.Settings {
+		t.Helper()
+		if err := settings.Save(in); err != nil {
+			t.Fatal(err)
+		}
+		if err := Set(key, json.RawMessage(value)); err != nil {
+			t.Fatal(err)
+		}
+		return settings.Load()
 	}
-	cli, err := Merge(body, in, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	cli := set("claudeWarmAts", `["10:00"]`)
 	if len(cli.ClaudeWarmAts) != 1 || cli.ClaudeWarmAts[0] != "10:00" || cli.ClockIn(settings.ClockClaudeWarm, time.Local) != time.Local {
 		t.Fatalf("the CLI's %q is read in %v", cli.ClaudeWarmAts, cli.ClockZones)
 	}
 	// and the CLI setting another key leaves the page's zone be
-	body, _ = Body(in, "theme", json.RawMessage(`"light"`))
-	if other, _ := Merge(body, in, false); other.ClockZones[settings.ClockClaudeWarm] != "Asia/Shanghai" {
+	if other := set("theme", `"light"`); other.ClockZones[settings.ClockClaudeWarm] != "Asia/Shanghai" {
 		t.Fatalf("another key's save took the zone away: %v", other.ClockZones)
 	}
 }

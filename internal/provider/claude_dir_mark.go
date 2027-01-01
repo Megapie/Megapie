@@ -36,7 +36,7 @@ func readClaudeDirOf(l savedLogin) (claudeCredentials, bool, error) {
 	if err != nil || l.DirMark == "" {
 		return c, ok, err
 	}
-	mark, err := readAccountFile(claudeDirMarkPath(dir))
+	mark, err := os.ReadFile(claudeDirMarkPath(dir))
 	if err != nil && !os.IsNotExist(err) {
 		return claudeCredentials{}, false, errClaudeDirUnread
 	}

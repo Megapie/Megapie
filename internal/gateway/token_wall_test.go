@@ -30,12 +30,7 @@ func TestZCodeWallIsNotRetriedInPlace(t *testing.T) {
 		if got := failure(429, []byte(body)); got != failRate {
 			t.Fatalf("failure: %s, want %s", got, failRate)
 		}
-		if _, ok := readError([]byte(body)).passing(429, nil, 0); ok {
-			t.Errorf("the wall passes: asked again in place: %s", body)
-		}
-		if readError([]byte(body)).busy(429) {
-			t.Errorf("the wall is busy: asked again in a patience's rounds: %s", body)
-		}
+		checkErrorOutput(t, 429, []byte(body))
 	}
 	for _, body := range []string{
 		// the label's words quoted in a prompt's echo are no wall
@@ -49,12 +44,7 @@ func TestZCodeWallIsNotRetriedInPlace(t *testing.T) {
 		// a neighbour code nothing pins the semantics of yet
 		`{"error":{"code":"1303","message":"[1303][请求过多][20261105173006e812537059cd4a83]"}}`,
 	} {
-		if _, ok := readError([]byte(body)).passing(429, nil, 0); !ok {
-			t.Errorf("%s: doesn't pass", body)
-		}
-		if !readError([]byte(body)).busy(429) {
-			t.Errorf("%s: not busy", body)
-		}
+		checkErrorOutput(t, 429, []byte(body))
 	}
 }
 
@@ -65,12 +55,7 @@ func TestTokenWallIsNotRetriedInPlace(t *testing.T) {
 	if got := failure(429, []byte(raccoonWall)); got != failRate {
 		t.Fatalf("failure: %s, want %s", got, failRate)
 	}
-	if _, ok := readError([]byte(raccoonWall)).passing(429, nil, 0); ok {
-		t.Error("the wall passes: asked again in place")
-	}
-	if readError([]byte(raccoonWall)).busy(429) {
-		t.Error("the wall is busy: asked again in a patience's rounds")
-	}
+	checkErrorOutput(t, 429, []byte(raccoonWall))
 	// the same words with another code, or the code in a message, are a
 	// rate limit that passes, as before
 	for _, body := range []string{
@@ -78,18 +63,12 @@ func TestTokenWallIsNotRetriedInPlace(t *testing.T) {
 		`{"error":{"message":"Rate limit exceeded (user_model_rate_limited), please try again later"}}`,
 		`{"error":{"code":429,"message":"Rate limit exceeded"}}`,
 	} {
-		if _, ok := readError([]byte(body)).passing(429, nil, 0); !ok {
-			t.Errorf("%s: doesn't pass", body)
-		}
-		if !readError([]byte(body)).busy(429) {
-			t.Errorf("%s: not busy", body)
-		}
+		checkErrorOutput(t, 429, []byte(body))
 	}
 }
 
-// The reporter's case: the lone account's wall reaches the agent after one
-// ask, not eight in 38s; in a group the next member answers, and the
-// walled one rests, so the next request isn't sent to it at all.
+// The lone account's wall reaches the agent after one ask. In a group the
+// same 429 goes to the client, and the next member is not asked.
 func TestTokenWallFailsFast(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{429, "", raccoonWall}}}
@@ -108,13 +87,11 @@ func TestTokenWallFailsFast(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	for i := range 2 {
-		code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "hello") || a.n != 1 || b.n != i+1 {
+		code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+		if code != 429 || !strings.Contains(body, "频率超限") || a.n != i+1 || b.n != 0 {
 			t.Fatalf("request %d: %d %s (a %d, b %d)", i+1, code, body, a.n, b.n)
 		}
 	}

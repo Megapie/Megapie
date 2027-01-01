@@ -24,8 +24,8 @@ import (
 )
 
 // A library plugin given to an agent that has a plugin system of its own
-// goes in as that agent's plugin, whole: its name, its skills under it,
-// its commands, hooks and MCP servers, as the plugin's author made them.
+// goes in as that agent's plugin, whole: its name, its skills under it and
+// its MCP servers, as the plugin's author made them.
 // Broken into loose parts it came out as a list of personal skills with
 // the plugin's name before theirs (jtbbtnt54249 on X, Claude Desktop's
 // Skills list). The agents that take one:
@@ -44,8 +44,6 @@ import (
 //   - Codex, the same marketplace through `codex plugin marketplace add`
 //     and `codex plugin add` (its loader reads .claude-plugin/plugin.json,
 //     codex-rs core-plugins 0.172; config.toml [plugins."p@magpie-library"]).
-//     It reads no hook's args, so a plugin whose hooks have them goes to it
-//     in parts (plugin_hook_args.go).
 //   - Claude Desktop's Cowork, in each account's cowork_plugins, the way
 //     its own "Upload plugin" puts one there (2.7032's LocalPluginsWriter):
 //     a copy in marketplaces/local-desktop-app-uploads/<name>, listed in
@@ -60,9 +58,11 @@ import (
 //
 // Every other agent gets the parts as before. A plugin is given whole
 // only as it came: one whose parts the user took out one by one, a Pi
-// package, or one with no .claude-plugin/plugin.json keeps its parts. An
-// agent that loads a plugin of that name from another marketplace already
-// is given nothing more of it.
+// package, or one with no .claude-plugin/plugin.json keeps its parts, and
+// so does one with hooks, subagents or commands, which MegaPie gives no
+// agent. One an agent has whole from Magpie with those in it stays there
+// until its user changes it. An agent that loads a plugin of that name
+// from another marketplace already is given nothing more of it.
 //
 // What magpie installed, and from which files, is kept in
 // <library>/plugin-native.json: what it never installed it never removes.
@@ -255,9 +255,9 @@ func laneToken(id string, b *Plugin) string {
 	return nativeToken(b)
 }
 
-// nativeWhole is whether b can go to an agent as a plugin: as it came,
-// a Claude Code plugin, every part of it still in the library.
-func (l *Library) nativeWhole(b *Plugin) bool {
+// asItCame is whether the library has a Claude Code plugin's files and
+// still every part it took of them, so that they are the plugin it lists.
+func (l *Library) asItCame(b *Plugin) bool {
 	if b.Pending || len(b.Extensions) > 0 || !isFile(filepath.Join(pluginDir(b.Name), ".claude-plugin", "plugin.json")) {
 		return false
 	}
@@ -271,8 +271,27 @@ func (l *Library) nativeWhole(b *Plugin) bool {
 			return false
 		}
 	}
+	return true
+}
+
+// nativeWhole is whether b goes to an agent as a plugin: as it came, with
+// nothing in it that MegaPie gives no agent (notGiven).
+func (l *Library) nativeWhole(b *Plugin) bool {
+	if !l.asItCame(b) {
+		return false
+	}
 	parts, ok := partsOfPlugin(b)
 	return ok && parts.whole
+}
+
+// nativeStays is whether b stays where it was given whole, token its record
+// there, though none like it is given so any more: Magpie gave plugins with
+// their hooks, subagents and commands, and one its user has isn't taken out
+// from under them. That is for the files it was given with. An update that
+// brings others is a plugin given as it is now, in parts.
+func (l *Library) nativeStays(b *Plugin, token string) bool {
+	hash, _, given := strings.Cut(token, "|")
+	return given && hash == b.Hash && l.asItCame(b)
 }
 
 // nativeLane is one agent's plugin system.
@@ -327,39 +346,58 @@ func nativeAgent(id string) bool {
 	return id == "claude" || id == "codex" || id == "claude-desktop" || id == agent.DesktopTwinID
 }
 
+// nativeWant is a plugin a lane is to have, and the token of what it is to
+// have it from; stays is one left as it was given (nativeStays).
+type nativeWant struct {
+	*Plugin
+	token string
+	stays bool
+}
+
 // nativeWants are, by lane, the plugins each is to have, and those it
 // would but loads from elsewhere already.
-func (l *Library) nativeWants(lanes []*nativeLane) (map[string]map[string]*Plugin, map[string][]string) {
-	out, away := map[string]map[string]*Plugin{}, map[string][]string{}
+func (l *Library) nativeWants(lanes []*nativeLane, st *nativeState) (map[string]map[string]nativeWant, map[string][]string) {
+	out, away := map[string]map[string]nativeWant{}, map[string][]string{}
 	for _, ln := range lanes {
-		want := map[string]*Plugin{}
-		for _, b := range l.nativeFor(ln.agent) {
-			if ln.elsewhere != nil && ln.elsewhere(b) != "" {
-				away[ln.key] = append(away[ln.key], b.Name)
+		want := map[string]nativeWant{}
+		for _, w := range l.nativeFor(ln.agent, st.Given[ln.key]) {
+			if w.stays {
+				if in, err := ln.has(w.Name); err == nil && !in {
+					continue // its user took it out there
+				}
+			}
+			if ln.elsewhere != nil && ln.elsewhere(w.Plugin) != "" {
+				away[ln.key] = append(away[ln.key], w.Name)
 				continue
 			}
-			c := *b
-			want[b.Name] = &c
+			c := *w.Plugin
+			w.Plugin = &c
+			want[c.Name] = w
 		}
 		out[ln.key] = want
 	}
 	return out, away
 }
 
-// nativeFor are the plugins given whole to agent id.
-func (l *Library) nativeFor(id string) []*Plugin {
-	var out []*Plugin
+// nativeFor are the plugins agent id is to have whole; given are the ones
+// its lane was given so.
+func (l *Library) nativeFor(id string, given map[string]string) []nativeWant {
+	var out []nativeWant
 	for _, b := range l.Plugins {
-		if !b.Off && b.nativeTo(id) && l.nativeWhole(b) {
-			out = append(out, b)
+		switch {
+		case b.Off || !b.nativeTo(id):
+		case l.nativeWhole(b):
+			out = append(out, nativeWant{b, laneToken(id, b), false})
+		case l.nativeStays(b, given[b.Name]):
+			out = append(out, nativeWant{b, given[b.Name], true})
 		}
 	}
 	return out
 }
 
 // writeNativeMarket writes the library's plugins folder's marketplace.json,
-// the plugins that can go whole in it.
-func (l *Library) writeNativeMarket() error {
+// the plugins that can go whole in it and those that stay so somewhere.
+func (l *Library) writeNativeMarket(st *nativeState) error {
 	type entry struct {
 		Name        string `json:"name"`
 		Source      string `json:"source"`
@@ -368,7 +406,11 @@ func (l *Library) writeNativeMarket() error {
 	}
 	list := []entry{}
 	for _, b := range l.Plugins {
-		if l.nativeWhole(b) {
+		stays := false
+		for _, given := range st.Given {
+			stays = stays || l.nativeStays(b, given[b.Name])
+		}
+		if stays || l.nativeWhole(b) {
 			list = append(list, entry{Name: b.Name, Source: "./" + b.Name, Version: b.Version, Description: b.Description})
 		}
 	}
@@ -427,13 +469,13 @@ func deliverNative(lanes []*nativeLane, b *backups, res *Result) (changed, again
 		res.Problems = append(res.Problems, Problem{Agent: "library", What: "plugins", Error: err.Error()})
 		return false, false
 	}
-	var wants map[string]map[string]*Plugin
+	var wants map[string]map[string]nativeWant
 	mu.Lock()
-	l, err := load()
+	l, err := loadOpen()
 	if err == nil {
-		wants, st.Elsewhere = l.nativeWants(lanes)
+		wants, st.Elsewhere = l.nativeWants(lanes, st)
 		if len(l.Plugins) > 0 || len(st.Given) > 0 {
-			err = l.writeNativeMarket()
+			err = l.writeNativeMarket(st)
 		}
 	}
 	mu.Unlock()
@@ -444,7 +486,7 @@ func deliverNative(lanes []*nativeLane, b *backups, res *Result) (changed, again
 	st.Lanes = map[string]string{}
 	for _, ln := range lanes {
 		st.Lanes[ln.key] = ln.agent
-		st.Wanted[ln.key] = nativeTokens(ln.agent, wants[ln.key])
+		st.Wanted[ln.key] = nativeTokens(wants[ln.key])
 		if st.Given[ln.key] == nil {
 			st.Given[ln.key] = map[string]string{}
 		}
@@ -488,20 +530,19 @@ func deliverNative(lanes []*nativeLane, b *backups, res *Result) (changed, again
 		}
 		for _, name := range slices.Sorted(maps.Keys(want)) {
 			p := want[name]
-			tok := laneToken(ln.agent, p)
 			on, err := ln.has(name)
 			if err != nil {
 				// unknown: nothing is installed over it
 				res.fail(ln.agent, "plugin:"+name, err)
 				continue
 			}
-			if on && given[name] == tok {
+			if on && given[name] == p.token {
 				continue
 			}
 			if !keep() {
 				break
 			}
-			if err := ln.add(p, on); err != nil {
+			if err := ln.add(p.Plugin, on); err != nil {
 				res.fail(ln.agent, "plugin:"+name, err)
 				continue
 			}
@@ -509,7 +550,7 @@ func deliverNative(lanes []*nativeLane, b *backups, res *Result) (changed, again
 				res.fail(ln.agent, "plugin:"+name, fmt.Errorf("%s's command ran, but %s isn't installed there", ln.name, name))
 				continue
 			}
-			given[name] = tok
+			given[name] = p.token
 			saved()
 			changed = true
 			res.changed(ln.agent)
@@ -524,20 +565,20 @@ func deliverNative(lanes []*nativeLane, b *backups, res *Result) (changed, again
 	// files may be back, and nothing can be taken out of them meanwhile
 	mu.Lock()
 	defer mu.Unlock()
-	if l, err = load(); err != nil {
+	if l, err = loadOpen(); err != nil {
 		return changed, false // the sync's next step says so
 	}
-	now, _ := l.nativeWants(lanes)
+	now, _ := l.nativeWants(lanes, st)
 	return changed, slices.ContainsFunc(lanes, func(ln *nativeLane) bool {
-		return !maps.Equal(nativeTokens(ln.agent, now[ln.key]), st.Wanted[ln.key])
+		return !maps.Equal(nativeTokens(now[ln.key]), st.Wanted[ln.key])
 	})
 }
 
-// nativeTokens are ps' tokens as agent id is given them, by name.
-func nativeTokens(id string, ps map[string]*Plugin) map[string]string {
+// nativeTokens are the tokens of ws, by name.
+func nativeTokens(ws map[string]nativeWant) map[string]string {
 	out := map[string]string{}
-	for name, p := range ps {
-		out[name] = laneToken(id, p)
+	for name, w := range ws {
+		out[name] = w.token
 	}
 	return out
 }
@@ -566,9 +607,9 @@ func (l *Library) kickNative() {
 	}
 	for key, id := range st.Lanes {
 		want := map[string]string{}
-		for _, b := range l.nativeFor(id) {
-			if !slices.Contains(st.Elsewhere[key], b.Name) {
-				want[b.Name] = laneToken(id, b)
+		for _, w := range l.nativeFor(id, st.Given[key]) {
+			if !slices.Contains(st.Elsewhere[key], w.Name) {
+				want[w.Name] = w.token
 			}
 		}
 		if !maps.Equal(want, st.Wanted[key]) {

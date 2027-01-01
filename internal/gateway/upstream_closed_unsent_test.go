@@ -9,7 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/http/httptrace"
+
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -123,20 +123,15 @@ func (l *chanListener) Accept() (net.Conn, error) {
 func (l *chanListener) Close() error   { return nil }
 func (l *chanListener) Addr() net.Addr { return l.addr }
 
-// closedUnsentClient is replayable over an HTTP/1.1-only vendor transport
-// trusting any certificate, with short pauses between tries.
 func closedUnsentClient(t *testing.T) *http.Client {
 	t.Helper()
-	was := unsentAgain
-	unsentAgain = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond}
-	t.Cleanup(func() { unsentAgain = was })
 	tr := plainVendorTransport(time.Minute)
 	tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	var h1 http.Protocols
 	h1.SetHTTP1(true)
 	tr.Protocols, tr.ForceAttemptHTTP2 = &h1, false
 	t.Cleanup(tr.CloseIdleConnections)
-	return &http.Client{Transport: replayable{tr}}
+	return &http.Client{Transport: drawsApart{any: tr, uploads: tr}}
 }
 
 // closedUnsentPost is a Codex-sized turn: a large body, as with an image
@@ -152,29 +147,17 @@ func closedUnsentPost(t *testing.T, cl *http.Client, addr string) (*http.Respons
 	return cl.Do(req)
 }
 
-// A new connection the network closes right after the TLS handshake,
-// before a byte of the request went out, is not the vendor's answer: the
-// request goes again on another new connection and is answered, whole.
-func TestClosedBeforeSentIsSentAgain(t *testing.T) {
+func TestClosedBeforeSentIsNotSentAgain(t *testing.T) {
 	u := newClosingUpstream(t, 2, atHandshake)
 	res, err := closedUnsentPost(t, closedUnsentClient(t), u.addr)
-	if err != nil {
-		t.Fatalf("a request whose first two new connections were closed before it was sent failed: %v", err)
+	if res != nil {
+		res.Body.Close()
 	}
-	b, _ := io.ReadAll(res.Body)
-	res.Body.Close()
-	if res.StatusCode != 200 || string(b) != "OK "+strconv.Itoa(8<<20) {
-		t.Errorf("answered %d %q, want 200 with the whole body", res.StatusCode, b)
-	}
-	if n := u.accepts.Load(); n != 3 {
-		t.Errorf("%d connections, want 3: two closed, one answered", n)
+	if err == nil || res != nil || u.accepts.Load() != 1 {
+		t.Fatalf("handshake closed: response %v, error %v, %d connections", res, err, u.accepts.Load())
 	}
 }
 
-// goEnded is Go's HTTP/1.1 transport as replayable sees it when a new
-// connection ends under a request: GotConn for a new connection, then,
-// if wrote, WroteRequest without an error, then err. The first ends
-// calls end so, the rest are answered 200.
 type goEnded struct {
 	ends  int32
 	wrote bool
@@ -183,36 +166,31 @@ type goEnded struct {
 }
 
 func (g *goEnded) RoundTrip(r *http.Request) (*http.Response, error) {
-	trace := httptrace.ContextClientTrace(r.Context())
-	if trace.GotConn != nil {
-		trace.GotConn(httptrace.GotConnInfo{})
+	defer r.Body.Close()
+	if _, marked := r.Header["X-Idempotency-Key"]; marked {
+		return nil, errors.New("injected idempotency key")
 	}
 	if g.tries.Add(1) > g.ends {
 		return &http.Response{StatusCode: 200, Body: http.NoBody, Request: r}, nil
 	}
-	if g.wrote && trace.WroteRequest != nil {
-		trace.WroteRequest(httptrace.WroteRequestInfo{})
+	if g.wrote {
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return nil, err
+		}
 	}
 	return nil, g.err
 }
 
-// On a busy machine the reader can see a proxy's close right after the
-// handshake before Go's write goroutine has run: Go then drops the
-// request unwritten (no WroteRequest) and says only "EOF", not a write
-// error (#5519, red on CI's race run). Nothing went out, so the request
-// goes again; so too for a reset seen first.
-func TestEndedBeforeWriteBeganIsSentAgain(t *testing.T) {
-	closedUnsentClient(t) // the short pauses
+func TestEndedBeforeWritePreservesTransportError(t *testing.T) {
 	reset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
 	for _, end := range []error{io.EOF, reset} {
 		g := &goEnded{ends: 2, err: end}
-		res, err := closedUnsentPost(t, &http.Client{Transport: replayable{g}}, "127.0.0.1:1")
-		if err != nil {
-			t.Fatalf("a request whose first two new connections ended (%v) before its write began failed: %v", end, err)
+		res, err := closedUnsentPost(t, &http.Client{Transport: drawsApart{any: g, uploads: g}}, "127.0.0.1:1")
+		if res != nil {
+			res.Body.Close()
 		}
-		res.Body.Close()
-		if n := g.tries.Load(); n != 3 {
-			t.Errorf("%v: %d tries, want 3: two ended, one answered", end, n)
+		if !errors.Is(err, end) || g.tries.Load() != 1 {
+			t.Errorf("got %v after %d attempts, want %v once", err, g.tries.Load(), end)
 		}
 	}
 }
@@ -220,38 +198,21 @@ func TestEndedBeforeWriteBeganIsSentAgain(t *testing.T) {
 // Once Go has written the whole request, the same end may follow a
 // vendor that read it and acted on it: not sent again.
 func TestEndedAfterWriteIsNotSentAgain(t *testing.T) {
-	closedUnsentClient(t)
 	g := &goEnded{ends: 2, wrote: true, err: io.EOF}
-	_, err := closedUnsentPost(t, &http.Client{Transport: replayable{g}}, "127.0.0.1:1")
+	_, err := closedUnsentPost(t, &http.Client{Transport: drawsApart{any: g, uploads: g}}, "127.0.0.1:1")
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("err = %v, want the EOF as it was", err)
-	}
-	var cu errClosedUnsent
-	if errors.As(err, &cu) {
-		t.Errorf("err = %v: a request written whole was called unsent", err)
 	}
 	if n := g.tries.Load(); n != 1 {
 		t.Errorf("%d tries, want 1", n)
 	}
 }
 
-// Closed on every try, the request fails with why, in the words the
-// routing reads to rest nobody for it.
-func TestClosedBeforeSentEveryTimeSaysWhy(t *testing.T) {
+func TestPersistentClosedConnectionReturnsTheTransportError(t *testing.T) {
 	u := newClosingUpstream(t, 100, atHandshake)
 	_, err := closedUnsentPost(t, closedUnsentClient(t), u.addr)
-	var cu errClosedUnsent
-	if !errors.As(err, &cu) {
-		t.Fatalf("err = %v, want errClosedUnsent", err)
-	}
-	if cu.tries != 3 || !strings.Contains(err.Error(), closedUnsentWords) || !strings.Contains(err.Error(), "proxy or VPN") {
-		t.Errorf("err = %v (tries %d), want 3 tries and why", err, cu.tries)
-	}
-	if n := u.accepts.Load(); n != 3 {
-		t.Errorf("%d connections, want 3", n)
-	}
-	if got := failure(http.StatusBadGateway, []byte(`{"error":{"message":"Codex: `+err.Error()+`"}}`)); got != failProxy {
-		t.Errorf("failure() = %q for %v, want %q: nothing reached the vendor, so nobody rests", got, err, failProxy)
+	if err == nil || !strings.Contains(err.Error(), u.addr) || u.accepts.Load() != 1 {
+		t.Fatalf("err=%v, connections=%d, want original failure once", err, u.accepts.Load())
 	}
 }
 
@@ -265,19 +226,13 @@ func TestClosedAfterSentIsNotSentAgain(t *testing.T) {
 		if err == nil {
 			t.Fatalf("close %d: no error from a connection closed under the request", when)
 		}
-		var cu errClosedUnsent
-		if errors.As(err, &cu) {
-			t.Errorf("close %d: err = %v: a request whose bytes went out was called unsent", when, err)
-		}
 		if n := u.accepts.Load(); n != 1 {
 			t.Errorf("close %d: %d connections for a request the vendor had read whole, want 1 (%v)", when, n, err)
 		}
 	}
 }
 
-// Only the words errClosedUnsent writes make a 502 nobody's fault; Go's
-// own "use of closed network connection" without them, or a connection
-// reset mid-reply, is read as before.
+// Match old connection diagnostics only when the marker was actually present.
 func TestClosedUnsentFailureScoped(t *testing.T) {
 	sent := `Post "https://chatgpt.com/backend-api/codex/responses": write tcp 198.18.0.1:56329->198.18.0.17:443: use of closed network connection`
 	if got := failure(http.StatusBadGateway, []byte(sent+" ("+closedUnsentWords+", 3 times)")); got != failProxy {

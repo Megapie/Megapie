@@ -84,12 +84,6 @@ func xaiResponsesUpstream(f *fake) {
 	}
 }
 
-// Codex's turns to xAI's own key, the reporter's session: the first is
-// 422ed over its custom tool, translated on the same API; the second, the
-// sealed reasoning item handed back with "content": null beside its
-// encrypted_content, was 400ed "Could not decode the compaction blob" —
-// the null goes, on the translated path the custom tool had put it on and
-// on the relay alike.
 func TestXAITakesCodexsSealedReasoningBack(t *testing.T) {
 	for _, turn := range []string{xaiSecondTurn,
 		// the relay alone: no custom tool to turn away, the replayed item
@@ -104,8 +98,10 @@ func TestXAITakesCodexsSealedReasoningBack(t *testing.T) {
 		s := atXAI(t, up)
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(turn)))
-		if rec.Code != 200 {
-			t.Fatalf("%d %s\nxAI got %s", rec.Code, rec.Body, f.got)
+		if strings.Contains(turn, `"type":"custom"`) {
+			f.checkRefusal(t, rec.Code, rec.Body.String(), 422)
+		} else if rec.Code != 200 || f.calls != 1 {
+			t.Fatalf("%d %s after %d calls, xAI got %s", rec.Code, rec.Body, f.calls, f.got)
 		}
 		if bytes.Contains(f.got, []byte(`"content":null`)) {
 			t.Errorf("xAI got the null content: %s", f.got)
@@ -116,10 +112,7 @@ func TestXAITakesCodexsSealedReasoningBack(t *testing.T) {
 	}
 }
 
-// The custom tool's 422 is learned from (custom_tool.go) and the turn
-// answered translated, so the second turn above reaches xAI through the
-// translation: both halves of the reporter's session in one.
-func TestXAILearnsCustomToolsThenTakesTheReplay(t *testing.T) {
+func TestXAICustomToolRefusalKeepsTheNextRequestIntact(t *testing.T) {
 	f := &fake{t: t, reply: sse(
 		`data: {"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}`,
 		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`,
@@ -133,18 +126,16 @@ func TestXAILearnsCustomToolsThenTakesTheReplay(t *testing.T) {
 	"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(first)))
-	if rec.Code != 200 {
-		t.Fatalf("first: %d %s\nxAI got %s", rec.Code, rec.Body, f.got)
-	}
-	if bytes.Contains(f.got, []byte(`"type":"custom"`)) || !bytes.Contains(f.got, []byte(`"name":"apply_patch"`)) {
-		t.Errorf("first answered translated, but xAI got %s", f.got)
+	f.checkRefusal(t, rec.Code, rec.Body.String(), 422)
+	if !bytes.Contains(f.got, []byte(`"type":"custom"`)) || !bytes.Contains(f.got, []byte(`"name":"apply_patch"`)) {
+		t.Errorf("first: xAI got %s", f.got)
 	}
 	rec = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(xaiSecondTurn)))
-	if rec.Code != 200 {
+	if rec.Code != 422 || rec.Body.String() != xaiUnknownCustom || f.calls != 2 {
 		t.Fatalf("second: %d %s\nxAI got %s", rec.Code, rec.Body, f.got)
 	}
-	if bytes.Contains(f.got, []byte(`"content":null`)) || !bytes.Contains(f.got, []byte(`"encrypted_content":"gAABblob"`)) {
+	if !bytes.Contains(f.got, []byte(`"type":"custom"`)) || bytes.Contains(f.got, []byte(`"content":null`)) || !bytes.Contains(f.got, []byte(`"encrypted_content":"gAABblob"`)) {
 		t.Errorf("second turn: xAI got %s", f.got)
 	}
 }

@@ -2,7 +2,7 @@ package gateway
 
 import (
 	"net/http/httptest"
-	"strings"
+
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -25,7 +25,7 @@ func TestFallbackSkipsModelRemovedFromProviderPicks(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, body := postAs(t, New(), "", `{"model":"plan/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from kb") || len(a.tried) != 0 || len(plan.tried) != 1 {
+	if code != 429 || body != `{"error":{"message":"slow down"}}` || len(a.tried) != 0 || len(b.tried) != 0 || len(plan.tried) != 1 {
 		t.Fatalf("plan/m, its fallback a/x unchecked: %d %s, plan tried %v, a tried %v, b tried %v", code, body, plan.tried, a.tried, b.tried)
 	}
 }

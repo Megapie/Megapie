@@ -179,3 +179,24 @@ func TestCleanRetiredLibrarySections(t *testing.T) {
 		}
 	}
 }
+
+func TestStartupNamesBrokenSettings(t *testing.T) {
+	home := t.TempDir()
+	testenv.SetHome(t, home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	if err := os.MkdirAll(settings.Dir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := settings.Path()
+	for _, bad := range []string{"{", "null"} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := Run(); err == nil || !strings.Contains(err.Error(), path) {
+			t.Errorf("startup error for %q did not identify %s: %v", bad, path, err)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != bad {
+			t.Fatalf("settings changed to %q: %v", data, err)
+		}
+	}
+}

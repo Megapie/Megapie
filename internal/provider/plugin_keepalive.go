@@ -109,7 +109,7 @@ var keepPluginSignedIn = func(ctx context.Context, s pluginSignIn) (plugin.KeptS
 	if !plugin.Running() && !plugin.HasBun() {
 		return plugin.KeptSignedIn{}, errNoBun
 	}
-	return plugin.KeepSignedIn(ViaLogin(ctx, PluginID(s.ID), s.User), s.ID, s.Key)
+	return plugin.KeepSignedIn(ctx, s.ID, s.Key)
 }
 
 var errNoBun = errors.New("no Bun to run the plugins on")

@@ -164,27 +164,44 @@ func TestEmbeddingAndRerankAreOnRouting(t *testing.T) {
 
 const echoedMediaKey = "sk-synthetic-media-secret"
 
-func checkMediaRetry(t *testing.T, s *Server, op, first, last, key string) {
+func checkMediaRequests(t *testing.T, s *Server, op, first, last, key string) {
 	t.Helper()
-	tr, row := oneSideRoute(t, s, op)
-	if len(tr.Tries) < 2 || tr.Tries[0].Status < 400 || tr.Tries[0].ID != first || tr.Tries[len(tr.Tries)-1].ID != last {
-		t.Fatalf("wrong provider order: %+v", tr.Tries)
+	rows := usageRows(t, op, 2)
+	routes := s.Trace(context.Background(), 0, 0).Routes
+	if len(rows) != 2 || len(routes) != 2 {
+		t.Fatalf("two explicit requests: routes %+v usage %+v", routes, rows)
 	}
-	if row.Provider != last || row.ProviderKeyID != provider.KeyID(key) || row.Requested != tr.Model {
-		t.Errorf("usage shows %s with key %q for %s, want %s with its own key for %s", row.Provider, row.ProviderKeyID, row.Requested, last, tr.Model)
-	}
-	if row.Tries != len(tr.Tries) || !row.RetriedRequest() {
-		t.Errorf("Usage lists %d attempts, Routing lists %d", row.Tries, len(tr.Tries))
-	}
-	call, ok := s.RouteCall(row.RouteID)
-	if !ok || call.Model != tr.Model || call.Provider != row.Provider || call.Status != row.Status {
-		t.Errorf("route %d cannot open its completed call on %s", tr.ID, last)
-	}
-	if strings.Contains(call.Fallback, echoedMediaKey) || strings.Contains(tr.Tries[0].Error, echoedMediaKey) || strings.Contains(row.Error, echoedMediaKey) {
-		t.Error("a failed attempt exposed the provider key in request history")
+	for i, row := range rows {
+		name, k, status := first, echoedMediaKey, 502
+		if i == 1 {
+			name, k, status = last, key, 200
+		}
+		var tr Route
+		for _, r := range routes {
+			if r.ID == row.RouteID {
+				tr = r
+			}
+		}
+		if tr.ID == 0 || !tr.Done || tr.Status != status || len(tr.Tries) != 1 || tr.Tries[0].Status != status || tr.Tries[0].ID != name || tr.Tries[0].Rest != nil {
+			t.Fatalf("route %d: %+v", i, tr)
+		}
+
+		if row.Provider != name || row.ProviderKeyID != provider.KeyID(k) || row.Requested != tr.Model {
+			t.Errorf("usage shows %s with key %q for %s, want %s with its own key for %s", row.Provider, row.ProviderKeyID, row.Requested, name, tr.Model)
+		}
+		if row.Tries != 0 || row.HandedOn || row.RetriedRequest() {
+			t.Errorf("unexpected retry count %d for %d routed attempt", row.Tries, len(tr.Tries))
+		}
+		call, ok := s.RouteCall(row.RouteID)
+		if !ok || call.Model != tr.Model || call.Provider != row.Provider || call.Status != row.Status {
+			t.Errorf("route %d cannot open its completed call on %s", tr.ID, name)
+		}
+		if call.Fallback != "" || strings.Contains(call.Error, echoedMediaKey) || strings.Contains(tr.Tries[0].Error, echoedMediaKey) || strings.Contains(row.Error, echoedMediaKey) {
+			t.Error("a failed attempt exposed the provider key in request history")
+		}
 	}
 	_, totals, _ := usage.Ledger(usage.All, usage.Filter{})
-	if totals.Calls != 1 || totals.Retried != 1 || totals.Errors != 0 {
-		t.Errorf("got %d calls (%d retried, %d failed), want one retried success", totals.Calls, totals.Retried, totals.Errors)
+	if totals.Calls != 2 || totals.Retried != 0 || totals.Errors != 1 {
+		t.Errorf("got %d calls (%d retried, %d failed), want one failure and an independent success", totals.Calls, totals.Retried, totals.Errors)
 	}
 }

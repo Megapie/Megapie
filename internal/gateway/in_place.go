@@ -46,18 +46,6 @@ func (c *candidate) imageInput() *bool {
 	return nil
 }
 
-// readdress gives c its provider's address of now (provider.Readdressed),
-// and says whether that is another one.
-//
-//go:noinline
-func (c *candidate) readdress() bool {
-	p, ok := provider.Readdressed(c.p)
-	if ok {
-		c.p = p
-	}
-	return ok
-}
-
 // movedTo is cands with c, which stands at from, put at to, ahead of the
 // one there. c may be another copy than cands[from], as serve's is once it
 // was given its provider's new address; cands itself stays as it is.
@@ -65,51 +53,6 @@ func (c *candidate) readdress() bool {
 //go:noinline
 func movedTo(cands []candidate, from, to int, c *candidate) []candidate {
 	return slices.Insert(slices.Delete(slices.Clone(cands), from, from+1), to, *c)
-}
-
-// providerLast puts those of cands that are provider id's after the others,
-// each kept in its order.
-func providerLast(cands []candidate, id string) {
-	var same, diff []candidate
-	for i := range cands {
-		if c := &cands[i]; c.p.ID == id {
-			same = append(same, *c)
-		} else {
-			diff = append(diff, *c)
-		}
-	}
-	copy(cands, append(diff, same...))
-}
-
-// smallAfterAll is those of small, left out as too small for the request,
-// that aren't resting, to be asked after all, with how each was weighed
-// when smallW has it.
-func smallAfterAll(small []candidate, smallW []Weighed) (next []candidate, nextW []Weighed) {
-	for k := range small {
-		if _, resting := small[k].resting(); resting {
-			continue
-		}
-		next = append(next, small[k])
-		if len(smallW) == len(small) {
-			nextW = append(nextW, smallW[k])
-			nextW[len(nextW)-1].Window = 0 // asked after all: weighed, not left out
-		}
-	}
-	return next, nextW
-}
-
-// withLast is a copy of cands with c after them.
-//
-//go:noinline
-func withLast(cands []candidate, c *candidate) []candidate {
-	return append(slices.Clip(cands), *c)
-}
-
-// withForbidden is forbade with c's refusal at its try after it.
-//
-//go:noinline
-func withForbidden(forbade []forbidden, c *candidate, rest *Rest, try int, words string) []forbidden {
-	return append(forbade, forbidden{c: *c, rest: *rest, try: try, words: words})
 }
 
 // switchedOffOf is what is said of model when asked's provider is switched

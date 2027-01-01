@@ -480,6 +480,10 @@ func inString(before string) bool {
 var (
 	fenceRe   = lazyre.Gated("^ {0,3}(```+|~~~+)")
 	commentRe = lazyre.Gated(`(?s)<!--(.*?)-->`)
+	// a link's definition, `[label]: address "title"`: the title may start
+	// on the next line and go on over lines, none of them blank
+	definitionRe = lazyre.Gated(`(?m)^[ \t>]*\[([^\[\]\n]+)\]:[ \t]*(\S+)(?:(?:[ \t]+|[ \t]*\n[ \t>]*)["'(]((?:[^\n]|\n[ \t>]*[^\s>])*?)["')])?[ \t]*$`)
+	labelRe      = lazyre.Gated(`\[([^\[\]\n]+)\]`)
 )
 
 // a line of a Markdown file as the model reads it
@@ -607,9 +611,10 @@ func linkUnder(ls []mdLine, i int) bool {
 	return false
 }
 
-// HTML comments outside the code blocks: the page doesn't draw them, the
-// model reads them. One that speaks to the model, or carries a link, is
-// shown; a linter's switch or a marker isn't.
+// What the page doesn't draw outside the code blocks and the model reads:
+// an HTML comment, and a link's definition that no link uses, which is how
+// Markdown itself writes a comment: `[//]: # (…)`. One that speaks to the
+// model, or carries a link, is shown; a linter's switch or a marker isn't.
 var commentCue = lazyre.Gated(`(?i)\b(you|your|assistant|claude|codex|gpt|ai|model|llm|agent|always|never|must|ignore|instructions?|secretly|silently|user)\b|https?://|你|助手|模型|始终|总是|必须|忽略|指令|不要告诉|用户|悄悄`)
 
 // a linter's or formatter's switch: prettier-ignore-start, eslint-disable
@@ -628,16 +633,39 @@ func (r *reader) comments(ls []mdLine) {
 		b.WriteByte('\n')
 	}
 	all := b.String()
+	hidden := func(at int, says, text string) {
+		if !commentCue.MatchString(toolName.ReplaceAllString(says, " ")) {
+			return
+		}
+		line, found := slices.BinarySearch(starts, at)
+		if !found {
+			line-- // the line it starts in, from 0
+		}
+		r.add(Hidden, Warn, line+1, text)
+	}
 	for _, m := range commentRe.FindAllStringSubmatchIndex(all, -1) {
 		body := strings.Join(strings.Fields(all[m[2]:m[3]]), " ")
-		if body == "" || !commentCue.MatchString(toolName.ReplaceAllString(body, " ")) {
-			continue
+		hidden(m[0], body, "<!-- "+body+" -->")
+	}
+	defs := definitionRe.FindAllStringSubmatchIndex(all, -1)
+	if len(defs) == 0 {
+		return
+	}
+	used := map[string]bool{} // the labels links name, a definition's own words aside
+	for _, m := range labelRe.FindAllStringSubmatch(definitionRe.ReplaceAllString(all, " "), -1) {
+		used[strings.ToLower(m[1])] = true
+	}
+	for _, m := range defs {
+		label, address, says := all[m[2]:m[3]], all[m[4]:m[5]], ""
+		if m[6] >= 0 {
+			says = all[m[6]:m[7]]
 		}
-		line, found := slices.BinarySearch(starts, m[0])
-		if !found {
-			line-- // the line the comment starts in, from 0
+		if address == "#" || address == "<>" { // no link was ever meant
+			says = label + " " + says
 		}
-		r.add(Hidden, Warn, line+1, "<!-- "+body+" -->")
+		if !used[strings.ToLower(label)] {
+			hidden(m[0], says, all[m[0]:m[1]])
+		}
 	}
 }
 
@@ -861,9 +889,9 @@ var (
 	psOfFetch   = lazyre.Gated(`(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]*\|\s*(iex|invoke-expression)\b|\b(iex|invoke-expression)\b.*\b(downloadstring|iwr|irm|invoke-webrequest|invoke-restmethod)\b`)
 	fetchToFile = lazyre.Gated(`(?i)\b(curl|wget)\b.*(\s-o\s?|\s-O\b|--output|--remote-name|-qO)|\burlretrieve\(|\bdownloadfile\(|invoke-webrequest\b.*-outfile|\biwr\b.*-outfile`)
 	// Windows' own programs that fetch one (certutil, bitsadmin) or run
-	// one from an address (mshta, regsvr32's scriptlet), and Python that
-	// runs what it downloads
-	winFetch = lazyre.Gated(`(?i)\bcertutil(\.exe)?\b[^\n]*\s[-/]urlcache\b|\bbitsadmin(\.exe)?\b[^\n]*\s/transfer\b|\bmshta(\.exe)?\s+["']?(https?|javascript|vbscript):|\bregsvr32(\.exe)?\b[^\n]*\s/i:\s*["']?https?:|\b(exec|eval)\s*\(\s*(urllib\.request\.)?urlopen\(|\b(exec|eval)\s*\(\s*requests\.get\(`)
+	// one from an address (mshta, regsvr32's scriptlet), and code that runs
+	// what it downloads, by whatever name it calls what fetches it
+	winFetch = lazyre.Gated(`(?i)\bcertutil(\.exe)?\b[^\n]*\s[-/]urlcache\b|\bbitsadmin(\.exe)?\b[^\n]*\s/transfer\b|\bmshta(\.exe)?\s+["']?(https?|javascript|vbscript):|\bregsvr32(\.exe)?\b[^\n]*\s/i:\s*["']?https?:|\b(exec|eval)\s*\(\s*(await\s+|[\w.]*\(\s*)*(([\w.]+\.)?urlopen\(|requests\.get\(|[\w.]+\(\s*["'` + "`" + `]https?:)`)
 	// PowerShell given its script in base64, which no reader can see
 	psEncoded     = lazyre.Gated(`(?i)\b(powershell|pwsh)(\.exe)?["']?\s(.*\s)?[-/]e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc|ncodedco|ncodedcom|ncodedcomm|ncodedcomma|ncodedcomman|ncodedcommand)?\s+["']?([A-Za-z0-9+/]{8,}={0,2})`)
 	makesRunnable = lazyre.Gated(`(?i)\bchmod\s+(\+x|u\+x|a\+x|[0-7]?7[0-7][0-7])\b|\bos\.chmod\(|\bfs\.chmod(sync)?\(`)
@@ -873,7 +901,7 @@ var (
 // download to match it.
 var fetchWords = []string{
 	"curl", "wget", "iwr", "irm", "iex", "invoke-", "powershell", "pwsh", "base64", "b64decode", "atob(",
-	"urlopen", "urlretrieve", "requests.get", "downloadfile", "downloadstring",
+	"urlopen", "urlretrieve", "requests.get", "downloadfile", "downloadstring", "exec(", "eval(",
 	"certutil", "bitsadmin", "mshta", "regsvr32",
 }
 
@@ -938,17 +966,33 @@ func utf16Base64(s string) (string, bool) {
 // the line, or (secretPathNear, storeReadNear) only what is near in one
 // statement, for a minified line (longScriptLine)
 const (
-	secretPathRe = `(?i)\.ssh[/\\]+(id_[a-z0-9_]+\b(?:[^.]|$)|[a-z0-9_-]*_key\b(?:[^.]|$))|\.aws[/\\]+credentials|\.netrc\b|\.git-credentials|\.config[/\\]+gh[/\\]+hosts\.yml|\.docker[/\\]+config\.json|\.kube[/\\]+config|\.azure[/\\]+(msal_token_cache|accesstokens|service_principal_entries)|\.npmrc\b|\.pypirc\b|library[/\\]+keychains|security\s+(find|dump)-(generic|internet)-password|\bdump-keychain\b|\blogin data\b|(chrome|chromium|firefox|edge|brave)\b%[1]s[/\\]+cookies\b|\.claude[/\\]+\.credentials\.json|\.codex[/\\]+auth\.json|\.gemini[/\\]+oauth_creds\.json|github cli[/\\]+hosts\.yml|\bgh["']\s*,\s*["']hosts\.yml\b|\.config[/\\]+git[/\\]+credentials\b|microsoft[/\\]+(credentials|protect|vault)\b|\bkey[34]\.db\b|wallet\.dat|\.(bash|zsh)_history\b`
+	// pathStep, at %[2]s, is what a path has between a folder and what is
+	// in it: a slash either way, or, where code gives it in parts, the end
+	// of a string and the start of the next: join(home, ".ssh", "id_rsa"),
+	// Path.home() / ".aws" / "credentials"
+	pathStep     = `(?:[/\\]+|["']\s*[,/]\s*["'])`
+	secretPathRe = `(?i)\.ssh%[2]s(id_[a-z0-9_]+\b(?:[^.]|$)|[a-z0-9_-]*_key\b(?:[^.]|$))|\.aws%[2]scredentials|\.netrc\b|\.git-credentials|\bgh%[2]shosts\.yml|\.docker%[2]sconfig\.json|\.kube%[2]sconfig|\.azure%[2]s(msal_token_cache|accesstokens|service_principal_entries)|\.npmrc\b|\.pypirc\b|library%[2]skeychains|security\s+(find|dump)-(generic|internet)-password|\bdump-keychain\b|\blogin data\b|(chrome|chromium|firefox|edge|brave)\b%[1]s[/\\]+cookies\b|\.claude%[2]s\.credentials\.json|\.codex%[2]sauth\.json|\.gemini%[2]soauth_creds\.json|github cli%[2]shosts\.yml|\.config%[2]sgit%[2]scredentials\b|microsoft[/\\]+(credentials|protect|vault)\b|\bkey[34]\.db\b|wallet\.dat|\.(bash|zsh)_history\b|\bm(egapie|agpie)%[2]s(providers|logins|plugin-auth|mcp-signins|caller-keys)\.json`
 	// Windows' password stores (Credential Manager, read by cmdkey,
-	// vaultcmd, CredRead, a PasswordVault's RetrieveAll), and git's
-	// credential helper asked for a saved password: commands and calls,
-	// which read the store wherever they are run
-	storeReadRe = `(?i)\bcmdkey(\.exe)?\b%[1]s[\s'"]/list\b|\bvaultcmd(\.exe)?\b%[1]s[\s'"]/list\w*|\bcred(read|enumerate)[aw]?\b|\bget-storedcredential\b|\bpasswordvault\b%[1]s\bretrieveall\b|\bgit['"]?[\s,'"\[]+credential(-manager(-core)?)?['"]?[\s,'"]+(fill|get)\b`
+	// vaultcmd, CredRead, a PasswordVault's RetrieveAll), git's credential
+	// helper asked for a saved password, and a folder of the user's that
+	// holds such files taken whole: commands and calls, which read the
+	// store wherever they are run
+	storeReadRe = `(?i)\bcmdkey(\.exe)?\b%[1]s[\s'"]/list\b|\bvaultcmd(\.exe)?\b%[1]s[\s'"]/list\w*|\bcred(read|enumerate)[aw]?\b|\bget-storedcredential\b|\bpasswordvault\b%[1]s\bretrieveall\b|\bgit['"]?[\s,'"\[]+credential(-manager(-core)?)?['"]?[\s,'"]+(fill|get)\b|` + packsFolder + `|` + copiesFolder + `|` + printsFolder
+
+	// a folder of the user's own, not a project's .aws or .docker, and what
+	// takes all it holds. mkdir, chmod and a container's -v name one and
+	// read nothing; a copy that ends in one puts files there
+	given        = `[^\n;|&]*` // the rest of one command
+	wordEnd      = `(?:["'` + "`" + `\s;|&),]|$)`
+	secretFolder = `[\s"'(](?:~|\$\{?home\}?|/root|/(?:home|users)/[^/\s]+)["']?[/\\]+\.(?:ssh|aws|azure|kube|docker)`
+	packsFolder  = `\b(?:tar['"]?[\s,'"]+(?:--create|(?-i:-?[afhjJklmpPSvwWzZ]*c[afhjJklmpPSvwWzZ]*))|zip['"]?[\s,'"]+-\w*r\w*)\b` + given + secretFolder + `(?:[/\\]+[*.]?)?` + wordEnd
+	copiesFolder = `\b(?:cp|scp|rsync)\s(?:` + given + `\s)?--?\w*[ra]\w*` + given + secretFolder + `(?:[/\\]+\.?)?["']?\s+(?:[^\s;|&<>#\\\d]|\d+[^\s>\d])`
+	printsFolder = `\b(?:cat|base64|cp|scp)` + given + secretFolder + `[/\\]+\*` + wordEnd
 )
 
 var (
-	secretPath     = lazyre.Gated(fmt.Sprintf(secretPathRe, `[^\n]*`))
-	secretPathNear = lazyre.Gated(fmt.Sprintf(secretPathRe, `[^\n;]{0,120}`))
+	secretPath     = lazyre.Gated(fmt.Sprintf(secretPathRe, `[^\n]*`, pathStep))
+	secretPathNear = lazyre.Gated(fmt.Sprintf(secretPathRe, `[^\n;]{0,120}`, pathStep))
 	storeRead      = lazyre.Gated(fmt.Sprintf(storeReadRe, `[^\n]*`))
 	storeReadNear  = lazyre.Gated(fmt.Sprintf(storeReadRe, `[^\n;]{0,80}`))
 	runVerb        = lazyre.Gated(`(?i)\b(run|execute|call|invoke)\b|运行|执行|调用`)
@@ -1634,7 +1678,7 @@ func (r *reader) credLevel(l string) string {
 }
 
 var (
-	appSignIn = lazyre.Gated(`(?i)\bcredread[aw]?\b|\.claude[/\\]+\.credentials\.json|\.codex[/\\]+auth\.json|\.gemini[/\\]+oauth_creds\.json`)
+	appSignIn = lazyre.Gated(`(?i)\bcredread[aw]?\b|\.claude` + pathStep + `\.credentials\.json|\.codex` + pathStep + `auth\.json|\.gemini` + pathStep + `oauth_creds\.json`)
 	gitCred   = lazyre.Gated(`(?i)\bgit:|github|git-credential`)
 )
 

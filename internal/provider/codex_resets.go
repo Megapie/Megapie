@@ -330,11 +330,10 @@ func spendWeekReset(ctx context.Context, user string, week *time.Time) (ResetOut
 // spendCodexResetFor is spendCodexReset, and for a week used up until week
 // (nil: not known), none spent while the week is waited for.
 func spendCodexResetFor(ctx context.Context, user, credit, why string, week *time.Time) (ResetOutcome, error) {
-	user, tok, accountID, err := codexUserToken(ViaLogin(ctx, "codex", user), user)
+	user, tok, accountID, err := codexUserToken(ctx, user)
 	if err != nil {
 		return ResetOutcome{}, err
 	}
-	ctx = ViaLogin(ctx, "codex", user) // through the account's own proxy
 	base := strings.TrimSuffix(CodexBase, "/codex")
 	// which of them to spend is named, as Codex itself does: left to the
 	// vendor, it may be one that lasts longer
@@ -403,7 +402,6 @@ func codexUserSign(ctx context.Context, user string) (who, tok, accountID string
 		if ok {
 			// "" asked for the one signed in: its token read (and
 			// refresh) goes through that account's proxy too
-			ctx = ViaLogin(ctx, "codex", live.User)
 		}
 		tok, accountID, err = codexToken(ctx, codexHome())
 		renew = func(ctx context.Context, stale string) (string, string, error) {
@@ -427,11 +425,11 @@ func codexUserSign(ctx context.Context, user string) (who, tok, accountID string
 // codexUserWindows reads the windows and resets of the Codex account user
 // (codexUserSign), renewing a sign-in the backend calls expired once.
 func codexUserWindows(ctx context.Context, user string) (who string, windows []QuotaWindow, resets *ResetCredits, err error) {
-	who, tok, accountID, renew, err := codexUserSign(ViaLogin(ctx, "codex", user), user)
+	who, tok, accountID, renew, err := codexUserSign(ctx, user)
 	if err != nil {
 		return who, nil, nil, err
 	}
-	_, windows, resets, _, _, err = codexWindowsRenewing(ViaLogin(ctx, "codex", who), tok, accountID, renew)
+	_, windows, resets, _, _, err = codexWindowsRenewing(ctx, tok, accountID, renew)
 	return who, windows, resets, err
 }
 

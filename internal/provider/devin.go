@@ -33,7 +33,6 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/proc"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // DevinExecutable finds the devin CLI; a var so tests can fake it.
@@ -70,7 +69,7 @@ var devinStatus = &cliIdentity{name: "devin", exe: func() string { return DevinE
 // devinSignInMark is the key credentials.toml keeps, hashed, as the mark
 // cliIdentity asks again on a change of; "" when it can't be read.
 func devinSignInMark() string {
-	b, err := readAccountFile(DevinCredentialsPath())
+	b, err := os.ReadFile(DevinCredentialsPath())
 	if errors.Is(err, os.ErrNotExist) {
 		return "none"
 	}
@@ -83,9 +82,6 @@ func devinSignInMark() string {
 
 // devinIdentity is who Devin's CLI says is signed in; see cliIdentity.
 func devinIdentity() (user, plan string, ok bool) {
-	if settings.AccountDiscoveryOff() {
-		return "", "", false
-	}
 	return devinStatus.get()
 }
 
@@ -106,9 +102,6 @@ func askDevinStatus() (user, plan string, ok bool, err error) {
 // askDevinStatusAt asks the CLI who is signed in in home ("" for its own),
 // through the proxy ctx names, else the account's (devinCommand).
 func askDevinStatusAt(ctx context.Context, home string) (user, plan string, ok bool, err error) {
-	if settings.AccountDiscoveryOff() {
-		return "", "", false, nil
-	}
 	path := DevinExecutable()
 	if path == "" {
 		return "", "", false, nil
@@ -642,7 +635,7 @@ func DevinAuth() (key, server string, err error) { return DevinAuthAt("") }
 // CLI's own.
 func DevinAuthAt(home string) (key, server string, err error) {
 	path := devinCredentialsAt(home)
-	b, err := readAccountFile(path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if home != "" {

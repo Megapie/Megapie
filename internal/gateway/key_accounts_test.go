@@ -248,11 +248,7 @@ func TestGatewayKeyAccountsListModels(t *testing.T) {
 	}
 }
 
-// A gateway key held to some accounts (#905) is drawn with by those alone:
-// the whole fan-out of a subscription's accounts, not only its first. One
-// of the key's whose plan refuses to draw doesn't hand the request to an
-// account it may not use; the second in the order, when it is the key's,
-// draws what the first may not; a keyless request fans out as before.
+// A drawing request may reach only the account selected within its gateway key (#905).
 func TestGatewayKeyAccountsDrawOnAllowedAccounts(t *testing.T) {
 	var drew []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -292,7 +288,7 @@ func TestGatewayKeyAccountsDrawOnAllowedAccounts(t *testing.T) {
 	// the key's first account's plan refuses: the refusal stands, the
 	// other account — one the key may not use — is never handed the pen
 	setAccounts("codex/me@example.com")
-	if w := draw(secrets[0]); w.Code == 200 || strings.Contains(w.Body.String(), "b64_json") {
+	if w := draw(secrets[0]); w.Code != http.StatusForbidden || w.Body.String() != `{"detail":{"message":"Forbidden"}}` || strings.Contains(w.Body.String(), "b64_json") {
 		t.Fatalf("a refusing account drew: %d %s", w.Code, w.Body.String())
 	}
 	if !slices.Equal(drew, []string{"acct-1"}) {
@@ -307,22 +303,17 @@ func TestGatewayKeyAccountsDrawOnAllowedAccounts(t *testing.T) {
 	if !slices.Equal(drew, []string{"acct-2"}) {
 		t.Fatalf("another account was tried: %v", drew)
 	}
-	// a keyless request fans out to the next account, as before
 	drew = nil
 	r := httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(`{"model":"codex/gpt-image-2","prompt":"a MegaPie"}`))
 	r.RemoteAddr = "127.0.0.1:5000"
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !slices.Equal(drew, []string{"acct-1", "acct-2"}) {
-		t.Fatalf("a keyless fan-out: %d %s, drew %v", w.Code, w.Body.String(), drew)
+	if w.Code != http.StatusForbidden || w.Body.String() != `{"detail":{"message":"Forbidden"}}` || !slices.Equal(drew, []string{"acct-1"}) {
+		t.Fatalf("keyless direct refusal: %d %s, drew %v", w.Code, w.Body.String(), drew)
 	}
 }
 
-// A gateway key held to some accounts (#905) counts tokens on those alone:
-// the counting candidates — a relay's keys, each an account the key may
-// name — are held to the key's accounts as the serving ones are, none but
-// the local estimate when it may use none. Gemini's counting, answered by
-// the gateway itself, reaches no provider either way.
+// Counting uses the same account permissions as generation (#905).
 func TestGatewayKeyAccountsCountTokens(t *testing.T) {
 	fresh(t)
 	var counted []string
@@ -363,18 +354,26 @@ func TestGatewayKeyAccountsCountTokens(t *testing.T) {
 			t.Fatalf("counted on %s by %v", k, counted)
 		}
 	}
-	// the one key it may use, set not to serve the model: the local
-	// estimate, no provider asked
 	if err := provider.SetAccountModels("relay", provider.KeyID("sk-A"), []string{"other"}); err != nil {
 		t.Fatal(err)
 	}
 	setAccounts("relay/" + provider.KeyID("sk-A"))
 	counted = nil
 	w := count("/v1/messages/count_tokens", `{"model":"relay/m","messages":[{"role":"user","content":"hi"}]}`)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "permission_error") || strings.Contains(w.Body.String(), "input_tokens") || len(counted) != 0 {
+		t.Fatalf("forbidden count: %d %s, asked %v", w.Code, w.Body.String(), counted)
+	}
+
+	if err := provider.Save(provider.Provider{ID: "chat", Name: "Chat", Chat: up.URL, Key: "sk-C", Models: []string{"m"}}); err != nil {
+		t.Fatal(err)
+	}
+	setAccounts("chat/" + provider.KeyID("sk-C"))
+	w = count("/v1/messages/count_tokens", `{"model":"chat/m","messages":[{"role":"user","content":"hi"}]}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "input_tokens") || len(counted) != 0 {
 		t.Fatalf("the local estimate: %d %s, asked %v", w.Code, w.Body.String(), counted)
 	}
 	// Gemini's counting, the model in its URL: the gateway's own estimate
+	setAccounts("relay/" + provider.KeyID("sk-A"))
 	counted = nil
 	w = count("/v1beta/models/relay/m:countTokens", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "totalTokens") || len(counted) != 0 {

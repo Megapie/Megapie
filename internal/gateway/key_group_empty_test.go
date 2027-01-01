@@ -23,28 +23,32 @@ func TestKeyGroupWithNothingLeaksNothing(t *testing.T) {
 	spare := &fake{t: t, ctype: "application/json", reply: `{}`}
 	twoProviders(t, plan, spare)
 	for _, p := range []provider.Provider{
-		{ID: "hidden", Name: "Hidden Vendor", Chat: "https://hidden.invalid/v1", Key: "k-hidden", Models: []string{"secret-model", "embedding-secret"}},
-		{ID: "offvendor", Name: "Off Vendor", Chat: "https://off.invalid/v1", Key: "k-off", Models: []string{"offmodel"}, Off: true},
-		{ID: "veiled", Name: "Veiled Vendor", Chat: "https://veiled.invalid/v1", Key: "k-veiled", Models: []string{"veiled-a"}},
+		{ID: "hidden", Name: "Hidden Vendor", Chat: "https://hidden.invalid/v1", Key: "k-hidden", Models: []string{"secret-model", "embedding-secret", "m1", "g", "o", "shut", "veiled-a"}},
+		{ID: "offvendor", Name: "Off Vendor", Chat: "https://off.invalid/v1", Key: "k-off", Models: []string{"offmodel", "o"}},
+		{ID: "veiled", Name: "Veiled Vendor", Chat: "https://veiled.invalid/v1", Key: "k-veiled", Models: []string{"veiled-a", "shut", "secret-model"}},
 	} {
 		if err := provider.Save(p); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// g's one member is a provider since removed; o's is switched off
-	for _, g := range []provider.Group{
-		{ID: "g", Name: "G", Members: []string{"removed/x"}, Routing: provider.Ordered},
-		{ID: "o", Name: "O", Members: []string{"offvendor/offmodel"}, Routing: provider.Ordered},
-		{ID: "private", Name: "Private Group", Members: []string{"hidden/secret-model", "plan/m1"}, Routing: provider.Ordered},
-		{ID: "shut", Name: "Shut Group", Members: []string{"hidden/secret-model"}, Routing: provider.Ordered, Disabled: true},
-		{ID: "allveiled", Name: "Allveiled", Members: []string{"veiled/veiled-a"}, Routing: provider.Ordered},
-	} {
-		if err := provider.SaveGroup(g); err != nil {
-			t.Fatal(err)
-		}
+	serveOn(t, "removed", "gone-key", []string{"g"}, spare)
+	orderedTestGroup(t, "g", "removed/g")
+	orderedTestGroup(t, "o", "offvendor/o")
+	orderedTestGroup(t, "m1", "hidden/m1", "plan/m1")
+	orderedTestGroup(t, "veiled-a", "veiled/veiled-a")
+	orderedTestGroup(t, "secret-model", "hidden/secret-model")
+	off := false
+	if err := provider.ConfigureGroup(provider.AutoGroupID("shut"), []string{"hidden/shut"}, nil, &off); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.Delete("removed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetOff("offvendor", true); err != nil {
+		t.Fatal(err)
 	}
 	keys, secrets := newCaller(t, "Held to g", "Held to o", "Held to plan")
-	for i, models := range [][]string{{"group/g"}, {"group/o"}, {"plan/*"}} {
+	for i, models := range [][]string{{"group/auto-g"}, {"group/auto-o"}, {"plan/*"}} {
 		if _, err := access.Update("models-key", access.Change{Key: keys[i].ID, Models: models}); err != nil {
 			t.Fatal(err)
 		}
@@ -110,7 +114,7 @@ func TestKeyGroupWithNothingLeaksNothing(t *testing.T) {
 		// the key's own group, one it wasn't given, a model of a
 		// provider switched off, one magpie knows nothing of, words near
 		// the hidden ones
-		for _, m := range []string{"group/g", "group/o", "g", "group/private", "hidden/secret-model", "offvendor/offmodel", "secret-model", "secret", "nothing-at-all", "auto/secret-model", "group/shut", "group/allveiled", "veiled-a"} {
+		for _, m := range []string{"group/auto-g", "group/auto-o", "auto/g", "auto/o", "group/auto-m1", "auto/veiled-a", "auto/shut", "group/g", "group/o", "g", "group/private", "hidden/secret-model", "offvendor/offmodel", "secret-model", "secret", "nothing-at-all", "auto/secret-model", "group/shut", "group/allveiled", "veiled-a"} {
 			rs = append(rs, asking(m)...)
 		}
 		for _, q := range rs {

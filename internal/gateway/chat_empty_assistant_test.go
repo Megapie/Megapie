@@ -350,11 +350,8 @@ func TestSilentAssistantsOutSkipsCallTurns(t *testing.T) {
 	}
 }
 
-// A Resume's prefill, magpie's own ask to go on from a reply cut short,
-// stays however little of the reply there was: without it the upstream
-// would answer from the start instead of going on.
-func TestChatResumeEmptyPrefillKept(t *testing.T) {
-	r := &Request{Resume: true, Messages: []Message{
+func TestChatEmptyAssistantIsNeverMarkedForResumption(t *testing.T) {
+	r := &Request{Messages: []Message{
 		{Role: "user", Parts: []Part{{Kind: Text, Text: "go on"}}},
 		{Role: "assistant", Parts: []Part{{Kind: Thinking, Text: "half"}}},
 	}}
@@ -365,7 +362,7 @@ func TestChatResumeEmptyPrefillKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := q.Messages[len(q.Messages)-1]
-	if last["role"] != "assistant" || last["prefix"] != true || last["reasoning_content"] != "half" {
-		t.Fatalf("prefill = %v, want it kept with its prefix and reasoning", last)
+	if last["prefix"] != nil || last["partial"] != nil || last["role"] != "user" || last["content"] != "go on" {
+		t.Fatalf("unexpected continuation: %v", last)
 	}
 }

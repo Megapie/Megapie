@@ -1,7 +1,6 @@
 // A key's own price rate (@tnt12231 on X: a relay bills its key groups
 // at their own rates against the official price). The provider editor's
-// Advanced draws a line for each key, folded as keyProxyPicker's lines
-// (proxyLines); a key left empty bills at the provider's Price rate.
+// Advanced draws a line for each key. An empty rate uses the provider's rate.
 // app.js imports this when a provider with two or more keys opens, or a
 // provider of keys of its own (keyRateField), so it weighs nothing on the
 // core.
@@ -122,12 +121,33 @@ function keyPriceRateLine(it) {
   line.append(who, box, factor);
   return line;
 }
+function keyRateLines(items) {
+  const own = (it) => !!String(draft.keyPriceRates[it.k] ?? "").trim() || !!String(factorTyped(it.k)).trim();
+  if (items.length < 2) return null;
+  const box = el("div", "key-rates");
+  const tail = el("div", "hint", t("A key left empty bills at the provider's price rate"));
+  if (items.length <= KEYS_FOLD) {
+    for (const it of items) box.append(keyPriceRateLine(it));
+    box.append(tail);
+    return box;
+  }
+  const draw = () => {
+    const add = (n) => box.insertBefore(n, tail);
+    for (const it of items.filter((it, i) => i < KEYS_FIRST || own(it)).slice(0, KEYS_PAGE)) add(keyPriceRateLine(it));
+    const more = el("button", "text key-rates-more", t("All {n} keys", { n: items.length }));
+    more.type = "button";
+    more.onclick = () => import("./keysopen.js").then(() => keyRateLinesOpen(box, items, keyPriceRateLine, tail, draw), statusErr);
+    add(more);
+  };
+  box.append(tail);
+  draw();
+  return box;
+}
 window.keyPriceRateField = function (p) {
   draft.keyPriceRates = draft.keyPriceRates || {};
   factorsDraft(p);
   const items = (p?.keyList || []).map((k) => ({ k: k.id, name: keyShown(k), key: k.id, info: k, g: p?.keyGroupRates?.[k.id], top: p?.topUpRate, p }));
-  const lines = proxyLines(items, "A key left empty bills at the provider's price rate", true,
-    { lineOf: keyPriceRateLine, own: (it) => !!String(draft.keyPriceRates[it.k] ?? "").trim() || !!String(factorTyped(it.k)).trim(), cls: "key-rates" });
+  const lines = keyRateLines(items);
   if (!lines) return field(t("Price rate per key"), lines);
   // the factors' column is named once, over its boxes
   const all = el("div", "key-rates-all");

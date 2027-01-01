@@ -190,15 +190,12 @@ func TestCodexTranscriptionEndToEnd(t *testing.T) {
 	}
 
 	// 6. Routing group with codex/codex-transcribe
-	if err := provider.SaveGroup(provider.Group{ID: "stt", Name: "STT", Members: []string{"codex/codex-transcribe"}}); err != nil {
-		t.Fatal(err)
-	}
 	mu.Lock()
 	replyText = "Group transcript."
 	mu.Unlock()
-	body, ctype = makeForm("g.ogg", "audio/ogg", []byte("oggbytes"), "model", "group/stt")
+	body, ctype = makeForm("g.ogg", "audio/ogg", []byte("oggbytes"), "model", "group/auto-transcription:codex-transcribe")
 	if code, _, resp := postAudio(t, s, "/v1/audio/transcriptions", ctype, body); code != 200 || resp != `{"text":"Group transcript."}` {
-		t.Fatalf("group/stt transcription: %d %s", code, resp)
+		t.Fatalf("group transcription: %d %s", code, resp)
 	}
 
 	// 7. HiddenAPIModels hides from /v1/models while explicit call still works
@@ -231,10 +228,9 @@ func TestCodexTranscriptionEndToEnd(t *testing.T) {
 	}
 }
 
-func TestCodexTranscriptionMultiAccountFailover(t *testing.T) {
+func TestCodexTranscriptionPassesDirectRateLimit(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	// Even when the primary account has a per-account chat model list,
-	// Codex dictation is never barred and fails over to the spare on 429.
 	p, err := provider.Find("codex")
 	if err != nil {
 		t.Fatal(err)
@@ -274,13 +270,13 @@ func TestCodexTranscriptionMultiAccountFailover(t *testing.T) {
 	_ = mw.Close()
 
 	code, _, resp := postAudio(t, New(), "/v1/audio/transcriptions", mw.FormDataContentType(), buf.Bytes())
-	if code != 200 || resp != `{"text":"From spare account."}` {
-		t.Fatalf("failover transcription: %d %s", code, resp)
+	if code != 429 || resp != `{"detail":"rate limit"}` {
+		t.Fatalf("direct transcription: %d %s", code, resp)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if !slices.Equal(tried, []string{"acct-1", "acct-2"}) {
-		t.Fatalf("tried accounts = %v, want [acct-1 acct-2]", tried)
+	if !slices.Equal(tried, []string{"acct-1"}) {
+		t.Fatalf("tried accounts = %v, want [acct-1]", tried)
 	}
 }
 

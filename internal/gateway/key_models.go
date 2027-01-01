@@ -351,7 +351,7 @@ func accountAllowed(who access.Identity, p *provider.Provider) bool {
 // heldByGroup is r with its caller held to the routing group g's own
 // accounts too (Group.Accounts, duanckham on X): a request through the
 // group is held to them by everything that holds one to its gateway key's
-// accounts (accountHolds, accountAllowed, onKeys, allowedKey), on every
+// accounts (accountHolds, accountAllowed, onKeys), on every
 // route, as one rule (access.HeldToGroup). A group with none is r.
 func heldByGroup(r *http.Request, g provider.Group) *http.Request {
 	if len(g.Accounts) == 0 {
@@ -371,28 +371,6 @@ func groupHeld(c *candidate, gs []provider.Group) string {
 		}
 	}
 	return ""
-}
-
-// allowedKey is p sent on the first of its keys in use the calling key
-// may use (#905), for the paths that send on one key of the provider
-// rather than over its candidates — a Grok or Volcengine video, which is
-// asked after on the first key again — in place of the first, which may
-// be one the key may not: a key held to a later one is sent on it, and
-// refused only when it may use none. A provider of an account keeps its
-// one account, checked as it is; one with no account and no key (a local
-// ollama) has nothing to hold. A key's own list of models (#474) is not
-// weighed here; the paths that can go over the keys do (onKeys, a
-// drawing's, the decision path's).
-func allowedKey(who access.Identity, p provider.Provider) (provider.Provider, bool) {
-	if p.Key == "" {
-		return p, p.Account == nil && !who.Bars(p.ID) || accountAllowed(who, &p)
-	}
-	for _, k := range p.KeysOn() {
-		if q := p.WithKey(k); accountAllowed(who, &q) {
-			return q, true
-		}
-	}
-	return p, false
 }
 
 // A direct request uses only the provider's accounts, in routing order.

@@ -60,7 +60,7 @@ func TestHTTP1AskedOnlyItsHost(t *testing.T) {
 	if got := protoOf(t, d, asked, other.URL); got != "HTTP/2.0" {
 		t.Errorf("another host spoken %s", got)
 	}
-	if got := protoOf(t, d, With(asked, ""), srv.URL); got != "HTTP/2.0" {
+	if got := protoOf(t, d, WithoutProvider(asked), srv.URL); got != "HTTP/2.0" {
 		t.Errorf("a request for another provider spoken %s", got)
 	}
 	if got := protoOf(t, d, context.Background(), srv.URL); got != "HTTP/2.0" {

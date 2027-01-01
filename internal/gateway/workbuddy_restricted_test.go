@@ -28,56 +28,12 @@ const wbRestrictedBody = `{"code":11140,"msg":"request illegal",
 // restedFor is how long r rests from when it was decided.
 func restedFor(r Rest, from time.Time) time.Duration { return r.Until.Sub(from) }
 
-// WorkBuddy's 403 11140 says the account itself is restricted (#1849): in
-// each shape the gateway reads it — the vendor's JSON as it came and the
-// plugin's — the account rests two hours, as "restricted", not a minute's
-// backoff, and the Routing page can lift it.
-func TestWorkBuddyRestrictedRestsHours(t *testing.T) {
-	fresh(t)
-	p := provider.Provider{ID: provider.WorkBuddyAIID, Name: "WorkBuddy AI", Account: &provider.Account{Agent: provider.WorkBuddyAIID, User: "u1"}}
-	s := New()
-
-	// the plugin's explained(), as it puts the same answer
-	// (@magpie-community/opencode-workbuddy-auth 0.1.17)
-	plugin := []byte(`{"error":{"message":"request illegal — ` + provider.WBRestrictedHint + `","type":"permission_error","code":11140}}`)
-
-	escaped := []byte(`{"code":"11140","msg":"request illegal","displayMsg":{"zh":"账号存在异常行为，已被限制使用"}}`)
-	worded := []byte(`{"msg":"request illegal","displayMsg":{"zh-hant":"帳號存在異常行為，已被限制使用"}}`)
-	c := candidate{p: p, model: "deepseek-v4.1-flash", rest: p.ID + "#u1"}
-	for name, body := range map[string][]byte{
-		"vendor's JSON": []byte(wbRestrictedBody), "plugin's": plugin,
-		"code as a string, Chinese escaped": escaped, "words alone": worded,
-	} {
-		fresh(t)
-		now := time.Now()
-		rest := s.restAfter(&c, 403, nil, body)
-		if rest.Why != failRestricted || rest.By != "restricted" {
-			t.Fatalf("%s: rests %+v", name, rest)
-		}
-		if d := restedFor(rest, now); d < restrictedRest-time.Minute || d > restrictedRest+time.Minute {
-			t.Fatalf("%s: rests %v", name, d)
-		}
-		// the account, not one model of it
-		if rest.Key != c.restKey() {
-			t.Fatalf("%s: rests %q, not the account %q", name, rest.Key, c.restKey())
-		}
-		// a user whose appeal went through lifts it at once
-		if !s.Unrest(rest.Key) {
-			t.Fatalf("%s: its rest can't be lifted", name)
-		}
-		if _, ok := restOf(rest.Key); ok {
-			t.Fatalf("%s: still resting once lifted", name)
-		}
-	}
-}
-
 // Another vendor's code 11140, and WorkBuddy's other refusals, aren't an
 // account restricted: a key's 403 with code 11140 rests as any failure
 // does, and WorkBuddy's 11128 "unapproved channel" (#182) still rests
 // nobody, as the agent's prompt is at fault.
 func TestOnlyWorkBuddyRestrictedRestsAsRestricted(t *testing.T) {
 	fresh(t)
-	s := New()
 	other := candidate{p: provider.Provider{ID: "acme", Name: "Acme"}, model: "m", rest: "acme"}
 	for _, body := range []string{
 		`{"code":11140,"msg":"request illegal"}`,
@@ -88,10 +44,7 @@ func TestOnlyWorkBuddyRestrictedRestsAsRestricted(t *testing.T) {
 		if f := text.failureOf(&other, 403); f == failRestricted {
 			t.Fatalf("another vendor's %s read as restricted", body)
 		}
-		rest := s.restAfter(&other, 403, nil, []byte(body))
-		if rest.Why != failOther || rest.By == "restricted" || restedFor(rest, time.Now()) > longestRetry {
-			t.Fatalf("another vendor's %s rests %+v", body, rest)
-		}
+		checkErrorOutput(t, 403, []byte(body))
 	}
 	// another plugin's account (fakeco) with WorkBuddy's own body is that
 	// vendor's answer too
@@ -120,16 +73,7 @@ func TestOnlyWorkBuddyRestrictedRestsAsRestricted(t *testing.T) {
 	}
 }
 
-// Through a plugin, as the moved WorkBuddy is served: an account whose
-// answer is the plugin's restricted refusal rests two hours, and the
-// request it refused isn't sent on to the provider's other account: the
-// vendor's risk control reads the request too, and restricted each account
-// it was sent on to in turn (_teamtaylor_ on Discord). The agent is told;
-// the next request goes to the other account, never the restricted one
-// (before #1849 it was back within minutes and asked by every request).
-// The same vendor's raw 11140 from a plugin that isn't WorkBuddy's
-// (fakeco) rests as any failure does, and the next account answers it.
-func TestPluginRestrictedAccountSkipped(t *testing.T) {
+func TestPluginRestrictedRefusalStaysOnSelectedAccount(t *testing.T) {
 	bun := testenv.Bun(t)
 	for _, tc := range []struct {
 		name, body, why string
@@ -186,41 +130,21 @@ func TestPluginRestrictedAccountSkipped(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := New()
-			code, body := postAs(t, s, "", `{"model":"fakeco/fake-1","messages":[{"role":"user","content":"hi"}]}`)
-			r := s.trace.routes[len(s.trace.routes)-1]
-			mu.Lock()
-			first := strings.Join(tried, ",")
-			mu.Unlock()
-			if tc.why == failRestricted {
-				// the agent is told, and b never sent the request
-				if code != http.StatusForbidden || !strings.Contains(body, provider.WBRestrictedHint) || first != "a" || len(r.Tries) != 1 {
-					t.Fatalf("%d %s; asked %s; tries %+v", code, body, first, r.Tries)
+			for turn := 1; turn <= 2; turn++ {
+				code, body := postAs(t, s, "", `{"model":"fakeco/fake-1","messages":[{"role":"user","content":"hi"}]}`)
+				checkReply(t, code, body, 403, "11140")
+				if tc.why == failRestricted && !strings.Contains(body, provider.WBRestrictedHint) {
+					t.Errorf("hint missing: %s", body)
 				}
-			} else if code != 200 || !strings.Contains(body, "from b") || len(r.Tries) != 2 {
-				t.Fatalf("%d %s; tries %+v", code, body, r.Tries)
-			}
-			f := r.Tries[0]
-			if f.Fail != tc.why || f.Rest == nil || f.Rest.Why != tc.why {
-				t.Fatalf("a's try %+v rest %+v", f, f.Rest)
-			}
-			d := f.Rest.Until.Sub(time.Now())
-			if tc.why == failRestricted && (d < restrictedRest-time.Minute || f.Rest.By != "restricted") {
-				t.Fatalf("a rests %v by %q", d, f.Rest.By)
-			}
-			if tc.why == failOther && (d > longestRetry || f.Rest.By != "backoff") {
-				t.Fatalf("another vendor's 11140 rests %v by %q", d, f.Rest.By)
-			}
-			// the next request doesn't ask a again
-			mu.Lock()
-			tried = nil
-			mu.Unlock()
-			if code, body := postAs(t, s, "", `{"model":"fakeco/fake-1","messages":[{"role":"user","content":"hi"}]}`); code != 200 || !strings.Contains(body, "from b") {
-				t.Fatalf("again: %d %s", code, body)
-			}
-			mu.Lock()
-			defer mu.Unlock()
-			if strings.Join(tried, ",") != "b" {
-				t.Fatalf("the next request asked %v", tried)
+				r := lastRoute(s)
+				mu.Lock()
+				first := strings.Join(tried, ",")
+				tried = nil
+				mu.Unlock()
+				if first != "a" || len(r.Tries) != 1 || r.Tries[0].Fail != tc.why || r.Tries[0].Rest != nil {
+					t.Fatalf("turn %d sent to %s: %+v", turn, first, r.Tries)
+				}
+				restsNobody(t, "fakeco")
 			}
 		})
 	}

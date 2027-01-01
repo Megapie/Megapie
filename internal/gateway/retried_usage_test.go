@@ -71,12 +71,6 @@ func TestFinalAttemptUsesItsOwnPriceWindow(t *testing.T) {
 
 const retryAsk = `{"model":"auto/m","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`
 
-// A request a group answered on its third member, after the first refused
-// (its row kept for what it billed) and the second failed, is one request
-// answered on a retry, not a failure (小一 on Discord): the refused try's
-// row and each of the second's are marked handed on, and the answer's row
-// says how many tries it took. A request that fails outright is the one
-// failure.
 func TestRetriedRequestCountsOnce(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", anthropicRefusal}}}
@@ -88,33 +82,37 @@ func TestRetriedRequestCountsOnce(t *testing.T) {
 	orderedTestGroup(t, "m", "a/m", "b/m", "c/m")
 	s := New()
 	code, body := sendTo(s, "/v1/responses", retryAsk)
-	if code != 200 || a.n != 1 || b.n == 0 || c.n != 1 {
-		t.Fatalf("%d %s (a %d, b %d, c %d)", code, body, a.n, b.n, c.n)
-	}
-	route := s.trace.routes[len(s.trace.routes)-1]
-	if len(route.Tries) < 3 {
-		t.Fatalf("tries: %+v", route.Tries)
+	if code != 200 || a.n != 1 || b.n != 0 || c.n != 0 || !strings.Contains(body, "response.incomplete") || !strings.Contains(body, "content_filter") {
+		t.Fatalf("refusal %d %.300s, calls %d/%d/%d", code, body, a.n, b.n, c.n)
 	}
 	recs := usage.Load(time.Time{})
-	if n := len(recs); n != 2+b.n || recs[0].Provider != "a" || !recs[0].HandedOn || recs[0].Status != 400 ||
-		recs[n-1].Provider != "c" || recs[n-1].HandedOn || recs[n-1].Status != 200 || recs[n-1].Tries != len(route.Tries) {
-		t.Fatalf("usage (b asked %d times): %+v", b.n, recs)
+	if len(recs) != 1 || recs[0].Provider != "a" || recs[0].HandedOn || recs[0].RetriedRequest() || recs[0].Status != 200 || len(lastRoute(s).Tries) != 1 || lastRoute(s).Tries[0].Fail != failRefused || recs[0].Input != 3 || recs[0].CacheRead != 237000 || recs[0].CacheWrite != 47000 || recs[0].Output != 2 {
+		t.Fatalf("refusal charge: %+v", recs)
 	}
-	for _, r := range recs[1 : len(recs)-1] {
-		if r.Provider != "b" || !r.HandedOn || r.Status != 500 || !strings.Contains(r.Error, "overloaded") {
-			t.Fatalf("b's try: %+v", r)
+	bq := quotaAccounts(t, func(acct string, n int) reply {
+		if acct == "1" {
+			return reply{429, "application/json", backendOut}
 		}
+		return reply{200, "text/event-stream", codexAnswer}
+	})
+	s = New()
+	r := turnAs(s, true, "auto/gpt-5.5")
+	if got := bq.got(); r.Code != 200 || !strings.Contains(r.Body.String(), "response.completed") || got != "1 2" {
+		t.Fatalf("%d %s, accounts %s", r.Code, r.Body, got)
+	}
+	route := lastRoute(s)
+	recs = usage.Load(time.Time{})
+	if len(route.Tries) != 2 || len(recs) != 2 || recs[0].Account() != "me@example.com" || recs[0].RouteID != route.ID || !recs[0].HandedOn || recs[0].Status != 429 || !strings.Contains(recs[0].Error, "usage limit") || recs[1].Account() != "b@example.com" || recs[1].RouteID != route.ID || recs[1].HandedOn || recs[1].Status != 200 || recs[1].Tries != 2 {
+		t.Fatalf("quota switch: %+v", recs)
 	}
 	_, sum, _ := usage.Ledger(usage.All, usage.Filter{})
 	if sum.Calls != 1 || sum.Errors != 0 || sum.Retried != 1 {
 		t.Fatalf("ledger counts %d calls, %d failed, %d retried", sum.Calls, sum.Errors, sum.Retried)
 	}
-	// Failed lists every request a try failed on, the ones a later try
-	// answered too (d370bef98): every row of this one, as Routing shows.
-	if rows, _, _ := usage.Ledger(usage.All, usage.Filter{Failed: true}); len(rows) != 2+b.n {
-		t.Fatalf("failed filter leaves out the tries a fallback answered: %+v", rows)
+	if rows, _, _ := usage.Ledger(usage.All, usage.Filter{Failed: true}); len(rows) != 2 {
+		t.Fatalf("failed filter leaves out the group quota exchange: %+v", rows)
 	}
-	if rows, _, _ := usage.Ledger(usage.All, usage.Filter{Retried: true}); len(rows) != 1 || rows[0].Provider != "c" {
+	if rows, _, _ := usage.Ledger(usage.All, usage.Filter{Retried: true}); len(rows) != 1 || rows[0].Account() != "b@example.com" {
 		t.Fatalf("retried filter: %+v", rows)
 	}
 
@@ -123,7 +121,7 @@ func TestRetriedRequestCountsOnce(t *testing.T) {
 	x := &scripted{replies: []reply{{400, "application/json", `{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}`}}}
 	scriptedOn(t, "x", provider.Anthropic, x)
 	code, body = sendTo(New(), "/v1/messages", `{"model":"x/m","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`)
-	if code < 400 {
+	if code != 400 || x.n != 1 || !strings.Contains(body, "bad") {
 		t.Fatalf("%d %s", code, body)
 	}
 	_, sum, _ = usage.Ledger(usage.All, usage.Filter{})
@@ -135,13 +133,6 @@ func TestRetriedRequestCountsOnce(t *testing.T) {
 	}
 }
 
-// A group member's 429 or 529 that billed nothing, and the member after
-// it answering, leaves a row of its own on the Requests page: the try's
-// status and the vendor's words, marked handed on, beside the answer's
-// row. Before, only the Routing page showed it for a moment, and the
-// Requests page had the answer's "2 tries" alone (Dazzle_sys on X: "弹了
-// 几秒的429/529的错误然后我去请求页面翻没有看到相关记录"). The counts are
-// the request's: one call, answered on a retry, no failure.
 func TestGroupMemberFailedTryHasItsRow(t *testing.T) {
 	for _, c := range []struct {
 		status int
@@ -160,26 +151,21 @@ func TestGroupMemberFailedTryHasItsRow(t *testing.T) {
 			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
 			code, body := sendTo(s, "/v1/responses", retryAsk)
-			if code != 200 || a.n == 0 || b.n != 1 {
+			if code != c.status || !strings.Contains(body, c.said) || a.n != 1 || b.n != 0 {
 				t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 			}
 			route := s.trace.routes[len(s.trace.routes)-1]
 			recs := usage.Load(time.Time{})
 			n := len(recs)
-			if n != a.n+1 || recs[n-1].Provider != "b" || recs[n-1].HandedOn || recs[n-1].Status != 200 || recs[n-1].Tries != len(route.Tries) {
-				t.Fatalf("usage (a asked %d times): %+v", a.n, recs)
-			}
-			for _, r := range recs[:n-1] {
-				if r.Provider != "a" || !r.HandedOn || r.Status != c.status || !strings.Contains(r.Error, c.said) || r.RouteID != route.ID || r.Input+r.Output != 0 {
-					t.Fatalf("a's try: %+v", r)
-				}
+			if n != 1 || recs[0].Provider != "a" || recs[0].HandedOn || recs[0].Status != c.status || recs[0].Input+recs[0].Output != 0 || recs[0].RetriedRequest() || !strings.Contains(recs[0].Error, c.said) || recs[0].RouteID != route.ID || len(route.Tries) != 1 {
+				t.Fatalf("request: %+v", recs)
 			}
 			rows, sum, _ := usage.Ledger(usage.All, usage.Filter{})
-			if len(rows) != n || sum.Calls != 1 || sum.Errors != 0 || sum.Retried != 1 || sum.CacheUnknownCalls != 0 {
+			if len(rows) != n || sum.Calls != 1 || sum.Errors != 1 || sum.Retried != 0 || sum.CacheUnknownCalls != 0 {
 				t.Fatalf("requests page: %d rows, %d calls, %d failed, %d retried, %d left out of the hit rate", len(rows), sum.Calls, sum.Errors, sum.Retried, sum.CacheUnknownCalls)
 			}
 			for _, r := range rows {
-				if r.Provider == "a" && (!r.HandedOn || r.Status != c.status || !strings.Contains(r.Error, c.said)) {
+				if r.Provider == "a" && (r.HandedOn || r.Status != c.status || !strings.Contains(r.Error, c.said)) {
 					t.Fatalf("a's row on the requests page: %+v", r)
 				}
 			}

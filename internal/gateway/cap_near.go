@@ -20,6 +20,13 @@ package gateway
 // when one came back since it was last read. The cap is then passed by
 // the turns out as the account came near it, then by one turn at most,
 // not by every turn at once.
+//
+// The turn is the first thing of an account's a request takes, after its
+// gateway key's slot and before the slots and the minute (attemptSeat): it
+// waits for the turn, and for those out to come back, with none of the
+// account's slots, which they may be waiting for. One that waits for
+// another account goes to one near its cap only with the turn and the
+// slots there both free (waitMate).
 
 import (
 	"context"
@@ -71,19 +78,20 @@ func (n *nearCaps) waiting() int {
 	return n.wait
 }
 
-// tryTake takes who's turn when it is free, and gives back its release.
-func (n *nearCaps) tryTake(who string) (func(), bool) {
+// tryTake takes who's turn when it is free, and gives back its release,
+// which calls wake: a request waiting elsewhere can take the turn then.
+func (n *nearCaps) tryTake(who string, wake func()) (tryRelease, bool) {
 	s := n.slot(who)
 	select {
 	case s <- struct{}{}:
-		return releaseOnce(s), true
+		return releaseOnce(s, wake), true
 	default:
 		return nil, false
 	}
 }
 
 // take waits for who's turn till ctx ends.
-func (n *nearCaps) take(ctx context.Context, who string) (func(), error) {
+func (n *nearCaps) take(ctx context.Context, who string, wake func()) (tryRelease, error) {
 	s := n.slot(who)
 	n.mu.Lock()
 	n.wait++
@@ -95,15 +103,17 @@ func (n *nearCaps) take(ctx context.Context, who string) (func(), error) {
 	}()
 	select {
 	case s <- struct{}{}:
-		return releaseOnce(s), nil
+		return releaseOnce(s, wake), nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-func releaseOnce(s chan struct{}) func() {
-	var once sync.Once
-	return func() { once.Do(func() { <-s }) }
+func releaseOnce(s chan struct{}, wake func()) tryRelease {
+	return sync.OnceFunc(func() {
+		<-s
+		wake()
+	})
 }
 
 // A turn first counts against a capped account at the usage check,
@@ -114,19 +124,23 @@ type capTurn struct {
 	holds       *tryHolds
 	queued      *time.Duration
 	used, ahead float64
-	own         int // slot already reserved by waitMate, if any
+	seat        *attemptSeat // the one waitMate took there, if any
 }
+
+func (t *capTurn) seated() bool { return t.seat != nil && t.seat.release != nil }
 
 // A transferred slot counts for other requests, but is neither a prior
 // turn for its owner nor a reason to reserve another slot for it.
 func (t *capTurn) otherTurns(l *lanes, who string) laneTurns {
 	turns := l.turnsOf(who)
-	turns.out -= t.own
+	if t.seated() {
+		turns.out--
+	}
 	return turns
 }
 
 func (t *capTurn) reserve(l *lanes, who string) {
-	if t.holds != nil && t.own == 0 {
+	if t.holds != nil && !t.seated() {
 		t.holds.planned = l.plan(who)
 	}
 }
@@ -135,6 +149,8 @@ func (s *Server) planTurn(ctx context.Context, t *capTurn) (near bool, err error
 	if nearPlanned != nil {
 		nearPlanned()
 	}
+	// the turn that came with its seat is held till the try ends
+	t.holds.near, t.seat.turn = t.seat.turn, nil
 	c := t.candidate
 	if _, _, watched := capWatched(c); !watched {
 		return false, nil
@@ -156,45 +172,53 @@ func (s *Server) planTurn(ctx context.Context, t *capTurn) (near bool, err error
 	return near, nil
 }
 
-// A slot handed over from another lane belongs to this request (own).
-// Only other turns have to finish before this one can use the account.
+// takeNearTurn takes the account's one turn, with every other turn there
+// back, and says how its cap holds it then. later is that it may go to
+// another first and has to wait for this one. A seat it was handed as the
+// account came near its cap goes back before it waits: a turn it waits for
+// may be waiting for that slot.
 func (s *Server) takeNearTurn(ctx context.Context, tr *Route, t *capTurn, mayMove bool) (hold *capHold, later bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
-	c := t.candidate
+	c, near := t.candidate, &t.holds.near
 	who := c.who()
-	done, ok := s.nearCap.tryTake(who)
-	if mayMove && (!ok || t.otherTurns(&s.lanes, who).out > 0) {
-		if ok {
-			done()
-		}
+	if *near == nil {
+		*near, _ = s.nearCap.tryTake(who, s.lanes.signal)
+	}
+	waits := *near == nil || t.otherTurns(&s.lanes, who).out > 0
+	if waits && mayMove {
 		return nil, true, nil
 	}
-	waited := false
-	if !ok {
+	if waits {
+		t.seat.discard()
 		stop := s.showQueued(ctx, tr, c, t.queued)
-		done, err = s.nearCap.take(ctx, who)
+		if *near == nil {
+			*near, err = s.nearCap.take(ctx, who, s.lanes.signal)
+		}
+		if err == nil {
+			err = s.lanes.idle(ctx, who)
+		}
 		stop()
 		if err != nil {
 			return nil, false, err
 		}
-		waited = true
 	}
-	if t.otherTurns(&s.lanes, who).out > 0 {
-		stop := s.showQueued(ctx, tr, c, t.queued)
-		err = s.lanes.idle(ctx, who, t.own)
-		stop()
-		if err != nil {
-			done()
-			return nil, false, err
-		}
-		waited = true
+	s.refreshNearCap(ctx, c, t.used, t.ahead, waits)
+	return s.nearCapHeld(t, time.Now()), false, nil
+}
+
+// nearMate is whether c's account, near its cap, takes one turn at a time,
+// for a request waiting elsewhere, and whether it takes none: held by a
+// reading that has every turn come back. With one it hasn't, the usage is
+// read again as the next turn comes, which tells (takeNearTurn).
+func (s *Server) nearMate(c *candidate, now time.Time) (near, held bool) {
+	t := capTurn{candidate: c}
+	if _, _, near = s.nearCapOf(&t, now); !near || c.letPast {
+		return false, false
 	}
-	s.refreshNearCap(ctx, c, t.used, t.ahead, waited)
-	t.holds.near = done
-	hold = s.nearCapHeld(t, time.Now())
-	return hold, false, nil
+	turns := s.lanes.turnsOf(c.who())
+	return true, turns.back <= turns.read && s.nearCapHeld(&t, now) != nil
 }
 
 // nearCapOf says whether c's account is within nearCapPoints of a usage

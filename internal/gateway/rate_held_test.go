@@ -21,13 +21,18 @@ import (
 // rate limit for the next five minutes, and says so as refuse does. It
 // counts what it was asked.
 type limitedUp struct {
-	refuse func(w http.ResponseWriter)
-	n      atomic.Int32
+	refuse       func(w http.ResponseWriter)
+	n            atomic.Int32
+	header, want string
 }
 
 func (u *limitedUp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.Copy(io.Discard, r.Body)
 	u.n.Add(1)
+	if got := r.Header.Get(u.header); got != u.want {
+		w.WriteHeader(400)
+		return
+	}
 	w.Header()["Content-Type"] = nil
 	u.refuse(w)
 }
@@ -70,43 +75,23 @@ var rateRefusals = []struct {
 	}},
 }
 
-// clientRetries is an agent asking again every half a second after a
-// 429, as Codex and Claude Code do on their own; it returns the last
-// answer.
-func clientRetries(t *testing.T, n int, ask func() *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+func checkClientRequests(t *testing.T, up *limitedUp, ask func() *httptest.ResponseRecorder) {
 	t.Helper()
-	var rec *httptest.ResponseRecorder
-	for range n {
-		time.Sleep(500 * time.Millisecond)
-		rec = ask()
-		if rec.Code != http.StatusTooManyRequests {
-			t.Fatalf("retry answered %d: %s", rec.Code, rec.Body)
+	want := httptest.NewRecorder()
+	up.refuse(want)
+	for i := 1; i <= 5; i++ {
+		rec := ask()
+		if rec.Code != 429 || rec.Body.String() != want.Body.String() || rec.Header().Get("Retry-After") != want.Header().Get("Retry-After") || int(up.n.Load()) != i {
+			t.Fatalf("request %d: %d %s, Retry-After %q, vendor received %d", i, rec.Code, rec.Body, rec.Header().Get("Retry-After"), up.n.Load())
 		}
 	}
-	return rec
 }
-
-// heldRetryAfter checks that an answer given while every candidate is
-// limited tells the agent when it is back, within the vendor's time.
-func heldRetryAfter(t *testing.T, rec *httptest.ResponseRecorder) {
-	t.Helper()
-	ra, err := strconv.Atoi(rec.Header().Get("Retry-After"))
-	if err != nil || ra < int(limitedFor/time.Second)-30 || ra > int(limitedFor/time.Second) {
-		t.Errorf("Retry-After %q, want about %v", rec.Header().Get("Retry-After"), limitedFor)
-	}
-}
-
-// hsjzg58958 on X: a vendor rate limited the account for 300 seconds, and
-// magpie asked it again about every half second, as the agent retried,
-// till the vendor flagged two accounts. A key or account the vendor named
-// a time for is not asked again before it: the agent's retries are
-// answered here, 429 with when the first of them is back.
-func TestRateLimitedKeysHeldUntilTheirReset(t *testing.T) {
+func TestDirectKeysPassRateLimits(t *testing.T) {
 	for _, x := range rateRefusals {
 		for _, keys := range [][]string{{"k-a"}, {"k-a", "k-b"}} {
 			t.Run(x.name+"/"+strconv.Itoa(len(keys))+" keys", func(t *testing.T) {
 				fresh(t)
-				up := &limitedUp{refuse: x.refuse}
+				up := &limitedUp{refuse: x.refuse, header: "Authorization", want: "Bearer " + keys[0]}
 				srv := httptest.NewServer(up)
 				t.Cleanup(srv.Close)
 				p := provider.Provider{ID: "lim", Name: "lim", Chat: srv.URL + "/v1", Models: []string{"m"}, Key: keys[0]}
@@ -124,37 +109,23 @@ func TestRateLimitedKeysHeldUntilTheirReset(t *testing.T) {
 					s.Handler().ServeHTTP(rec, req)
 					return rec
 				}
-				if rec := ask(); rec.Code != http.StatusTooManyRequests {
-					t.Fatalf("first: %d %s", rec.Code, rec.Body)
-				}
-				first := int(up.n.Load())
-				if first != len(keys) {
-					t.Errorf("first request asked %d times, want each key once", first)
-				}
-				rec := clientRetries(t, 4, ask)
-				if n := int(up.n.Load()); n != first {
-					t.Errorf("the agent's 4 retries reached the vendor %d times while every key was limited for %v", n-first, limitedFor)
-				}
-				heldRetryAfter(t, rec)
+				checkClientRequests(t, up, ask)
 			})
 		}
 	}
 }
 
-// A vendor's timed limit on a key or account also holds its other models
-// when a group has another credential ready (#10022).
-func TestGroupSkipsTimedAccountLimit(t *testing.T) {
+func TestGroupPassesTimedLimit(t *testing.T) {
 	const fable, opus = "claude-fable-5-2", "claude-opus-5-5"
 	const keyA, keyB = "key-a", "key-b"
 	for _, x := range []struct {
 		name      string
 		modelOnly bool
 		withSpare bool
-		want      []string
 	}{
-		{"account limit with spare", false, true, []string{"key-a/claude-fable-5-2", "key-b/claude-opus-5-5"}},
-		{"account limit without spare", false, false, []string{"key-a/claude-fable-5-2"}},
-		{"model limit", true, true, []string{"key-a/claude-fable-5-2", "key-a/claude-opus-5-5"}},
+		{"account limit with spare", false, true},
+		{"account limit without spare", false, false},
+		{"model limit", true, true},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			fresh(t)
@@ -199,47 +170,36 @@ func TestGroupSkipsTimedAccountLimit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a, b := provider.KeyID(keyA), provider.KeyID(keyB)
-			members := []string{"relay/" + fable + "#" + a, "relay/" + opus + "#" + a}
-			if x.withSpare {
-				members = append(members, "relay/"+opus+"#"+b)
-			}
-			if err := provider.SaveGroup(provider.Group{Name: "Chain", Routing: provider.Ordered, Members: members}); err != nil {
+			if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Anthropic: srv.URL, Models: []string{fable}, Key: keyB}); err != nil {
 				t.Fatal(err)
 			}
-
+			members := []string{"relay/" + fable}
+			if x.withSpare {
+				members = append(members, "other/"+fable)
+			}
+			orderedTestGroup(t, fable, members...)
 			h := New().Handler()
 			ask := func() *httptest.ResponseRecorder {
-				return askGroup(h, "", "/v1/messages", `{"model":"group/chain","max_tokens":30,"messages":[{"role":"user","content":"hello"}]}`)
+				return askGroup(h, "", "/v1/messages", `{"model":"group/`+provider.AutoGroupID(fable)+`","max_tokens":30,"messages":[{"role":"user","content":"hello"}]}`)
 			}
-			if x.withSpare {
-				if rec := ask(); rec.Code != http.StatusOK {
-					t.Fatalf("got %d, want a reply from a ready member: %s", rec.Code, rec.Body)
-				}
-			} else {
-				for range 2 {
-					rec := ask()
-					if rec.Code != http.StatusTooManyRequests {
-						t.Fatalf("got %d, want 429: %s", rec.Code, rec.Body)
-					}
-					heldRetryAfter(t, rec)
+			for range 2 {
+				rec := ask()
+				if rec.Code != 429 || rec.Header().Get("Retry-After") != "300" || !strings.Contains(rec.Body.String(), "rate_limit_error") {
+					t.Fatalf("got %d %v %s", rec.Code, rec.Header(), rec.Body)
 				}
 			}
 			mu.Lock()
 			got := slices.Clone(asked)
 			mu.Unlock()
-			if !slices.Equal(got, x.want) {
-				t.Fatalf("upstream requests %v, want %v", got, x.want)
+			want := []string{keyA + "/" + fable, keyA + "/" + fable}
+			if !slices.Equal(got, want) {
+				t.Fatalf("upstream requests %v, want %v", got, want)
 			}
 		})
 	}
 }
 
-// The same for ChatGPT accounts behind Codex, one or two (the thread
-// hsjzg58958 replied in): each refused for five minutes is asked once,
-// whether ChatGPT says it is rate limited or out of its allowance till
-// then.
-func TestRateLimitedCodexAccountsHeldUntilTheirReset(t *testing.T) {
+func TestDirectCodexPassesRateLimits(t *testing.T) {
 	cases := append([]struct {
 		name   string
 		refuse func(w http.ResponseWriter)
@@ -252,7 +212,7 @@ func TestRateLimitedCodexAccountsHeldUntilTheirReset(t *testing.T) {
 		for _, spares := range [][]string{nil, {"spare@example.com"}} {
 			t.Run(x.name+"/"+strconv.Itoa(len(spares)+1)+" accounts", func(t *testing.T) {
 				codexSignedIn(t, spares...)
-				up := &limitedUp{refuse: x.refuse}
+				up := &limitedUp{refuse: x.refuse, header: "chatgpt-account-id", want: "acct-1"}
 				srv := httptest.NewServer(up)
 				t.Cleanup(srv.Close)
 				was := provider.CodexBase
@@ -267,18 +227,7 @@ func TestRateLimitedCodexAccountsHeldUntilTheirReset(t *testing.T) {
 					s.Handler().ServeHTTP(rec, req)
 					return rec
 				}
-				if rec := ask(); rec.Code != http.StatusTooManyRequests {
-					t.Fatalf("first: %d %s", rec.Code, rec.Body)
-				}
-				first := int(up.n.Load())
-				if first != len(spares)+1 {
-					t.Errorf("first request asked ChatGPT %d times, want each account once", first)
-				}
-				rec := clientRetries(t, 4, ask)
-				if n := int(up.n.Load()); n != first {
-					t.Errorf("Codex's 4 retries reached ChatGPT %d times while every account was limited for %v", n-first, limitedFor)
-				}
-				heldRetryAfter(t, rec)
+				checkClientRequests(t, up, ask)
 			})
 		}
 	}

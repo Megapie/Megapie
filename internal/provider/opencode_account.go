@@ -577,10 +577,10 @@ func askOpenCodeRefresh(ctx context.Context, a openCodeAccount) (openCodeAccount
 	return a, nil
 }
 
-// openCodeAccountRefused takes a 401 to a request signed with the
+// OpenCodeAccountRefused takes a 401 to a request signed with the
 // account's token as the token gone, so the next request refreshes it
 // first.
-func openCodeAccountRefused(req *http.Request, res *http.Response) {
+func OpenCodeAccountRefused(req *http.Request, res *http.Response) {
 	if req == nil || res == nil || res.StatusCode != http.StatusUnauthorized || !zenFreeTier(req) {
 		return
 	}

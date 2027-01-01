@@ -126,7 +126,6 @@
     <button type="button" role="tab" id="setTab-general" data-set="general" aria-controls="setPage-general" data-t>General</button>
     <button type="button" role="tab" id="setTab-usage" data-set="usage" aria-controls="setPage-usage" data-t>Usage</button>
     <button type="button" role="tab" id="setTab-network" data-set="network" aria-controls="setPage-network" data-t>Network and sharing</button>
-    <button type="button" role="tab" id="setTab-models" data-set="models" aria-controls="setPage-models" data-t>Models</button>
     <button type="button" role="tab" id="setTab-privacy" data-set="privacy" aria-controls="setPage-privacy" data-t>Privacy &amp; Security</button>
     <button type="button" role="tab" id="setTab-sync" data-set="sync" aria-controls="setPage-sync" data-t>Backups</button>
     <button type="button" role="tab" id="setTab-plugins" data-set="plugins" aria-controls="setPage-plugins" data-t hidden>Plugins</button>
@@ -215,10 +214,6 @@
         <div class="who"><div class="name" data-t>Ask before quitting</div><div class="sub" data-t>While agents go through MegaPie, Quit names them and asks first</div></div>
         <div id="quitAskSegs"></div>
       </div>
-      <div class="row pref" id="keepAwakeRow">
-        <div class="who"><div class="name" data-t>Prevent sleep</div><div class="sub" data-t data-on="Keeps this computer awake while MegaPie runs tasks; closing the lid still puts it to sleep" data-display="Keeps this computer and its screen awake while MegaPie runs tasks; closing the lid still puts it to sleep">Keeps this computer awake while MegaPie runs tasks; closing the lid still puts it to sleep</div></div>
-        <div id="keepAwakeSegs"></div>
-      </div>
     </div>
     <section class="adv-fold prefs-more" id="generalMore" hidden>
       <div class="adv-title" data-t>Advanced</div>
@@ -288,16 +283,10 @@
     <div class="list prefs">
       <div class="row pref">
         <div class="who"><div class="name" data-t>Proxy</div><div class="sub" id="proxySub"></div></div>
-        <div id="proxySegs" class="proxy-segs"></div>
-      </div>
-      <div class="row pref" id="pluginProxyRow">
-        <div class="who"><div class="name" data-t>Plugin downloads</div><div class="sub" id="pluginProxySub"></div></div>
-        <div id="pluginProxySegs" class="proxy-segs"></div>
+        <div id="proxySegs"></div>
       </div>
       <div id="githubList"></div>
     </div>
-    <div class="row-head"><span class="label" data-t>Proxies</span></div>
-    <div class="list prefs" id="proxiesList"></div>
     <div class="row-head"><span class="label" data-t>Local gateway</span></div>
     <div class="list prefs" id="portList"></div>
     <div class="list prefs" id="localKeyList"></div>
@@ -309,35 +298,18 @@
     </div>
     <div class="row-head" id="webPageHead"><span class="label" data-t>Browser access</span></div>
     <div class="list prefs" id="webPageList"></div>
-    <div class="row-head" id="passkeyHead" hidden><span class="label" data-t>Browser access</span></div>
-    <div class="list prefs" id="passkeyList" hidden></div>
-  </section>
-  <section class="set-page" id="setPage-models" role="tabpanel" aria-labelledby="setTab-models">
-    <div class="row-head"><span class="label" data-t>Replies</span></div>
-    <div class="list prefs" id="replyList"></div>
-    <div class="row-head"><span class="label" data-t>Routing</span></div>
-    <div class="list prefs" id="routeList">
-      <div class="row pref" id="busyLoadRow">
-        <div class="who"><div class="name" data-t>Busy models last</div><div class="sub" data-t>A model its plugin says is busier than this goes after the others a request could go to, as its vendor makes it wait. One with no load reported in the last 5 minutes keeps its place</div></div>
-        <div id="busyLoadSegs"></div>
-      </div>
-      <div class="row pref" id="contextCapRow">
-        <div class="who"><div class="name" data-t>Longest context</div></div>
-        <div class="val" id="contextCapVal"></div>
-      </div>
-    </div>
-    <section class="adv-fold prefs-more" id="modelsMore">
-      <div class="adv-title" data-t>Advanced</div>
-      <div class="list prefs" id="modelsMoreList" data-parts="route models"></div>
-    </section>
   </section>
   <section class="set-page" id="setPage-privacy" role="tabpanel" aria-labelledby="setTab-privacy">
     <div class="list prefs" id="privacyList">
       <div id="requestArchive" hidden></div>
       <div id="directContext" hidden></div>
       <div id="shareList"></div>
-      <div id="discoveryList"></div>
-      <div id="signInOpenList"></div>
+      <div id="signInOpenList">
+        <div class="row pref" id="signInOpenRow">
+          <div class="who"><div class="name" data-t>Open sign-in pages in the browser</div><div class="sub" data-t>Adding an account opens its sign-in page in your default browser. Off, MegaPie only shows the link, to copy into the browser you sign in with</div></div>
+          <div class="val"></div>
+        </div>
+      </div>
     </div>
     <section class="adv-fold prefs-more" id="privacyMore" hidden>
       <div class="adv-title" data-t>Advanced</div>

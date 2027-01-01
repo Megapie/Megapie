@@ -1701,7 +1701,7 @@ func matchedBlocks(gateways []*rowChunk, chunks []*rowChunk, skip refSet, respon
 			return matchKey{}, false
 		}
 		p := &gateway.Rows[i]
-		if (p.Flags&4 != 0 || gateway.text(p, 1) == 0 && p.Status >= 400) || p.Time().Before(gatewaySince) {
+		if (p.Flags&4 != 0 || gateway.text(p, 1) == 0 && p.Status >= 400) || p.Time().Before(gatewaySince) || gateway.fromCCSwitch(p) {
 			return matchKey{}, false
 		}
 		session := gateway.Strings[gateway.text(p, 14)]
@@ -1855,6 +1855,7 @@ func matchedBlocks(gateways []*rowChunk, chunks []*rowChunk, skip refSet, respon
 			matched.add(c.ref)
 		}
 	}
+	matchCCSwitch(gateways, chunks, hints, &rows, skip, matched)
 	return matched
 }
 

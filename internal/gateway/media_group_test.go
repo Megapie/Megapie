@@ -30,7 +30,7 @@ func busyVendor(t *testing.T) (string, func() []string) {
 }
 
 // Chat picks do not disqualify an advertised media model from its own
-// ordered group (#3911). A provider out of quota passes the request on.
+// ordered group (#3911).
 func TestMediaGroupOfProvidersWithChatPicks(t *testing.T) {
 	fresh(t)
 	busy, busyAsked := busyVendor(t)
@@ -64,19 +64,48 @@ func TestMediaGroupOfProvidersWithChatPicks(t *testing.T) {
 	orderedTestGroup(t, "tts-1", "busy/tts-1", "voice/tts-1")
 	orderedTestGroup(t, "whisper-1", "busy/whisper-1", "ears/whisper-1")
 	s := New()
+	const exceeded = `{"error":{"message":"quota exceeded"}}`
+	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embed-1","input":"hi"}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil {
+		t.Fatalf("media request: %+v", r.Tries)
+	}
+	orderedTestGroup(t, "embed-1", "lib/embed-1", "busy/embed-1")
 	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embed-1","input":"hi"}`); code != 200 || !strings.Contains(raw, `"embedding":[0.1,-0.2]`) {
 		t.Fatalf("embeddings: %d %s", code, raw)
 	}
 	if sent := l.got("/v1/embeddings"); len(sent) != 1 || !strings.Contains(sent[0], `"model":"embed-1"`) {
 		t.Fatalf("lib was sent %v", sent)
 	}
+	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"group/auto-rerank-1","query":"q","documents":["a","b"]}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil {
+		t.Fatalf("media request: %+v", r.Tries)
+	}
+	orderedTestGroup(t, "rerank-1", "lib/rerank-1", "busy/rerank-1")
 	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"group/auto-rerank-1","query":"q","documents":["a","b"]}`); code != 200 || !strings.Contains(raw, `"relevance_score":0.9`) {
 		t.Fatalf("rerank: %d %s", code, raw)
 	}
+	if code, _, raw := postSpeech(t, s, "/v1/audio/speech", `{"model":"group/auto-tts-1","input":"hello","voice":"alloy"}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil {
+		t.Fatalf("media request: %+v", r.Tries)
+	}
+	orderedTestGroup(t, "tts-1", "voice/tts-1", "busy/tts-1")
 	if code, _, raw := postSpeech(t, s, "/v1/audio/speech", `{"model":"group/auto-tts-1","input":"hello","voice":"alloy"}`); code != 200 || string(raw) != string(mp3) {
 		t.Fatalf("speech: %d %.200s", code, raw)
 	}
 	body, ctype := audioFormBody(t, "model", "group/auto-whisper-1")
+	if code, _, raw := postAudio(t, s, "/v1/audio/transcriptions", ctype, body); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil {
+		t.Fatalf("media request: %+v", r.Tries)
+	}
+	orderedTestGroup(t, "whisper-1", "ears/whisper-1", "busy/whisper-1")
 	if code, _, raw := postAudio(t, s, "/v1/audio/transcriptions", ctype, body); code != 200 || !strings.Contains(raw, "Hello from the MegaPie.") {
 		t.Fatalf("transcription: %d %s", code, raw)
 	}
@@ -97,6 +126,11 @@ func TestVideoGroupOfProvidersWithChatPicks(t *testing.T) {
 	saveFetched(t, provider.Provider{ID: "b", Name: "B", Chat: b.URL + "/v1", Key: "sk-b", Models: []string{"gpt-5.5"}})
 	orderedTestGroup(t, "vid-1", "a/vid-1", "b/vid-1")
 	code, obj, raw := asKey(t, New().Handler(), "", "POST", "/v1/videos", `{"model":"group/auto-vid-1","prompt":"a cat on a fence"}`)
+	if code != 404 || string(raw) != `{"error":{"message":"Model \"vid-1\" is not supported by any configured account in this group","type":"invalid_request_error"}}` || len(b.videos()) != 0 || strings.Join(a.videos(), ",") != "POST /v1/videos sk-a" {
+		t.Fatalf("video: %d %s first %v other %v", code, raw, a.videos(), b.videos())
+	}
+	orderedTestGroup(t, "vid-1", "b/vid-1", "a/vid-1")
+	code, obj, raw = asKey(t, New().Handler(), "", "POST", "/v1/videos", `{"model":"group/auto-vid-1","prompt":"a cat on a fence"}`)
 	if code != 200 || obj["model"] != "b/vid-1" {
 		t.Fatalf("video: %d %s", code, raw)
 	}
@@ -126,5 +160,49 @@ func TestVideoGroupRejectsChatMembers(t *testing.T) {
 	defer a.mu.Unlock()
 	if len(a.bodies) != 1 || !strings.Contains(a.bodies[0], `"model":"vid-1"`) {
 		t.Fatalf("video request: %v", a.bodies)
+	}
+}
+
+func TestBareEmbeddingKeepsEnabledGroupOrder(t *testing.T) {
+	fresh(t)
+	busy, log := busyVendor(t)
+	lib := httptest.NewServer(&library{})
+	t.Cleanup(lib.Close)
+	for _, p := range []provider.Provider{
+		{ID: "busy", Name: "Busy", Chat: busy + "/v1", Key: "key", Models: []string{"chat-model"}},
+		{ID: "lib", Name: "Lib", Chat: lib.URL + "/v1", Key: "key", Models: []string{"chat-model"}},
+	} {
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+		if err := catalog.SaveLive(p.ID, p.Chat, []catalog.Model{{ID: "chat-model"}, {ID: "embed-1", Serves: catalog.ServesEmbedding}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orderedTestGroup(t, "embed-1", "lib/embed-1", "busy/embed-1")
+	s := New()
+	code, body := postRetrieval(t, s, "/v1/embeddings", `{"model":"embed-1","input":"hi"}`)
+	if code != 200 || !strings.Contains(body, "embedding") || len(log()) != 0 {
+		t.Fatalf("enabled group goes to lib only: %d %.200s busy=%v", code, body, log())
+	}
+}
+
+func TestMediaOversizeErrorKeepsStatusAndHeaders(t *testing.T) {
+	fresh(t)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.Header().Set("Retry-After", "450")
+		w.Header().Set("X-Request-Id", "oversize")
+		w.WriteHeader(429)
+		io.WriteString(w, strings.Repeat("x", (16<<20)+1))
+	}))
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Chat: up.URL + "/v1", Key: "key", Models: []string{"embed-1"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	rec := keysCall(s.Handler(), "POST", "/v1/embeddings", fromHere, "", `{"model":"relay/embed-1","input":"hi"}`)
+	if rec.Code != 429 || rec.Header().Get("Retry-After") != "450" || rec.Header().Get("X-Request-Id") != "oversize" || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") || !strings.Contains(rec.Body.String(), "upstream error body exceeds") || len(lastRoute(s).Tries) != 1 {
+		t.Fatalf("got %d %.200s %#v", rec.Code, rec.Body.String(), rec.Header())
 	}
 }

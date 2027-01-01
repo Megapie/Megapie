@@ -887,18 +887,19 @@ func TestHubKeepsThisComputersOwnServersHere(t *testing.T) {
 		t.Errorf("settings here: %v", err)
 	}
 	for _, c := range []struct {
-		s             Server
-		here, program bool
+		s                       Server
+		here, program, settings bool
 	}{
-		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "settings"}}, true, true},
-		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "image"}}, true, true},
-		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "memory"}}, true, true},
-		{Server{Transport: "http", URL: "http://10.0.0.2:3425/mcp/magpie/hub"}, true, false},
-		{Server{Transport: "stdio", Command: "npx", Args: []string{"server-filesystem"}}, false, true},
-		{Server{Transport: "http", URL: "https://mcp.example.com/mcp"}, false, false},
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "settings"}}, true, true, true},
+		{Server{Transport: "http", URL: "http://127.0.0.1:3425/mcp/magpie/settings"}, true, false, true},
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "image"}}, true, true, false},
+		{Server{Transport: "stdio", Command: "magpie", Args: []string{"mcp", "memory"}}, true, true, false},
+		{Server{Transport: "http", URL: "http://10.0.0.2:3425/mcp/magpie/hub"}, true, false, false},
+		{Server{Transport: "stdio", Command: "npx", Args: []string{"server-filesystem"}}, false, true, false},
+		{Server{Transport: "http", URL: "https://mcp.example.com/mcp"}, false, false, false},
 	} {
-		if got := hubServerOf(&c.s); got.HereOnly != c.here || got.Program != c.program {
-			t.Errorf("%+v: here-only %v program %v, want %v %v", c.s, got.HereOnly, got.Program, c.here, c.program)
+		if got := hubServerOf(&c.s); got.HereOnly != c.here || got.Program != c.program || got.Settings != c.settings {
+			t.Errorf("%+v: here-only %v program %v settings %v, want %v %v %v", c.s, got.HereOnly, got.Program, got.Settings, c.here, c.program, c.settings)
 		}
 	}
 	keyed := gateway.WithHubVisitor(here, gateway.HubVisitor{Away: true, Key: "k1"})

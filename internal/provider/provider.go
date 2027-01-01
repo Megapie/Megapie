@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -29,10 +28,11 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/ident"
 	"github.com/yetone/magpie/internal/lastgood"
-	"github.com/yetone/magpie/internal/lazy"
+
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/plugin"
@@ -650,18 +650,6 @@ type Provider struct {
 	// netproxy.WithFailover.
 	Addresses []string `json:"addresses,omitempty"`
 
-	// Proxy is the proxy magpie's requests to this provider go through
-	// (#237: Codex through one, a vendor at home without): "" follows
-	// the global one (Settings' Proxy, the environment's, the system's),
-	// "direct" none, anything else the proxy's address (http://, https://,
-	// socks5://; host:port means http). Signed-in accounts keep it too.
-	Proxy string `json:"proxy,omitempty"`
-	// AccountProxies is, for a provider holding several accounts or keys
-	// (Codex's accounts, a relay's keys…), the proxy of each one that has
-	// one of its own, as Proxy takes one: an account by its name in lower
-	// case, a key by its KeyID. One not in it follows Proxy (see
-	// ProxyChoice).
-	AccountProxies map[string]string `json:"accountProxies,omitempty"`
 	// AccountModels is, for a provider holding several accounts or keys,
 	// the models each one the user narrowed serves, and no others (#474):
 	// an account by its name in lower case, a key by its KeyID. One not in
@@ -812,6 +800,10 @@ type Provider struct {
 	// one, which a price the user set for a model is billed at too; set by
 	// atKeyRate alone
 	ownKeyRate float64
+	// listedThen is the id a past call's model was listed by, ownThen the
+	// provider's own id of it then, and listedNow the id the user lists that
+	// own id by now; set by AsSent alone
+	listedThen, ownThen, listedNow string
 	// modelAPIs holds unsaved per-model API overrides for one in-memory
 	// operation (such as testing a model in the editor before Save); set by
 	// WithModelAPIs alone. An empty protocol clears a saved override to Auto.
@@ -1077,6 +1069,8 @@ type file struct {
 	// inPlace are Providers as storedProviders gives them, set where the
 	// file is parsed to be shared. Never stored.
 	inPlace []*Provider
+	// was is the content this was read from (onto). Never stored.
+	was []byte
 }
 
 // Path is the file the user's providers live in.
@@ -1188,11 +1182,12 @@ func read() (file, error) {
 		if ferr != nil {
 			return file{}, &unreadableError{Path(), err}
 		}
-		f = file{}
+		f, b = file{}, bak
 		if err := json.Unmarshal(bak, &f); err != nil {
 			return file{}, &unreadableError{Path(), err}
 		}
 	}
+	f.was = b
 	f.dropRemovedRelays()
 	return f, nil
 }
@@ -1234,27 +1229,93 @@ func store(f file) error {
 		}
 		return err
 	}
-	providerWriteMu.Lock()
-	was, known := storedNow()
-	if known {
-		f.Providers = stampEdited(f.Providers, was.Providers, f.stamps, time.Now().UTC())
-	}
-	b, err := appdir.Contents(p, f, parseProviders)
+	f, err := write(p, f)
 	if err != nil {
-		providerWriteMu.Unlock()
 		return err
 	}
-	if err := writeStored(p, b); err != nil {
-		providerWriteMu.Unlock()
-		return err
-	}
-	providerWriteMu.Unlock()
 	pruneIcons(f)
 	// what agents were handed of the catalog may be out of date now
 	catalog.Touched()
 	// and a request waiting to ask a provider again asks it as saved now
 	editedNow()
 	return nil
+}
+
+// write has the file at p say what f changed, and returns all it says.
+func write(p string, f file) (file, error) {
+	providerWriteMu.Lock()
+	defer providerWriteMu.Unlock()
+	if now, known := storedNow(); known {
+		var err error
+		if f, err = f.onto(now); err != nil {
+			return f, err
+		}
+		f.Providers = stampEdited(f.Providers, now.Providers, f.stamps, time.Now().UTC())
+	}
+	b, err := appdir.Contents(p, f, parseProviders)
+	if err != nil {
+		return f, err
+	}
+	return f, writeStored(p, b)
+}
+
+// onto is f with what another MegaPie, or another request in this one,
+// saved since f was read: now is the file as it is by now. A provider is
+// saved whole, never put together from two saves: one's key could then go to
+// the other's address.
+func (f file) onto(now file) (file, error) {
+	if bytes.Equal(f.was, now.was) {
+		return f, nil
+	}
+	var was file
+	if len(f.was) > 0 {
+		var err error
+		if was, err = parseProviders(f.was); err != nil {
+			return f, err
+		}
+	}
+	f.Providers = rowsOnto(was.Providers, now.Providers, f.Providers, func(p Provider) string { return p.ID })
+	f.Groups = rowsOnto(was.Groups, now.Groups, f.Groups, func(g Group) string { return g.ID })
+	f.PluginLeft = rowsOnto(was.PluginLeft, now.PluginLeft, f.PluginLeft, func(l LeftRecord) string { return l.Package + "\x00" + l.Provider.ID })
+	f.Deleted = rowsOnto(was.Deleted, now.Deleted, f.Deleted, func(d Deleted) string { return d.ID + d.At.String() })
+	if slices.Equal(was.Order, f.Order) {
+		f.Order = now.Order
+	}
+	return f, nil
+}
+
+// rowsOnto are mine, made from was, over now, what the file has by now: a row
+// mine changed or added is mine's, one either took out is gone, and the rest
+// are now's.
+func rowsOnto[T any](was, now, mine []T, id func(T) string) []T {
+	by := func(rows []T) map[string]T {
+		m := make(map[string]T, len(rows))
+		for _, r := range rows {
+			m[id(r)] = r
+		}
+		return m
+	}
+	read, saved, kept := by(was), by(now), by(mine)
+	var out []T
+	for _, m := range mine {
+		if r, had := read[id(m)]; had {
+			s, has := saved[id(m)]
+			if !has {
+				continue
+			}
+			if sameStored(r, m) {
+				m = s
+			}
+		}
+		out = append(out, m)
+	}
+	for _, s := range now {
+		_, had := read[id(s)]
+		if _, has := kept[id(s)]; !had && !has {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // All lists the configured providers in the order they were added, then
@@ -1273,30 +1334,9 @@ func All() []Provider {
 	return out
 }
 
-// sharedAll is All without its copies, only for reading: the providers a
-// request holds, less the accounts discovery off leaves out. Find, a
-// model's price and a value resolved each copied every provider, every
-// account's keys and headers, to read one (~15 MB in 2 minutes of an
-// idle magpie with its window open).
+// sharedAll is the read-only provider list held for this request.
 func sharedAll() []Provider {
-	held := heldOf("all", allProviders)
-	// asked once, from the settings a held look has read already: asked for
-	// each account, settings.json was parsed for every account of every
-	// model's price (agent.magpieModels, the GUI's drift every 15s and dsh's
-	// round every 30s), most of an idle magpie's CPU (xsw on Discord)
-	off := lazy.Value(func() bool { return settings.AccountDiscoveryOffIn(heldSettings()) })
-	for i := range held {
-		if p := &held[i]; p.Account != nil && off() && !p.publicAccount() {
-			out := held[:i:i] // the first append copies
-			for j := i + 1; j < len(held); j++ {
-				if p := &held[j]; p.Account == nil || p.publicAccount() {
-					out = append(out, held[j:j+1]...)
-				}
-			}
-			return out
-		}
-	}
-	return held
+	return heldOf("all", allProviders)
 }
 
 // clone is p with its settings unshared (unshare).
@@ -1321,7 +1361,6 @@ func (p *Provider) unshare() {
 	p.ExtraBody = maps.Clone(p.ExtraBody)
 	p.ReplyHeaders = slices.Clone(p.ReplyHeaders)
 	p.PassHeaders = slices.Clone(p.PassHeaders)
-	p.AccountProxies = maps.Clone(p.AccountProxies)
 	p.AccountCaps = maps.Clone(p.AccountCaps)
 	p.AccountCapsPermille = maps.Clone(p.AccountCapsPermille)
 	p.AccountNames = maps.Clone(p.AccountNames)
@@ -1549,7 +1588,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.Socket = pk.Socket
 	// Replay a conversation's reasoning_content to a Chat upstream
 	a.ReplayReasoning = pk.ReplayReasoning
-	a.Proxy, a.AccountProxies, a.AccountModels, a.AccountModelsAll, a.AccountModelsSeen = pk.Proxy, pk.AccountProxies, pk.AccountModels, pk.AccountModelsAll, pk.AccountModelsSeen
+	a.AccountModels, a.AccountModelsAll, a.AccountModelsSeen = pk.AccountModels, pk.AccountModelsAll, pk.AccountModelsSeen
 	a.AccountAdded = pk.AccountAdded
 	a.AccountCaps, a.AccountWindowCaps, a.AccountWindowAmounts = pk.AccountCaps, pk.AccountWindowCaps, pk.AccountWindowAmounts
 	a.AccountWindowPaces = pk.AccountWindowPaces
@@ -1844,12 +1883,6 @@ func save(p Provider, picked bool, stamps stampMode) error {
 	if p.ID == autoID && !stored(p.ID) { // one saved before keeps it (autoRefsOn)
 		return errAutoID
 	}
-	if err := settings.CheckProxy(p.Proxy); err != nil {
-		return err
-	}
-	if err := checkAccountProxies(p.AccountProxies); err != nil {
-		return err
-	}
 	if p.Name == "" {
 		p.Name = p.ID
 	}
@@ -1870,8 +1903,7 @@ func save(p Provider, picked bool, stamps stampMode) error {
 		p.DisplayName = name
 		p = accountSettings(Provider{ID: p.ID, Key: key, Hidden: hiddenAccount(p.ID), Quiet: quietAccount(p.ID), Tucked: tuckedAccount(p.ID)}, p)
 	} else {
-		p.DisplayName = ""               // its Name is the user's own
-		p.AccountProxies = keyProxies(p) // a provider of keys proxies each key apart
+		p.DisplayName = "" // its Name is the user's own
 		if subscriptionID(p.ID) && !stored(p.ID) {
 			// taken, it would hide that subscription once signed in
 			return fmt.Errorf("%q is the id of the %s subscription; pick another name", p.ID, p.ID)
@@ -1999,16 +2031,11 @@ func save(p Provider, picked bool, stamps stampMode) error {
 		forgetPlanQuotas()
 		ForgetBalances()
 	}
-	if p.ID == "claude" {
-		// an account's proxy picked in the editor reaches Claude Code at
-		// once, not at the gateway's next look (#1807)
-		syncClaudeProxyEnvNow()
-	}
 	return nil
 }
 
 // sameStored is whether a and b are written to providers.json alike.
-func sameStored(a, b Provider) bool {
+func sameStored(a, b any) bool {
 	x, err := json.Marshal(a)
 	if err != nil {
 		return false
@@ -2686,8 +2713,6 @@ func normalize(p Provider) Provider {
 		p.Socket = ""
 	}
 	p.Key = strings.TrimSpace(p.Key)
-	p.Proxy = strings.TrimSpace(p.Proxy)
-	p.AccountProxies = normalAccountProxies(p.AccountProxies)
 	p.AccountModels = normalAccountModels(p.AccountModels)
 	p.AccountModelsAll = normalModelsAll(p.AccountModelsAll, p.AccountModels)
 	p.AccountModelsSeen = normalModelsSeen(p.AccountModelsSeen, p.AccountModels)
@@ -3689,7 +3714,9 @@ func SwitchedOff(id string) (Provider, bool) {
 	return Provider{}, false
 }
 
-var providerWriteMu sync.Mutex
+// providerWriteMu is held while write looks at the file and writes it, by
+// one magpie on the computer at a time.
+var providerWriteMu = filelock.Mutex{Path: func() string { return Path() + ".lock" }}
 
 func storedNow() (stored file, ok bool) {
 	b, err := steady.ReadFile(Path())
@@ -3699,11 +3726,7 @@ func storedNow() (stored file, ok bool) {
 	if err != nil {
 		return file{}, false
 	}
-	var f struct {
-		Providers []Provider `json:"providers"`
-	}
-	if json.Unmarshal(bytes.TrimPrefix(b, utf8BOM), &f) != nil {
-		return file{}, false
-	}
-	return file{Providers: f.Providers}, true
+	stored, err = parseProviders(b)
+	stored.was = bytes.TrimPrefix(b, utf8BOM)
+	return stored, err == nil
 }

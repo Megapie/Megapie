@@ -89,7 +89,7 @@ func TestOllamaListGivesModelfileWindow(t *testing.T) {
 		by[m.ID] = m
 	}
 	s := settings.Settings{}
-	if m := by["mytune:8b"]; m.Context != 16384 || p.WindowIn(m, &s) != 16384 {
+	if m := by["mytune:8b"]; m.Context != 16384 || p.WindowOf(m) != 16384 {
 		t.Fatalf("mytune: Modelfile num_ctx is the window: %+v", m)
 	} else if out := p.ReplyLimitIn(m, &s); out != 4096 {
 		t.Fatalf("mytune reply limit within the window: %d", out)
@@ -98,7 +98,7 @@ func TestOllamaListGivesModelfileWindow(t *testing.T) {
 	if m.Context != 131072 {
 		t.Fatalf("plainlm: architecture window when the Modelfile sets none: %+v", m)
 	}
-	if got := p.WindowIn(m, &s); got != 8192 {
+	if got := p.WindowOf(m); got != 8192 {
 		t.Fatalf("a window the user typed stays theirs: %d", got)
 	}
 	if m := by["gone:1b"]; m.Context != 0 {
@@ -112,22 +112,21 @@ func TestOllamaListGivesModelfileWindow(t *testing.T) {
 // Ollama it replaces the architecture's maximum, never a Modelfile's num_ctx.
 func TestNameWindowIsTheLastWord(t *testing.T) {
 	p := Provider{ID: "local", Chat: "http://127.0.0.1:1/v1"}
-	s := settings.Settings{}
-	if got := p.WindowIn(catalog.Model{ID: "Qwen-3.8-27b-128k"}, &s); got != 128_000 {
+	if got := p.WindowOf(catalog.Model{ID: "Qwen-3.8-27b-128k"}); got != 128_000 {
 		t.Fatalf("the name's window: %d", got)
 	}
-	if got := p.WindowIn(catalog.Model{ID: "Qwen-3.8-27b-128k", Context: 40960}, &s); got != 40960 {
+	if got := p.WindowOf(catalog.Model{ID: "Qwen-3.8-27b-128k", Context: 40960}); got != 40960 {
 		t.Fatalf("the list's window is read before the name's: %d", got)
 	}
-	if got := p.WindowIn(catalog.Model{ID: "gpt-4o-2024"}, &s); got != catalog.ContextOf("gpt-4o-2024") {
+	if got := p.WindowOf(catalog.Model{ID: "gpt-4o-2024"}); got != catalog.ContextOf("gpt-4o-2024") {
 		t.Fatalf("not a context suffix: %d", got)
 	}
 	p.Contexts = map[string]int{"Qwen-3.8-27b-128k": 8192}
-	if got := p.WindowIn(catalog.Model{ID: "Qwen-3.8-27b-128k"}, &s); got != 8192 {
+	if got := p.WindowOf(catalog.Model{ID: "Qwen-3.8-27b-128k"}); got != 8192 {
 		t.Fatalf("a window the user typed stays theirs: %d", got)
 	}
 	p.Contexts = map[string]int{"*": 16384}
-	if got := p.WindowIn(catalog.Model{ID: "Qwen-3.8-27b-128k"}, &s); got != 16384 {
+	if got := p.WindowOf(catalog.Model{ID: "Qwen-3.8-27b-128k"}); got != 16384 {
 		t.Fatalf("the provider's window the user typed: %d", got)
 	}
 }

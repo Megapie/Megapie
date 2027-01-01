@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -185,13 +186,7 @@ var toolScreenshots = map[provider.Protocol]struct{ path, body string }{
 		`"tools":[{"name":"Read","input_schema":{"type":"object","properties":{}}}]}`},
 }
 
-// A model that sees a user's image but takes a tool's output as text alone
-// ("Only text tool outputs are supported", xiaoyumuxi's Codex and pi) is
-// asked again at once with the tool's screenshot moved into a user turn
-// after the output, and answers; a later turn is sent it that way from
-// the start. On every API a client speaks, to every API a provider
-// speaks. The images aren't omitted: the model sees them.
-func TestTextToolOutputsGetTheImageInAUserTurn(t *testing.T) {
+func TestTextToolOutputsDoNotReplayScreenshots(t *testing.T) {
 	for _, in := range []provider.Protocol{provider.Responses, provider.Chat, provider.Anthropic} {
 		for _, at := range []provider.Protocol{provider.Responses, provider.Chat, provider.Anthropic} {
 			t.Run(string(in)+"-to-"+string(at), func(t *testing.T) {
@@ -220,68 +215,31 @@ func TestTextToolOutputsGetTheImageInAUserTurn(t *testing.T) {
 				ask := toolScreenshots[in]
 				for turn := range 2 {
 					rec := blindAsk(s, ask.path, ask.body)
-					if rec.Code != 200 || !strings.Contains(rec.Body.String(), "seen") {
-						t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
+					got := up.sent()
+					if len(got) != turn+1 {
+						t.Fatalf("turn %d: %d sends", turn, len(got))
 					}
-				}
-				got := up.sent()
-				last := got[len(got)-1]
-				if toolOutputImage(last) || !userTurnImage(last) {
-					t.Fatalf("not sent the screenshot in a user turn: %s", last)
-				}
-				// refused at most once, on the first turn; the second turn
-				// is sent it in a user turn from the start
-				if n := len(got); n > 3 {
-					t.Fatalf("asked %d times over two turns, want at most 3: %q", n, got)
-				}
-				if len(got) == 3 && !toolOutputImage(got[0]) {
-					t.Fatalf("asked again with nothing refused: %q", got)
-				}
-				if !strings.Contains(last, "follows in the next message") {
-					t.Fatalf("the tool output doesn't say the image follows: %s", last)
+					last := got[turn]
+					if at == provider.Chat {
+						if rec.Code != 200 || !strings.Contains(rec.Body.String(), "seen") || toolOutputImage(last) || !userTurnImage(last) || !strings.Contains(last, "follows in the next message") {
+							t.Fatalf("turn %d: %d %s for %s", turn, rec.Code, rec.Body, last)
+						}
+					} else if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Only text tool outputs are supported") || !toolOutputImage(last) || userTurnImage(last) {
+						t.Fatalf("turn %d: %d %s for %s", turn, rec.Code, rec.Body, last)
+					}
 				}
 			})
 		}
 	}
 }
 
-// The refusal is read only for what it says: the vendor's words above,
-// on a 400, not another 400 or the words on a 500.
-func TestTextToolOutputsRefusalWords(t *testing.T) {
-	if !toolImageRefused(400, wordsOf([]byte(textToolOutputsRefusal))) {
-		t.Fatal("the vendor's 400 isn't read as a tool image refused")
-	}
-	if toolImageRefused(500, wordsOf([]byte(textToolOutputsRefusal))) {
-		t.Fatal("a 500 is read as a tool image refused")
-	}
-	if toolImageRefused(400, wordsOf([]byte(`{"error":{"message":"Invalid request: messages too long"}}`))) {
-		t.Fatal("another 400 is read as a tool image refused")
-	}
-	// the same refusal in other words, each from a user's report: a
-	// Gemini model behind OpenCode Go's Responses API (#5820), and OpenCode
-	// Go's validator on a lone image in an output (#9361)
-	for _, said := range []string{
-		`{"error":{"message":"Upstream request failed: [400]\nRequests ending with a model turn are not supported.","type":"invalid_request_error"}}`,
-		`{"type":"error","error":{"type":"validation_error","message":"Validation failed: input/60/output: must be string; input/60/output: must be array; input/60/output: must match a schema in anyOf"}}`,
-	} {
-		if !toolImageRefused(400, wordsOf([]byte(said))) {
-			t.Fatalf("not read as a tool image refused: %s", said)
-		}
-	}
-	if toolImageRefused(400, wordsOf([]byte(`{"error":{"message":"Validation failed: input/3/content: must be string"}}`))) {
-		t.Fatal("another field's validation is read as a tool image refused")
-	}
-	// it is not the model taking no image at all
-	if imageRefused(400, wordsOf([]byte(textToolOutputsRefusal))) {
-		t.Fatal("read as the model taking no image")
-	}
-}
-
 // A refusal with no tool image in the request ends the turn as before: the
 // same words on a request whose image is the user's own aren't moved on.
-func TestTextToolOutputsRefusalNeedsAToolImage(t *testing.T) {
+func TestTextToolOutputsRefusalWithUserImage(t *testing.T) {
 	fresh(t)
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(400)
@@ -299,73 +257,12 @@ func TestTextToolOutputsRefusalNeedsAToolImage(t *testing.T) {
 	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Only text tool outputs are supported") {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
-	if s.toolImagesRefused("ds", "dm") {
-		t.Fatal("remembered as refusing tool images with none sent")
+	if calls.Load() != 1 {
+		t.Fatalf("upstream got %d calls", calls.Load())
 	}
 }
 
-// Each API's tool images are moved, headed with the tool that gave them,
-// and the output keeps its text; a body with none comes back as it was.
-func TestToolImagesAsUserTurn(t *testing.T) {
-	resp := `{"input":[{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{}"},` +
-		`{"type":"custom_tool_call","call_id":"c2","name":"shot","input":"x"},` +
-		`{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"here"},{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]},` +
-		`{"type":"custom_tool_call_output","call_id":"c2","output":[{"type":"input_image","file_id":"file-1"}]},` +
-		`{"role":"user","content":[{"type":"input_text","text":"next"}]}]}`
-	out := string(toolImagesAsUserTurn(provider.Responses, []byte(resp)))
-	items := gjson.Get(out, "input").Array()
-	if len(items) != 6 {
-		t.Fatalf("%d items: %s", len(items), out)
-	}
-	if o := items[2].Get("output"); o.Type != gjson.String || !strings.HasPrefix(o.Str, "here\n\n[The tool returned an image") {
-		t.Fatalf("function_call_output: %s", items[2].Raw)
-	}
-	if o := items[3].Get("output"); o.Type != gjson.String || strings.Contains(items[3].Raw, "file-1") {
-		t.Fatalf("custom_tool_call_output: %s", items[3].Raw)
-	}
-	u := items[4]
-	if u.Get("role").Str != "user" || !strings.Contains(u.Raw, "[From the result of view_image (tool call c1):]") ||
-		!strings.Contains(u.Raw, "[From the result of shot (tool call c2):]") || !strings.Contains(u.Raw, "aGVsbG8=") || !strings.Contains(u.Raw, `"file_id":"file-1"`) {
-		t.Fatalf("user turn: %s", u.Raw)
-	}
-	if items[5].Get("content.0.text").Str != "next" {
-		t.Fatalf("the user's own turn moved: %s", out)
-	}
-
-	anth := `{"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read","input":{}}]},` +
-		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"png"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]},{"type":"text","text":"go on"}]}]}`
-	out = string(toolImagesAsUserTurn(provider.Anthropic, []byte(anth)))
-	blocks := gjson.Get(out, "messages.1.content").Array()
-	if len(blocks) != 4 || blocks[0].Get("type").Str != "tool_result" || strings.Contains(blocks[0].Raw, `"image"`) ||
-		!strings.Contains(blocks[0].Raw, "png") || blocks[2].Get("text").Str != "[From the result of Read (tool call t1):]" || blocks[3].Get("type").Str != "image" {
-		t.Fatalf("anthropic: %s", out)
-	}
-
-	gem := `{"contents":[{"role":"model","parts":[{"functionCall":{"name":"shot","args":{}}}]},` +
-		`{"role":"user","parts":[{"functionResponse":{"name":"shot","response":{"ok":true},"parts":[{"inlineData":{"mimeType":"image/png","data":"aGVsbG8="}}]}}]}]}`
-	out = string(toolImagesAsUserTurn(provider.Gemini, []byte(gem)))
-	cs := gjson.Get(out, "contents").Array()
-	if len(cs) != 3 || cs[1].Get("parts.0.functionResponse.parts").Exists() || cs[2].Get("role").Str != "user" ||
-		cs[2].Get("parts.0.text").Str != "[From the result of shot:]" || cs[2].Get("parts.1.inlineData.data").Str != "aGVsbG8=" {
-		t.Fatalf("gemini: %s", out)
-	}
-
-	for proto, b := range map[provider.Protocol]string{
-		provider.Responses: `{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="}]}]}`,
-		provider.Anthropic: `{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]}]}`,
-	} {
-		if got := string(toolImagesAsUserTurn(proto, []byte(b))); got != b {
-			t.Fatalf("%s: a user's own image moved: %s", proto, got)
-		}
-	}
-}
-
-// A model that takes no image at all, and says so of the tool's first
-// ("Only text tool outputs are supported") and then of the image moved
-// into a user turn, is given it omitted, as one its list calls text-only
-// is: the image moved is the tool's still, not a new one of the user's
-// that would end the turn.
-func TestTextToolOutputsThenNoImageAtAllOmitted(t *testing.T) {
+func TestTextToolOutputsRefusalDoesNotOmitImage(t *testing.T) {
 	fresh(t)
 	up := &textToolsUp{blind: true}
 	srv := httptest.NewServer(up)
@@ -379,19 +276,15 @@ func TestTextToolOutputsThenNoImageAtAllOmitted(t *testing.T) {
 	s := New()
 	ask := toolScreenshots[provider.Responses]
 	rec := blindAsk(s, ask.path, ask.body)
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "seen") {
+	if rec.Code != 400 || rec.Body.String() != textToolOutputsRefusal {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	got := up.sent()
-	if len(got) != 3 || strings.Contains(got[2], "aGVsbG8=") || !strings.Contains(got[2], "Image omitted") {
-		t.Fatalf("want refused in the output, refused in a user turn, then omitted: %q", got)
+	if len(got) != 1 || !toolOutputImage(got[0]) || !strings.Contains(got[0], "aGVsbG8=") || strings.Contains(got[0], "Image omitted") {
+		t.Fatalf("want one unchanged screenshot: %q", got)
 	}
 }
 
-// The same refusal in other words, from users' reports, gets the same
-// move: OpenCode Go's Gemini model behind its Responses API (#5820, Codex's
-// view_image) and its validator on a lone image in an output (#9361,
-// Claude Code's Read of a PNG).
 func TestToolImageRefusedInOtherWords(t *testing.T) {
 	for _, c := range []struct {
 		name, said string
@@ -414,12 +307,12 @@ func TestToolImageRefusedInOtherWords(t *testing.T) {
 			s := New()
 			ask := toolScreenshots[c.in]
 			rec := blindAsk(s, ask.path, ask.body)
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "seen") {
+			if rec.Code != 400 || gjson.Get(rec.Body.String(), "error.message").String() != gjson.Get(c.said, "error.message").String() {
 				t.Fatalf("%d %s", rec.Code, rec.Body.String())
 			}
 			got := up.sent()
-			if last := got[len(got)-1]; toolOutputImage(last) || !userTurnImage(last) {
-				t.Fatalf("not sent the image in a user turn: %q", got)
+			if len(got) != 1 || !toolOutputImage(got[0]) || userTurnImage(got[0]) {
+				t.Fatalf("changed the tool image: %q", got)
 			}
 		})
 	}

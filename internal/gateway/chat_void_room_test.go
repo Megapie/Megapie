@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,17 +13,6 @@ import (
 
 	"github.com/yetone/magpie/internal/provider"
 )
-
-// JNDliuliuM on X (v0.1.4613): Hermes's subagents, on a Gemini model at a
-// relay's Chat endpoint, failed their tasks after thirteen 502s, each "cut
-// at its length, the whole output spent on reasoning" with out 8192.
-// Hermes names no max_tokens for a custom provider (its chat_completions
-// transport sends one only when the user set model.max_tokens), so the
-// 8192 was the relay's own default, which a thinking Gemini spends on
-// reasoning alone. A request that names no limit, to a model whose API's
-// default cut a reply void, is asked again at once for the room the model
-// has (voidRoom), and every later one asks for it from the start. One that
-// named a limit is void_more_test.go's.
 
 // voidRelay is a relay that cuts a reply naming no max_tokens, or one
 // under 32768, at 8192 tokens of reasoning, as a relay's Gemini default
@@ -96,7 +86,7 @@ func (v *voidRelay) take() []int64 {
 	return a
 }
 
-func TestVoidAtDefaultAsksForRoom(t *testing.T) {
+func TestVoidAtDefaultKeepsTheClientLimit(t *testing.T) {
 	for _, a := range []struct{ name, path, body string }{
 		// Hermes's subagent: chat_completions, streamed, no max_tokens
 		{"relay streamed", "/v1/chat/completions", `{"model":"rl/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"do the task"}]}`},
@@ -112,81 +102,70 @@ func TestVoidAtDefaultAsksForRoom(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := New()
-			code, body := postTo(t, h, a.path, a.body)
-			asked := v.take()
-			if !strings.Contains(body, "subagent done") || strings.Contains(body, "an empty reply") {
-				t.Errorf("first request: %d after asks %v, not answered once asked for room: %s", code, asked, body)
-			}
-			if len(asked) != 2 || asked[0] != 0 || asked[1] != voidRoomUnknown {
-				t.Errorf("first request asked with %v, want [0 %d]: none named, then the room", asked, voidRoomUnknown)
-			}
-			// the next request asks for the room from the start
-			code, body = postTo(t, h, a.path, a.body)
-			asked = v.take()
-			if !strings.Contains(body, "subagent done") || len(asked) != 1 || asked[0] != voidRoomUnknown {
-				t.Errorf("next request: %d after asks %v, not asked for the room at once: %s", code, asked, body)
+			for range 2 {
+				code, body := postTo(t, h, a.path, a.body)
+				want := 502
+				if strings.Contains(a.body, `"stream":true`) {
+					want = 200
+				}
+				if asked := v.take(); code != want || len(asked) != 1 || asked[0] != 0 || !strings.Contains(body, cutVoidWords) || strings.Contains(body, "subagent done") {
+					t.Fatalf("unspecified limit: %d after asks %v: %s", code, asked, body)
+				}
 			}
 		})
 	}
 }
 
-// An API that turns the room away as more than its model takes, naming
-// what it takes, is asked again within that (#6399's refit), and from then
-// on the room is asked within it at once: no ask loops between the void
-// and the refusal, one ask a request after the first.
-func TestVoidRoomRefusedIsAskedWithinIt(t *testing.T) {
+func TestVoidAndLimitRefusalKeepTheNextRequestIntact(t *testing.T) {
+	for _, noFigure := range []bool{false, true} {
+		fresh(t)
+		v := newVoidRelay(t, 16384)
+		v.noFigure = noFigure
+		if err := provider.Save(provider.Provider{ID: "rl", Name: "Relay", Key: "k", Models: []string{"gemini-4-hydrogen"}, Chat: v.srv.URL + "/v1"}); err != nil {
+			t.Fatal(err)
+		}
+		s := New()
+		for _, n := range []int{0, 32768, 0, 16384} {
+			params := ""
+			if n > 0 {
+				params = fmt.Sprintf(`,"max_tokens":%d`, n)
+			}
+			code, body := postTo(t, s, "/v1/chat/completions", `{"model":"rl/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hi"}]`+params+`}`)
+			if asks := v.take(); len(asks) != 1 || asks[0] != int64(n) {
+				t.Fatalf("client limit %d sent as %v", n, asks)
+			}
+			if n == 32768 {
+				msg := "max_tokens must be at most 16384"
+				if noFigure {
+					msg = "max_tokens is more than this model takes"
+				}
+				if code != 400 || body != `{"error":{"message":"`+msg+`","type":"invalid_request_error"}}` {
+					t.Fatalf("limit: %d %q", code, body)
+				}
+			} else if code != 200 || !strings.Contains(body, cutVoidWords) || strings.Count(body, "[DONE]") != 1 {
+				t.Fatalf("limit %d: %d %q", n, code, body)
+			}
+		}
+	}
+}
+func TestVoidDoesNotPreventClientAskingForMore(t *testing.T) {
 	fresh(t)
-	v := newVoidRelay(t, 16384)
+	v := newVoidRelay(t, 0)
 	if err := provider.Save(provider.Provider{ID: "rl", Name: "Relay", Key: "k", Models: []string{"gemini-4-hydrogen"}, Chat: v.srv.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	h := New()
-	body := `{"model":"rl/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hi"}]}`
-	_, got := postTo(t, h, "/v1/chat/completions", body)
-	asked := v.take()
-	if !strings.Contains(got, "cut at its length") || len(asked) != 3 || asked[0] != 0 || asked[1] != voidRoomUnknown || asked[2] != 16384 {
-		t.Errorf("void, room refused: asked %v, want [0 %d 16384] and the void's error: %s", asked, voidRoomUnknown, got)
-	}
-	_, got = postTo(t, h, "/v1/chat/completions", body)
-	asked = v.take()
-	if !strings.Contains(got, "cut at its length") || len(asked) != 1 || asked[0] != 16384 {
-		t.Errorf("after the refusal: asked %v, want [16384]: %s", asked, got)
-	}
-}
-
-// An API that turns the room away naming no figure is asked naming none
-// again, as the client did, and the room isn't asked for there again.
-func TestVoidRoomRefusedIsForgotten(t *testing.T) {
-	fresh(t)
-	v := newVoidRelay(t, 16384)
-	v.noFigure = true
-	if err := provider.Save(provider.Provider{ID: "rl", Name: "Relay", Key: "k", Models: []string{"gemini-4-hydrogen"}, Chat: v.srv.URL + "/v1"}); err != nil {
-		t.Fatal(err)
-	}
-	h := New()
-	body := `{"model":"rl/gemini-4-hydrogen","stream":true,"messages":[{"role":"user","content":"hi"}]}`
-	_, got := postTo(t, h, "/v1/chat/completions", body)
-	asked := v.take()
-	if !strings.Contains(got, "cut at its length") || len(asked) != 3 || asked[0] != 0 || asked[1] != voidRoomUnknown || asked[2] != 0 {
-		t.Errorf("void, room refused: asked %v, want [0 %d 0] and the void's error: %s", asked, voidRoomUnknown, got)
-	}
-	_, got = postTo(t, h, "/v1/chat/completions", body)
-	asked = v.take()
-	if !strings.Contains(got, "cut at its length") || len(asked) != 1 || asked[0] != 0 {
-		t.Errorf("after the refusal: asked %v, want [0]: %s", asked, got)
-	}
-}
-
-// voidRoom asks for the model's own limit where known and more than was
-// spent, the unknown model for voidRoomUnknown, and nothing once the
-// model's own, or that, is what was spent.
-func TestVoidRoom(t *testing.T) {
-	fresh(t)
-	p := provider.Provider{ID: "rl", Name: "Relay", Key: "k", Models: []string{"m"}, Chat: "http://127.0.0.1:1/v1"}
-	if got := voidRoom(p, "m", 8192); got != voidRoomUnknown {
-		t.Errorf("unknown model, 8192 spent: %d", got)
-	}
-	if got := voidRoom(p, "m", voidRoomUnknown); got != 0 {
-		t.Errorf("unknown model, %d spent: %d", voidRoomUnknown, got)
+	s := New()
+	for _, n := range []int64{8192, 32768, 8192} {
+		code, body := postTo(t, s, "/v1/chat/completions", fmt.Sprintf(`{"model":"rl/gemini-4-hydrogen","max_tokens":%d,"messages":[{"role":"user","content":"hi"}]}`, n))
+		if asks := v.take(); len(asks) != 1 || asks[0] != n {
+			t.Fatalf("client asked %d upstream %v", n, asks)
+		}
+		if n == 32768 {
+			if code != 200 || !strings.Contains(body, "subagent done") {
+				t.Fatalf("explicit increase: %d %q", code, body)
+			}
+		} else if code != 502 || !strings.Contains(body, cutVoidWords) {
+			t.Fatalf("short: %d %q", code, body)
+		}
 	}
 }

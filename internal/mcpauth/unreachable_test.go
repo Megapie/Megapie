@@ -95,7 +95,8 @@ func TestSignInUnreachableSaysTheWay(t *testing.T) {
 	})
 	t.Run("proxy", func(t *testing.T) {
 		addr, _ := dropper(t)
-		if err := settings.Save(settings.Settings{Proxy: "http://amy:hunter2@" + addr}); err != nil {
+		t.Setenv("ALL_PROXY", "http://amy:hunter2@"+addr)
+		if err := settings.Save(settings.Settings{}); err != nil {
 			t.Fatal(err)
 		}
 		// an address on no one's LAN, never dialled: the proxy cuts it

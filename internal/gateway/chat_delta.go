@@ -1,6 +1,9 @@
 package gateway
 
-import "unsafe"
+import (
+	"unicode/utf8"
+	"unsafe"
+)
 
 // chatPiece is what chatDeltaInPlace reads of a chunk: its one choice's
 // index as written (nil when it has none), its reasoning and its text.
@@ -111,8 +114,10 @@ func chatDeltaInPlace(data string) (p chatPiece, ok bool) {
 			if v[0] == '[' {
 				calls = v
 			}
-		case `"extra_content"`:
+		case `"extra_content"`, `"images"`:
 			ok = v[0] == 'n'
+		case `"refusal"`:
+			ok = v[0] == 'n' || string(v) == `""`
 		default:
 			ok = liveOtherKey(k)
 		}
@@ -253,4 +258,15 @@ func chatPieceString(v []byte) (string, bool) {
 		}
 	}
 	return unquoteJSON(v)
+}
+
+// plainJSONString says whether in, between a string token's quotes, is
+// its text as written: no escape, quote or control byte, valid UTF-8.
+func plainJSONString(in []byte) bool {
+	for _, c := range in {
+		if c < 0x20 || c == '"' || c == '\\' {
+			return false
+		}
+	}
+	return utf8.Valid(in)
 }

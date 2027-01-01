@@ -148,8 +148,7 @@ func TestDesktopProbe(t *testing.T) {
 
 // magpie's own cache key goes only to OpenAI's API and a provider the user
 // added by its address; a vendor's preset, a signed-in account and a
-// plugin get none. A relay that turns the field away is asked again
-// without it, once.
+// plugin get none.
 func TestOwnCacheKey(t *testing.T) {
 	for _, c := range []struct {
 		p    provider.Provider
@@ -184,10 +183,10 @@ func TestOwnCacheKey(t *testing.T) {
 		req.Header.Set("x-api-key", Token)
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Unrecognized request argument supplied: prompt_cache_key") {
 			t.Fatalf("turn %d: %d %s", turn+1, rec.Code, rec.Body)
 		}
-		if n, want := f.calls-calls, 2-turn; n != want {
+		if n, want := f.calls-calls, 1; n != want {
 			t.Errorf("turn %d: %d upstream calls, want %d", turn+1, n, want)
 		}
 	}
@@ -313,27 +312,6 @@ func TestClaudeDesktopProbeThinkingNeeded(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// withThinkingEnabled leaves a request that thinks as it is, and gives
-// one that doesn't the least budget under a limit raised past it.
-func TestWithThinkingEnabled(t *testing.T) {
-	for in, want := range map[string]string{
-		`{"max_tokens":16,"temperature":0}`:                    `{"max_tokens":1040,"thinking":{"budget_tokens":1024,"type":"enabled"}}`,
-		`{"max_tokens":8000,"thinking":{"type":"disabled"}}`:   `{"max_tokens":8000,"thinking":{"budget_tokens":1024,"type":"enabled"}}`,
-		`{"max_tokens":2,"thinking":{"type":"between_tools"}}`: `{"max_tokens":1026,"thinking":{"budget_tokens":1024,"type":"enabled"}}`,
-	} {
-		got, ok := withThinkingEnabled([]byte(in))
-		var a, b any
-		if !ok || json.Unmarshal(got, &a) != nil || json.Unmarshal([]byte(want), &b) != nil || !jsonEqual(a, b) {
-			t.Errorf("withThinkingEnabled(%s) = %s %v, want %s", in, got, ok, want)
-		}
-	}
-	for _, in := range []string{`{"thinking":{"type":"enabled","budget_tokens":2048}}`, `{"thinking":{"type":"adaptive"}}`, `not json`} {
-		if _, ok := withThinkingEnabled([]byte(in)); ok {
-			t.Errorf("withThinkingEnabled(%s) changed it", in)
-		}
 	}
 }
 

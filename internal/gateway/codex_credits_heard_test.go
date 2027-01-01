@@ -34,12 +34,6 @@ func heardUsage(t *testing.T, used map[string]float64) *sync.Map {
 	return &heard
 }
 
-// @123xtv03k on X: Codex by itself goes on on the credits an account
-// bought once its plan's allowance runs out; through magpie the account
-// was benched until its window renewed. ChatGPT says the credits on the
-// 429 itself (x-codex-credits-has-credits, as Codex reads them), and the
-// refused turn is asked again of the same account at once, as one known
-// from /wham/usage to hold credits is (TestCodexCreditsAskedAgainAtTheEdge).
 func TestCodexCreditsHeardOnTheRefusal(t *testing.T) {
 	t.Run("routed", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
@@ -50,39 +44,23 @@ func TestCodexCreditsHeardOnTheRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		code, body := resetPost(t, srv)
-		if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-1" {
-			t.Fatalf("%d %s tried %s", code, body, tried)
-		}
-		if ts := triesOf(srv); len(ts) != 2 || !ts[0].Credits || ts[0].Rest != nil {
-			t.Fatalf("traced %+v", ts)
-		}
+		b.checkDirectLimit(t, srv, 1)
 	})
 	t.Run("relayed", func(t *testing.T) {
 		codexSignedIn(t)
 		b := newResetBackend(t, "acct-1")
 		b.credits["acct-1"], b.edge["acct-1"], b.sayCredits = true, 1, true
 		heardUsage(t, map[string]float64{"me@example.com": 100})
-		code, body := resetPost(t, New())
-		if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-1" {
-			t.Fatalf("%d %s tried %s", code, body, tried)
-		}
+		b.checkDirectLimit(t, New(), 1)
 	})
-	t.Run("relayed, refused twice", func(t *testing.T) {
-		// asked again on its credits and refused again: held a moment, as
-		// the accounts loop rests one (fallbackCooldown), not till the
-		// window renews two hours on
+	t.Run("credits on both refusals", func(t *testing.T) {
 		codexSignedIn(t)
 		b := newResetBackend(t, "acct-1")
 		b.credits["acct-1"], b.edge["acct-1"], b.sayCredits = true, 2, true
 		heardUsage(t, map[string]float64{"me@example.com": 100})
-		if code, _ := resetPost(t, New()); code != 429 {
-			t.Fatalf("refused twice: %d", code)
-		}
-		h, ok := codexHeld("me@example.com", time.Now())
-		if ok && time.Until(h.until) > fallbackCooldown {
-			t.Fatalf("held %v", time.Until(h.until).Round(time.Second))
-		}
+		srv := New()
+		b.checkDirectLimit(t, srv, 1)
+		b.checkDirectLimit(t, srv, 2)
 	})
 	t.Run("says none", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
@@ -93,24 +71,11 @@ func TestCodexCreditsHeardOnTheRefusal(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		if code, _ := resetPost(t, srv); code != 200 {
-			t.Fatalf("%d", code)
-		}
-		if tried, _ := b.seen(); tried != "acct-1,acct-2" {
-			t.Fatalf("tried %s", tried)
-		}
-		if ts := triesOf(srv); len(ts) == 0 || ts[0].Credits || ts[0].Rest == nil || time.Until(ts[0].Rest.Until) < time.Hour {
-			t.Fatalf("traced %+v", ts)
-		}
+		b.checkDirectLimit(t, srv, 1)
 	})
 }
 
-// An account turned away as out of its allowance before magpie knew it
-// held credits — bought after the plan ran out, or its reading failed —
-// rested until its window renewed. Once a reply or a reading says it holds
-// them (provider.OnCredits), the rest is lifted and it is asked again at
-// once; so is the hold of Codex's own sign-in, relayed.
-func TestCodexCreditsKnownLiftsTheRest(t *testing.T) {
+func TestCodexNewRequestWithCredits(t *testing.T) {
 	t.Run("routed", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
 		b := newResetBackend(t, "acct-1")
@@ -119,16 +84,7 @@ func TestCodexCreditsKnownLiftsTheRest(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := New()
-		if code, _ := resetPost(t, srv); code != 200 {
-			t.Fatalf("%d", code)
-		}
-		if tried, _ := b.seen(); tried != "acct-1,acct-2" {
-			t.Fatalf("tried %s", tried)
-		}
-		if ts := triesOf(srv); len(ts) == 0 || ts[0].Rest == nil || time.Until(ts[0].Rest.Until) < time.Hour {
-			t.Fatalf("not rested till its window renews: %+v", ts)
-		}
-		// credits bought: the next reply or reading says so
+		b.checkDirectLimit(t, srv, 1)
 		b.mu.Lock()
 		b.tried, b.credits["acct-1"] = nil, true
 		b.mu.Unlock()
@@ -147,18 +103,16 @@ func TestCodexCreditsKnownLiftsTheRest(t *testing.T) {
 		b := newResetBackend(t, "acct-1")
 		heard := heardUsage(t, map[string]float64{"me@example.com": 100})
 		srv := New()
-		if code, _ := resetPost(t, srv); code != http.StatusTooManyRequests {
-			t.Fatalf("%d", code)
-		}
-		if _, ok := codexHeld("me@example.com", time.Now()); !ok {
-			t.Fatal("not held")
-		}
+		b.checkDirectLimit(t, srv, 1)
 		b.mu.Lock()
 		b.tried, b.credits["acct-1"] = nil, true
 		b.mu.Unlock()
 		heard.Store("me@example.com", true)
 		provider.NoteCodexCredits("codex", "me@example.com", false) // what another test left
 		provider.NoteCodexCredits("codex", "me@example.com", true)
+		if tried, _ := b.seen(); tried != "" {
+			t.Fatal("updated usage replayed request")
+		}
 		if code, body := resetPost(t, srv); code != 200 || !strings.Contains(body, "pong") {
 			t.Fatalf("%d %s", code, body)
 		}

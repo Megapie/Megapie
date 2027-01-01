@@ -83,8 +83,12 @@ func relayStatus(w http.ResponseWriter, from provider.Protocol, name string, req
 // retryAfterOn sends, with an error about to be written to w, how long
 // the vendor said to wait before asking again, when it said: the agent
 // reads it, and so does the gateway's busy handling (noteBusy).
+func retrySeconds(wait time.Duration) string {
+	return strconv.Itoa(max(1, int(math.Ceil(wait.Seconds()))))
+}
+
 func retryAfterOn(w http.ResponseWriter, wait time.Duration) {
 	if wait > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+		w.Header().Set("Retry-After", retrySeconds(wait))
 	}
 }

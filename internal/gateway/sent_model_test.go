@@ -143,7 +143,9 @@ func TestModelMappingOnlyChangesNewRequests(t *testing.T) {
 	}
 	want := map[int64]result{}
 	var routes []Route
-	for _, tc := range []result{{"luna", false, 0.010}, {"", true, 0.033}} {
+	// 1,000 tokens in and 1,000 out: sent as luna, luna's $3 and $30 a
+	// million, 0.003 + 0.030. Sent as sol and answered by luna, the same.
+	for _, tc := range []result{{"luna", false, 0.033}, {"", true, 0.033}} {
 		nameUpstream(t, "relay/sol", tc.wire)
 		if code, out := postAs(t, s, "", `{"model":"relay/sol","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
 			t.Fatalf("%d %s", code, out)
@@ -201,6 +203,88 @@ func TestModelMappingOnlyChangesNewRequests(t *testing.T) {
 		}
 		check(0.25)
 	}
+}
+
+// What a call cost is told by the model it went out as, and by what the user
+// said of that model, by whichever id they list it since. Each call here is a
+// million tokens in and none out, so it costs its model's input price: cheap's
+// $1; odd's $7, which no list has and the user set; twin's $1, said to be the
+// same as cheap. Only a call made after the change goes to dear, at $100.
+func TestPastCallsKeepTheirCostWhateverTheirModelIsListedBy(t *testing.T) {
+	fresh(t)
+	writeCatalog(t, `{"openai":{"id":"openai","models":{
+		"cheap":{"id":"cheap","cost":{"input":1,"output":1}},
+		"dear":{"id":"dear","cost":{"input":100,"output":100}}
+	}}}`)
+	serveOn(t, "relay", t.Name(), []string{"cheap", "dear", "odd", "twin"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b struct{ Model string }
+		json.NewDecoder(r.Body).Decode(&b)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"id":"x","model":%q,"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000000,"completion_tokens":0}}`, b.Model)
+	}))
+	list := func(model, id string) {
+		t.Helper()
+		if _, _, err := provider.SetModelID("relay/"+model, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := provider.SetModelPrice("relay/odd", &catalog.Price{Input: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetModelPrefs("relay", map[string]provider.ModelPref{"twin": {Same: new("cheap")}}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	var want []float64
+	ask := func(model string, cost float64) {
+		t.Helper()
+		if code, out := postAs(t, s, "", `{"model":"relay/`+model+`","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK {
+			t.Fatalf("%s: %d %s", model, code, out)
+		}
+		want = append(want, cost)
+	}
+	check := func(when string) {
+		t.Helper()
+		sum := 0.0
+		for _, c := range want {
+			sum += c
+		}
+		page := usage.QueryPage(usage.All, usage.Filter{}, 0, 100)
+		for name, rows := range map[string][]usage.Row{"ledger": usage.LedgerOf(usage.All, usage.Filter{}).Rows, "requests": page.Rows} {
+			if len(rows) != len(want) {
+				t.Fatalf("%s: %s has %d rows, want %d", when, name, len(rows), len(want))
+			}
+			for i, row := range rows { // newest first
+				if cost := want[len(want)-1-i]; !row.Priced || math.Abs(row.Cost-cost) > 1e-9 {
+					t.Errorf("%s: %s has the call to %s, sent as %q, at $%.2f (priced %v), want $%.2f", when, name, row.Model, row.Wire, row.Cost, row.Priced, cost)
+				}
+			}
+		}
+		if got := usage.Summarize(usage.All).Cost; math.Abs(got-sum) > 1e-9 {
+			t.Errorf("%s: the overview counts $%.2f, want $%.2f", when, got, sum)
+		}
+	}
+
+	ask("odd", 7)
+	ask("twin", 1)
+	list("cheap", "fast")
+	ask("fast", 1)
+	list("odd", "mine")
+	ask("mine", 7)
+	list("twin", "both")
+	ask("both", 1)
+	check("each given an id")
+	list("dear", "fast")
+	check("fast given to dear")
+	ask("fast", 100)
+	check("fast asked of dear")
+	list("mine", "yours")
+	list("both", "pair")
+	check("given another id")
+	list("fast", "")
+	list("yours", "")
+	list("pair", "")
+	check("each listed by its own id again")
 }
 
 func TestRelayKeepsTheModelSentBeforeAListRefresh(t *testing.T) {

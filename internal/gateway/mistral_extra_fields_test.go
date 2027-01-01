@@ -69,9 +69,6 @@ func TestHermesOllamaOptionsNeverReachMistral(t *testing.T) {
 	}
 }
 
-// OpenCode's store:false (and Kimi Code's thinking switch) to Mistral, which
-// turns away fields it doesn't know (#393): asked again without them, and
-// not sent them again.
 func TestMistralRefusesStore(t *testing.T) {
 	f := &fake{t: t, reply: sse(
 		`data: {"id":"c1","model":"m1","choices":[{"delta":{"content":"ok"}}]}`,
@@ -79,22 +76,19 @@ func TestMistralRefusesStore(t *testing.T) {
 		`data: [DONE]`), refuse: mistralRefuse}
 	setup(t, provider.Chat, f)
 	srv := New()
-	for _, c := range []struct {
-		body  string
-		calls int
-	}{
-		{`{"model":"m1","stream":true,"store":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":20}`, 2},
-		{`{"model":"m1","stream":true,"store":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":20}`, 1},
-		{`{"model":"m1","stream":true,"thinking":{"type":"enabled","keep":"all"},"messages":[{"role":"user","content":"hi"}]}`, 2},
-		{`{"model":"m1","stream":true,"store":false,"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`, 1},
-	} {
+	for _, req := range []string{`{"model":"m1","stream":true,"store":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":20}`,
+		`{"model":"m1","stream":true,"store":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":20}`,
+		`{"model":"m1","stream":true,"thinking":{"type":"enabled","keep":"all"},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"m1","stream":true,"store":false,"thinking":{"type":"enabled"},"messages":[{"role":"user","content":"hi"}]}`} {
 		calls := f.calls
-		code, body := postTo(t, srv, "/v1/chat/completions", c.body)
-		if code != 200 || !strings.Contains(body, `"ok"`) {
-			t.Fatalf("%s: %d %s", c.body, code, body)
+		code, body := postTo(t, srv, "/v1/chat/completions", req)
+		if code != 422 || !strings.Contains(body, "extra_forbidden") || f.calls != calls+1 {
+			t.Fatalf("%s: %d in %d calls: %s", req, code, f.calls-calls, body)
 		}
-		if n := f.calls - calls; n != c.calls {
-			t.Errorf("%s: %d upstream calls, want %d", c.body, n, c.calls)
+		for _, field := range []string{"store", "thinking"} {
+			if strings.Contains(req, field) && (!strings.Contains(body, field) || !strings.Contains(string(f.got), field)) {
+				t.Fatalf("lost %s in %s / %s", field, f.got, body)
+			}
 		}
 	}
 	// anything else refused goes back to the client as it came

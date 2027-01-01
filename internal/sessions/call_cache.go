@@ -89,7 +89,10 @@ const callCacheVersion = "calls-v16"
 // agy 4: the level agy writes after that model's id is the call's Effort,
 // not part of its Requested (huipeng on Discord).
 // codex 4: a paginated thread's restored checkpoint is inherited (#11786).
-var callParseVersions = map[string]int{"agy": 4, "antigravity": 3, "cindy": 2, "codex": 4, "pi": 1, "raft": 1, "zcode": 4}
+// cindy 3, dsh 1: a call through magpie's link by the id it has now, or
+// through any route of its in dsh (ident.DshRoute), is the gateway's, and
+// left out.
+var callParseVersions = map[string]int{"agy": 4, "antigravity": 3, "cindy": 3, "codex": 4, "dsh": 1, "pi": 1, "raft": 1, "zcode": 4}
 
 // CallCacheVersion is callCacheVersion and callParseVersions, for a cache
 // of what is made of the calls (usage's requests-v1.bin and heatmap): a

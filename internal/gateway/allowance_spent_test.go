@@ -128,13 +128,7 @@ func (u *spentKeys) took() []string {
 	return out
 }
 
-// A key whose allowance Token Harbor says is used up rests until the
-// period it names starts, and the request goes on to the group's next key
-// (Boss_Xiaoyin on X). Asked again while it rests, the next request isn't
-// sent to it. The last key left rests so too. The paid model the refusal
-// points to is the same key's, and still answers: the free model alone
-// rests.
-func TestAllowanceUsedUpRestsTillItsReset(t *testing.T) {
+func TestKeyAllowanceReturns429WithoutSwitching(t *testing.T) {
 	for _, keys := range [][]string{{"k-a", "k-b"}, {"k-a"}} {
 		fresh(t)
 		back := time.Now().Add(3 * 24 * time.Hour).Truncate(time.Minute)
@@ -148,56 +142,33 @@ func TestAllowanceUsedUpRestsTillItsReset(t *testing.T) {
 		if err := provider.Save(p); err != nil {
 			t.Fatal(err)
 		}
-		if err := provider.SaveGroup(provider.Group{Name: "Flash", Members: []string{"th/deepseek-v4.1-flash:free"}}); err != nil {
-			t.Fatal(err)
-		}
 		s := New()
 		postTo := func(model string) (int, string) {
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`)))
 			return rec.Code, rec.Body.String()
 		}
-		post := func() (int, string) { return postTo("group/flash") }
-		code, body := post()
-		if len(keys) > 1 && (code != 200 || !strings.Contains(body, "from k-b")) {
-			t.Fatalf("%d keys: %d %s, want k-b's answer", len(keys), code, body)
-		}
-		if len(keys) == 1 && code != http.StatusTooManyRequests {
-			t.Fatalf("one key: %d %s, want the 429", code, body)
-		}
-		routes := s.trace.routes
-		try := routes[len(routes)-1].Tries[0]
-		if try.Fail != failQuota || try.Rest == nil || try.Rest.By != "resets" {
-			t.Fatalf("%d keys: k-a failed %q, rest %+v; want quota, resting till its reset", len(keys), try.Fail, try.Rest)
-		}
-		if d := try.Rest.Until.Sub(back); d < -time.Second || d > time.Second {
-			t.Fatalf("%d keys: k-a rests till %v, want %v", len(keys), try.Rest.Until, back)
-		}
-		if try.Rest.Model != "deepseek-v4.1-flash:free" {
-			t.Fatalf("%d keys: rest is %q's, want the free model's alone", len(keys), try.Rest.Model)
-		}
-		up.took()
-		if code, body := postTo("th/deepseek-v4.1-flash"); code != 200 || !strings.Contains(body, "from k-a") {
-			t.Fatalf("%d keys: the paid model: %d %s, want k-a's answer", len(keys), code, body)
-		}
-		if len(keys) > 1 {
-			up.took()
-			if code, body := post(); code != 200 || !strings.Contains(body, "from k-b") {
-				t.Fatalf("next request: %d %s, want k-b's answer", code, body)
+		for _, tc := range []struct {
+			model   string
+			status  int
+			message string
+		}{
+			{"th/deepseek-v4.1-flash:free", 429, "used this period's free allowance"},
+			{"th/deepseek-v4.1-flash", 200, "from k-a"},
+			{"th/deepseek-v4.1-flash:free", 429, "used this period's free allowance"},
+		} {
+			code, body := postTo(tc.model)
+			if asked := up.took(); code != tc.status || !strings.Contains(body, tc.message) || len(asked) != 1 || asked[0] != "k-a" {
+				t.Fatalf("%s with %d keys: %d %s, asked %v", tc.model, len(keys), code, body, asked)
 			}
-			if asked := up.took(); len(asked) != 1 || asked[0] != "k-b" {
-				t.Fatalf("next request asked %v, want k-b alone", asked)
+			if attempt := lastRoute(s).Tries; len(attempt) != 1 || attempt[0].Rest != nil {
+				t.Fatalf("%s: attempts %+v", tc.model, attempt)
 			}
 		}
 	}
 }
 
-// A provider whose Errors is set to Pass through (errors=pass) hands its
-// key's error to the agent with keys left, and the try says so (Passed),
-// for the Routing page to name the setting rather than call it an error
-// another key wouldn't fix (Boss_Xiaoyin on X). Handled by magpie, the
-// same refusal goes on to the next key, and nothing is passed.
-func TestPassedErrorIsMarked(t *testing.T) {
+func TestPassErrorSettingCannotRetryAPIKeys(t *testing.T) {
 	for _, pass := range []bool{true, false} {
 		fresh(t)
 		up := &spentKeys{spent: map[string]bool{"k-a": true}, body: tokenHarborSpent}
@@ -206,22 +177,15 @@ func TestPassedErrorIsMarked(t *testing.T) {
 		if err := provider.Save(provider.Provider{ID: "th", Name: "Token Harbor", Chat: srv.URL + "/v1", Models: []string{"deepseek-v4.1-flash:free"}, Key: "k-a", Keys: []provider.KeyAccount{{Key: "k-b"}}, PassErrors: pass}); err != nil {
 			t.Fatal(err)
 		}
-		if err := provider.SaveGroup(provider.Group{Name: "Flash", Members: []string{"th/deepseek-v4.1-flash:free"}}); err != nil {
-			t.Fatal(err)
-		}
+		serveOn(t, "alt", "key-alt", []string{"deepseek-v4.1-flash:free"}, http.NotFoundHandler())
+		orderedTestGroup(t, "deepseek-v4.1-flash:free", "th/deepseek-v4.1-flash:free", "alt/deepseek-v4.1-flash:free")
 		s := New()
 		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"group/flash","messages":[{"role":"user","content":"hi"}]}`)))
+		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"auto/deepseek-v4.1-flash:free","messages":[{"role":"user","content":"hi"}]}`)))
 		routes := s.trace.routes
 		tries := routes[len(routes)-1].Tries
-		if pass {
-			if rec.Code != http.StatusTooManyRequests || len(tries) != 1 || !tries[0].Passed {
-				t.Fatalf("passed through: %d, tries %+v; want the 429, one try marked passed", rec.Code, tries)
-			}
-			continue
-		}
-		if rec.Code != 200 || len(tries) != 2 || tries[0].Passed {
-			t.Fatalf("handled: %d, tries %+v; want k-b's answer, nothing passed", rec.Code, tries)
+		if asked := up.took(); rec.Code != 429 || rec.Body.String() != tokenHarborSpent || len(tries) != 1 || strings.Join(asked, ",") != "k-a" {
+			t.Fatalf("legacy pass=%v asked %v, %d attempts: %d %s", pass, asked, len(tries), rec.Code, rec.Body)
 		}
 	}
 }

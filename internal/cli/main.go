@@ -117,7 +117,6 @@ const usage = `MegaPie — one place to pick every agent's model
   megapie accounts [agent] [--json]  every subscription MegaPie knows, with each one's allowance used and when it resets
   megapie accounts add <agent>     sign in to one more Claude, ChatGPT or Google (Gemini CLI, Antigravity) subscription
   megapie accounts add copilot [--host <name>.ghe.com]   one more Copilot account, on github.com or an enterprise's GHE.com
-  megapie accounts discovery [on|off]   read agents' sign-ins (default on; MAGPIE_NO_ACCOUNTS=1 disables too)
   megapie accounts import <codex|claude|antigravity|factory|<plugin>> <file>... [--yes]   bring in accounts from other tools' files (Codex's auth.json, Cockpit Tools, CLIProxyAPI, Sub2API, claude-swap, a plugin's own); the tool a ChatGPT or Claude file came from is signed out of it
   megapie accounts export <codex|claude> [<email>...] [--format sub2api|cliproxyapi] [--to <folder>] [--yes]   write accounts as a file Sub2API, CLIProxyAPI or MegaPie imports (0600; holds live sign-ins)
   megapie accounts import codex <file>... --access-only   keep each ChatGPT account with its access token only: never renewed, so the tool it came from stays signed in
@@ -193,7 +192,7 @@ const usage = `MegaPie — one place to pick every agent's model
   megapie tool <name> [--<param> <value>…] [<words>] [--json]   call one through the running MegaPie
   megapie usage [today|7d|30d|all] tokens and cost per agent, model and subscription account (30d)
   megapie usage --csv [today|7d|30d|all]   every request as CSV: the model asked for, sent and served, tokens, cost, time, status, account
-  megapie usage [--csv] [--agent <id>] [--key <gateway key>] [--model <id>] [--provider <id>] [--account <name>]   only the calls every filter given keeps
+  megapie usage [--csv] [--agent <id>] [--key <gateway key>] [--model [<provider>/]<id>] [--provider <id>] [--account <name>]   only the calls every filter given keeps
   megapie usage [--csv] --last <dur>|--days <n>   the same for a window ending now (24h, 90m, 1.5 days), not from a midnight
   megapie route <route id> [--json] [--accounts]
                                   why a request went where it did: who it could go to and in what order, each try and rest, where the time went
@@ -504,9 +503,6 @@ func run(args []string) error {
 		// home, for the Agents page to show what disconnecting changes
 		// (agent.DisconnectPreview)
 		return agent.DryRun(args[1])
-	}
-	if len(args) > 1 && (args[0] == "accounts" || args[0] == "account") && args[1] == "discovery" {
-		return accountsDiscoveryCmd(args[2:])
 	}
 	// what an agent starts for each session or message talks to the
 	// running gateway and nothing else: the moves below list every

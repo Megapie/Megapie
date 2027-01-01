@@ -40,11 +40,11 @@ import (
 // account that answered. Cindy's Pi names it otherwise: Cindy gives a
 // custom provider it imports the link's id and eight hex digits of a new
 // UUID (its import parser: `${id.slice(0,24)}-${randomUUID().slice(0,8)}`),
-// so magpie's link, id "magpie" (internal/agent's cindy.go), is
-// "magpie-beedee1a" there, and a call through it was counted twice: by the
-// gateway, and again here as Cindy's own (jealousy03888 on Discord, ZCode's
-// GLM-5.3 in Cindy listed once as a gateway request and once as a local
-// session).
+// so magpie's link, its id ident.ID or the one before it (internal/agent's
+// cindy.go), is "megapie-beedee1a" there, and a call through it was counted
+// twice: by the gateway, and again here as Cindy's own (jealousy03888 on
+// Discord, ZCode's GLM-5.3 in Cindy listed once as a gateway request and once
+// as a local session).
 //
 // A provider the user added to Pi's models.json by hand, pointed at this
 // magpie's gateway, has a name of the user's own, and a model of another
@@ -167,15 +167,15 @@ func piModelsGateway(dir string) *piGateways {
 }
 
 // cindyGatewayProvider is whether a provider id is the one Cindy gives
-// magpie's import link: "magpie-" and eight lowercase hex digits. A
-// provider the user adds in Cindy by hand under the name Magpie is
+// magpie's import link: the link's id, a dash and eight lowercase hex
+// digits. A provider the user adds in Cindy by hand under the name Magpie is
 // "magpie", or "magpie-2" beside another (its slug), never this shape.
 func cindyGatewayProvider(id string) bool {
-	rest, ok := strings.CutPrefix(id, "magpie-")
-	if !ok || len(rest) != 8 {
+	id, hex, _ := strings.Cut(id, "-")
+	if !ident.Is(id) || len(hex) != 8 {
 		return false
 	}
-	for _, r := range rest {
+	for _, r := range hex {
 		if !('0' <= r && r <= '9' || 'a' <= r && r <= 'f') {
 			return false
 		}

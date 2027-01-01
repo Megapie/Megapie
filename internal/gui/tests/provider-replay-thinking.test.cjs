@@ -20,9 +20,9 @@ const base = {
   models: [{ id: "gemini-3-pro", name: "gemini-3-pro", on: true }], agents: [], fallback: [], headers: {},
   key: { set: true, masked: "sk-…agg" }, keyList: [], balanceToken: { takes: false, set: false }, proxy: "", searches: false,
 };
-const local = { ...base, id: "local", name: "Local Qwen", chat: "http://192.168.1.9:8080/v1", replayReasoning: false, takesPassErrors: true };
-const on = { ...base, id: "on", name: "Thinking Qwen", chat: "http://192.168.1.9:8081/v1", replayReasoning: true, takesPassErrors: true };
-const claude = { ...base, id: "msgs", name: "Messages Relay", anthropic: "https://relay.example", replayReasoning: false, takesPassErrors: true };
+const local = { ...base, id: "local", name: "Local Qwen", chat: "http://192.168.1.9:8080/v1", replayReasoning: false, takesStreamOff: true };
+const on = { ...base, id: "on", name: "Thinking Qwen", chat: "http://192.168.1.9:8081/v1", replayReasoning: true, takesStreamOff: true };
+const claude = { ...base, id: "msgs", name: "Messages Relay", anthropic: "https://relay.example", replayReasoning: false, takesStreamOff: true };
 const codex = {
   id: "codex", name: "Codex", icon: "codex-color", chat: "", responses: "", anthropic: "", catalog: "",
   models: [{ id: "gpt-6", name: "GPT-6", on: true }], agents: [], fallback: [], headers: {}, keyList: [],

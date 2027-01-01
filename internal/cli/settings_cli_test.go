@@ -16,7 +16,7 @@ func settingsHome(t *testing.T) []byte {
 	t.Helper()
 	helpHome(t)
 	s := settings.Defaults()
-	s.Theme, s.NoBird, s.Currency, s.Proxy = "dark", true, "cny", "http://127.0.0.1:7890"
+	s.Theme, s.NoBird, s.Currency, s.Proxy = "dark", true, "cny", "direct"
 	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func TestSettingsSetGetReset(t *testing.T) {
 		t.Fatalf("get lang = %q, %v", out, err)
 	}
 	s := settings.Load()
-	if s.Lang != "zh" || s.Theme != "dark" || !s.NoBird || s.Currency != "cny" || s.Proxy != "http://127.0.0.1:7890" {
+	if s.Lang != "zh" || s.Theme != "dark" || !s.NoBird || s.Currency != "cny" || s.Proxy != "direct" {
 		t.Fatalf("setting lang changed what the user set: %+v", s)
 	}
 	// a switch to off is sent, not left out as a zero value
@@ -48,14 +48,13 @@ func TestSettingsSetGetReset(t *testing.T) {
 	}
 	// numbers, lists, and a value the save puts in its own form
 	for _, c := range []struct{ key, value, want string }{
-		{"retryCount", "3", "3"},
 		{"cardColumns", "3", "3"},
 		{"cardHide", "cost, pace", "pace,cost"},
 		{"cardHide", `["resets","credits"]`, "resets,credits"},
 		{"cardHide", "", "[]"},
 		{"claudeWarmAts", "9:30", "09:30"},
 		{"claudeWarmAts", "", "[]"},
-		{"refusalRetries", "2", "2"},
+		{"cardColumns", "2", "2"},
 	} {
 		if _, err := runOut(t, "settings", "set", c.key, c.value); err != nil {
 			t.Fatalf("set %s %q: %v", c.key, c.value, err)
@@ -71,11 +70,11 @@ func TestSettingsSetGetReset(t *testing.T) {
 	if s := settings.Load(); s.Theme != "system" || s.Currency != "cny" {
 		t.Errorf("reset theme: theme %q currency %q", s.Theme, s.Currency)
 	}
-	if _, err := runOut(t, "settings", "reset", "refusalRetries"); err != nil {
+	if _, err := runOut(t, "settings", "reset", "cardColumns"); err != nil {
 		t.Fatal(err)
 	}
-	if s := settings.Load(); s.RefusalRetries != nil {
-		t.Errorf("reset refusalRetries left %d", *s.RefusalRetries)
+	if s := settings.Load(); s.CardColumns != settings.Defaults().CardColumns {
+		t.Errorf("reset cardColumns left %d", s.CardColumns)
 	}
 }
 
@@ -85,6 +84,10 @@ func TestSettingsRefusesAndWritesNothing(t *testing.T) {
 	before := settingsHome(t)
 	for _, args := range [][]string{
 		{"settings", "set", "nope", "1"},
+		{"settings", "set", "proxy", "http://127.0.0.1:7890"},
+		{"settings", "set", "proxyCustom", "http://127.0.0.1:7890"},
+		{"settings", "set", "pluginProxy", "direct"},
+		{"settings", "set", "keepHeldAfter", "3"},
 		{"settings", "set", "port", "9999"},  // a route of its own
 		{"settings", "set", "theme", "neon"}, // not one of its choices
 		{"settings", "set", "noBird", "maybe"},
@@ -125,7 +128,7 @@ func TestSettingsRefusesAndWritesNothing(t *testing.T) {
 		t.Errorf("a near miss doesn't name the key: %v", err)
 	}
 	// a negative number is a value, not a flag
-	_, err = runOut(t, "settings", "set", "retryCount", "-1")
+	_, err = runOut(t, "settings", "set", "cardColumns", "-1")
 	if err == nil || strings.Contains(err.Error(), "flag") {
 		t.Errorf("-1 read as a flag or saved: %v", err)
 	}

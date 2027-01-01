@@ -26,10 +26,10 @@ func TestRelaunchOpen(t *testing.T) {
 		window, quiet bool
 		want          string
 	}{
-		{true, false, `open -n "/Applications/MegaPie.app" --args gui`},
-		{true, true, `open -n -g "/Applications/MegaPie.app" --args gui`},
-		{false, false, `open -n -g "/Applications/MegaPie.app" --args tray`},
-		{false, true, `open -n -g "/Applications/MegaPie.app" --args tray`},
+		{true, false, `open -n '/Applications/MegaPie.app' --args gui`},
+		{true, true, `open -n -g '/Applications/MegaPie.app' --args gui`},
+		{false, false, `open -n -g '/Applications/MegaPie.app' --args tray`},
+		{false, true, `open -n -g '/Applications/MegaPie.app' --args tray`},
 	} {
 		if got := relaunchOpen(app, c.window, c.quiet); got != c.want {
 			t.Errorf("relaunch, window %v quiet %v: %s, want %s", c.window, c.quiet, got, c.want)

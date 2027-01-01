@@ -78,6 +78,8 @@ func TestEveryResponsesItemKindHasAFate(t *testing.T) {
 			item["input"] = "*** Begin Patch\n*** End Patch\n"
 		case "web_search_call":
 			item["action"] = map[string]any{"type": "search", "query": "go 1.26 release notes"}
+		case "image_generation_call":
+			item["result"] = catPNG
 		}
 		raw, _ := json.Marshal(item)
 		events := decodeResponsesLines(t,
@@ -86,13 +88,13 @@ func TestEveryResponsesItemKindHasAFate(t *testing.T) {
 			`{"type":"response.output_item.done","output_index":0,"item":`+string(raw)+`}`,
 			respCompleted)
 		calls, end := callsOf(events)
-		searched := false
+		shown := false
 		for _, ev := range events {
-			searched = searched || ev.Kind == KSearch
+			shown = shown || ev.Kind == KSearch || ev.Kind == KImage && ev.Text == catPNG
 		}
 		switch fate {
 		case itemGiven:
-			if len(calls) != 1 && !searched {
+			if len(calls) != 1 && !shown {
 				t.Errorf("%s: given nothing: %v", k, events)
 			}
 			if end == "error" {

@@ -3,12 +3,10 @@ package gateway
 import (
 	"context"
 	"io"
-	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
+
 	"slices"
 	"strings"
 	"sync"
@@ -20,10 +18,6 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// chatgptAt stands in for the ChatGPT backend, or for a proxy in front of
-// it: it notes each request's path and account (chatgpt-account-id), and
-// answers a turn for acct-1 and acct-2 with their allowance used up, so a
-// turn moves on through every account, and acct-3's with "pong".
 type chatgptAt struct {
 	mu   sync.Mutex
 	name string
@@ -75,27 +69,20 @@ func (c *chatgptAt) reset() {
 	c.mu.Unlock()
 }
 
-// Each of a subscription's accounts goes through its own proxy (gakki:
-// 是否可以为不同的codex账号设置不同的代理): of three Codex accounts, one
-// through the proxy it names, one direct though Codex and Settings both
-// name one, and one, following Codex's, through Codex's — a turn that
-// moves over all three, and each account's usage, alike. An account set
-// back to following goes through Codex's proxy, and with Codex's cleared,
-// through the global one; ftp:// is refused.
 func TestAccountProxy(t *testing.T) {
 	codexSignedIn(t, "spare@example.com", "third@example.com")
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
 		t.Setenv(k, "")
 	}
-	own, codexs, global, vendor := &chatgptAt{name: "own"}, &chatgptAt{name: "codex's"}, &chatgptAt{name: "global"}, &chatgptAt{name: "vendor"}
+	global, vendor := &chatgptAt{name: "global"}, &chatgptAt{name: "vendor"}
 	var servers []*httptest.Server
-	for _, h := range []http.Handler{own, codexs, global, vendor} {
+	for _, h := range []http.Handler{global, vendor} {
 		s := httptest.NewServer(h)
 		t.Cleanup(s.Close)
 		servers = append(servers, s)
 	}
-	ownProxy, codexProxy, globalProxy, backend := servers[0], servers[1], servers[2], servers[3]
-	all := []*chatgptAt{own, codexs, global, vendor}
+	globalProxy, backend := servers[0], servers[1]
+	all := []*chatgptAt{global, vendor}
 	resetAll := func() {
 		for _, x := range all {
 			x.reset()
@@ -119,49 +106,26 @@ func TestAccountProxy(t *testing.T) {
 	t.Cleanup(func() { http.DefaultClient.Transport = defaultTransport })
 	codexBaseIs(t, "http://chatgpt.test/backend-api/codex")
 
-	st := settings.Load()
-	st.Proxy = globalProxy.URL
-	if err := settings.Save(st); err != nil {
-		t.Fatal(err)
-	}
-	p, err := provider.Find("codex")
-	if err != nil {
-		t.Fatal(err)
-	}
-	bad := *p
-	bad.AccountProxies = map[string]string{"spare@example.com": "ftp://10.0.0.1:21"}
-	if err := provider.Save(bad); err == nil {
-		t.Fatal("an account's ftp:// proxy was taken")
-	}
-	p.Proxy = codexProxy.URL
-	p.AccountProxies = map[string]string{"Me@Example.com": " " + ownProxy.URL + " ", "spare@example.com": "direct", "third@example.com": ""}
-	if err := provider.Save(*p); err != nil {
-		t.Fatal(err)
-	}
-	if p, _ = provider.Find("codex"); p.Proxy != codexProxy.URL || len(p.AccountProxies) != 2 ||
-		p.AccountProxies["me@example.com"] != ownProxy.URL || p.AccountProxies["spare@example.com"] != "direct" {
-		t.Fatalf("kept %q %v", p.Proxy, p.AccountProxies)
-	}
-	b, _ := os.ReadFile(provider.Path())
-	if !strings.Contains(string(b), `"accountProxies"`) || strings.Contains(string(b), "third@example.com") {
-		t.Fatalf("providers.json: %s", b)
-	}
+	t.Setenv("ALL_PROXY", globalProxy.URL)
 
-	// a turn over the three: acct-1 through its own proxy, acct-2 direct
-	// to the backend, acct-3 through Codex's
 	s := New()
 	s.client = &http.Client{Transport: netproxy.Dispatch(transport())}
-	turn := func() (int, string) {
+	turn := func(pin string) (int, string) {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"gpt-5.5","stream":true,"input":"ping"}`))
 		req.Header.Set("Authorization", "Bearer chatgpt-token")
 		req.Header.Set("chatgpt-account-id", "acct-1")
+		if pin != "" {
+			req.Header.Set(AccountHeader, pin)
+		}
 		s.Handler().ServeHTTP(rec, req)
 		return rec.Code, rec.Body.String()
 	}
-	code, body := turn()
-	if code != 200 || !strings.Contains(body, "pong via codex's") {
-		t.Fatalf("turn: %d %s", code, body)
+	for i, pin := range []string{"", "spare@example.com", "third@example.com"} {
+		code, body := turn(pin)
+		if i < 2 && (code != 429 || body != backendOut) || i == 2 && (code != 200 || !strings.Contains(body, "pong via global")) || len(lastRoute(s).Tries) != 1 {
+			t.Fatalf("request %d: %d %s", i+1, code, body)
+		}
 	}
 	want := func(what, suffix string, by map[*chatgptAt][]string) {
 		t.Helper()
@@ -171,7 +135,7 @@ func TestAccountProxy(t *testing.T) {
 			}
 		}
 	}
-	want("turn", "/responses", map[*chatgptAt][]string{own: {"acct-1"}, vendor: {"acct-2"}, codexs: {"acct-3"}})
+	want("turn", "/responses", map[*chatgptAt][]string{global: {"acct-1", "acct-2", "acct-3"}})
 
 	// each account's usage goes the same ways
 	usage := func() {
@@ -187,58 +151,18 @@ func TestAccountProxy(t *testing.T) {
 		}
 	}
 	usage()
-	want("usage", "/wham/usage", map[*chatgptAt][]string{own: {"acct-1"}, vendor: {"acct-2"}, codexs: {"acct-3"}})
-
-	// acct-1 back to following Codex's proxy; then Codex's cleared, the
-	// accounts following it follow the global one
-	p, _ = provider.Find("codex")
-	delete(p.AccountProxies, "me@example.com")
-	if err := provider.Save(*p); err != nil {
+	want("usage", "/wham/usage", map[*chatgptAt][]string{global: {"acct-1", "acct-2", "acct-3"}})
+	st := settings.Load()
+	st.Proxy = "direct"
+	if err := settings.Save(st); err != nil {
 		t.Fatal(err)
 	}
 	usage()
-	want("acct-1 following Codex's", "/wham/usage", map[*chatgptAt][]string{vendor: {"acct-2"}, codexs: sorted("acct-1", "acct-3")})
-	p, _ = provider.Find("codex")
-	p.Proxy = ""
-	if err := provider.Save(*p); err != nil {
-		t.Fatal(err)
-	}
-	usage()
-	want("Codex following the global", "/wham/usage", map[*chatgptAt][]string{vendor: {"acct-2"}, global: sorted("acct-1", "acct-3")})
+	want("direct usage", "/wham/usage", map[*chatgptAt][]string{vendor: {"acct-1", "acct-2", "acct-3"}})
 }
 
 func sorted(s ...string) []string { slices.Sort(s); return s }
 
-// A Claude Code run for one of its accounts (the bridge's, a warm-up's)
-// gets that account's own proxy in its *_PROXY, or else Claude's.
-func TestClaudeAccountProxyEnv(t *testing.T) {
-	fresh(t)
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		t.Setenv(k, "")
-	}
-	os.MkdirAll(filepath.Dir(provider.Path()), 0o755)
-	os.WriteFile(provider.Path(), []byte(`{"providers":[{"id":"claude","key":"","proxy":"http://10.0.0.9:7890","accountProxies":{"a@example.com":"socks5://10.0.0.8:1080","b@example.com":"direct"}}]}`), 0o600)
-	env := func(user string) string {
-		for _, kv := range netproxy.EnvWith(claudeProxy(provider.ViaLogin(context.Background(), "claude", user)), []string{"PATH=/bin"}) {
-			if v, ok := strings.CutPrefix(kv, "HTTPS_PROXY="); ok {
-				return v
-			}
-		}
-		return ""
-	}
-	for user, want := range map[string]string{"A@example.com": "socks5://10.0.0.8:1080", "b@example.com": "", "c@example.com": "http://10.0.0.9:7890"} {
-		if got := env(user); got != want {
-			t.Errorf("%s: HTTPS_PROXY %q, want %q", user, got, want)
-		}
-	}
-}
-
-// Each of a provider's keys goes through its own proxy (Beyfish_Wang on
-// X: 不同 key 走不同的代理): of three keys, the first through the proxy it
-// names, the second direct though the provider and Settings both name one,
-// and the third, following the provider's, through the provider's — a turn
-// moved over all three by the first two's 429s. A key removed takes its
-// proxy with it, and a key's ftp:// proxy is refused.
 func TestKeyProxy(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -254,9 +178,9 @@ func TestKeyProxy(t *testing.T) {
 	}
 	// each stands in for the vendor, or for a proxy in front of it: it
 	// notes the key, and answers k-3 alone
-	var own, provs, global, vendor seen
+	var global, vendor seen
 	var servers []*httptest.Server
-	for _, x := range []*seen{&own, &provs, &global, &vendor} {
+	for _, x := range []*seen{&global, &vendor} {
 		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.ReadAll(r.Body)
 			key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -274,7 +198,7 @@ func TestKeyProxy(t *testing.T) {
 		t.Cleanup(s.Close)
 		servers = append(servers, s)
 	}
-	ownProxy, provProxy, globalProxy, backend := servers[0], servers[1], servers[2], servers[3]
+	globalProxy, backend := servers[0], servers[1]
 	// the vendor at a name no proxy stands in front of (loopback never goes
 	// through one): dialled directly, vendor.test is the backend
 	var d net.Dialer
@@ -284,48 +208,41 @@ func TestKeyProxy(t *testing.T) {
 		}
 		return d.DialContext(ctx, network, addr)
 	}
-	st := settings.Load()
-	st.Proxy = globalProxy.URL
-	if err := settings.Save(st); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("ALL_PROXY", globalProxy.URL)
 	p := provider.Provider{ID: "relay", Name: "Relay", Chat: "http://vendor.test/v1", Models: []string{"m1"}, Key: "k-1",
-		Keys: []provider.KeyAccount{{Key: "k-2"}, {Key: "k-3"}}, Proxy: provProxy.URL}
-	p.AccountProxies = map[string]string{provider.KeyID("k-2"): "ftp://10.0.0.1:21"}
-	if err := provider.Save(p); err == nil {
-		t.Fatal("a key's ftp:// proxy was taken")
-	}
-	p.AccountProxies = map[string]string{provider.KeyID("k-1"): " " + ownProxy.URL + " ", provider.KeyID("k-2"): "direct", provider.KeyID("k-3"): "", "gone": ownProxy.URL}
+		Keys: []provider.KeyAccount{{Key: "k-2"}, {Key: "k-3"}}}
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
-	}
-	got, _ := provider.Find("relay")
-	if want := map[string]string{provider.KeyID("k-1"): ownProxy.URL, provider.KeyID("k-2"): "direct"}; !maps.Equal(got.AccountProxies, want) {
-		t.Fatalf("kept %v, want %v", got.AccountProxies, want)
 	}
 
 	s := New()
 	s.client = &http.Client{Transport: netproxy.Dispatch(&http.Transport{Proxy: netproxy.Func, DialContext: dial, ResponseHeaderTimeout: 10 * time.Second})}
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"relay/m1","messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from-k-3") {
-		t.Fatalf("turn: %d %s", rec.Code, rec.Body.String())
+	for i, key := range []string{"k-1", "k-2", "k-3"} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"relay/m1","messages":[{"role":"user","content":"hi"}]}`))
+		if i != 0 {
+			req.Header.Set(AccountHeader, provider.KeyID(key))
+		}
+		s.Handler().ServeHTTP(rec, req)
+		if i < 2 && (rec.Code != 429 || rec.Body.String() != `{"error":{"type":"rate_limit_error","message":"rate limited"}}`) || i == 2 && (rec.Code != 200 || !strings.Contains(rec.Body.String(), "from-k-3")) || len(lastRoute(s).Tries) != 1 {
+			t.Fatalf("request %d: %d %s", i+1, rec.Code, rec.Body)
+		}
 	}
 	for _, c := range []struct {
 		name string
 		x    *seen
 		want []string
-	}{{"own", &own, []string{"k-1"}}, {"vendor", &vendor, []string{"k-2"}}, {"provider's", &provs, []string{"k-3"}}, {"global", &global, nil}} {
+	}{{"vendor", &vendor, nil}, {"global", &global, []string{"k-1", "k-2", "k-3"}}} {
 		if !slices.Equal(c.x.keys, c.want) {
 			t.Fatalf("%s proxy was sent %v, want %v", c.name, c.x.keys, c.want)
 		}
 	}
 
-	// the first key removed: its proxy goes with it
 	if err := provider.RemoveKey("relay", provider.KeyID("k-1")); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ = provider.Find("relay"); !maps.Equal(got.AccountProxies, map[string]string{provider.KeyID("k-2"): "direct"}) {
-		t.Fatalf("after removing k-1: %v", got.AccountProxies)
+	got, err := provider.Find("relay")
+	if err != nil || len(got.KeyList()) != 2 || got.KeyList()[0].ID != provider.KeyID("k-2") {
+		t.Fatalf("keys after removing k-1: %v, %v", got, err)
 	}
 }

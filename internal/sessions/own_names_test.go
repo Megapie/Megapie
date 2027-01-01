@@ -27,9 +27,38 @@ func TestRenameOwn(t *testing.T) {
 		`{"text":"\"provider\":\"magpie\""}`:                                `{"text":"\"provider\":\"magpie\""}`,
 		"{\"a\":[\n{\"provider\":\"magpie\"}\n{\"provider\":\"magpie\"}\n":  "{\"a\":[\n{\"provider\":\"megapie\"}\n{\"provider\":\"megapie\"}\n",
 	} {
-		if got, _ := renameOwn([]byte(in)); string(got) != want {
+		if got, _ := renameOwn("pi", []byte(in)); string(got) != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
 		}
+	}
+}
+
+// A session of dsh's names the route it is on: Magpie's for a provider, or
+// beside one of the user's, is MegaPie's of the same protocol now, which is
+// all dsh has to find. The same names in another agent are the user's.
+func TestRenameOwnRoutesInDsh(t *testing.T) {
+	for was, want := range map[string]string{
+		"magpie":                       "megapie",
+		"magpie-responses":             "megapie-responses",
+		"magpie-by-deepseek":           "megapie",
+		"magpie-by-openai--responses":  "megapie-responses",
+		"magpie-by-x-gemini--gemini":   "megapie-gemini",
+		"magpie-by-my-responses":       "megapie",
+		"magpie-gateway":               "megapie",
+		"magpie-gateway-anthropic":     "megapie-anthropic",
+		"magpie-gateway-by-a--gemini":  "megapie-gemini",
+		"magpie-mine":                  "magpie-mine",
+		"megapie-by-kept--responses":   "megapie-by-kept--responses",
+		"deepseek-official":            "deepseek-official",
+		"magpie-by-openai--responsesx": "magpie-by-openai--responsesx",
+	} {
+		got, _ := renameOwn("dsh", []byte(`{"source":{"provider":"`+was+`","model":"a/b"}}`))
+		if string(got) != `{"source":{"provider":"`+want+`","model":"a/b"}}` {
+			t.Errorf("%s: %s, want %s", was, got, want)
+		}
+	}
+	if got, n := renameOwn("pi", []byte(`{"provider":"magpie-gateway"}`)); n != 0 {
+		t.Errorf("a provider of the user's in Pi is now %s", got)
 	}
 }
 
@@ -92,7 +121,7 @@ func TestMoveOwnNamesInDB(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n, err := moveNamesInDB(path); err != nil || n != 2 {
+	if n, err := moveNamesInDB("opencode", path); err != nil || n != 2 {
 		t.Fatalf("%d, %v", n, err)
 	}
 	var data, model, content string

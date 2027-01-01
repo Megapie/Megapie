@@ -8,10 +8,7 @@ import (
 	"strings"
 )
 
-// The ways a provider's Socket is set: SocketAuto tries the Responses
-// WebSocket and leaves a host that refuses its handshake to HTTP for a
-// while; SocketOn tries it every turn; SocketOff is HTTP alone, where
-// the default would be the socket. "" is the default (SocketMode).
+// SocketAuto is the older name for SocketOn. An unset mode uses SocketByDefault.
 const (
 	SocketAuto = "auto"
 	SocketOn   = "on"
@@ -41,9 +38,7 @@ func ParseSocket(v string) (string, bool) {
 // create_openai_provider). There a conversation's next turn goes as its
 // new input after previous_response_id, even with store false, where HTTP
 // sends the whole conversation every turn (KawaiiZapic on X). A relay is
-// HTTP alone unless set (#10309), and one set auto is held to more
-// (SocketRelay): one that refuses the socket is spoken HTTP for hours,
-// and a delta it doesn't answer as one is sent whole.
+// HTTP alone unless set (#10309).
 func (p *Provider) SocketMode() string {
 	if p.AsksWhole() {
 		// its replies are asked whole (StreamOff), which the socket never
@@ -109,10 +104,7 @@ type socketKey struct{}
 // whose turns go over HTTP alone.
 type socketAt struct {
 	host, path string
-	shun       bool
-	// relay: a host other than OpenAI's own API, not set on
-	// (SocketRelay)
-	relay bool
+	relay      bool
 	// copilot: a Copilot account's turns, at whatever API host its
 	// session names (CopilotSocketTurn)
 	copilot bool
@@ -139,7 +131,7 @@ func (p *Provider) socketAt() (socketAt, bool) {
 		return socketAt{}, false
 	}
 	if p.copilotSocket() {
-		return socketAt{copilot: true, shun: true}, true
+		return socketAt{copilot: true}, true
 	}
 	mode := p.SocketMode()
 	if mode == "" || !p.TakesSocket() {
@@ -149,15 +141,10 @@ func (p *Provider) socketAt() (socketAt, bool) {
 	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return socketAt{}, false
 	}
-	return socketAt{host: u.Host, path: u.Path + "/responses", shun: mode != SocketOn,
-		relay: mode != SocketOn && !openAIHost(u.Host)}, true
+	return socketAt{host: u.Host, path: u.Path + "/responses", relay: !openAIHost(u.Host)}, true
 }
 
-// SocketRelay says req's turn goes to a relay's socket (SocketTurn): any
-// host but OpenAI's own API, with Socket auto or unset. Most relays
-// refuse the handshake (DeepSeek 405, OpenRouter and OpenCode
-// Go 404, tried 11-21), so one that refuses is spoken HTTP for hours,
-// not minutes; and one that takes it is trusted with a delta only while
+// SocketRelay identifies a relay. Trust a delta only while
 // it says it answered after the response named (response.created's
 // previous_response_id), as OpenAI's own backend does: DeepSeek's
 // Responses API answers a previous_response_id it ignores, a made-up one
@@ -172,33 +159,22 @@ func SocketRelay(req *http.Request) bool {
 
 // SocketTurn says req is a Responses turn that may go over the Responses
 // WebSocket: one to chatgpt.com's Codex backend, or to the Responses URL
-// of a provider whose Socket is set (its ctx made by Via). shun says a
-// refused handshake leaves the host to HTTP for a while.
-func SocketTurn(req *http.Request) (ok, shun bool) {
+// of a provider whose Socket is set (its ctx made by Via).
+func SocketTurn(req *http.Request) bool {
 	if req == nil || req.URL == nil {
-		return false, false
+		return false
 	}
 	if codexTurnURL(req.URL) {
 		// ChatGPT's saved socket=, Codex's own pass-through included
 		// (#9074); storedFile keeps the parsed file between requests
 		p, _ := find(storedFile().Providers, "codex")
-		switch p.Socket {
-		case SocketOff:
-			return false, false
-		case SocketOn:
-			return true, false
-		default:
-			return true, true
-		}
+		return p.Socket != SocketOff
 	}
 	at, _ := req.Context().Value(socketKey{}).(socketAt)
 	if at.copilot {
-		return req.URL.Path == "/responses", true
+		return req.URL.Path == "/responses"
 	}
-	if at.host == "" || !strings.EqualFold(req.URL.Host, at.host) || req.URL.Path != at.path {
-		return false, false
-	}
-	return true, at.shun
+	return at.host != "" && strings.EqualFold(req.URL.Host, at.host) && req.URL.Path == at.path
 }
 
 // A Copilot account's Responses turn goes over Copilot's Responses

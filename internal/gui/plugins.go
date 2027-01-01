@@ -1139,9 +1139,8 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			Provider string
 			Method   int
 			Inputs   map[string]string
-			Key      string  // an "api" method's key
-			Proxy    *string // the one picked to sign in through (#1663)
-			User     string  // the account signed in to again
+			Key      string // an "api" method's key
+			User     string // the account signed in to again
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil {
 			fail(rw, err)
@@ -1167,7 +1166,7 @@ func pluginRoutes(mux *http.ServeMux, w Windows) {
 			writeJSON(rw, provider.SignInState{Agent: id, State: "done"})
 			return
 		}
-		st, err := provider.StartPluginSignInWith(in.Provider, in.Method, in.Inputs, provider.SignInOptions{Proxy: in.Proxy, User: in.User})
+		st, err := provider.StartPluginSignInWith(in.Provider, in.Method, in.Inputs, provider.SignInOptions{User: in.User})
 		if err != nil {
 			fail(rw, err)
 			return

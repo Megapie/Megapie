@@ -3,6 +3,8 @@ package catalog
 import (
 	"context"
 	"net/http"
+
+	"github.com/yetone/magpie/internal/netguard"
 )
 
 type listLimitKey struct{}
@@ -21,5 +23,9 @@ func listRefused(ctx context.Context, url string, res *http.Response, b []byte) 
 	if limited, ok := ctx.Value(listLimitKey{}).(func(string)); ok && res.StatusCode == http.StatusTooManyRequests {
 		limited(url)
 	}
-	return &ListError{URL: url, Status: res.StatusCode, StatusText: res.Status, Msg: errorMessage(b)}
+	msg := errorMessage(b)
+	if origin := netguard.RedirectOrigin(res); origin != "" {
+		msg = "redirect to " + origin
+	}
+	return &ListError{URL: url, Status: res.StatusCode, StatusText: res.Status, Msg: msg}
 }

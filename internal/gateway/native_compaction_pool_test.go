@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -115,13 +114,7 @@ func poolWriter(user string) candidate {
 	return candidate{p: provider.Provider{ID: "codex", Account: &provider.Account{Agent: "codex", User: user}}, model: "gpt-5.5"}
 }
 
-// #7384 (boop-wqqwrqw, enocxzlw on X): a conversation one ChatGPT
-// account compacted natively goes on on another of the user's ChatGPT
-// accounts when the one that sealed it can't serve, its compaction sent
-// as it is: held at its usage cap, or out of its allowance as the
-// backend says. Before, it went only to the writer (#1099), and was
-// refused at its cap though the other had room (#2517).
-func TestNativeCompactionGoesOnOnAnotherChatGPTAccount(t *testing.T) {
+func TestNativeCompactionOnlyReachesItsWriter(t *testing.T) {
 	t.Run("writer at its cap", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
 		b := newPoolBackend(t)
@@ -135,7 +128,7 @@ func TestNativeCompactionGoesOnOnAnotherChatGPTAccount(t *testing.T) {
 		wroteCheckpoint("gAAAAB-pool-me", ptrTo(poolWriter("me@example.com")))
 		code, body := poolTurn(t, New(), "gAAAAB-pool-me")
 		asked, carried := b.took()
-		if code != 200 || asked != "acct-2" || !carried || !strings.Contains(body, "pong from acct-2") {
+		if code != 429 || asked != "" || !strings.Contains(body, "past its 70% cap") {
 			t.Fatalf("%d asked %q carried %v: %s", code, asked, carried, body)
 		}
 	})
@@ -146,7 +139,7 @@ func TestNativeCompactionGoesOnOnAnotherChatGPTAccount(t *testing.T) {
 		wroteCheckpoint("gAAAAB-pool-me", ptrTo(poolWriter("me@example.com")))
 		code, body := poolTurn(t, New(), "gAAAAB-pool-me")
 		asked, carried := b.took()
-		if code != 200 || asked != "acct-1,acct-2" || !carried || !strings.Contains(body, "pong from acct-2") {
+		if code != 429 || asked != "acct-1" || !carried || !strings.Contains(body, "usage_limit_reached") {
 			t.Fatalf("%d asked %q carried %v: %s", code, asked, carried, body)
 		}
 	})
@@ -166,11 +159,7 @@ func TestNativeCompactionGoesOnOnAnotherChatGPTAccount(t *testing.T) {
 	})
 }
 
-// #7384: an account that can't read another's compaction, refused as
-// invalid_encrypted_content, doesn't rest for it and isn't sent that
-// writer's compactions again; the next account that may read it is asked,
-// the compaction never left out nor summarised in its place.
-func TestNativeCompactionPoolRefusalMovesOn(t *testing.T) {
+func TestNativeCompactionRefusalKeepsTheWriter(t *testing.T) {
 	for _, refusal := range []string{poolRefusedSearch, poolRefusedCompaction} {
 		t.Run(refusal[:40], func(t *testing.T) {
 			codexSignedIn(t, "spare@example.com", "third@example.com")
@@ -178,44 +167,30 @@ func TestNativeCompactionPoolRefusalMovesOn(t *testing.T) {
 			if err := provider.SetRouting("codex", provider.Ordered); err != nil {
 				t.Fatal(err)
 			}
-			b.out["acct-1"] = true
-			b.refuses["acct-2"] = refusal
+			b.refuses["acct-1"] = refusal
 			wroteCheckpoint("gAAAAB-pool-me", ptrTo(poolWriter("me@example.com")))
 			srv := New()
 			code, body := poolTurn(t, srv, "gAAAAB-pool-me")
 			asked, carried := b.took()
-			if code != 200 || asked != "acct-1,acct-2,acct-3" || !carried || !strings.Contains(body, "pong from acct-3") {
+			if code != 400 || asked != "acct-1" || !carried || body != refusal {
 				t.Fatalf("%d asked %q carried %v: %s", code, asked, carried, body)
 			}
 			if r, ok := restOf("codex@spare@example.com"); ok {
 				t.Errorf("the spare rests for another's seal: %+v", r)
 			}
-			if !poolRefusedPair("codex@me@example.com", "codex@spare@example.com", time.Now()) {
-				t.Error("the refusal isn't remembered")
-			}
-			// the next turn doesn't ask the spare
 			code, body = poolTurn(t, srv, "gAAAAB-pool-me")
-			if asked, _ := b.took(); code != 200 || asked != "acct-3" {
+			if asked, carried := b.took(); code != 400 || asked != "acct-1" || !carried || body != refusal {
 				t.Fatalf("next turn: %d asked %q: %s", code, asked, body)
 			}
-			// the refusal is the pair's: the spare is still sent what
-			// the third sealed
 			wroteCheckpoint("gAAAAB-pool-third", ptrTo(poolWriter("third@example.com")))
-			b.mu.Lock()
-			b.out["acct-3"], b.refuses["acct-2"] = true, ""
-			b.mu.Unlock()
 			code, body = poolTurn(t, srv, "gAAAAB-pool-third")
-			if asked, _ := b.took(); code != 200 || !strings.Contains(asked, "acct-2") || !strings.Contains(body, "pong from acct-2") {
+			if asked, carried := b.took(); code != 200 || asked != "acct-3" || !carried || !strings.Contains(body, "pong from acct-3") {
 				t.Fatalf("another writer's: %d asked %q: %s", code, asked, body)
 			}
 		})
 	}
 }
 
-// #7384: with every other account refusing it, the agent is told why,
-// with the writer's own failure first: Codex's usage limit as before, the
-// writer at its cap, or the writer that can't be asked. The compaction
-// goes with every ask.
 func TestNativeCompactionPoolRefusedSaysWhy(t *testing.T) {
 	t.Run("writer out of its allowance", func(t *testing.T) {
 		codexSignedIn(t, "spare@example.com")
@@ -225,10 +200,10 @@ func TestNativeCompactionPoolRefusedSaysWhy(t *testing.T) {
 		wroteCheckpoint("gAAAAB-pool-me", ptrTo(poolWriter("me@example.com")))
 		code, body := poolTurn(t, New(), "gAAAAB-pool-me")
 		asked, carried := b.took()
-		if code != 429 || asked != "acct-1,acct-2" || !carried {
+		if code != 429 || asked != "acct-1" || !carried {
 			t.Fatalf("%d asked %q carried %v: %s", code, asked, carried, body)
 		}
-		for _, want := range []string{"usage limit", "spare@example.com", "of the same subscription", "couldn't read the compaction", "Encrypted content could not be decrypted"} {
+		for _, want := range []string{"usage limit", "usage_limit_reached", "resets_in_seconds"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("no %q in %s", want, body)
 			}
@@ -246,15 +221,14 @@ func TestNativeCompactionPoolRefusedSaysWhy(t *testing.T) {
 		srv := New()
 		code, body := poolTurn(t, srv, "gAAAAB-pool-me")
 		asked, carried := b.took()
-		if code != 429 || asked != "acct-2" || !carried {
+		if code != 429 || asked != "" {
 			t.Fatalf("%d asked %q carried %v: %s", code, asked, carried, body)
 		}
-		for _, want := range []string{"one account this conversation can go to", "me@example.com", "past its 70% cap", "compacted natively", "spare@example.com), of the same subscription", "could not be verified"} {
+		for _, want := range []string{"one account this conversation can go to", "me@example.com", "past its 70% cap", "compacted natively"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("no %q in %s", want, body)
 			}
 		}
-		// asked again, the spare isn't: the writer's cap is told at once
 		code, body = poolTurn(t, srv, "gAAAAB-pool-me")
 		if asked, _ := b.took(); code != 429 || asked != "" || !strings.Contains(body, "past its 70% cap") {
 			t.Fatalf("again: %d asked %q: %s", code, asked, body)
@@ -270,10 +244,10 @@ func TestNativeCompactionPoolRefusedSaysWhy(t *testing.T) {
 		wroteCheckpoint("gAAAAB-pool-spare", ptrTo(poolWriter("spare@example.com")))
 		code, body := poolTurn(t, New(), "gAAAAB-pool-spare")
 		asked, carried := b.took()
-		if code != 400 || asked != "acct-1" || !carried {
+		if code != 400 || asked != "" {
 			t.Fatalf("%d asked %q carried %v: %s", code, asked, carried, body)
 		}
-		for _, want := range []string{"compacted natively by", "switched off in MegaPie", "switch spare@example.com on again", "me@example.com), of the same subscription", "couldn't read the compaction"} {
+		for _, want := range []string{"compacted natively by", "switched off in MegaPie", "switch spare@example.com on again"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("no %q in %s", want, body)
 			}
@@ -298,7 +272,10 @@ func TestNativeCompactionPoolRefusedSaysWhy(t *testing.T) {
 		if asked, _ := b.took(); code != 429 || asked != "" {
 			t.Fatalf("%d asked %q: %s", code, asked, body)
 		}
-		for _, want := range []string{"usage_limit_reached", "every account this conversation can go to", "me@example.com", "spare@example.com", "another account of the same subscription", "routing mode"} {
+		if strings.Contains(body, "spare@example.com") {
+			t.Fatal("named an unrelated account", body)
+		}
+		for _, want := range []string{"rate_limit_error", "one account this conversation can go to", "me@example.com", "routing mode"} {
 			if !strings.Contains(body, want) {
 				t.Errorf("no %q in %s", want, body)
 			}
@@ -309,19 +286,15 @@ func TestNativeCompactionPoolRefusedSaysWhy(t *testing.T) {
 	})
 }
 
-// #10669: with native compaction on for the ChatGPT subscription, the
-// writer-gone message says a conversation is held to its ChatGPT
-// accounts, not to the one that compacted it (#7384 lets the others read
-// it); a key's is still held to that key.
-func TestCheckpointErrorSaysTheSubscriptionsAccounts(t *testing.T) {
+func TestCheckpointErrorNamesOnlyTheWriter(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	nativeOn(t, "codex")
 	msg := checkpointError(nil, "gpt-5.5", checkpointWriter{Who: "codex@gone@example.com", Provider: "codex"})
-	if !strings.Contains(msg, "Native compaction is on for codex, so each conversation it compacts is held to the subscription's ChatGPT accounts, the one that compacted it first;") {
+	if !strings.Contains(msg, "Native compaction is on for codex, so each conversation it compacts is held to the account that compacted it") {
 		t.Errorf("a ChatGPT account's: %s", msg)
 	}
-	if strings.Contains(msg, "held to the account that compacted it") {
-		t.Errorf("says the account alone: %s", msg)
+	if strings.Contains(msg, "another of the same subscription") {
+		t.Errorf("offered to send the compaction to a different account: %s", msg)
 	}
 	if got := checkpointError(nil, "gpt-5.5", checkpointWriter{Who: "codex#k1", Provider: "codex"}); !strings.Contains(got, "held to the key that compacted it;") {
 		t.Errorf("a key's: %s", got)

@@ -20,22 +20,16 @@ import (
 // another member's API takes as it is.
 const agyTUIRefusal = `{"error":{"message":"agy-tui takes images and videos sent inline (a data: URL), not a link to one","type":"agy_tui_error"}}`
 
-// A plugin that turns a request away over something it alone can't send
-// on says so in provider.ShapeRefusedHeader, and a routing group asks its
-// next member instead of ending there, the plugin not resting for it
-// (mayne_wong on X: a group of agy-tui then agy-cli ended at agy-tui's
-// 400, which agy-cli would have taken). The same 400 without the header
-// is the request's own fault and ends the group, as before; a vendor
-// that isn't a plugin saying it is not taken at its word; and the agent
-// never sees the header.
-func TestPluginShapeRefusalAsksTheNextMember(t *testing.T) {
+func TestPluginShapeRefusalStaysWithClient(t *testing.T) {
 	bun := testenv.Bun(t)
 	fresh(t)
 	t.Setenv("MAGPIE_BUN", bun)
 	t.Cleanup(plugin.Settle)
 
 	var mark atomic.Bool
+	var pluginCalls, relayCalls atomic.Int32
 	up := testenv.FakeVendor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pluginCalls.Add(1)
 		io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		if mark.Load() {
@@ -67,9 +61,14 @@ func TestPluginShapeRefusalAsksTheNextMember(t *testing.T) {
 	}
 
 	next := &scripted{replies: []reply{{200, "", chatOK}}}
-	scriptedOn(t, "next", provider.Chat, next)
+	nextServer := httptest.NewServer(next)
+	t.Cleanup(nextServer.Close)
+	if err := provider.Save(provider.Provider{ID: "next", Name: "Next", Key: "k", Models: []string{"fake-1", "m"}, Chat: nextServer.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
 	// a vendor that isn't a plugin, saying the same with the header
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		relayCalls.Add(1)
 		io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set(provider.ShapeRefusedHeader, "1")
@@ -80,47 +79,41 @@ func TestPluginShapeRefusalAsksTheNextMember(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Models: []string{"m"}, Chat: relay.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range []provider.Group{
-		{Name: "Agy", Members: []string{"fakeco/fake-1", "next/m"}, Routing: provider.Ordered},
-		{Name: "Relayed", Members: []string{"relay/m", "next/m"}, Routing: provider.Ordered},
-	} {
-		if err := provider.SaveGroup(g); err != nil {
-			t.Fatal(err)
-		}
-	}
+	orderedTestGroup(t, "fake-1", "fakeco/fake-1", "next/fake-1")
+	orderedTestGroup(t, "m", "relay/m", "next/m")
 
 	s := New()
 	ask := func(group string) (*httptest.ResponseRecorder, Route) {
 		t.Helper()
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"group/`+group+`","messages":[{"role":"user","content":"hi"}]}`))
+		req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"auto/`+group+`","messages":[{"role":"user","content":"hi"}]}`))
 		s.Handler().ServeHTTP(rec, req)
 		return rec, lastRoute(s)
 	}
 
-	mark.Store(true)
-	for i := 1; i <= 2; i++ {
-		rec, r := ask("agy")
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hello") || next.n != i {
-			t.Fatalf("request %d, the plugin saying so: %d %s (next asked %d, tries %+v)", i, rec.Code, rec.Body, next.n, lastRoute(s).Tries)
+	for _, tc := range []struct {
+		group  string
+		marked bool
+		count  *atomic.Int32
+	}{
+		{"fake-1", true, &pluginCalls},
+		{"fake-1", true, &pluginCalls},
+		{"fake-1", false, &pluginCalls},
+		{"m", true, &relayCalls},
+	} {
+		mark.Store(tc.marked)
+		before := tc.count.Load()
+		rec, route := ask(tc.group)
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "not a link to one") || tc.count.Load() != before+1 || next.n != 0 {
+			t.Fatalf("group=%s marked=%t calls=%d next=%d: %d %s", tc.group, tc.marked, tc.count.Load()-before, next.n, rec.Code, rec.Body)
 		}
-		if len(r.Tries) != 2 || r.Tries[0].Status != 400 || r.Tries[0].Fail != failShape || r.Tries[0].Rest != nil {
-			t.Fatalf("request %d: tries %+v; want the plugin's 400 a shape refusal, not rested, then the next", i, r.Tries)
+		if len(route.Tries) != 1 || route.Tries[0].Status != 400 || route.Tries[0].Rest != nil {
+			t.Fatalf("refusal for %s: %+v", tc.group, route.Tries)
 		}
 		for _, h := range []string{provider.ShapeRefusedHeader, shapeToldHeader} {
 			if got := rec.Header().Get(h); got != "" {
-				t.Errorf("request %d: the agent was told %s: %q", i, h, got)
+				t.Errorf("client received %s: %q", h, got)
 			}
 		}
-	}
-
-	mark.Store(false)
-	next.n = 0
-	if rec, r := ask("agy"); rec.Code != 400 || !strings.Contains(rec.Body.String(), "not a link to one") || next.n != 0 || len(r.Tries) != 1 {
-		t.Fatalf("the plugin saying nothing: %d %s (next asked %d, tries %+v); want its 400, the group ended there", rec.Code, rec.Body, next.n, r.Tries)
-	}
-
-	if rec, r := ask("relayed"); rec.Code != 400 || next.n != 0 || len(r.Tries) != 1 {
-		t.Fatalf("a vendor saying it: %d %s (next asked %d, tries %+v); want its 400, the group ended there", rec.Code, rec.Body, next.n, r.Tries)
 	}
 }

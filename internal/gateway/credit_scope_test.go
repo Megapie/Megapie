@@ -3,7 +3,7 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -76,15 +76,7 @@ func TestAstronPointsExhaustedIsOutOfCredit(t *testing.T) {
 		if got := failure(429, b); got != failCredit {
 			t.Errorf("%s: %s, want %s", body, got, failCredit)
 		}
-		if readError(b).busy(429) {
-			t.Errorf("%s: waited for as a passing failure", body)
-		}
-		if _, again := readError(b).passing(429, http.Header{}, 0); again {
-			t.Errorf("%s: asked again of the same account", body)
-		}
-		if !moneySaid(b) {
-			t.Errorf("%s: not read as the account's money", body)
-		}
+		checkErrorOutput(t, 429, b)
 	}
 	for _, body := range []string{
 		`{"error":{"message":"Too many requests: rate limit points exhausted, retry in 10s"}}`,
@@ -114,7 +106,7 @@ func creditLeavesFreeModels(t *testing.T, refusal string) {
 	t.Cleanup(func() { allowances = old })
 
 	var mu sync.Mutex
-	var keys []string // the key each request for fake-1 came with
+	var keys, paid []string
 	up := testenv.FakeVendor(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var q struct {
 			Model string `json:"model"`
@@ -122,6 +114,9 @@ func creditLeavesFreeModels(t *testing.T, refusal string) {
 		b, _ := io.ReadAll(r.Body)
 		json.Unmarshal(b, &q)
 		if q.Model == "deepseek-v4-pro" {
+			mu.Lock()
+			paid = append(paid, r.Header.Get("Authorization"))
+			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(429)
 			io.WriteString(w, refusal)
@@ -173,24 +168,10 @@ func creditLeavesFreeModels(t *testing.T, refusal string) {
 			strings.NewReader(`{"model":"fakeco/`+model+`","messages":[{"role":"user","content":"hello"}]}`)))
 		return rec
 	}
-	if rec := ask("deepseek-v4-pro"); rec.Code != 429 {
+	if rec := ask("deepseek-v4-pro"); rec.Code != 429 || rec.Body.String() != refusal {
 		t.Fatalf("deepseek-v4-pro answered %d %s", rec.Code, rec.Body.String())
 	}
-	restingUntil.Lock()
-	var got []string
-	scoped := 0
-	for id, r := range restingUntil.note {
-		got = append(got, fmt.Sprintf("%s: %v by %s (%s)", id, time.Until(restingUntil.m[id]).Round(time.Minute), r.By, r.Why))
-		if r.Why == failCredit && strings.HasSuffix(id, "/deepseek-v4-pro") {
-			scoped++
-		} else {
-			defer t.Errorf("rests more than the model that costs credits: %s by %s (%s)", id, r.By, r.Why)
-		}
-	}
-	restingUntil.Unlock()
-	if scoped == 0 {
-		t.Fatalf("no rest of deepseek-v4-pro for its credits: %v", got)
-	}
+	restsNobody(t, "fakeco")
 
 	// the free model goes to the first account, as before its credits ran out
 	if rec := ask("fake-1"); rec.Code != 200 {
@@ -198,8 +179,8 @@ func creditLeavesFreeModels(t *testing.T, refusal string) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(keys) != 1 || keys[0] != "Bearer k1" {
-		t.Fatalf("fake-1 went with %v, want the first account's (k1); rests %v", keys, got)
+	if len(paid) != 1 || paid[0] != "Bearer k1" || len(keys) != 1 || keys[0] != "Bearer k1" {
+		t.Fatalf("paid %v free %v, want first account once each", paid, keys)
 	}
 }
 

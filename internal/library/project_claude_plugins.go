@@ -114,9 +114,6 @@ func (l *Library) syncProjectClaudePlugins(p *Project, fail func(what string, er
 	p.ClaudeWrote = mine
 	if len(mine) == 0 {
 		p.ClaudeWrote = nil
-		if len(p.Overrides) == 0 {
-			p.dropMadeFile(claudeSettingsRel)
-		}
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +17,6 @@ import (
 	"github.com/yetone/magpie/internal/testenv"
 )
 
-// A plugin account whose proxy is down, HTTP or SOCKS5, never reached its
-// vendor: as for a built-in's (TestProxyDownDoesNotRest), the next account
-// answers and the first isn't set aside.
 func TestPluginProxyDownDoesNotRest(t *testing.T) {
 	bun := testenv.Bun(t)
 	for _, scheme := range []string{"http", "socks5"} {
@@ -29,8 +27,9 @@ func TestPluginProxyDownDoesNotRest(t *testing.T) {
 			}
 			t.Setenv("MAGPIE_BUN", bun)
 			t.Cleanup(plugin.Settle)
-			// the proxy b goes through, which answers as the vendor
+			var directCalls atomic.Int32
 			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				directCalls.Add(1)
 				io.ReadAll(r.Body)
 				who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer fresh-r-")
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -40,6 +39,8 @@ func TestPluginProxyDownDoesNotRest(t *testing.T) {
 			defer good.Close()
 			down := deadAddr(t, good.Listener.Addr().String())
 			t.Setenv("FAKE_BASE", "http://vendor.invalid/v1")
+			t.Setenv("FAKE_DIRECT_BASE", good.URL)
+			t.Setenv("ALL_PROXY", scheme+"://"+down)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
@@ -65,22 +66,14 @@ func TestPluginProxyDownDoesNotRest(t *testing.T) {
 			if err := provider.SwitchLogin("fakeco", "a@fake"); err != nil {
 				t.Fatal(err)
 			}
-			p, err := provider.Find("fakeco")
-			if err != nil {
-				t.Fatal(err)
-			}
-			p.AccountProxies = map[string]string{"a@fake": scheme + "://" + down, "b@fake": good.URL}
-			if err := provider.Save(*p); err != nil {
-				t.Fatal(err)
-			}
 			s := New()
 			for i := 0; i < 2; i++ {
 				code, body := postAs(t, s, "", `{"model":"fakeco/fake-1","messages":[{"role":"user","content":"hi"}]}`)
-				if code != 200 || !strings.Contains(body, "from b") {
+				if code != 502 || !strings.Contains(body, down) || directCalls.Load() != 0 {
 					t.Fatalf("request %d: %d %s", i, code, body)
 				}
-				r := s.trace.routes[len(s.trace.routes)-1]
-				if len(r.Tries) != 2 {
+				r := lastRoute(s)
+				if len(r.Tries) != 1 {
 					t.Fatalf("request %d: tries %+v", i, r.Tries)
 				}
 				if f := r.Tries[0]; f.Fail != "proxy" || f.Rest != nil || !strings.Contains(f.Error, down) {

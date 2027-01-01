@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 
-	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -20,24 +19,14 @@ import (
 // the top level", #1493; for a root with no type, "schema must be a JSON
 // Schema of 'type: "object"', got 'type: "None"'"). xAI's own API gets
 // such a tool folded to an object root (provider.ObjectRoot) from the
-// start; any other upstream that refuses one is asked once more with them
-// folded, and so from then on for that model. An Anthropic Messages body is
+// start. An Anthropic Messages body is
 // folded from the start for every upstream, as one translated to Messages
 // is (objectSchema): a client that speaks Messages itself (ZCode, Claude
 // Code) had its tools sent as they came, and Claude behind Zed's
 // subscription refused every request whose tools had a oneOf at a root.
 
-// rootUnionRefusal is an upstream refusing a tool's parameters for a
-// union at their root.
-var rootUnionRefusal = lazyre.New(`(?i)tool parameter root must be an object type|does not support oneOf, allOf, or anyOf at the top level|schema must have type .object. and not have .oneOf.|schema must be a JSON Schema of .type: \\?"object\\?".`)
-
-// rootUnionRefused is how unfit remembers model refusing one.
-func rootUnionRefused(model string) string { return "root union\x00" + model }
-
-// foldsRoots reports whether p's requests for model go with their tools'
-// parameters folded to an object root.
-func (s *Server) foldsRoots(p provider.Provider, model string, proto provider.Protocol) bool {
-	return proto == provider.Anthropic || p.VendorHost() == "api.x.ai" || !s.fits(p.ID, rootUnionRefused(model), proto)
+func foldsRoots(p provider.Provider, proto provider.Protocol) bool {
+	return proto == provider.Anthropic || p.VendorHost() == "api.x.ai"
 }
 
 // objectRootsBody is a Chat, Responses or Messages body whose function

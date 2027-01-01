@@ -88,7 +88,7 @@ func valuation(ctx context.Context, nodes []instance) ([]*charge, error) {
 	defer provider.Hold()()
 	cost := usage.APICoster()
 	if f := usage.VisitWhole(time.Time{}, func(r usage.Record) {
-		if ctx.Err() != nil || r.IsReported() || r.Computer != "" || r.HandedOn {
+		if ctx.Err() != nil || r.IsReported() || r.Computer != "" || r.TriedOnly() {
 			return
 		}
 		n, ok := byProvider[r.Provider]

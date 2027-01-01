@@ -12,11 +12,9 @@ import (
 	"github.com/yetone/magpie/internal/testenv"
 )
 
-// TestProxyDownDoesNotRest (#381): a member whose proxy isn't listening
-// (127.0.0.1:1082 down, "proxyconnect tcp: … connection refused") never
-// reached its vendor. The next member answers, and the first isn't set
-// aside: it is asked first again as soon as the proxy is back, not after a
-// backoff that grew with every request made while it was down.
+// A member whose proxy isn't listening never reached its vendor. The
+// failure goes to the client, the next member is not asked, and the first
+// is not set aside: the next request asks it again.
 func TestProxyDownDoesNotRest(t *testing.T) {
 	for _, scheme := range []string{"http", "socks5"} {
 		t.Run(scheme, func(t *testing.T) {
@@ -31,25 +29,24 @@ func TestProxyDownDoesNotRest(t *testing.T) {
 			}))
 			t.Cleanup(up.Close)
 			down := deadAddr(t, up.Listener.Addr().String())
+			t.Setenv("ALL_PROXY", scheme+"://"+down)
 			for _, p := range []provider.Provider{
-				{ID: "a", Name: "A", Key: "ka", Models: []string{"m"}, Chat: "http://a.test/v1", Proxy: scheme + "://" + down},
+				{ID: "a", Name: "A", Key: "ka", Models: []string{"m"}, Chat: "http://a.test/v1"},
 				{ID: "b", Name: "B", Key: "kb", Models: []string{"m"}, Chat: up.URL + "/v1"},
 			} {
 				if err := provider.Save(p); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := provider.SaveGroup(provider.Group{Name: "Grok", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
 			for i := 0; i < 2; i++ {
-				code, body := postAs(t, s, "", `{"model":"group/grok","messages":[{"role":"user","content":"hi"}]}`)
-				if code != 200 || !strings.Contains(body, "from b") {
+				code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+				if code != 502 || !strings.Contains(body, down) || strings.Contains(body, "from b") {
 					t.Fatalf("request %d: %d %s", i, code, body)
 				}
-				r := s.trace.routes[len(s.trace.routes)-1]
-				if len(r.Tries) != 2 || r.Tries[0].ID != r.Order[0].ID || r.Order[0].Provider != "a" {
+				r := lastRoute(s)
+				if len(r.Tries) != 1 || len(r.Order) == 0 || r.Tries[0].ID != r.Order[0].ID || r.Order[0].Provider != "a" {
 					t.Fatalf("request %d: a wasn't asked first: %+v", i, r.Tries)
 				}
 				if f := r.Tries[0]; f.Fail != "proxy" || f.Rest != nil || !strings.Contains(f.Error, down) {

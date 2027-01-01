@@ -32,9 +32,7 @@ func TestRequestParsedOnceForItsReaders(t *testing.T) {
 	big := &scripted{replies: []reply{{200, "", chatOK}}}
 	roomyMember(t, "small", 32000, small)
 	roomyMember(t, "big", 1000000, big)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"small/m", "big/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "small/m", "big/m")
 	s := New()
 	var mu sync.Mutex
 	seen := map[string]int{}
@@ -50,7 +48,7 @@ func TestRequestParsedOnceForItsReaders(t *testing.T) {
 	}
 	parsedRead.Store(&f)
 	t.Cleanup(func() { parsedRead.Store(nil) })
-	body := longChatConversation(120)
+	body := strings.Replace(longChatConversation(120), `"model":"group/g"`, `"model":"auto/m"`, 1)
 	for i := range 2 {
 		if code, out := postAs(t, s, "", body); code != 200 {
 			t.Fatalf("%d %s", code, out)

@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -24,7 +26,7 @@ const siwcNotEligibleBody = `{"detail":"The ChatGPT user is not eligible for sub
 
 // siwcAccountsAt signs ChatGPT API accounts in (users, the first in use),
 // each with the token "at-<user>", asked at a server answering with up.
-func siwcAccountsAt(t *testing.T, users []string, up http.HandlerFunc) {
+func siwcAccountsAt(t *testing.T, users []string, up http.HandlerFunc) string {
 	t.Helper()
 	fresh(t)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(os.Getenv("HOME"), ".local", "share"))
@@ -50,6 +52,7 @@ func siwcAccountsAt(t *testing.T, users []string, up http.HandlerFunc) {
 	if err := os.WriteFile(filepath.Join(dir, "logins.json"), raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	return srv.URL + "/v1"
 }
 
 // siwcAnswer is a Responses stream that says text.
@@ -67,14 +70,7 @@ func siwcRefuse(w http.ResponseWriter) {
 	io.WriteString(w, siwcNotEligibleBody)
 }
 
-// A ChatGPT API account OpenAI won't let share its plan (zyh6036 on X:
-// every model 403 "The ChatGPT user is not eligible for subscription
-// sharing.") is out until the user checks it again: the request goes on to
-// the other account, and the one refused rests as ineligible, its row told
-// what that means and what works instead, and isn't asked again. Before,
-// it rested a minute as any 403, doubling to ten, and was asked, and
-// refused, every ten minutes for good, which OpenAI says not to do.
-func TestChatGPTAPINotEligibleRests(t *testing.T) {
+func TestChatGPTAPINotEligibleStaysOnSelectedAccount(t *testing.T) {
 	var asked []string
 	siwcAccountsAt(t, []string{"a@example.com", "b@example.com"}, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
@@ -92,34 +88,20 @@ func TestChatGPTAPINotEligibleRests(t *testing.T) {
 	})
 	s := New()
 	ask := `{"model":"chatgpt-api/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`
-	if code, out := sendTo(s, "/v1/chat/completions", ask); code != 200 || !strings.Contains(out, "from b") || !slices.Contains(asked, "a@example.com") {
-		t.Fatalf("the turn: %d %s, asked %v", code, out, asked)
-	}
-	const key = provider.ChatGPTAPIID + "@a@example.com"
-	rest, ok := restOf(key)
-	if !ok || rest.Why != failRestricted || rest.By != "ineligible" || rest.Vendor != "OpenAI" {
-		t.Fatalf("a's rest %+v %v, want ineligible by OpenAI", rest, ok)
-	}
-	if d := time.Until(rest.Until); d < disabledRest-time.Minute || d > disabledRest {
-		t.Fatalf("a rests %v, not %v", d, disabledRest)
-	}
-	if !strings.Contains(rest.Error, "not eligible for subscription sharing") || !strings.HasSuffix(rest.Error, " — "+provider.SIWCNotEligibleHint) {
-		t.Fatalf("a's row says %q", rest.Error)
-	}
-	if _, ok := restOf(provider.ChatGPTAPIID + "@b@example.com"); ok {
-		t.Fatal("b rests too")
-	}
-	for n := 0; n < 3; n++ {
+	for turn := 1; turn <= 3; turn++ {
 		asked = nil
-		if code, _ := sendTo(s, "/v1/chat/completions", ask); code != 200 || !slices.Equal(asked, []string{"b@example.com"}) {
-			t.Fatalf("turn %d: %d, asked %v", n, code, asked)
+		code, out := sendTo(s, "/v1/chat/completions", ask)
+		checkReply(t, code, out, 403, "not eligible for subscription sharing")
+		if !slices.Equal(asked, []string{"a@example.com"}) {
+			t.Fatalf("turn %d: %v", turn, asked)
+		}
+		if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Fail != failRestricted || r.Tries[0].Rest != nil {
+			t.Fatalf("tries %+v", r.Tries)
 		}
 	}
-	// over a restart it stays out, its row still saying why
-	restartRests()
-	if got, ok := restOf(key); !ok || got.By != "ineligible" || !got.Until.Equal(rest.Until) {
-		t.Fatalf("after a restart a rests %+v %v", got, ok)
-	}
+	const key = provider.ChatGPTAPIID + "@a@example.com"
+	checkNoAccountPenalty(t, key, provider.ChatGPTAPIID+"@b@example.com")
+
 }
 
 // siwcEchoedBody is OpenAI's 400 for a value it doesn't take, which quotes
@@ -153,9 +135,6 @@ func TestChatGPTAPINotEligibleWordsEchoedRestNothing(t *testing.T) {
 	}
 }
 
-// The last account left, refused so, tells the agent OpenAI's words and
-// what they mean, the request after it too without asking OpenAI again;
-// checked again on its row, it is asked.
 func TestChatGPTAPINotEligibleAlone(t *testing.T) {
 	n, back := 0, false
 	siwcAccountsAt(t, []string{"a@example.com"}, func(w http.ResponseWriter, r *http.Request) {
@@ -172,53 +151,49 @@ func TestChatGPTAPINotEligibleAlone(t *testing.T) {
 		siwcRefuse(w)
 	})
 	s := New()
-	for _, ask := range []struct{ path, body string }{
+	for i, ask := range []struct{ path, body string }{
 		{"/v1/chat/completions", `{"model":"chatgpt-api/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`},
 		{"/v1/messages", `{"model":"chatgpt-api/gpt-6.3-astra","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
 		{"/v1/responses", `{"model":"chatgpt-api/gpt-6.3-astra","stream":true,"input":"hi"}`},
 	} {
 		code, out := sendTo(s, ask.path, ask.body)
-		if code != 403 || !strings.Contains(out, "not eligible for subscription sharing") || !strings.Contains(out, "ChatGPT subscription instead") {
+		if code != 403 || !strings.Contains(out, "not eligible for subscription sharing") || n != i+1 {
 			t.Fatalf("%s: %d %s", ask.path, code, out)
 		}
 	}
-	if n != 1 {
-		t.Fatalf("OpenAI asked %d times, want once", n)
-	}
-	if !s.Unrest(provider.ChatGPTAPIID + "@a@example.com") {
-		t.Fatal("rest not lifted")
-	}
+	checkNoAccountPenalty(t, provider.ChatGPTAPIID+"@a@example.com")
 	back = true
-	if code, out := sendTo(s, "/v1/chat/completions", `{"model":"chatgpt-api/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`); code != 200 || !strings.Contains(out, "back") {
+	if code, out := sendTo(s, "/v1/chat/completions", `{"model":"chatgpt-api/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`); n != 4 || code != 200 || !strings.Contains(out, "back") {
 		t.Fatalf("checked again: %d %s", code, out)
 	}
 }
 
-// A routing group goes on to its next member past a ChatGPT API account
-// refused so.
-func TestChatGPTAPINotEligibleGroupMovesOn(t *testing.T) {
-	siwcAccountsAt(t, []string{"a@example.com"}, func(w http.ResponseWriter, r *http.Request) {
+func TestChatGPTAPINotEligibleDoesNotMoveWithinGroup(t *testing.T) {
+	endpoint := siwcAccountsAt(t, []string{"a@example.com"}, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		siwcRefuse(w)
 	})
+	var otherCalls atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherCalls.Add(1)
 		io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"x","choices":[{"index":0,"message":{"role":"assistant","content":"from the key"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
 	}))
 	t.Cleanup(other.Close)
-	if err := provider.Save(provider.Provider{ID: "k", Name: "K", Key: "sk-k", Models: []string{"m"}, Chat: other.URL + "/v1"}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "k", Name: "K", Key: "sk-k", Models: []string{"gpt-6.3-astra"}, Chat: other.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "g", Members: []string{"chatgpt-api/gpt-6.3-astra", "k/m"}, Routing: provider.Ordered}); err != nil {
+	if err := catalog.SaveLive(provider.ChatGPTAPIID, endpoint, []catalog.Model{{ID: "gpt-6.3-astra"}}); err != nil {
 		t.Fatal(err)
 	}
+	orderedTestGroup(t, "gpt-6.3-astra", "chatgpt-api/gpt-6.3-astra", "k/gpt-6.3-astra")
 	s := New()
-	code, out := sendTo(s, "/v1/chat/completions", `{"model":"group/g","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(out, "from the key") {
+	code, out := sendTo(s, "/v1/chat/completions", `{"model":"auto/gpt-6.3-astra","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 403 || !strings.Contains(out, "not eligible for subscription sharing") || otherCalls.Load() != 0 {
 		t.Fatalf("%d %s", code, out)
 	}
-	if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRestricted {
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Fail != failRestricted {
 		t.Fatalf("tries %+v", r.Tries)
 	}
 }
@@ -251,9 +226,6 @@ func TestChatGPTAPINotEligibleScoped(t *testing.T) {
 		text := readError([]byte(c.body))
 		if got := text.failureOf(&c.c, c.status) == failRestricted; got != c.want {
 			t.Errorf("%s %d %s: restricted %v, want %v", c.c.p.ID, c.status, c.body, got, c.want)
-		}
-		if c.want && readError([]byte(c.body)).riskRefused(&c.c, c.status, nil) {
-			t.Errorf("%s %d %s walls off the provider's other accounts", c.c.p.ID, c.status, c.body)
 		}
 	}
 }

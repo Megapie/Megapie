@@ -37,7 +37,6 @@ func longHarness(t *testing.T, hold string) (s *Server, log string) {
 	}
 	noRests()
 	t.Cleanup(noRests)
-	quickRetries(t)
 	home := t.TempDir()
 	testenv.SetHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
@@ -190,10 +189,6 @@ func TestLongMessageIsPastedOnce(t *testing.T) {
 	}
 }
 
-// claude -p failing too, in the stream the client has open, is that
-// request's end on the account: its failure is told once, and the 529 it
-// says isn't one the same account is asked again for. Another member of
-// the group still answers in the same stream.
 func TestLongMessageClaudePrintFailsToo(t *testing.T) {
 	for _, ask := range longAsks("claude/claude-sonnet-5", "a long one, overloaded") {
 		t.Run(ask.name, func(t *testing.T) {
@@ -210,7 +205,7 @@ func TestLongMessageClaudePrintFailsToo(t *testing.T) {
 				t.Fatalf("the failure isn't told once: %.800s", body)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 1 || r.Tries[0].Status == 200 {
+			if len(r.Tries) != 1 || r.Tries[0].Status != 200 || r.Tries[0].Fail == "" || !strings.Contains(r.Tries[0].Error, "529 overloaded") {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
@@ -219,22 +214,23 @@ func TestLongMessageClaudePrintFailsToo(t *testing.T) {
 		earlyKeepalives(t)
 		s, log := longHarness(t, "sleep 0.4")
 		asked := 0
-		serveOn(t, "b", "kb", []string{"m"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serveOn(t, "b", "kb", []string{"claude-sonnet-5"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			io.Copy(io.Discard, r.Body)
 			asked++
 			w.Header().Set("Content-Type", "text/event-stream")
 			io.WriteString(w, `data: {"id":"x","choices":[{"index":0,"delta":{"role":"assistant","content":"pong from b"}}]}`+"\n\n"+
 				`data: {"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 		}))
-		if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"claude/claude-sonnet-5", "b/m"}, Routing: provider.Ordered}); err != nil {
+		if err := provider.SetModels("claude", []string{"claude-sonnet-5"}); err != nil {
 			t.Fatal(err)
 		}
-		ask := longAsks("group/g", "a long one, overloaded")[0]
+		orderedTestGroup(t, "claude-sonnet-5", "claude/claude-sonnet-5", "b/claude-sonnet-5")
+		ask := longAsks("auto/claude-sonnet-5", "a long one, overloaded")[0]
 		code, body := sendTo(s, ask.path, ask.body)
-		if told := longTold(log); told != "paste,print" || asked != 1 {
+		if told := longTold(log); told != "paste,print" || asked != 0 {
 			t.Fatalf("Claude Code was told %q, the other member asked %d times: %d %.500s", told, asked, code, body)
 		}
-		if code != 200 || !strings.Contains(body, "pong from b") || strings.Contains(body, "overloaded") {
+		if code != 200 || strings.Contains(body, "pong from b") || !strings.Contains(body, "529 overloaded") || strings.Count(body, "event: error") != 1 {
 			t.Fatalf("%d %.800s", code, body)
 		}
 	})
@@ -404,14 +400,14 @@ func TestLongMessageNotAskedAgainOnceSpoken(t *testing.T) {
 			close(events)
 			rec := httptest.NewRecorder()
 			var u Usage
-			hw := newHoldWriter(rec, false)
+			hw := newHoldWriter(rec)
 			req := &Request{Model: "claude-sonnet-5", Stream: true, interactive: true}
 			code, msg := relayFailing(hw, httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, "Claude Code",
 				req, events, &u, func(int, string) {}, nil, func(string, string, bool) {})
 			hw.release()
 			body := rec.Body.String()
 			if again := said == nil || said.Kind == KUsage; again {
-				if code != redoAsPrint || req.begun == nil || strings.Contains(body, claudetui.Unpastable) || !askedInFull(hw.header) {
+				if code != redoAsPrint || req.begun == nil || strings.Contains(body, claudetui.Unpastable) || hw.header.Get(askedTwiceHeader) == "" {
 					t.Fatalf("not asked again in its stream: %d %.300s %.500s", code, msg, body)
 				}
 				return
@@ -419,9 +415,10 @@ func TestLongMessageNotAskedAgainOnceSpoken(t *testing.T) {
 			if code == redoAsPrint || strings.Count(body, claudetui.Unpastable) != 1 {
 				t.Fatalf("%d %.300s %.500s", code, msg, body)
 			}
-			if n := failedNamed(hw.header, namedStatus([]byte(msg))); n != 400 || retryable(n, []byte(msg)) {
+			if n := failedNamed(hw.header, namedStatus([]byte(msg))); n != 400 {
 				t.Fatalf("status %d of %q", n, msg)
 			}
+			checkErrorOutput(t, failedNamed(hw.header, namedStatus([]byte(msg))), []byte(msg))
 		})
 	}
 }

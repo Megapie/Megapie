@@ -3,6 +3,7 @@ package proc
 import (
 	"context"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -19,20 +20,29 @@ type Kin struct {
 func Family(ctx context.Context) ([]Kin, error) { return family(ctx) }
 
 // EndTrees ends the processes match picks from every process this user
-// can see, each with all it started, and says how many match picked. A
+// can see, each with all it started, and says how many it ended. A
 // process under one already picked goes with that one; magpie and what it
 // runs under are never picked. It is how a turned-off MCP server's
 // processes go when the agent that started them keeps running (#3885).
-func EndTrees(ctx context.Context, match func(args string) bool) (int, error) {
+// Anyone may run the same command line, so one is ended only when from
+// takes the program that started it, as that one's own command line names
+// it, and never when that can't be told.
+func EndTrees(ctx context.Context, match func(args string) bool, from func(program string) bool) (int, error) {
 	ps, err := family(ctx)
 	if err != nil {
 		return 0, err
 	}
-	picked := picks(ps, match, os.Getpid())
-	for _, pid := range picked {
+	n := 0
+	for _, pid := range picks(ps, match, os.Getpid()) {
+		i := slices.IndexFunc(ps, func(p Kin) bool { return p.PID == pid })
+		parent := argv(ps[i].PPID)
+		if len(parent) == 0 || !from(parent[0]) {
+			continue
+		}
 		endFamily(pid, under(ps, pid))
+		n++
 	}
-	return len(picked), nil
+	return n, nil
 }
 
 // parseFamily reads lines of "pid ppid command line", as ps prints them.

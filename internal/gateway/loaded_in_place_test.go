@@ -251,15 +251,15 @@ func TestLoadedToolsThroughTheGateway(t *testing.T) {
 	}
 	srv := dialAll(up)
 	for i := range 2 {
-		if code, out := postTo(t, srv, "/v1/messages", tsRequests[1]); code != 200 {
+		if code, out := postTo(t, srv, "/v1/messages", tsRequests[1]); code != 400 || !strings.Contains(out, "Invalid value: 'additional_tools'") {
 			t.Fatalf("try %d: status %d: %s", i, code, out)
 		}
 		got := gjson.ParseBytes(f.got)
-		if strings.Contains(got.Raw, "additional_tools") || len(got.Get("tools").Array()) != 3 {
-			t.Fatalf("refused, asked again as before: %s", got.Raw)
+		if !strings.Contains(got.Raw, "additional_tools") || strings.Join(tsNames(got.Get("tools")), ",") != "Bash,ToolSearch" {
+			t.Fatalf("changed tools: %s", got.Raw)
 		}
 	}
-	if f.calls != 3 {
-		t.Fatalf("calls = %d, want the refused one, its retry, and the next without the item", f.calls)
+	if f.calls != 2 {
+		t.Fatalf("calls = %d, want one per request", f.calls)
 	}
 }

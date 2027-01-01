@@ -59,14 +59,6 @@ func (g *glmKeys) took() []string {
 	return out
 }
 
-// A GLM Coding Plan's key on the zhipu or zai preset left at its first
-// plan, Pay as you go (@cleverpigo on X: "glm coding plan放在codex里显示余额不足"):
-// Claude Code works, its Anthropic endpoint being the plan's too, and
-// Codex was refused 429 1113 at /api/paas/v4. Its request is asked again
-// at /api/coding/paas/v4 and answered, and the provider moves to the
-// plan's endpoints, so the next goes there first. A pay-as-you-go key with
-// a balance stays at /api/paas/v4 and is never sent to the plan's; one
-// with neither is told what to change.
 func TestGLMCodingPlanKeyAtPayAsYouGo(t *testing.T) {
 	for _, tc := range []struct{ preset, host string }{
 		{"zhipu", "open.bigmodel.cn"},
@@ -75,7 +67,6 @@ func TestGLMCodingPlanKeyAtPayAsYouGo(t *testing.T) {
 		t.Run(tc.preset, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 			t.Setenv("XDG_CACHE_HOME", t.TempDir())
-			// ids of their own per plan: a refused key rests by its id
 			add := func(id, key string) {
 				t.Helper()
 				id = tc.preset + "-" + id
@@ -116,23 +107,22 @@ func TestGLMCodingPlanKeyAtPayAsYouGo(t *testing.T) {
 				return *p
 			}
 
-			// the plan's key: answered, by the plan's endpoint
-			if rec := codex("plan"); rec.Code != 200 {
+			original := stored("plan")
+			if rec := codex("plan"); rec.Code != 429 || rec.Body.String() != zhipuNoBalance {
 				t.Fatalf("plan key: %d %s", rec.Code, rec.Body)
 			}
-			if got := fake.took(); len(got) != 2 || got[0] != tc.host+"/api/paas/v4/chat/completions" || got[1] != tc.host+"/api/coding/paas/v4/chat/completions" {
-				t.Errorf("plan key asked %v, want pay as you go then the plan's endpoint", got)
+			if got := fake.took(); len(got) != 1 || got[0] != tc.host+"/api/paas/v4/chat/completions" {
+				t.Fatalf("unexpected endpoints: %v", got)
 			}
 			p := stored("plan")
-			if p.Chat != "https://"+tc.host+"/api/coding/paas/v4" || p.Responses != "https://"+tc.host+"/api/v1" || p.Anthropic != "https://"+tc.host+"/api/anthropic" {
-				t.Errorf("plan provider not moved to the Coding Plan's endpoints: chat %s responses %s anthropic %s", p.Chat, p.Responses, p.Anthropic)
+			if p.Chat != original.Chat || p.Responses != original.Responses || p.Anthropic != original.Anthropic {
+				t.Errorf("provider endpoints changed: chat %s responses %s anthropic %s", p.Chat, p.Responses, p.Anthropic)
 			}
-			// and from then on the plan's own endpoints are asked first
-			if rec := ask("/v1/chat/completions", `{"model":"`+tc.preset+`-plan/glm-5.1","messages":[{"role":"user","content":"Say pong"}]}`); rec.Code != 200 {
+			if rec := ask("/v1/chat/completions", `{"model":"`+tc.preset+`-plan/glm-5.1","messages":[{"role":"user","content":"Say pong"}]}`); rec.Code != 429 || rec.Body.String() != zhipuNoBalance {
 				t.Fatalf("plan key again: %d %s", rec.Code, rec.Body)
 			}
-			if got := fake.took(); len(got) != 1 || got[0] != tc.host+"/api/coding/paas/v4/chat/completions" {
-				t.Errorf("plan key asked %v the second time, want the plan's endpoint alone", got)
+			if got := fake.took(); len(got) != 1 || got[0] != tc.host+"/api/paas/v4/chat/completions" {
+				t.Errorf("plan key asked %v the second time, want the configured endpoint alone", got)
 			}
 
 			// a pay-as-you-go key with a balance: where it was
@@ -146,16 +136,19 @@ func TestGLMCodingPlanKeyAtPayAsYouGo(t *testing.T) {
 				t.Errorf("payg provider moved: chat %s responses %s", p.Chat, p.Responses)
 			}
 
-			// neither: refused, saying what to change
 			rec := codex("broke")
-			if rec.Code == 200 {
-				t.Fatalf("broke key answered: %s", rec.Body)
+			if got := fake.took(); rec.Code != 429 || rec.Body.String() != zhipuNoBalance || len(got) != 1 || got[0] != tc.host+"/api/paas/v4/chat/completions" {
+				t.Errorf("broke key: %d %s got %v", rec.Code, rec.Body, got)
 			}
-			msg := gjson.Get(rec.Body.String(), "error.message").String()
-			for _, want := range []string{"余额不足", "https://" + tc.host + "/api/paas/v4", "https://" + tc.host + "/api/coding/paas/v4", "Coding Plan", "top up"} {
-				if !strings.Contains(msg, want) {
-					t.Errorf("broke key's error %q doesn't say %q", msg, want)
-				}
+			p.Chat = "https://" + tc.host + "/api/coding/paas/v4"
+			if err := provider.Save(p); err != nil {
+				t.Fatal(err)
+			}
+			if rec := codex("plan"); rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+				t.Fatalf("explicit coding endpoint: %d %s", rec.Code, rec.Body)
+			}
+			if got := fake.took(); len(got) != 1 || got[0] != tc.host+"/api/coding/paas/v4/chat/completions" {
+				t.Fatalf("coding endpoint asked %v", got)
 			}
 			if p := stored("broke"); p.Chat != "https://"+tc.host+"/api/paas/v4" {
 				t.Errorf("broke provider moved to %s", p.Chat)

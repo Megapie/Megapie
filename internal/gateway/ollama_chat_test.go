@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/tidwall/gjson"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // ollamaUpstream is a Chat Completions provider that keeps each request
@@ -178,6 +180,43 @@ func TestOllamaChatWhole(t *testing.T) {
 	w = ollamaCall(t, h, "/api/chat", `{"model":"plan/seer","messages":[{"role":"user","content":"hi"}],"stream":false,"think":false}`)
 	if r := gjson.Parse(w.Body.String()); w.Code != 200 || r.Get("message.thinking").Exists() || r.Get("message.content").String() != "whole answer" {
 		t.Errorf("think false: %d %s", w.Code, w.Body)
+	}
+}
+
+// Two tools called at once, the first of which gave an image: each call is
+// answered by what its own tool gave, and the image reaches the model, whose
+// API takes images in a tool's result (Messages) or not (Chat).
+func TestOllamaToolImageKeepsEveryResult(t *testing.T) {
+	ask := `{"model":"fake/m1","stream":false,"messages":[{"role":"user","content":"look and list"},` +
+		`{"role":"assistant","content":"","tool_calls":[{"function":{"name":"shot","arguments":{}}},{"function":{"name":"ls","arguments":{}}}]},` +
+		`{"role":"tool","tool_name":"shot","content":"the screen","images":["` + catPNG + `"]},` +
+		`{"role":"tool","tool_name":"ls","content":"a.go b.go"}]}`
+	sent := translated(t, provider.Chat, "/api/chat", ask)
+	calls := gjson.Get(sent, "messages.1.tool_calls.#.id").Array()
+	for at, want := range map[string]string{
+		"messages.#":                           "5",
+		"messages.2.tool_call_id":              calls[0].String(),
+		"messages.3.tool_call_id":              calls[1].String(),
+		"messages.3.content":                   "a.go b.go",
+		"messages.4.role":                      "user",
+		"messages.4.content.#.image_url.url|0": "data:image/png;base64," + catPNG,
+	} {
+		if got := gjson.Get(sent, at).String(); got != want {
+			t.Errorf("Chat: %s = %q, want %q: %s", at, got, want, sent)
+		}
+	}
+	if got := gjson.Get(sent, "messages.2.content").String(); !strings.HasPrefix(got, "the screen") {
+		t.Errorf("Chat: the first result is %q", got)
+	}
+	sent = translated(t, provider.Anthropic, "/api/chat", ask)
+	for at, want := range map[string]string{
+		"messages.2.content.0.content.#(type==\"image\").source.data": catPNG,
+		"messages.2.content.0.content.0.text":                         "the screen",
+		"messages.2.content.1.content":                                "a.go b.go",
+	} {
+		if got := gjson.Get(sent, at).String(); got != want {
+			t.Errorf("Messages: %s = %q, want %q: %s", at, got, want, sent)
+		}
 	}
 }
 

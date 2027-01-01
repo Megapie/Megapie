@@ -261,7 +261,12 @@ func (s *Server) drawWorkBuddy(ctx context.Context, p provider.Provider, model s
 		}
 	}
 	req := wbImageBody(target, d)
-	gpt := strings.Contains(strings.ToLower(target), "gpt-image")
+	if gpt := strings.Contains(strings.ToLower(target), "gpt-image"); !gpt || d.Markup != nil {
+		// GPT Image takes a mask there, and no markup layer
+		if err := d.layerRefusal(target); err != nil {
+			return drawn{}, http.StatusBadRequest, err
+		}
+	}
 	url := strings.TrimRight(p.Base(provider.Chat), "/") + "/images/generations"
 	if len(d.Images) > 0 {
 		var imgs []string
@@ -269,7 +274,7 @@ func (s *Server) drawWorkBuddy(ctx context.Context, p provider.Provider, model s
 			imgs = append(imgs, pic.dataURL())
 		}
 		req["image"] = imgs
-		if gpt && d.Mask != nil {
+		if d.Mask != nil {
 			req["mask"] = d.Mask.dataURL()
 		}
 		url = strings.TrimRight(p.Base(provider.Chat), "/") + "/images/edits"

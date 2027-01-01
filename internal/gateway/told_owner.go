@@ -109,7 +109,6 @@ func init() {
 	provider.OnRenewed(func(agent, user string) { relayTold("renewed", agent, user) })
 	provider.OnStarted(func(agent, user string) { relayTold("started", agent, user) })
 	provider.OnCredits(func(agent, user string) { relayTold("credits", agent, user) })
-	provider.OnPlan(func(agent, user string) { relayTold("plan", agent, user) })
 	provider.OnEased(relayEased)
 	provider.OnMoved(func(agent, user string, was []time.Time) {
 		relayWord(map[string]any{"told": "moved", "agent": agent, "user": user, "was": was})
@@ -283,8 +282,6 @@ func (s *Server) toldAsked(w http.ResponseWriter, r *http.Request) {
 		restarted(in.Agent, in.User)
 	case "credits":
 		creditsKnown(in.Agent, in.User)
-	case "plan":
-		planChanged(in.Agent, in.User)
 	case "moved":
 		windowMoved(in.Agent, in.User, in.Was)
 	default:

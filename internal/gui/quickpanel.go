@@ -22,15 +22,15 @@ func PanelCost(amount float64) string {
 	return usage.FormatCost(amount, currency, rate)
 }
 
-func CachedPanelAllowances(focus string) []provider.SubscriptionQuota {
+func CachedPanelAllowances() []provider.SubscriptionQuota {
 	cards := provider.CachedCards(time.Now())
 	if len(cards) == 0 {
 		return nil
 	}
-	return panelQuotas(cards, focus)
+	return panelQuotas(cards)
 }
 
-func PanelAllowances(ctx context.Context, focus string, all bool, id, user string) ([]provider.SubscriptionQuota, error) {
+func PanelAllowances(ctx context.Context, all bool, id, user string) ([]provider.SubscriptionQuota, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	provider.UsageSeen()
@@ -48,10 +48,10 @@ func PanelAllowances(ctx context.Context, focus string, all bool, id, user strin
 		}
 		cards = provider.Quotas(ctx)
 	}
-	return panelQuotas(cards, focus), errors.Join(err, ctx.Err())
+	return panelQuotas(cards), errors.Join(err, ctx.Err())
 }
 
-func panelQuotas(qs []provider.SubscriptionQuota, focus string) []provider.SubscriptionQuota {
+func panelQuotas(qs []provider.SubscriptionQuota) []provider.SubscriptionQuota {
 	prefs := settings.Ref()
 	lang := TrayLanguage(prefs.Lang)
 	qs = provider.InProviderOrder(qs)
@@ -63,15 +63,15 @@ func panelQuotas(qs []provider.SubscriptionQuota, focus string) []provider.Subsc
 	for _, c := range spendCaps(time.Now(), nil) {
 		cards = append(cards, c.trayCard(lang))
 	}
-	return panelCards(cards, prefs, focus)
+	return panelCards(cards, prefs)
 }
 
-func panelCards(cards []provider.SubscriptionQuota, prefs *settings.Settings, focus string) []provider.SubscriptionQuota {
+func panelCards(cards []provider.SubscriptionQuota, prefs *settings.Settings) []provider.SubscriptionQuota {
 	cards, _ = provider.FoldShared(cards)
 	now := time.Now()
 	shown := make([]provider.SubscriptionQuota, 0, len(cards))
 	for _, q := range cards {
-		if q.Off && provider.QuotaCardID(q) != focus {
+		if q.Off {
 			continue
 		}
 		had := len(q.Windows) > 0
@@ -100,9 +100,6 @@ func panelCards(cards []provider.SubscriptionQuota, prefs *settings.Settings, fo
 		if q.Provider == "" {
 			return true
 		}
-		if provider.QuotaCardID(q) == focus {
-			return false
-		}
 		if strings.HasPrefix(q.Provider, "spend:") {
 			return slices.Contains(prefs.UsageCardsHidden, q.Provider+"|spend")
 		}
@@ -120,9 +117,6 @@ func panelCards(cards []provider.SubscriptionQuota, prefs *settings.Settings, fo
 		return min(rank[q.Provider], rank[host])
 	}
 	group := func(q provider.SubscriptionQuota) int {
-		if focus != "" && provider.QuotaCardID(q) == focus {
-			return -1
-		}
 		if strings.HasPrefix(q.Provider, "spend:") {
 			return 3
 		}

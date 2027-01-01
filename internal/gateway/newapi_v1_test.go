@@ -57,11 +57,7 @@ func newAPISite(t *testing.T) (*httptest.Server, func() []string) {
 	}
 }
 
-// sarosaka1023 on X: a relay added at its root, without the /v1 its API
-// is under. Each request met its site's page and failed 502. It is asked
-// again under /v1, answered there, and the base is saved with it, so the
-// next request goes there at once.
-func TestRelayRootAskedUnderV1(t *testing.T) {
+func TestRelayRootDoesNotMoveToV1(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Chat, provider.Responses} {
 		for _, stream := range []bool{false, true} {
 			name := string(proto)
@@ -82,16 +78,16 @@ func TestRelayRootAskedUnderV1(t *testing.T) {
 				}
 				s := New()
 				rec := askOn(s, proto, "relay/m", stream)
-				if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from b") {
+				if rec.Code != 502 || !strings.Contains(rec.Body.String(), "New API") || len(asked()) != 1 || strings.HasPrefix(asked()[0], "/v1/") {
 					t.Fatalf("%d %s (asked %v)", rec.Code, rec.Body, asked())
 				}
 				q, _ := provider.Find("relay")
-				if q.Base(proto) != up.URL+"/v1" {
+				if q.Base(proto) != up.URL {
 					t.Fatalf("base %q", q.Base(proto))
 				}
 				n := len(asked())
 				rec = askOn(s, proto, "relay/m", stream)
-				if rec.Code != 200 || len(asked()) != n+1 || !strings.HasPrefix(asked()[n], "/v1/") {
+				if rec.Code != 502 || len(asked()) != n+1 || asked()[n] != asked()[0] || !strings.Contains(rec.Body.String(), "New API") {
 					t.Fatalf("again: %d %s (asked %v)", rec.Code, rec.Body, asked())
 				}
 			})
@@ -99,19 +95,25 @@ func TestRelayRootAskedUnderV1(t *testing.T) {
 	}
 }
 
-// A key the API under /v1 refuses moves nothing: its 401 is the answer,
-// saying where the API is.
-func TestRelayRootRefusedSaysV1(t *testing.T) {
+func TestRelayRootOnlyUsesV1WhenConfigured(t *testing.T) {
 	fresh(t)
-	up, _ := newAPISite(t)
+	up, asked := newAPISite(t)
 	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "sk-bad", Models: []string{"m"}, Chat: up.URL}); err != nil {
 		t.Fatal(err)
 	}
 	rec := askOn(New(), provider.Chat, "relay/m", false)
-	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "无效的令牌") || !strings.Contains(rec.Body.String(), "set the Base URL to "+up.URL+"/v1") {
+	if rec.Code != 502 || len(asked()) != 1 || !strings.Contains(rec.Body.String(), "New API") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	if q, _ := provider.Find("relay"); q.Chat != up.URL {
 		t.Fatalf("base moved to %q", q.Chat)
 	}
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "sk-bad", Models: []string{"m"}, Chat: up.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	rec = askOn(New(), provider.Chat, "relay/m", false)
+	if rec.Code != 401 || rec.Body.String() != `{"error":{"message":"无效的令牌","type":"new_api_error"}}` || len(asked()) != 2 || asked()[1] != "/v1/chat/completions" {
+		t.Fatalf("explicit v1: %d %s asked %v", rec.Code, rec.Body, asked())
+	}
+
 }

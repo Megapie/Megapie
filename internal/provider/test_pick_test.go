@@ -3,7 +3,10 @@ package provider
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -191,24 +194,26 @@ func TestModelTestOnAnAccountOff(t *testing.T) {
 	}
 }
 
-// A test pinned to or routed to one of a provider's keys goes through that
-// key's own proxy (AccountProxies), not the first key's that TestModels set
-// for the provider (#10484).
-func TestModelTestPinnedToAKeyGoesThroughItsProxy(t *testing.T) {
+func TestModelTestUsesTheSelectedKeyThroughSystemProxy(t *testing.T) {
 	probeHome(t)
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
-		t.Setenv(k, "")
-	}
+	var mu sync.Mutex
+	var calls []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls = append(calls, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Write([]byte("{}"))
+	}))
+	t.Cleanup(proxy.Close)
+	useSystemProxy(t, proxy.URL)
 	oldT := http.DefaultClient.Transport
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.Proxy = netproxy.Func
 	http.DefaultClient.Transport = netproxy.Dispatch(tr)
 	t.Cleanup(func() { http.DefaultClient.Transport = oldT })
-	proxyA, sawA := recordingProxy(t)
-	proxyB, sawB := recordingProxy(t)
 	if err := Save(Provider{ID: "relay", Name: "Relay", Chat: "http://relay.invalid/v1",
 		Key: "sk-a", Keys: []KeyAccount{{Key: "sk-b"}}, Models: []string{"m"},
-		AccountProxies: map[string]string{keyID("sk-a"): proxyA.URL, keyID("sk-b"): proxyB.URL}}); err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
 	p, err := Find("relay")
@@ -216,17 +221,13 @@ func TestModelTestPinnedToAKeyGoesThroughItsProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.TestModels(TestOn(context.Background(), keyID("sk-b")), []string{"m"})
-	if a, b := sawA(), sawB(); len(a) != 0 || len(b) != 1 {
-		t.Fatalf("a test pinned to the second key went through the first key's proxy %q and the second's %q, want the second's alone", a, b)
-	}
 	p.TestModels(TestOn(context.Background(), keyID("sk-a")), []string{"m"})
-	if a, b := sawA(), sawB(); len(a) != 1 || len(b) != 1 {
-		t.Fatalf("a test pinned to the first key went through the first key's proxy %q and the second's %q, want one each in all", a, b)
-	}
 	// unpinned test routed to the second key via keySeeing (first key barred from m)
 	p.AccountModels = map[string][]string{keyID("sk-a"): {"other"}}
 	p.TestModels(context.Background(), []string{"m"})
-	if a, b := sawA(), sawB(); len(a) != 1 || len(b) != 2 {
-		t.Fatalf("an unpinned test routed to the second key went through proxy A %q and proxy B %q, want 1 and 2", a, b)
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"Bearer sk-b", "Bearer sk-a", "Bearer sk-b"}; !slices.Equal(calls, want) {
+		t.Fatalf("system proxy received %v, want %v", calls, want)
 	}
 }

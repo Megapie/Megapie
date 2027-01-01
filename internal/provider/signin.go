@@ -27,10 +27,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/redact"
-	"github.com/yetone/magpie/internal/settings"
+
 	"github.com/yetone/magpie/internal/signinpage"
 )
 
@@ -104,9 +103,6 @@ type SignInState struct {
 	// Code sends it to Claude's success page either way), so the window
 	// says which step failed (YaCo on Discord).
 	AfterPage bool `json:"afterPage,omitempty"`
-	// Proxy is the one the sign-in goes through ("" the global one,
-	// "direct" none): the one the account's requests will (#1663)
-	Proxy string `json:"proxy,omitempty"`
 }
 
 type signInFlow struct {
@@ -146,13 +142,6 @@ type signInFlow struct {
 	// kept is the account stored (keep): a cancel after it is too late
 	kept bool
 	done chan struct{}
-
-	// proxy is the one the sign-in's requests go through, as netproxy.With
-	// takes it: the one the account's will go through once it is signed in
-	// (ProxyOfLogin), or the one picked for it (chosen), which is kept as
-	// the account's once it is done (#1663)
-	proxy  string
-	chosen bool
 	// user is the account signed in to again, "" for a new one
 	user string
 	// away is a sign-in for a browser on another computer (SignInOptions)
@@ -162,12 +151,7 @@ type signInFlow struct {
 // SignInOptions are a sign-in's choices beyond its subscription.
 type SignInOptions struct {
 	Site string // where to sign in, for one with more than one (StartSignInAt)
-	// Proxy is the one to sign in through, as netproxy.With takes it ("" the
-	// global one, "direct" none, or its address); nil for the one the
-	// account's requests would go through. Picked, it is kept as the
-	// account's own once the sign-in is done.
-	Proxy *string
-	// User is the account signed in to again, for the proxy it goes through
+	// User is the account being signed in again.
 	User string
 	// Away is a sign-in whose page is opened on another computer: a Claude
 	// one is given the link whose page shows a code to paste back, not the
@@ -176,12 +160,9 @@ type SignInOptions struct {
 	Away bool
 }
 
-// via is ctx for the sign-in's requests: through its proxy, so the vendor
-// sees an account signed in from where its requests will come from, not
-// signed in through the global proxy and used through its own (#1663).
-// It carries the sign-in too, for keepLogin.
+// via carries the sign-in for keepLogin.
 func (s *signInFlow) via(ctx context.Context) context.Context {
-	return context.WithValue(netproxy.With(ctx, s.proxy), signInKey{}, s)
+	return context.WithValue(ctx, signInKey{}, s)
 }
 
 type signInKey struct{}
@@ -219,21 +200,6 @@ func (s *signInFlow) keep(store func() error) error {
 	return nil
 }
 
-// pickProxy sets the proxy a sign-in to agent goes through.
-func (s *signInFlow) pickProxy(agent string, o SignInOptions) error {
-	s.user = strings.TrimSpace(o.User)
-	s.proxy = ProxyOfLogin(agent, s.user)
-	if o.Proxy == nil {
-		return nil
-	}
-	p := strings.TrimSpace(*o.Proxy)
-	if err := settings.CheckProxy(p); err != nil {
-		return err
-	}
-	s.proxy, s.chosen = p, true
-	return nil
-}
-
 var signIns = struct {
 	sync.Mutex
 	m map[string]*signInFlow
@@ -266,19 +232,14 @@ func StartSignInAt(agent, site string) (SignInState, error) {
 // the proxy it goes through.
 func StartSignInWith(agent string, o SignInOptions) (SignInState, error) {
 	site := o.Site
-	if settings.AccountDiscoveryOff() {
-		return SignInState{}, errAccountDiscoveryOff
-	}
 	// one moved onto its plugin signs in there: an account signed in to
 	// here would be the built-in's, which nothing serves now
 	if PluginServes(agent) {
 		return SignInState{}, fmt.Errorf("%s runs on its plugin: sign in through the plugin (megapie plugin login %s)", agent, agent)
 	}
 	s := &signInFlow{verifier: randomToken(48), state: randomToken(24), done: make(chan struct{}), site: site, away: o.Away}
-	if err := s.pickProxy(agent, o); err != nil {
-		return SignInState{}, err
-	}
-	s.st = SignInState{ID: randomToken(9), Agent: agent, State: "waiting", Proxy: s.proxy}
+	s.user = strings.TrimSpace(o.User)
+	s.st = SignInState{ID: randomToken(9), Agent: agent, State: "waiting"}
 	cli, install := missingCLI(agent)
 	var installing context.Context
 	if install {
@@ -702,19 +663,13 @@ func (s *signInFlow) finish(out SignInState) bool {
 	}
 	s.finished = true
 	if out.State == "done" {
-		agent, proxy, chosen := s.st.Agent, s.proxy, s.chosen
+		agent := s.st.Agent
 		s.mu.Unlock()
 		// signing in again brings back an account removed from magpie
 		_ = ShowAccount(agent)
-		if chosen {
-			// the proxy picked for it is the account's from now on
-			if err := keepSignInProxy(agent, out.User, proxy); err != nil {
-				out.Error = "signed in, but its proxy wasn't kept: " + err.Error()
-			}
-		}
 		s.mu.Lock()
 	}
-	out.ID, out.Agent, out.URL, out.Code, out.Proxy = s.st.ID, s.st.Agent, s.st.URL, s.st.Code, s.st.Proxy
+	out.ID, out.Agent, out.URL, out.Code = s.st.ID, s.st.Agent, s.st.URL, s.st.Code
 	// a sign-in's failure is shown, logged and pasted into reports: a
 	// token a vendor's (or a plugin's) error quoted goes out of it here,
 	// where every sign-in ends (QuotedReply)
@@ -794,7 +749,7 @@ func (s *signInFlow) callback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
-		err = reachSaid(err, s.proxy)
+		err = reachSaid(err)
 	}
 	s.finish(SignInState{State: "failed", Error: err.Error(), AfterPage: !traded})
 	signInPage(w, false, "Sign-in didn't finish", err.Error())
@@ -808,7 +763,7 @@ func (s *signInFlow) googleDone(ctx context.Context, w http.ResponseWriter, app 
 	if err == nil {
 		err = keepLogin(ctx, func() error { return addGoogleLogin(app.agent, g.user, plan, g.auth) })
 	} else {
-		err = reachSaid(err, s.proxy)
+		err = reachSaid(err)
 	}
 	if err != nil {
 		s.finish(SignInState{State: "failed", Error: err.Error(), AfterPage: !traded})

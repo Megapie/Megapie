@@ -1,10 +1,7 @@
 package gateway
 
 import (
-	"bytes"
-	"encoding/json"
 	"net/http"
-	"strings"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -48,31 +45,4 @@ func codexOutRefusal(p provider.Provider, proto provider.Protocol, status int, b
 		}
 	}
 	return false
-}
-
-// writeCodexOut answers a codexOutRefusal as the backend did: its error
-// object, its message magpie's msg, and the x-codex-* headers of h.
-func writeCodexOut(w http.ResponseWriter, h http.Header, status int, msg string, b []byte) int {
-	var e struct {
-		Error map[string]any `json:"error"`
-	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.UseNumber() // resets_at as written, never through a float
-	if d.Decode(&e) != nil || e.Error == nil {
-		return writeVendorError(w, provider.Responses, status, msg, b)
-	}
-	e.Error["message"] = msg
-	out, err := json.Marshal(e)
-	if err != nil {
-		return writeVendorError(w, provider.Responses, status, msg, b)
-	}
-	for k, vs := range h {
-		if strings.HasPrefix(strings.ToLower(k), "x-codex-") {
-			w.Header()[k] = vs
-		}
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	w.Write(out)
-	return status
 }

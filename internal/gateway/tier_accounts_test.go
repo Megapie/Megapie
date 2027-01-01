@@ -137,10 +137,25 @@ func tierAccounts(t *testing.T, proOut, echo *bool, said ...func(asked string) (
 	}
 }
 
-// yxinyu715 on X: Codex's Ultrafast goes first to the account whose plan
-// offers it, here the Pro one saved second, and Fast keeps the accounts'
-// order. When the Pro one can't answer, the Plus one is asked for Fast,
-// the nearest its plan offers.
+func postTier(t *testing.T, s *Server, agent, path, body string, proOut bool) Route {
+	t.Helper()
+	if !proOut {
+		return postFrom(t, s, agent, path, body)
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+TokenFor(agent))
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != 429 || rec.Body.String() != `{"error":{"message":"You've hit your usage limit"}}` {
+		t.Fatalf("got %d %s", rec.Code, rec.Body)
+	}
+	r := lastRoute(s)
+	if len(r.Tries) != 1 || r.Tries[0].Status != 429 {
+		t.Fatalf("unexpected route %+v", r.Tries)
+	}
+	return r
+}
+
 func TestUltrafastGoesToAnAccountOfferingIt(t *testing.T) {
 	proOut := false
 	tried := tierAccounts(t, &proOut, nil)
@@ -153,7 +168,7 @@ func TestUltrafastGoesToAnAccountOfferingIt(t *testing.T) {
 		req.Header.Set("chatgpt-account-id", "acct-plus")
 		req.Header.Set("User-Agent", "codex_cli_rs/0.160.1")
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+		if proOut && (rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage limit")) || !proOut && (rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong")) {
 			t.Fatalf("%s: status %d: %s", tier, rec.Code, rec.Body.String())
 		}
 		return strings.Join(tried(), ",")
@@ -165,7 +180,7 @@ func TestUltrafastGoesToAnAccountOfferingIt(t *testing.T) {
 		t.Errorf("priority tried %s", got)
 	}
 	proOut = true
-	if got := codex("ultrafast"); got != "acct-pro:ultrafast,acct-plus:priority" {
+	if got := codex("ultrafast"); got != "acct-pro:ultrafast" {
 		t.Errorf("pro out: ultrafast tried %s", got)
 	}
 
@@ -176,11 +191,6 @@ func TestUltrafastGoesToAnAccountOfferingIt(t *testing.T) {
 	}
 }
 
-// #1784, zhenghaowen0967: OMP, with gpt-6.1-sol switched fast in its
-// picker (fastPicks.omp), asked for Ultrafast and went as priority, the
-// fast mode's rewrite writing over the client's own, faster ask. It goes
-// as Ultrafast to the account that offers it, and as priority to one that
-// doesn't; a request that asked for no tier is sent fast as before.
 func TestFastPickKeepsTheClientsUltrafast(t *testing.T) {
 	proOut := false
 	tried := tierAccounts(t, &proOut, nil)
@@ -198,7 +208,7 @@ func TestFastPickKeepsTheClientsUltrafast(t *testing.T) {
 	})}
 	omp := func(tier string) string {
 		t.Helper()
-		r := postFrom(t, s, "omp", "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping"`+tier+`}`)
+		r := postTier(t, s, "omp", "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping"`+tier+`}`, proOut)
 		if len(r.Tries) == 0 || !r.Tries[0].Fast {
 			t.Errorf("%s: not traced as sent fast: %+v", tier, r.Tries)
 		}
@@ -208,7 +218,7 @@ func TestFastPickKeepsTheClientsUltrafast(t *testing.T) {
 		t.Errorf("ultrafast tried %s", got)
 	}
 	proOut = true
-	if got := omp(`,"service_tier":"ultrafast"`); got != "acct-pro:ultrafast,acct-plus:priority" {
+	if got := omp(`,"service_tier":"ultrafast"`); got != "acct-pro:ultrafast" {
 		t.Errorf("pro out: ultrafast tried %s", got)
 	}
 	proOut = false
@@ -282,17 +292,16 @@ func TestTierRecordedPerTry(t *testing.T) {
 		r.URL.Scheme, r.URL.Host = to.Scheme, to.Host
 		return http.DefaultTransport.RoundTrip(r)
 	})}
-	r := postFrom(t, s, "omp", "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","service_tier":"ultrafast"}`)
-	if got := strings.Join(tried(), ","); got != "acct-pro:ultrafast,acct-plus:priority" {
+	r := postTier(t, s, "omp", "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","service_tier":"ultrafast"}`, proOut)
+	if got := strings.Join(tried(), ","); got != "acct-pro:ultrafast" {
 		t.Fatalf("tried %s", got)
 	}
 	sr := sessionRouteOf(r)
-	if sr.AskedTier != "ultrafast" || len(sr.Tries) != 2 || sr.Tries[0].Tier != "ultrafast" || sr.Tries[1].Tier != "priority" ||
-		sr.Tier != "priority" || sr.TierServed != "" || sr.Tries[1].TierServed != "" {
+	if sr.AskedTier != "ultrafast" || len(sr.Tries) != 1 || sr.Tries[0].Tier != "ultrafast" || sr.Tier != "ultrafast" || sr.TierServed != "" || sr.Tries[0].TierServed != "" {
 		t.Errorf("route: %+v", sr)
 	}
 	recs := usage.Load(time.Time{})
-	if n := len(recs); n == 0 || recs[n-1].TierAsked != "ultrafast" || recs[n-1].TierSent != "priority" || recs[n-1].TierServed != "" {
+	if n := len(recs); n != 1 || recs[n-1].HandedOn || recs[n-1].Status != 429 || recs[n-1].TierAsked != "ultrafast" || recs[n-1].TierSent != "ultrafast" || recs[n-1].TierServed != "" {
 		t.Fatalf("usage: %+v", recs)
 	}
 
@@ -323,7 +332,7 @@ func TestTierRecordedPerTry(t *testing.T) {
 	if err != nil || len(cells) != 2 {
 		t.Fatalf("%v %q", err, b.String())
 	}
-	for col, want := range map[string]string{"tier_asked": "ultrafast", "tier_sent": "priority", "tier_served": ""} {
+	for col, want := range map[string]string{"tier_asked": "ultrafast", "tier_sent": "ultrafast", "tier_served": ""} {
 		if i := slices.Index(usage.CSVHeader, col); i < 0 || cells[1][i] != want {
 			t.Errorf("%s: %v", col, cells)
 		}
@@ -344,11 +353,6 @@ func TestTierRecordedPerTry(t *testing.T) {
 	}
 }
 
-// #1954, zhenghaowen0967: a fast pick switched to Ultrafast is asked for
-// Ultrafast without the client saying a tier, first of the account that
-// offers it, and for priority of one that doesn't when that one can't
-// answer; whatever API the agent spoke. Another agent's requests go as
-// they did, and a Chat client's own Ultrafast ask is kept too.
 func TestUltraPickSentUltrafast(t *testing.T) {
 	proOut := false
 	tried := tierAccounts(t, &proOut, nil)
@@ -370,7 +374,7 @@ func TestUltraPickSentUltrafast(t *testing.T) {
 	}
 	send := func(agent, path, body string) string {
 		t.Helper()
-		r := postFrom(t, s, agent, path, body)
+		r := postTier(t, s, agent, path, body, proOut)
 		if len(r.Tries) == 0 {
 			t.Errorf("%s: no tries", agent)
 		}
@@ -381,7 +385,7 @@ func TestUltraPickSentUltrafast(t *testing.T) {
 		t.Errorf("omp: tried %s", got)
 	}
 	proOut = true
-	if got := send("omp", "/v1/responses", responses); got != "acct-pro:ultrafast,acct-plus:priority" {
+	if got := send("omp", "/v1/responses", responses); got != "acct-pro:ultrafast" {
 		t.Errorf("pro out: tried %s", got)
 	}
 	proOut = false

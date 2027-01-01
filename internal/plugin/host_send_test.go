@@ -381,7 +381,7 @@ func TestFetchBodyWireIsUnchanged(t *testing.T) {
 				URL:     "https://vendor.example/v1/chat/completions?model=a&x=<b>&y=%E4%BD%A0%E5%A5%BD",
 				Method:  "POST",
 				Headers: map[string]string{"content-type": "application/json", "x-note": htmlUnicode},
-				Body:    tc.body, Session: "s-1", Proxy: "direct",
+				Body:    tc.body, Session: "s-1",
 			}
 			line := fetchOnce(t, r)
 
@@ -448,7 +448,7 @@ func benchRequest(body []byte) FetchRequest {
 		URL:     "https://vendor.example/chat/completions",
 		Method:  "POST",
 		Headers: map[string]string{"content-type": "application/json"},
-		Body:    body, Session: "s-1", Proxy: "direct",
+		Body:    body, Session: "s-1",
 	}
 }
 

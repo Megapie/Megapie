@@ -14,6 +14,7 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/provider/providertest"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -31,7 +32,8 @@ const mediaV2 = `{
 }`
 
 // studio is a vendor of OpenAI's media APIs: two images drawn with no
-// usage said, whisper's answer with the audio's length, speech as audio.
+// usage said, whisper's answer with the audio's length, speech as audio, a
+// video started.
 func studio(t *testing.T) *Server {
 	t.Helper()
 	fresh(t)
@@ -45,6 +47,9 @@ func studio(t *testing.T) *Server {
 		case "/v1/audio/transcriptions":
 			w.Header().Set("Content-Type", "application/json")
 			io.WriteString(w, `{"text":"Hello from the MegaPie.","usage":{"type":"duration","seconds":90}}`)
+		case "/v1/videos":
+			w.Header().Set("Content-Type", "application/json")
+			io.WriteString(w, `{"id":"video_1","object":"video","status":"queued"}`)
 		case "/v1/audio/speech":
 			w.Header().Set("Content-Type", "audio/mpeg")
 			w.Write([]byte("ID3\x04\x00 fake mp3"))
@@ -53,7 +58,15 @@ func studio(t *testing.T) *Server {
 		}
 	}))
 	t.Cleanup(up.Close)
-	if err := provider.Save(provider.Provider{ID: "studio", Name: "Studio", Chat: up.URL + "/v1", Key: "key", Models: []string{"grok-imagine-image", "whisper-1", "tts-1", "painter-x"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "studio", Name: "Studio", Chat: up.URL + "/v1", Key: "key", Models: []string{"grok-imagine-image", "grok-imagine-video", "whisper-1", "tts-1", "painter-x"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"grok-imagine-image", "painter-x"} {
+		if err := providertest.SetModelKind("studio/"+name, provider.KindImage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := providertest.SetModelKind("studio/grok-imagine-video", provider.KindVideo); err != nil {
 		t.Fatal(err)
 	}
 	os.MkdirAll(filepath.Dir(catalog.V2Path()), 0o755)
@@ -106,6 +119,41 @@ func TestMediaCallsCostWhatTheyMade(t *testing.T) {
 	sum := usage.QueryPage(usage.All, usage.Filter{}, 0, 50)
 	if sum.Sum.Unpriced != 1 || math.Abs(sum.Sum.Cost-0.064) > 1e-9 {
 		t.Errorf("Usage counts $%v and %d unpriced, want $0.064 and 1", sum.Sum.Cost, sum.Sum.Unpriced)
+	}
+}
+
+// A media model costs what it does whichever id the user lists it by: both
+// its price and the resolution it films at go by the provider's own id.
+func TestMediaModelListedByAnotherIDCostsTheSame(t *testing.T) {
+	s := studio(t)
+	for _, c := range []struct {
+		own, listed, path, rest string
+		want                    float64
+	}{
+		// 2 images at $0.02
+		{"grok-imagine-image", "paint", "/v1/images/generations", `"prompt":"a MegaPie","n":2`, 0.04},
+		// 1,000 characters at $15 a million
+		{"tts-1", "say", "/v1/audio/speech", `"voice":"alloy","input":"` + strings.Repeat("鹊", 1000) + `"`, 0.015},
+		// 90 seconds at $0.006 a minute
+		{"whisper-1", "hear", "/v1/audio/transcriptions", "", 0.009},
+		// 6 seconds at 720p's $0.07, the most this model films at
+		{"grok-imagine-video", "film", "/v1/videos", `"prompt":"a MegaPie","seconds":6,"size":"1920x1080"`, 0.42},
+	} {
+		if _, _, err := provider.SetModelID("studio/"+c.own, c.listed); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{c.own, c.listed} {
+			ctype, body := "application/json", []byte(`{"model":"studio/`+id+`",`+c.rest+`}`)
+			if c.rest == "" {
+				body, ctype = audioFormBody(t, "model", "studio/"+id)
+			}
+			if code, _, got := postAudio(t, s, c.path, ctype, body); code != 200 {
+				t.Fatalf("%s: %d %s", id, code, got)
+			}
+			if r := lastUsage(t); r.Model != id || r.OwnCost == nil || math.Abs(*r.OwnCost-c.want) > 1e-9 {
+				t.Errorf("%s: logged as %s at %v, want $%v", id, r.Model, r.OwnCost, c.want)
+			}
+		}
 	}
 }
 

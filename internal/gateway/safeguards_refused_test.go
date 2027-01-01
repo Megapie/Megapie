@@ -12,12 +12,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// #1756: Claude Code in auto mode through magpie to Copilot's
-// claude-opus-5.5 got 400 invalid_request_error "safeguards: Extra inputs
-// are not permitted" on every turn. magpie asks again at once without the
-// safeguards, and sends that provider none from then on; the rest of the
-// request goes as it was.
-func TestSafeguardsRefusedLeftOut(t *testing.T) {
+func TestSafeguardsPreservedOnRefusal(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	var bodies []map[string]any
@@ -43,12 +38,12 @@ func TestSafeguardsRefusedLeftOut(t *testing.T) {
 	}
 	body := `{"model":"cop/claude-opus-5.5","max_tokens":64,"safeguards":{"dangerous_tool_use":{"enabled":true}},` +
 		`"messages":[{"role":"user","content":[{"type":"text","text":"say pong"}]}]}`
-	h := New().Handler() // one gateway, which learns
+	h := New().Handler()
 	post := func() {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-		if rec.Code != 200 {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "safeguards: Extra inputs are not permitted") {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body)
 		}
 	}
@@ -57,25 +52,18 @@ func TestSafeguardsRefusedLeftOut(t *testing.T) {
 		defer mu.Unlock()
 		return append([]map[string]any(nil), bodies...)
 	}
-	post()
-	sent := all()
-	if len(sent) != 2 {
-		t.Fatalf("asked %d times, want again once after the 400", len(sent))
-	}
-	if _, ok := sent[1]["safeguards"]; ok {
-		t.Fatalf("asked again with the safeguards: %v", sent[1])
-	}
-	if msgs, _ := sent[1]["messages"].([]any); len(msgs) != 1 {
-		t.Fatalf("messages = %v", sent[1]["messages"])
-	}
-
-	// learned: the next request goes without them the first time
-	post()
-	if sent = all(); len(sent) != 3 {
-		t.Fatalf("asked %d times in all, want once more", len(sent))
-	}
-	if _, ok := sent[2]["safeguards"]; ok {
-		t.Fatalf("sent the safeguards again: %v", sent[2])
+	for i := range 2 {
+		post()
+		sent := all()
+		if len(sent) != i+1 {
+			t.Fatalf("turn %d got %d calls", i, len(sent))
+		}
+		if !sameFormat(t, jsonOf(sent[i]["safeguards"]), `{"dangerous_tool_use":{"enabled":true}}`) {
+			t.Fatalf("safeguards changed: %v", sent[i])
+		}
+		if msgs, _ := sent[i]["messages"].([]any); len(msgs) != 1 || !strings.Contains(jsonOf(msgs), "say pong") {
+			t.Fatalf("messages = %v", msgs)
+		}
 	}
 }
 

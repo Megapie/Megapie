@@ -11,10 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A group tells agents the longest reply a member of it gives, and each
-// member is asked for no more than its own (ARNO on Discord: a group's
-// maxTokens was its smallest member's, and replies were truncated).
-func TestGroupOutputPerMember(t *testing.T) {
+func TestGroupHonorsSharedOutputLimit(t *testing.T) {
 	fresh(t)
 	asked := map[string]map[string]any{}
 	for _, id := range []string{"a", "b"} {
@@ -38,37 +35,39 @@ func TestGroupOutputPerMember(t *testing.T) {
 	if err := provider.SetModelOutput("b/m", 32000); err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range []provider.Group{{Name: "G", Members: []string{"a/m", "b/m"}}, {Name: "H", Members: []string{"b/m", "a/m"}}} {
-		g.Routing = provider.Ordered
-		if err := provider.SaveGroup(g); err != nil {
-			t.Fatal(err)
-		}
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 
-	// told the longest
+	// told the shortest every member gives
 	var told int
 	for _, e := range provider.Served() {
-		if e.ID == provider.GroupPrefix+"g" {
+		if e.ID == "auto/m" || e.ID == provider.GroupPrefix+provider.AutoGroupID("m") {
 			told = e.Output
 		}
 	}
-	if told != 32000 {
+	if told != 4096 {
 		t.Fatalf("the group says %d", told)
 	}
 
-	// a asked for its own 4096, b for the 20000 the agent asked
-	for _, g := range []string{"g", "h"} {
-		if code, body := postAs(t, s, "", `{"model":"group/`+g+`","max_tokens":20000,"messages":[{"role":"user","content":"hi"}]}`); code != 200 {
-			t.Fatalf("%d %s", code, body)
-		}
+	if code, body := postAs(t, s, "", `{"model":"auto/m","max_tokens":20000,"messages":[{"role":"user","content":"hi"}]}`); code != 200 {
+		t.Fatalf("%d %s", code, body)
 	}
-	if a, b := asked["a"]["max_tokens"], asked["b"]["max_tokens"]; a != float64(4096) || b != float64(20000) {
-		t.Fatalf("a asked %v, b asked %v", a, b)
+	if a := asked["a"]["max_tokens"]; a != float64(4096) {
+		t.Fatalf("a asked %v", a)
+	}
+	orderedTestGroup(t, "m", "b/m", "a/m")
+	if code, body := postAs(t, s, "", `{"model":"auto/m","max_tokens":20000,"messages":[{"role":"user","content":"hi b"}]}`); code != 200 {
+		t.Fatalf("%d %s", code, body)
+	}
+	if b := asked["b"]["max_tokens"]; b != float64(4096) {
+		t.Fatalf("b asked %v", b)
 	}
 
 	// a request under a member's limit goes as it is
-	postAs(t, s, "", `{"model":"group/g","max_tokens":1000,"messages":[{"role":"user","content":"hi"}]}`)
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	if code, body := postAs(t, s, "", `{"model":"auto/m","max_tokens":1000,"messages":[{"role":"user","content":"hi again"}]}`); code != 200 {
+		t.Fatalf("%d %s", code, body)
+	}
 	if a := asked["a"]["max_tokens"]; a != float64(1000) {
 		t.Fatalf("a asked %v", a)
 	}

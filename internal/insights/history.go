@@ -29,6 +29,7 @@ type request struct {
 	Effort    string `json:"effort,omitempty"`
 	sub       string
 	archive   string
+	tried     bool     // a try that handed its request on (usage.Record.HandedOn): billed, and no request of its own
 	Step      string   `json:"step,omitempty"`
 	Redo      int      `json:"redo,omitempty"`
 	Waste     string   `json:"waste,omitempty"`
@@ -74,7 +75,9 @@ type totals struct {
 }
 
 func (t *totals) add(x request) {
-	t.Calls++
+	if !x.tried {
+		t.Calls++
+	}
 	if x.Waste == "redo" || x.Waste == "part" {
 		t.Redo++
 		t.RedoTok += x.Redo
@@ -125,8 +128,10 @@ type ledger struct {
 }
 
 func summarize(r usage.Record, cost func(usage.Record) (float64, bool)) request {
-	x := request{At: r.Time.UnixMilli(), MS: r.Millis, TTFT: r.TTFT, Queued: r.Queued, Key: r.CallerKeyID, Member: r.CallerKeyName, Agent: r.Agent, Provider: r.Provider, Model: cmp.Or(r.Model, r.Requested), Input: r.Input + r.CacheWrite, Read: r.CacheRead, Output: r.Output, Status: r.Status, Failed: r.Failed(), Canceled: r.Canceled()}
-	x.archive = r.Archive
+	x := request{At: r.Time.UnixMilli(), MS: r.Millis, TTFT: r.TTFT, Queued: r.Queued, Key: r.CallerKeyID, Member: r.CallerKeyName, Agent: r.Agent, Provider: r.Provider, Model: cmp.Or(r.Model, r.Requested), Input: r.Input + r.CacheWrite, Read: r.CacheRead, Output: r.Output, Status: r.Status, Failed: r.LostRequest(), Canceled: r.Canceled()}
+	if x.tried = r.HandedOn; !x.tried {
+		x.archive = r.Archive
+	}
 	x.Sent = r.Sent
 	x.Requested, x.Served, x.Stop, x.Reasoning, x.Effort = r.Requested, r.Served, r.Stop, r.Reasoning, r.Effort
 	x.ID, x.Kind, x.Rejected, x.sub = r.RouteID, r.Kind, r.Rejected, r.Subagent
@@ -163,7 +168,7 @@ func (s *Reader) records(ctx context.Context, now time.Time) ([]request, error) 
 	l := &ledger{next: now.Add(5 * time.Second)}
 	since := now.AddDate(0, 0, -31)
 	if f := usage.VisitWhole(since, func(r usage.Record) {
-		if ctx.Err() != nil || r.IsReported() || r.Computer != "" || r.HandedOn {
+		if ctx.Err() != nil || r.IsReported() || r.Computer != "" || r.TriedOnly() {
 			return
 		}
 		x := summarize(r, cost)
@@ -414,7 +419,7 @@ func aggregate(rows []request, nodes []instance, people []*member, q url.Values,
 			}
 			item := sessions[x.Session]
 			if item == nil {
-				item = &session{ID: x.Session, At: x.At, Agent: x.Agent, Member: x.Member}
+				item = &session{ID: x.Session, At: x.At, Agent: x.Agent, Member: x.Member, Bars: [][2]int{}}
 				sessions[x.Session] = item
 				if out.Count >= skip && len(out.Sessions) < size {
 					out.Sessions = append(out.Sessions, item)
@@ -425,18 +430,20 @@ func aggregate(rows []request, nodes []instance, people []*member, q url.Values,
 				item.firstRow = ix + 1
 			}
 			item.First = x.At
-			if item.Calls == 0 {
-				item.To = x.Input + x.Read
-			}
-			item.From = x.Input + x.Read
-			if len(item.Bars) < 64 {
-				item.Bars = append(item.Bars, [2]int{x.Read, x.Input})
+			if !x.tried {
+				if item.Calls == 0 {
+					item.To = x.Input + x.Read
+				}
+				item.From = x.Input + x.Read
+				if len(item.Bars) < 64 {
+					item.Bars = append(item.Bars, [2]int{x.Read, x.Input})
+				}
 			}
 			item.add(x)
 			if !slices.Contains(item.Models, x.Model) {
 				item.Models = append(item.Models, x.Model)
 			}
-		} else {
+		} else if !x.tried {
 			matched = append(matched, ix)
 			stat.add(x)
 		}

@@ -176,25 +176,24 @@ func countReasoningDelta(path, body string) int {
 	return n
 }
 
-// Every other reader of a Chat reply's reasoning takes reasoning_text too:
-// a whole reply with only thoughts in it is judged as one with
-// reasoning_content is (an empty reply when it stopped, #7446; not when
-// cut at its length), a streamed thought is live content, and the loop
-// guard reads it as reasoning.
 func TestReasoningTextReadEverywhereReasoningIs(t *testing.T) {
 	for _, fin := range []string{"stop", "length"} {
 		for _, field := range []string{"reasoning_text", "reasoning_content", "reasoning"} {
-			whole := []byte(`{"choices":[{"index":0,"message":{"role":"assistant","content":"","` + field + `":"` + copilotReasoningText + `"},"finish_reason":"` + fin + `"}]}`)
-			if _, _, empty := readWhole(whole); empty != (fin == "stop") {
-				t.Errorf("a whole reply with only %s, finish %s: empty %v", field, fin, empty)
-			}
+			t.Run(field+"/"+fin, func(t *testing.T) {
+				fresh(t)
+				whole := `{"choices":[{"index":0,"message":{"role":"assistant","content":"","` + field + `":"` + copilotReasoningText + `"},"finish_reason":"` + fin + `"}]}`
+				a := &scripted{replies: []reply{{200, "application/json", whole}}}
+				b, c := &scripted{replies: []reply{{200, "", chatOK}}}, &scripted{replies: []reply{{200, "", chatOK}}}
+				threeGroup(t, a, b, c)
+				code, body := sendTo(New(), "/v1/chat/completions", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+				if a.n != 1 || b.n != 0 || c.n != 0 || fin == "stop" && (code != 200 || body != whole) || fin == "length" && (code != 502 || !strings.Contains(body, cutVoidWords)) {
+					t.Fatalf("HTTP %d, a=%d b=%d c=%d: %s", code, a.n, b.n, c.n, body)
+				}
+			})
 		}
 	}
 	chunk := []byte(`{"choices":[{"delta":{"reasoning_text":"` + copilotReasoningText + `"}}]}`)
 	if n := liveContentOf(provider.Chat, chunk); n != len(copilotReasoningText) {
 		t.Errorf("live content of a reasoning_text chunk = %d, want %d", n, len(copilotReasoningText))
-	}
-	if think, text := eventWords(append([]byte("data: "), chunk...)); think != copilotReasoningText || text != "" {
-		t.Errorf("loop guard read think %q, text %q", think, text)
 	}
 }

@@ -15,10 +15,7 @@ import (
 	"github.com/yetone/magpie/internal/testenv"
 )
 
-// A plugin account's model list is asked through the account's own proxy,
-// as a built-in account's is fetched through its: each of two accounts
-// behind its own proxy is told the list its proxy carried.
-func TestPluginModelListThroughAccountProxy(t *testing.T) {
+func TestPluginModelListsUseSystemProxy(t *testing.T) {
 	bun := testenv.Bun(t)
 	fresh(t)
 	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
@@ -26,19 +23,15 @@ func TestPluginModelListThroughAccountProxy(t *testing.T) {
 	}
 	t.Setenv("MAGPIE_BUN", bun)
 	t.Cleanup(plugin.Settle)
-	// each proxy answers the vendor's list with a model of its own
-	proxyOf := func(name string) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Host != "models.invalid" {
-				http.Error(w, "not the list: "+r.URL.String(), 400)
-				return
-			}
-			fmt.Fprint(w, name)
-		}))
-	}
-	pa, pb := proxyOf("via-a"), proxyOf("via-b")
-	defer pa.Close()
-	defer pb.Close()
+	px := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "models.invalid" {
+			http.Error(w, "not the list: "+r.URL.String(), 400)
+			return
+		}
+		fmt.Fprint(w, "via-system")
+	}))
+	t.Cleanup(px.Close)
+	t.Setenv("ALL_PROXY", px.URL)
 	t.Setenv("FAKE_BASE", "http://vendor.invalid/v1")
 	t.Setenv("FAKE_MODELS", "http://models.invalid/list")
 
@@ -60,17 +53,6 @@ func TestPluginModelListThroughAccountProxy(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := plugin.Providers(ctx); err != nil {
-		t.Fatal(err)
-	}
-	p, err := provider.Find("fakeco")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.AccountProxies = map[string]string{"a@fake": pa.URL, "b@fake": pb.URL}
-	if err := provider.Save(*p); err != nil {
-		t.Fatal(err)
-	}
 	ps, err := plugin.Providers(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -83,12 +65,9 @@ func TestPluginModelListThroughAccountProxy(t *testing.T) {
 			}
 		}
 	}
-	for who, want := range map[string]string{"a@fake": "fake-via-a", "b@fake": "fake-via-b"} {
-		if !slices.Contains(got[who], want) {
-			t.Fatalf("%s's models %v, want %s among them (all: %v)", who, got[who], want, got)
+	for _, who := range []string{"a@fake", "b@fake"} {
+		if !slices.Contains(got[who], "fake-via-system") {
+			t.Fatalf("%s's models %v, want fake-via-system", who, got[who])
 		}
-	}
-	if slices.Contains(got["a@fake"], "fake-via-b") || slices.Contains(got["b@fake"], "fake-via-a") {
-		t.Fatalf("an account's list came through the other's proxy: %v", got)
 	}
 }

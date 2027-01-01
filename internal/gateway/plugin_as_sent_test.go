@@ -159,6 +159,19 @@ func checkAsSent(t *testing.T, got seenAsk, body string) {
 	}
 }
 
+// Half of a whole reply is no reply here either (whole_reply_cut_test.go).
+func TestPluginPassthroughWholeReplyCutIsNoReply(t *testing.T) {
+	t.Setenv("FAKE_PASSTHROUGH", "1")
+	pid := besideFake(t, "fakeco", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		breaksAfter(w, "application/json", asSentWhole, len(asSentWhole)/2, true)
+	}))
+	rec := askAsClaudeCode(t, claudeCodeBody(pid+"/fake-claude", false))
+	if rec.Code < 500 || strings.Contains(rec.Body.String(), "msg_1") {
+		t.Errorf("half a reply came; the client got %d: %s", rec.Code, rec.Body)
+	}
+}
+
 // A plugin that doesn't say passthrough is sent magpie's request, as
 // before.
 func TestPluginWithoutPassthroughSentAsMagpieBuildsIt(t *testing.T) {

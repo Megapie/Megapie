@@ -178,14 +178,7 @@ func sentThinkingOf(t *testing.T, body []byte, id string) (blocks []string, msg 
 	return nil, ""
 }
 
-// #9211 (LoneFireBlossom): Kimi Code's K3.1 Pro on the Messages path, a
-// client that sends its tool turns back without their thinking. Kimi
-// asks for it back; magpie learns that and fills a blank. Now the thinking
-// Kimi gave with each call goes back with it, signed as Kimi signed it,
-// the same bytes on every later request (the prompt cache's prefix), and
-// on Highspeed when the conversation moves there. A turn magpie never saw
-// the thinking of still goes with the blank.
-func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
+func TestKimiMessagesToolLoopRequiresKnownThinkingSupport(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
 			setup(t, provider.Anthropic, &fake{})
@@ -193,7 +186,7 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 			us := httptest.NewServer(up)
 			defer us.Close()
 			if err := provider.Save(provider.Provider{ID: "kimi", Name: "Kimi Code", Key: "k", Anthropic: us.URL + "/coding",
-				Models: []string{"k3.1-pro", "k3.1-pro-highspeed"}}); err != nil {
+				Models: []string{"k3.1-pro", "deepseek-v3", "deepseek-v3-fast"}}); err != nil {
 				t.Fatal(err)
 			}
 			srv := New()
@@ -212,12 +205,21 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 
 			// step 0: nothing asked of the class yet
 			c0 := ask("kimi/k3.1-pro", nil)
-			// step 1: refused for the blank turn, learned, asked again
-			// with the blank (nothing was remembered of step 0)
 			before := up.asked()
-			c1 := ask("kimi/k3.1-pro", []kimiTurn{c0})
-			if up.asked()-before != 2 {
-				t.Fatalf("step 1 asked %d times, want the refusal and once more", up.asked()-before)
+			for turn := range 2 {
+				code, reply := messagesClient(t, srv, key, kimiHistory("kimi/k3.1-pro", stream, []kimiTurn{c0}))
+				if code != 400 || reply != kimiThinkingBack || up.asked() != before+turn+1 {
+					t.Fatalf("unknown thinking requirement: %d %s after %d requests", code, reply, up.asked()-before)
+				}
+				if th, _ := sentThinkingOf(t, up.last(), c0.id); len(th) != 0 {
+					t.Fatalf("unexpected reasoning %v", th)
+				}
+			}
+			srv = New()
+			before = up.asked()
+			c1 := ask("kimi/deepseek-v3", []kimiTurn{c0})
+			if up.asked() != before+1 {
+				t.Fatalf("known requirement: %d calls", up.asked()-before)
 			}
 			if th, _ := sentThinkingOf(t, up.last(), c0.id); len(th) != 1 || gjson.Get(th[0], "thinking").String() != noReasoning {
 				t.Fatalf("step 0's turn, never seen with thinking, went with %v, want the blank", th)
@@ -225,7 +227,7 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 
 			// step 2: step 1's thinking goes back on its call, signed
 			before = up.asked()
-			c2 := ask("kimi/k3.1-pro", []kimiTurn{c0, c1})
+			c2 := ask("kimi/deepseek-v3", []kimiTurn{c0, c1})
 			if up.asked()-before != 1 {
 				t.Fatalf("step 2 asked %d times, want once", up.asked()-before)
 			}
@@ -241,11 +243,9 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 				t.Errorf("step 0's turn went with %v, want the blank still", th)
 			}
 
-			// step 3, on Highspeed (learned again for it): the turns go
-			// as they went at step 2, byte for byte
-			c3 := ask("kimi/k3.1-pro-highspeed", []kimiTurn{c0, c1, c2})
+			c3 := ask("kimi/deepseek-v3-fast", []kimiTurn{c0, c1, c2})
 			step3 := up.last()
-			if gjson.GetBytes(step3, "model").String() != "k3.1-pro-highspeed" {
+			if gjson.GetBytes(step3, "model").String() != "deepseek-v3-fast" {
 				t.Fatalf("step 3 went to %s", gjson.GetBytes(step3, "model"))
 			}
 			was, now := sentAnthropicMessages(t, step2), sentAnthropicMessages(t, step3)
@@ -258,9 +258,8 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 				t.Errorf("step 2's turn went with %v on Highspeed, want its thinking", th)
 			}
 
-			// step 4: and again, now learned for Highspeed too
 			before = up.asked()
-			ask("kimi/k3.1-pro-highspeed", []kimiTurn{c0, c1, c2, c3})
+			ask("kimi/deepseek-v3-fast", []kimiTurn{c0, c1, c2, c3})
 			if up.asked()-before != 1 {
 				t.Errorf("step 4 asked %d times, want once", up.asked()-before)
 			}
@@ -273,7 +272,7 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 
 			// another agent's key sending the same turns is given none of it
 			before = up.asked()
-			if code, reply := messagesClient(t, srv, TokenFor("opencode"), kimiHistory("kimi/k3.1-pro", stream, []kimiTurn{c0, c1})); code != 200 {
+			if code, reply := messagesClient(t, srv, TokenFor("opencode"), kimiHistory("kimi/deepseek-v3", stream, []kimiTurn{c0, c1})); code != 200 {
 				t.Fatalf("another agent: %d %s", code, reply)
 			}
 			if th, _ := sentThinkingOf(t, up.last(), c1.id); len(th) != 1 || gjson.Get(th[0], "thinking").String() != noReasoning {
@@ -284,13 +283,13 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 			// count up) and another input is given the blank, not this
 			// one's thinking
 			other := kimiTurn{c1.id, "/repo/other.go"}
-			messagesClient(t, srv, key, kimiHistory("kimi/k3.1-pro", stream, []kimiTurn{c0, other}))
+			messagesClient(t, srv, key, kimiHistory("kimi/deepseek-v3", stream, []kimiTurn{c0, other}))
 			if th, _ := sentThinkingOf(t, up.last(), c1.id); len(th) != 1 || gjson.Get(th[0], "thinking").String() != noReasoning {
 				t.Errorf("a call of another input under the id was given %v", th)
 			}
 
 			// a turn that kept its own thinking goes as it came
-			own := strings.Replace(kimiHistory("kimi/k3.1-pro", stream, []kimiTurn{c0, c1}),
+			own := strings.Replace(kimiHistory("kimi/deepseek-v3", stream, []kimiTurn{c0, c1}),
 				`{"type":"text","text":"Reading `+c1.path,
 				`{"type":"thinking","thinking":"my own","signature":"s1"},{"type":"text","text":"Reading `+c1.path, 1)
 			messagesClient(t, srv, key, own)
@@ -301,12 +300,6 @@ func TestKimiMessagesToolLoopGetsItsThinkingBack(t *testing.T) {
 	}
 }
 
-// What another vendor is sent doesn't change: the same turns, with
-// Kimi's thinking remembered for them, to a Messages provider that never
-// asked for thinking back go with no thinking block, byte for byte as
-// before; and to a Claude model (here behind a relay that asked, as in
-// TestThinkingBackLearnedBehindAnotherName) with the blank alone, never
-// another vendor's thinking.
 func TestRecalledThinkingStaysInItsClass(t *testing.T) {
 	setup(t, provider.Anthropic, &fake{})
 	up := &kimiMessagesLoop{}
@@ -324,7 +317,7 @@ func TestRecalledThinkingStaysInItsClass(t *testing.T) {
 	rs := httptest.NewServer(relay)
 	defer rs.Close()
 	for _, p := range []provider.Provider{
-		{ID: "kimi", Name: "Kimi Code", Key: "k", Anthropic: us.URL + "/coding", Models: []string{"k3.1-pro"}},
+		{ID: "kimi", Name: "Kimi Code", Key: "k", Anthropic: us.URL + "/coding", Models: []string{"deepseek-v3"}},
 		{ID: "glm", Name: "GLM", Key: "k", Anthropic: gs.URL, Models: []string{"glm-5.2"}},
 		{ID: "relay", Name: "My Claude", Key: "k", Anthropic: rs.URL, Models: []string{"claude-sonnet-4-6"}},
 	} {
@@ -334,12 +327,16 @@ func TestRecalledThinkingStaysInItsClass(t *testing.T) {
 	}
 	srv := New()
 	key := TokenFor("claude")
-	_, reply := messagesClient(t, srv, key, kimiHistory("kimi/k3.1-pro", true, nil))
+	_, reply := messagesClient(t, srv, key, kimiHistory("kimi/deepseek-v3", true, nil))
 	c0 := replyCall(t, reply)
-	_, reply = messagesClient(t, srv, key, kimiHistory("kimi/k3.1-pro", true, []kimiTurn{c0}))
+	if code, out := messagesClient(t, srv, key, kimiHistory("kimi/deepseek-v3", true, []kimiTurn{c0})); code != 200 {
+		t.Fatalf("%d %s", code, out)
+	} else {
+		reply = out
+	}
 	c1 := replyCall(t, reply)
 	// remembered: Kimi is given it back
-	messagesClient(t, srv, key, kimiHistory("kimi/k3.1-pro", true, []kimiTurn{c0, c1}))
+	messagesClient(t, srv, key, kimiHistory("kimi/deepseek-v3", true, []kimiTurn{c0, c1}))
 	if th, _ := sentThinkingOf(t, up.last(), c1.id); len(th) != 1 || gjson.Get(th[0], "thinking").String() != kimiLoopThought(1) {
 		t.Fatalf("Kimi wasn't given its thinking back: %v", th)
 	}
@@ -364,11 +361,11 @@ func TestRecalledThinkingStaysInItsClass(t *testing.T) {
 		}
 	}
 
-	if code, reply := messagesClient(t, srv, key, kimiHistory("relay/claude-sonnet-4-6", true, []kimiTurn{c0, c1})); code != 200 {
+	if code, reply := messagesClient(t, srv, key, kimiHistory("relay/claude-sonnet-4-6", true, []kimiTurn{c0, c1})); code != 400 || !strings.Contains(reply, "thinking") {
 		t.Fatalf("relay: %d %s", code, reply)
 	}
-	if th, _ := sentThinkingOf(t, relay.got, c1.id); len(th) != 1 || gjson.Get(th[0], "thinking").String() != noReasoning {
-		t.Errorf("a Claude model was given %v, want the blank alone", th)
+	if th, _ := sentThinkingOf(t, relay.got, c1.id); len(th) != 0 {
+		t.Errorf("a Claude model was given %v, want no invented thinking", th)
 	}
 	if strings.Contains(string(relay.got), "kimi-sig") {
 		t.Errorf("a Claude model was given Kimi's signature: %s", relay.got)
@@ -381,26 +378,24 @@ func TestRecalledThinkingStaysInItsClass(t *testing.T) {
 func TestRecalledThinkingLeavesBodyAlone(t *testing.T) {
 	setup(t, provider.Anthropic, &fake{})
 	s := New()
-	kimi := provider.Provider{ID: "kimi", Anthropic: "https://api.kimi.com/coding", Models: []string{"k3.1-pro"}}
-	ant := provider.Provider{ID: "ant", Anthropic: "https://api.anthropic.com", Models: []string{"k3.1-pro"}}
+	kimi := provider.Provider{ID: "kimi", Anthropic: "https://api.kimi.com/coding", Models: []string{"deepseek-v3"}}
+	ant := provider.Provider{ID: "ant", Anthropic: "https://api.anthropic.com", Models: []string{"deepseek-v3"}}
 	ctx := context.WithValue(context.Background(), recallScopeKey{}, "k/claude")
-	body := []byte(kimiHistory("k3.1-pro", true, []kimiTurn{{"functions.Read:1", "/repo/step1.go"}}))
+	body := []byte(kimiHistory("deepseek-v3", true, []kimiTurn{{"functions.Read:1", "/repo/step1.go"}}))
 	same := func(name string, got []byte, body []byte) {
 		t.Helper()
 		if !sameBytes(got, body) {
 			t.Errorf("%s: the body was rewritten: %s", name, got)
 		}
 	}
-	s.markUnfit("kimi", thinkingBackNeeded("k3.1-pro"), provider.Anthropic)
-	s.markUnfit("ant", thinkingBackNeeded("k3.1-pro"), provider.Anthropic)
-	same("nothing remembered", s.recalledReasoning(ctx, kimi, provider.Anthropic, "k3.1-pro", modelOf(body), body), body)
+	same("nothing remembered", s.recalledReasoning(ctx, kimi, provider.Anthropic, "deepseek-v3", modelOf(body), body), body)
 	s.recall.keep("k/claude", recallEntry{think: "Read it.", sig: "s", from: "kimi",
 		calls: []recallCall{{"functions.Read:1", "Read"}}, ins: []string{callInput(json.RawMessage(`{"file_path":"/repo/step1.go"}`))}})
-	same("no scope", s.recalledReasoning(context.Background(), kimi, provider.Anthropic, "k3.1-pro", modelOf(body), body), body)
-	same("Anthropic's API", s.recalledReasoning(ctx, ant, provider.Anthropic, "k3.1-pro", modelOf(body), body), body)
-	k3 := []byte(strings.Replace(string(body), "k3.1-pro", "k3", 1))
+	same("no scope", s.recalledReasoning(context.Background(), kimi, provider.Anthropic, "deepseek-v3", modelOf(body), body), body)
+	same("Anthropic's API", s.recalledReasoning(ctx, ant, provider.Anthropic, "deepseek-v3", modelOf(body), body), body)
+	k3 := []byte(strings.Replace(string(body), "deepseek-v3", "k3", 1))
 	same("a model that never asked", s.recalledReasoning(ctx, kimi, provider.Anthropic, "k3", modelOf(k3), k3), k3)
-	got := s.recalledReasoning(ctx, kimi, provider.Anthropic, "k3.1-pro", modelOf(body), body)
+	got := s.recalledReasoning(ctx, kimi, provider.Anthropic, "deepseek-v3", modelOf(body), body)
 	th, _ := sentThinkingOf(t, got, "functions.Read:1")
 	if len(th) != 1 || th[0] != `{"type":"thinking","thinking":"Read it.","signature":"s"}` {
 		t.Errorf("remembered, given back as %v", th)
@@ -408,8 +403,7 @@ func TestRecalledThinkingLeavesBodyAlone(t *testing.T) {
 	// to another provider of the class, unsigned
 	other := kimi
 	other.ID = "kimi2"
-	s.markUnfit("kimi2", thinkingBackNeeded("k3.1-pro"), provider.Anthropic)
-	if th, _ := sentThinkingOf(t, s.recalledReasoning(ctx, other, provider.Anthropic, "k3.1-pro", modelOf(body), body), "functions.Read:1"); len(th) != 1 || th[0] != `{"type":"thinking","thinking":"Read it.","signature":""}` {
+	if th, _ := sentThinkingOf(t, s.recalledReasoning(ctx, other, provider.Anthropic, "deepseek-v3", modelOf(body), body), "functions.Read:1"); len(th) != 1 || th[0] != `{"type":"thinking","thinking":"Read it.","signature":""}` {
 		t.Errorf("given to another provider as %v, want unsigned", th)
 	}
 }

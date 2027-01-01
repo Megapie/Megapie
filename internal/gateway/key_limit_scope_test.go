@@ -17,7 +17,8 @@ func (l spentTestLimit) Error() string            { return "limit spent" }
 func (l spentTestLimit) RetryAfter(time.Time) int { return 60 }
 func (l spentTestLimit) ResetAt() time.Time       { return time.Unix(1900000000, 0).UTC() }
 func (l spentTestLimit) WholeKey() bool           { return l.whole }
-func (l spentTestLimit) Reserve(access.Identity, int64, string, time.Time) (func(), []access.SpentScope, gwbudget.Refusal) {
+func (l spentTestLimit) Held() bool               { return false }
+func (l spentTestLimit) Reserve(access.Identity, int64, int64, string, time.Time) (func(), []access.SpentScope, gwbudget.Refusal) {
 	return nil, nil, l
 }
 func (l spentTestLimit) Spent(access.Identity, time.Time) []access.SpentScope { return nil }

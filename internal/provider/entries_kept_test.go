@@ -2,9 +2,15 @@ package provider
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/filememo"
 )
 
 // Requests further apart than heldFor resolve their models from the
@@ -95,4 +101,62 @@ func entriesOfID(t *testing.T, id string) bool {
 		}
 	}
 	return false
+}
+
+// "megapie provider add" saves the provider, asks the vendor for its models
+// and saves the list, while the MegaPie serving the gateway goes on
+// answering: its next request has the models, and those of a list fetched
+// again.
+func TestListSavedByAnotherProcessIsServed(t *testing.T) {
+	if ids := os.Getenv("MAGPIE_TEST_LISTED"); ids != "" {
+		var ms []catalog.Model
+		for _, id := range strings.Fields(ids) {
+			ms = append(ms, catalog.Model{ID: id})
+		}
+		if err := catalog.SaveLive("relay", "http://127.0.0.1:1/v1", ms); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	isolate(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	if err := Save(Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	served := func(id string) bool {
+		defer Hold()()
+		defer filememo.Hold()()
+		return slices.ContainsFunc(Catalog(), func(e Entry) bool { return e.ID == "relay/"+id })
+	}
+	listed := func(ids string) {
+		t.Helper()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestListSavedByAnotherProcessIsServed$")
+		cmd.Env = append(os.Environ(), "MAGPIE_TEST_LISTED="+ids)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	if served("m1") {
+		t.Fatal("a model nobody listed is served")
+	}
+	listed("m1")
+	if !served("m1") {
+		t.Error("the list another process fetched isn't served")
+	}
+	before := StampNow()
+	listed("m1 m2")
+	found := StampNow()
+	if found == before {
+		t.Error("what is kept while nothing changed is kept past another process's new list")
+	}
+	if !served("m2") {
+		t.Error("the model another process found in a new list isn't served")
+	}
+	if StampNow() != found {
+		t.Error("a request that only read has what is kept built again")
+	}
 }

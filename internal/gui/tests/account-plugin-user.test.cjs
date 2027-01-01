@@ -4,7 +4,7 @@
 // usage names it by a masked phone (#4416). The editor's account row names
 // it, in order, by the user's own name, the plugin's name for it, its id;
 // the id stays in the tooltip, and an account whose usage was never read
-// is its id, never blank. The proxy picker's lines name it the same way.
+// is its id, never blank.
 // It fits at 360px. In every language.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
@@ -17,7 +17,7 @@ const IAM = "iam::0a1b2c:user:dev", PHONE = "180****2361", OWN = "iam::0a1b2c:us
 const fresh = () => ({
   id: "codearts", name: "CodeArts", icon: "", chat: "", responses: "", anthropic: "", catalog: "",
   models: [{ id: "glm-5", name: "", on: true }],
-  agents: [], fallback: [], headers: {}, keyList: [], proxy: "",
+  agents: [], fallback: [], headers: {}, keyList: [],
   account: {
     agent: "codearts", agentName: "CodeArts", user: IAM, plan: "",
     logins: [
@@ -83,9 +83,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await who(NEW).locator(".n.rename").getAttribute("title"), await tr("Name this account"));
         // the page's search finds it by the plugin's name too
         assert.ok(await page.evaluate((ph) => providerText(providers.providers[0], document.createElement("div")).includes(ph), PHONE));
-        // the proxy picker's lines name it the same way
-        const names = await page.evaluate(() => [...accountProxyPicker(providers.providers[0].account, providers.providers[0]).querySelectorAll("*")].map((e) => e.textContent));
-        assert.ok(names.some((s) => s.includes(PHONE)), names.join(" | "));
+        assert.equal(await page.locator(".editor .acct-proxy").count(), 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth), 0, `no sideways scroll at ${width}px`);
         assert.deepEqual(errors, []);
         await page.context().close();

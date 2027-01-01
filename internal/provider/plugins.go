@@ -1269,20 +1269,6 @@ func notePluginSaid(pp plugin.Provider, account, said string, status int) {
 }
 
 func init() {
-	// a plugin's model list is asked through the proxy of the account it
-	// is the list of, as a built-in's is fetched through the account's
-	plugin.ProxyFor = func(id, key string) string {
-		mid := PluginID(id)
-		if key == "" {
-			return ProxyOf(mid)
-		}
-		for _, l := range readLogins() {
-			if l.Agent == "plugin:"+id && l.Home == key {
-				return ProxyOfLogin(mid, l.User)
-			}
-		}
-		return ProxyOf(mid)
-	}
 	// a plugin provider switched off in magpie isn't asked its models:
 	// Off means no request goes to it (ChangQiu on Discord)
 	plugin.ListingOff = pluginsOff

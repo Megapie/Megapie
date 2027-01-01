@@ -19,10 +19,10 @@ const base = {
   models: [{ id: "gemini-3-pro", name: "gemini-3-pro", on: true }], agents: [], fallback: [], headers: {},
   key: { set: true, masked: "sk-…agg" }, keyList: [], balanceToken: { takes: false, set: false }, proxy: "", searches: false,
 };
-const agg = { ...base, id: "agg", name: "Gemini Relay", gemini: "http://127.0.0.1:8317/v1beta", streamOff: false, streamOnly: false, takesPassErrors: true };
-const kept = { ...base, id: "kept", name: "Whole Relay", gemini: "http://127.0.0.1:8318/v1beta", streamOff: true, streamOnly: false, takesPassErrors: true };
-const only = { ...base, id: "only", name: "Stream Only Relay", chat: "http://127.0.0.1:8319/v1", streamOff: false, streamOnly: true, takesPassErrors: true };
-const openai = { ...base, id: "openai", name: "OpenAI", preset: "openai", chat: "https://api.openai.example/v1", streamOff: false, streamOnly: false, takesPassErrors: true };
+const agg = { ...base, id: "agg", name: "Gemini Relay", gemini: "http://127.0.0.1:8317/v1beta", streamOff: false, streamOnly: false, takesStreamOff: true };
+const kept = { ...base, id: "kept", name: "Whole Relay", gemini: "http://127.0.0.1:8318/v1beta", streamOff: true, streamOnly: false, takesStreamOff: true };
+const only = { ...base, id: "only", name: "Stream Only Relay", chat: "http://127.0.0.1:8319/v1", streamOff: false, streamOnly: true, takesStreamOff: true };
+const openai = { ...base, id: "openai", name: "OpenAI", preset: "openai", chat: "https://api.openai.example/v1", streamOff: false, streamOnly: false, takesStreamOff: true };
 const codex = {
   id: "codex", name: "Codex", icon: "codex-color", chat: "", responses: "", anthropic: "", catalog: "",
   models: [{ id: "gpt-6", name: "GPT-6", on: true }], agents: [], fallback: [], headers: {}, keyList: [],

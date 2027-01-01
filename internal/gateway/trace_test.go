@@ -14,8 +14,6 @@ import (
 	"github.com/yetone/magpie/internal/usage"
 )
 
-// The trace tells what routing did as it did it: who was to answer in what
-// order, each try and what it answered, and how long one that failed rests.
 func TestTraceTellsTheRoute(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -54,34 +52,30 @@ func TestTraceTellsTheRoute(t *testing.T) {
 	if r.Session != "chosen-session" {
 		t.Fatalf("session %q", r.Session)
 	}
-	if !r.Done || r.Status != 200 || r.Provider != "plan" || len(r.Order) != 2 || r.Order[0].Who != "Personal" || r.Order[1].Kind != "key" {
+	if !r.Done || r.Status != 429 || r.Provider != "plan" || len(r.Order) != 2 || r.Order[0].Who != "Personal" || r.Order[1].Kind != "key" {
 		t.Fatalf("route %+v", r)
 	}
-	if len(r.Tries) != 2 || r.Tries[0].Status != 429 || r.Tries[0].Fail != failRate || r.Tries[0].Rest == nil ||
-		r.Tries[0].Rest.By != "cooldown" || r.Tries[1].Status != 200 || r.Tries[1].Rest != nil {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Fail != failRate || r.Tries[0].Rest != nil || r.Tries[0].Again != 0 {
 		t.Fatalf("tries %+v", r.Tries)
 	}
 
 	if recs, handedOn := answersOf(usage.Load(time.Time{})); len(recs) != 1 || recs[0].RouteID != r.ID || r.ID == 0 ||
-		len(handedOn) != 1 || handedOn[0].RouteID != r.ID || handedOn[0].Status != 429 {
+		len(handedOn) != 0 || recs[0].Status != 429 || recs[0].ProviderKeyID != provider.KeyID("k-personal") {
 		t.Fatalf("usage: %+v, handed on %+v, route %d", recs, handedOn, r.ID)
 	}
 
-	// the next finds the limited key resting, and says why
 	send()
 	st = s.Trace(context.Background(), st.Seq, 0)
 	r = st.Routes[len(st.Routes)-1]
-	if r.Order[0].Who != "Team" || r.Order[1].Rest == nil || r.Order[1].Rest.Status != 429 || len(r.Tries) != 1 {
-		t.Fatalf("resting %+v", r)
+	if r.Status != 429 || len(r.Order) != 2 || r.Order[0].Who != "Personal" || r.Order[0].Rest != nil || r.Order[1].Who != "Team" || len(r.Tries) != 1 || r.Tries[0].Rest != nil {
+		t.Fatalf("next request %+v", r)
 	}
-	if st.Totals != (Totals{Requests: 2, Rerouted: 1}) {
+	if st.Totals != (Totals{Requests: 2, Errors: 2}) {
 		t.Fatalf("totals %+v", st.Totals)
 	}
 }
 
-// A vendor's Retry-After reaches routing through a failed request: the
-// account rests as long as it says, and the trace says so.
-func TestRetryAfterRests(t *testing.T) {
+func TestRetryAfterReachesClientWithoutRest(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
@@ -104,15 +98,15 @@ func TestRetryAfterRests(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	s.Handler().ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/chat/completions",
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"ra/m1","messages":[{"role":"user","content":"hi"}]}`)))
 	rs := s.Trace(context.Background(), 0, 0).Routes
-	if len(rs) != 1 || len(rs[0].Tries) != 2 || rs[0].Tries[0].Rest == nil {
+	if len(rs) != 1 || len(rs[0].Tries) != 1 || rs[0].Tries[0].Rest != nil || rs[0].Tries[0].Fail != failRate {
 		t.Fatalf("%+v", rs)
 	}
-	r := rs[0].Tries[0].Rest
-	if r.By != "retry-after" || time.Until(r.Until).Round(time.Minute) != 5*time.Minute {
-		t.Fatalf("rest %+v", r)
+	if rec.Code != 429 || rec.Header().Get("Retry-After") != "300" || rec.Body.String() != `{"error":{"message":"Too many requests"}}` {
+		t.Fatalf("response %d %v %s", rec.Code, rec.Header(), rec.Body)
 	}
 }
 

@@ -35,8 +35,8 @@ func TestBedrockFoundIsSaid(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// nothing here asks AWS; were it asked, this proxy is no one's
-	p.Key, p.Proxy, p.Anthropic = "ABSK-test", "http://127.0.0.1:1", ""
+	t.Setenv("ALL_PROXY", "http://127.0.0.1:1")
+	p.Key, p.Anthropic = "ABSK-test", ""
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}

@@ -55,6 +55,25 @@ function libraryClaudePlugins(shared) {
     return [d];
   }
 
+  // the parts no agent is given (library/plugin.go), by name: a kind of
+  // them ("hooks"), or one after its kind ("monitor watch")
+  function leftNames(left) {
+    const kinds = claudeKinds();
+    return left.map(({ what }) => {
+      const kind = Object.keys(kinds).find((k) => what.startsWith(k + " "));
+      return kind ? kinds[kind] + what.slice(kind.length) : t(what);
+    }).join(", ");
+  }
+  // what a change did, with the parts no agent is given of the plugins it
+  // fetched, which its skipped names; each one's dialog says why
+  const fetched = (did) => (res) => {
+    const names = (res?.skipped || []).map((x) => x.what.replace(/^plugin:/, ""));
+    const ps = (ui.lib.plugins || []).filter((p) => names.includes(p.name) && p.left?.length);
+    const said = typeof did === "function" ? did(res) : did;
+    if (!ps.length) return said;
+    return said + " · " + t("Not carried: {names}", { names: ps.length === 1 ? leftNames(ps[0].left) : ps.map((p) => p.name + " (" + leftNames(p.left) + ")").join(", ") });
+  };
+
   function renderPlugins(body) {
     const all = shownAgents();
     const plugins = ui.lib.plugins || [];
@@ -137,6 +156,7 @@ function libraryClaudePlugins(shared) {
         : pluginParts({ skills: count(x.skills), mcp: count(x.mcp), extensions: count(x.extensions) });
       if (parts) w.append(el("span", "sub lib-plparts", parts));
       w.append(...claudeOnly(x));
+      if (x.left?.length) w.append(el("span", "sub lib-plleft", t("Not carried: {names}", { names: leftNames(x.left) })));
       r.append(cb, w);
       if (x.have) r.append(tag(t("in the library"), ""));
       list.append(r);
@@ -154,7 +174,7 @@ function libraryClaudePlugins(shared) {
       go.disabled = true;
       go.textContent = t("Installing…");
       const n = p.pick.size;
-      if (await change("plugins/install", { source: p.source, names: [...p.pick], agents: p.agents }, n === 1 ? t("1 plugin installed") : t("{n} plugins installed", { n }))) openInstall("");
+      if (await change("plugins/install", { source: p.source, names: [...p.pick], agents: p.agents }, fetched(n === 1 ? t("1 plugin installed") : t("{n} plugins installed", { n })))) openInstall("");
       else { go.disabled = false; syncGo(); }
     });
     const syncGo = () => { const n = p.pick.size; go.textContent = n === 1 ? t("Install 1 plugin") : t("Install {n} plugins", { n }); go.disabled = !n; };
@@ -243,11 +263,11 @@ function libraryClaudePlugins(shared) {
       take(v);
       const res = v.result || {};
       const up = res.updated || [], no = res.unupdated || [];
-      const said = up.length === 1 ? (res.current?.includes(up[0]) ? t("{name} is already up to date", { name: up[0] }) : t("{name} is updated", { name: up[0] }))
-        : t("{n} Claude plugins up to date", { n: up.length });
-      if (no.length) {
-        const p = no[0];
-        const parts = [t("{name} wasn't updated: {error}", { name: p.what.replace(/^plugin:/, ""), error: p.error }) + (no.length > 1 ? " " + t("(and {n} more)", { n: no.length - 1 }) : "")];
+      const said = fetched(up.length === 1 ? (res.current?.includes(up[0]) ? t("{name} is already up to date", { name: up[0] }) : t("{name} is updated", { name: up[0] }))
+        : t("{n} Claude plugins up to date", { n: up.length }))(res);
+      if (no.length || res.warned?.length) {
+        const p = no[0], parts = [];
+        if (p) parts.push(t("{name} wasn't updated: {error}", { name: p.what.replace(/^plugin:/, ""), error: p.error }) + (no.length > 1 ? " " + t("(and {n} more)", { n: no.length - 1 }) : ""));
         if (up.length) parts.push(said);
         if (res.warned?.length) parts.push((await loadCheck())?.heldSaid(res.warned));
         status(parts.filter(Boolean).join(" · "), "warn", 10000);
@@ -267,8 +287,8 @@ function libraryClaudePlugins(shared) {
   // skill's does
   async function updatePlugin(p, tag) {
     const make = (seen) => tag
-      ? change("plugins/upgrade", { name: p.name, tag, seen }, t("{name} is at {tag} now", { name: p.name, tag }))
-      : change("plugins/update", { name: p.name, seen }, pluginUpdated(p));
+      ? change("plugins/upgrade", { name: p.name, tag, seen }, fetched(t("{name} is at {tag} now", { name: p.name, tag })))
+      : change("plugins/update", { name: p.name, seen }, fetched(pluginUpdated(p)));
     // what the last check found is of Update's version, not of the tag's
     const known = !tag && p.check?.status === "update" && p.check.held;
     if (known) { confirmUpdate(p, known, make); return false; }
@@ -349,8 +369,9 @@ function libraryClaudePlugins(shared) {
     ed.append(...claudeOnly(p));
     if (p.missing?.length) ed.append(el("div", "hint lib-plmissing", t("Taken out by hand: {names}", { names: p.missing.join(", ") })));
     if (p.left?.length) {
-      const left = el("div", "lib-plleft");
-      for (const x of p.left) left.append(el("div", "hint", x.what + " — " + x.why));
+      const left = el("div", "lib-plleft"), by = new Map(); // by why, said once
+      for (const x of p.left) by.set(x.why, [...(by.get(x.why) || []), x]);
+      for (const [why, xs] of by) left.append(el("div", "hint", leftNames(xs) + " — " + t(why)));
       ed.append(...field(t("Not carried"), left));
     }
     if (p.source) ed.append(el("div", "hint lib-plsource mono", p.source + (p.pick ? " · " + p.pick : "")));
@@ -478,7 +499,7 @@ function libraryClaudePlugins(shared) {
       foot.append(b);
     } else {
       foot.append(button(t("Install"), "action mk-add", async () => {
-        if (await change("plugins/install", { source: x.source, names: [x.name], agents: chosenOf(shownAgents()).map((a) => a.id) }, t("1 plugin installed"))) drawMarket("claude");
+        if (await change("plugins/install", { source: x.source, names: [x.name], agents: chosenOf(shownAgents()).map((a) => a.id) }, fetched(t("1 plugin installed")))) drawMarket("claude");
       }));
     }
     c.append(top, d, foot);

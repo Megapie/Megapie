@@ -153,12 +153,7 @@ func TestZenFreeOnGoSignedAsOpenCodeHoldingTheKey(t *testing.T) {
 	}
 }
 
-// A Go key Zen's free tier turns away as a key (401, 402, 403) is not
-// the end: the request is asked again signed out, with "public", as
-// OpenCode holding no key asks it and magpie asked it before, and the
-// agent gets that answer. A 429 to the key is Zen's answer, not asked
-// again.
-func TestZenFreeOnGoRefusedKeyAskedSignedOut(t *testing.T) {
+func TestZenFreeOnGoRefusedKeyStaysSignedIn(t *testing.T) {
 	for _, code := range []int{401, 402, 403} {
 		s, asked, _ := zenKeyServer(t, nil, func(auth string) (int, string) {
 			if auth == "Bearer public" {
@@ -167,12 +162,11 @@ func TestZenFreeOnGoRefusedKeyAskedSignedOut(t *testing.T) {
 			return code, `{"type":"error","error":{"type":"AuthError","message":"Invalid API key."}}`
 		})
 		rec := askGo(s, "deepseek-v4.1-flash-free")
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from zen signed out") {
+		if rec.Code != code || !strings.Contains(rec.Body.String(), "Invalid API key.") {
 			t.Fatalf("%d: answered %d %s", code, rec.Code, rec.Body)
 		}
 		a := asked()
-		if len(a) != 2 || a[0].auth != "Bearer sk-go-users-own" || a[1].auth != "Bearer public" ||
-			a[1].url != a[0].url || strings.Contains(a[1].auth+a[1].apiKey, "sk-go") || a[1].body != a[0].body {
+		if len(a) != 1 || a[0].auth != "Bearer sk-go-users-own" || a[0].apiKey == "public" {
 			t.Fatalf("%d: asked %+v", code, a)
 		}
 	}
@@ -180,20 +174,14 @@ func TestZenFreeOnGoRefusedKeyAskedSignedOut(t *testing.T) {
 	s, asked, _ := zenKeyServer(t, nil, func(auth string) (int, string) {
 		return 429, `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}`
 	})
-	if rec := askGo(s, "deepseek-v4.1-flash-free"); rec.Code == 200 {
-		t.Fatalf("429 answered 200 %s", rec.Body)
-	}
-	for _, a := range asked() {
-		if a.auth == "Bearer public" {
-			t.Fatalf("a 429 to the key was asked again signed out: %+v", asked())
-		}
+	rec := askGo(s, "deepseek-v4.1-flash-free")
+	checkReply(t, rec.Code, rec.Body.String(), 429, "Free usage limit reached")
+	if a := asked(); len(a) != 1 || a[0].auth != "Bearer sk-go-users-own" {
+		t.Fatalf("429 asked %v", a)
 	}
 }
 
-// Claude Code asking one of Zen's free models Go turns away (51bit.eth's
-// case): asked again at Zen's free tier with the user's key, as OpenCode
-// holding it asks there, and signed out when Zen turns the key away.
-func TestOpenCodeGoRefusedFreeModelAskedAtZenWithTheKey(t *testing.T) {
+func TestOpenCodeGoFreeModelRefusalNeverReachesZen(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		s, asked, _ := zenKeyServer(t, []string{"deepseek-v4.1-flash-free"}, func(auth string) (int, string) {
 			if refuse && auth != "Bearer public" {
@@ -203,44 +191,24 @@ func TestOpenCodeGoRefusedFreeModelAskedAtZenWithTheKey(t *testing.T) {
 		})
 		// a free model known to no catalog: asked at Go first
 		rec := goClaudeAsk(s, "go/deepseek-v4.1-flash-free")
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from zen") {
-			t.Fatalf("refuse=%v: answered %d %s", refuse, rec.Code, rec.Body)
-		}
-		a := asked()
-		want := 2
-		if refuse {
-			want = 3
-		}
-		if len(a) != want || !strings.Contains(a[0].url, "/inference/go/") || strings.Contains(a[1].url, "/inference/go/") {
+		checkReply(t, rec.Code, rec.Body.String(), 400, "Model is unavailable")
+		if a := asked(); len(a) != 1 || !strings.Contains(a[0].url, "/inference/go/") || a[0].auth != "Bearer sk-go-users-own" || a[0].apiKey == "public" {
 			t.Fatalf("refuse=%v: asked %+v", refuse, a)
-		}
-		if a[1].auth != "Bearer sk-go-users-own" {
-			t.Errorf("refuse=%v: Zen asked with %q, want the user's key", refuse, a[1].auth)
-		}
-		if refuse && (a[2].auth != "Bearer public" || a[2].apiKey != "" && a[2].apiKey != "public" || a[2].url != a[1].url) {
-			t.Errorf("signed out again with %+v", a[2])
 		}
 	}
 }
 
-// CorrectRoad on X again (v0.1.5573): group/deepseek-v4-1-flash, whose one
-// member is DeepSeek V4.1 Flash Free on an OpenCode Go key, answered 429
-// insufficient_quota "OpenCode Go: Free usage limit reached. Free models
-// work in OpenCode …". A group's pick takes the same way as the model
-// asked by name: once to Zen's free tier, with the user's Go key, and the
-// agent gets Zen's own 429 with Zen's words. The later asks magpie holds
-// until Zen's Retry-After say the same words. A free-limit rest is not
-// kept across the update's restart, so on v0.1.5573 that answer was Zen
-// refusing a request made with the key, not a rest left from "public".
 func TestZenFreeOnGoThroughAGroup(t *testing.T) {
 	const refusal = `{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go"}}`
 	s, asked, _ := zenKeyServer(t, nil, func(string) (int, string) { return 429, refusal })
-	if err := provider.SaveGroup(provider.Group{ID: "deepseek-v4-1-flash", Name: "deepseek-v4-1-flash", Members: []string{"go/deepseek-v4.1-flash-free"}}); err != nil {
+	const model = "deepseek-v4.1-flash-free"
+	if err := provider.Save(provider.Provider{ID: "spare", Name: "Spare", Key: "spare-key", Models: []string{model}, Chat: "https://spare.invalid/v1"}); err != nil {
 		t.Fatal(err)
 	}
+	orderedTestGroup(t, model, "go/"+model, "spare/"+model)
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"group/deepseek-v4-1-flash","stream":true,"messages":[{"role":"user","content":"hello"}]}`)))
+		strings.NewReader(`{"model":"auto/deepseek-v4.1-flash-free","stream":true,"messages":[{"role":"user","content":"hello"}]}`)))
 	a := asked()
 	if len(a) != 1 || a[0].url != "opencode.ai/inference/openai/v1/chat/completions" || a[0].auth != "Bearer sk-go-users-own" ||
 		!strings.Contains(a[0].body, `"model":"deepseek-v4.1-flash-free"`) {
@@ -315,14 +283,13 @@ func TestZenFreeOnGoCarriesTheConsolesOrg(t *testing.T) {
 		t.Fatalf("the Console was asked %v", c)
 	}
 
-	// refused as a key, asked signed out: no Console's header goes
 	signedOut = true
 	n := len(asked())
-	if rec := askGo(s, "deepseek-v4.1-flash-free"); rec.Code != 200 {
+	if rec := askGo(s, "deepseek-v4.1-flash-free"); rec.Code != 401 || !strings.Contains(rec.Body.String(), "Invalid API key.") {
 		t.Fatalf("answered %d %s", rec.Code, rec.Body)
 	}
 	a, h = asked()[n:], headers()[n:]
-	if len(a) != 2 || a[1].auth != "Bearer public" || h[0].Get("x-opencode-org-id") != "wrk_01FAKE" || h[1].Get("x-opencode-org-id") != "" {
+	if len(a) != 1 || a[0].auth != "Bearer sk-go-users-own" || h[0].Get("x-opencode-org-id") != "wrk_01FAKE" {
 		t.Fatalf("asked %+v with %v", a, h)
 	}
 }
@@ -358,8 +325,7 @@ func askedWhere(a []goAsk) []string {
 // Zen's free tier the account's access token and the org the Console
 // names for it, where magpie sent the Go key. Signed in to the account in
 // magpie, a free model goes so; a paid one keeps the key. Zen turning the
-// token away has it refreshed before the next request, and the request
-// asked again signed out, with no header the Console gave the token.
+// token away affects the next request's credentials.
 func TestZenFreeSignedWithTheOpenCodeAccount(t *testing.T) {
 	var mu sync.Mutex
 	var console []string
@@ -411,11 +377,11 @@ func TestZenFreeSignedWithTheOpenCodeAccount(t *testing.T) {
 
 	refuse = true
 	n := len(asked())
-	if rec := askGo(s, "deepseek-v4.1-flash-free"); rec.Code != 200 {
+	if rec := askGo(s, "deepseek-v4.1-flash-free"); rec.Code != 401 || !strings.Contains(rec.Body.String(), "Invalid API key.") {
 		t.Fatalf("answered %d %s", rec.Code, rec.Body)
 	}
 	a, h = asked()[n:], headers()[n:]
-	if len(a) != 2 || a[0].auth != "Bearer oc-access-1" || a[1].auth != "Bearer public" || h[1].Get("x-opencode-org-id") != "" {
+	if len(a) != 1 || a[0].auth != "Bearer oc-access-1" || h[0].Get("x-opencode-org-id") != "wrk_account" {
 		t.Fatalf("turned away, asked %q with %v", askedWhere(a), h)
 	}
 	n = len(asked())

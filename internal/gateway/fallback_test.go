@@ -46,7 +46,7 @@ func twoProviders(t *testing.T, plan, spare *fake) {
 
 const chatReq = `{"model":"plan/m1","messages":[{"role":"user","content":"hi"}]}`
 
-func TestFallbackWhenOutOfQuota(t *testing.T) {
+func TestLegacyProviderFallbackIsIgnored(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		code int
@@ -62,17 +62,17 @@ func TestFallbackWhenOutOfQuota(t *testing.T) {
 			spare := &fake{t: t, ctype: "application/json", reply: `{"id":"from-spare","choices":[]}`}
 			twoProviders(t, plan, spare)
 			code, body := post(t, "/v1/chat/completions", chatReq)
-			if code != 200 || !strings.Contains(body, "from-spare") || strings.Contains(body, tc.msg) {
+			if code != tc.code || body != plan.reply || plan.got == nil {
 				t.Fatalf("%d %s", code, body)
 			}
-			if !bytes.Contains(spare.got, []byte(`"model":"m2"`)) {
+			if spare.got != nil {
 				t.Fatalf("spare got %s", spare.got)
 			}
 		})
 	}
 }
 
-func TestFallbackRestsTheFailedProvider(t *testing.T) {
+func TestTransientFailureDoesNotChangeRouting(t *testing.T) {
 	plan := &fake{t: t, ctype: "application/json", code: 429, reply: `{"error":{"message":"rate limited"}}`}
 	spare := &fake{t: t, ctype: "application/json", reply: `{"id":"from-spare","choices":[]}`}
 	twoProviders(t, plan, spare)
@@ -83,15 +83,15 @@ func TestFallbackRestsTheFailedProvider(t *testing.T) {
 		return rec.Code, rec.Body.String()
 	}
 	send()
-	if c := s.Recent()[0]; c.Provider != "spare" || !strings.Contains(c.Fallback, "plan: ") {
+	if c := s.Recent()[0]; c.Provider != "plan" || c.Status != 429 || c.Fallback != "" {
 		t.Fatalf("recorded %+v", c)
 	}
 	plan.got = nil
-	if code, body := send(); code != 200 || !strings.Contains(body, "from-spare") {
+	if code, body := send(); code != 429 || body != plan.reply {
 		t.Fatalf("%d %s", code, body)
 	}
-	if plan.got != nil {
-		t.Fatal("a resting provider was tried first")
+	if plan.got == nil || spare.got != nil {
+		t.Fatal("a previous error changed the selected provider")
 	}
 }
 
@@ -105,12 +105,12 @@ func TestNoFallbackForOtherErrors(t *testing.T) {
 	}
 }
 
-func TestLastFallbackErrorReachesTheAgent(t *testing.T) {
+func TestLaterProviderCannotReplaceFirstError(t *testing.T) {
 	plan := &fake{t: t, ctype: "application/json", code: 429, reply: `{"error":{"message":"plan limit"}}`}
 	spare := &fake{t: t, ctype: "application/json", code: 503, reply: `{"error":{"message":"spare down"}}`}
 	twoProviders(t, plan, spare)
 	code, body := post(t, "/v1/chat/completions", chatReq)
-	if code != 503 || !strings.Contains(body, "spare down") {
+	if code != 429 || body != plan.reply || spare.got != nil {
 		t.Fatalf("%d %s", code, body)
 	}
 }
@@ -133,7 +133,7 @@ func (b *byKey) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, `{"id":"from-`+key+`","choices":[]}`)
 }
 
-func TestSeveralKeysOnTakeOverFromEachOther(t *testing.T) {
+func TestPlainRateLimitDoesNotChangeKeys(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
@@ -154,34 +154,23 @@ func TestSeveralKeysOnTakeOverFromEachOther(t *testing.T) {
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(chatReq)))
 		return rec.Body.String()
 	}
-	if body := send(); !strings.Contains(body, "from-k-team") {
-		t.Fatalf("body %s", body)
-	}
-	if c := s.Recent()[0]; c.Provider != "plan" || !strings.Contains(c.Fallback, "plan (Personal): ") {
-		t.Fatalf("recorded %+v", c)
-	}
-	// the limited key rests; the one that's off is never tried
-	up.seen = nil
-	if body := send(); !strings.Contains(body, "from-k-team") || strings.Join(up.seen, ",") != "k-team" {
-		t.Fatalf("body %s, tried %v", body, up.seen)
+	for range 2 {
+		if body := send(); !strings.Contains(body, "rate limited") || strings.Join(up.seen, ",") != "k-personal" {
+			t.Fatalf("body %s, tried %v", body, up.seen)
+		}
+		if c := s.Recent()[0]; c.Provider != "plan" || c.Status != 429 || c.Fallback != "" {
+			t.Fatalf("recorded %+v", c)
+		}
+		up.seen = nil
 	}
 }
 
-// #1235: two SenseNova keys, whose plan doesn't have deepseek-v4.1-flash.
-// An agent kept asking for it, every try refused with SenseNova's 403 "model
-// is not available in the current token plan", and each refusal rested the
-// whole key, longer each time, till both keys sat out for every model. Only
-// the model rests: the keys serve deepseek-v4-flash first in their order,
-// and no key's rest grows.
-func TestModelNotInPlanRestsTheModelNotTheKey(t *testing.T) {
+func TestModelNotInPlanDoesNotRestTheKeyOrModel(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	restingUntil.Lock()
 	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
 	restingUntil.Unlock()
-	routed.Lock()
-	routed.failures = map[string]int{}
-	routed.Unlock()
 	var seen []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -226,13 +215,12 @@ func TestModelNotInPlanRestsTheModelNotTheKey(t *testing.T) {
 			t.Errorf("key %s rests for a model its plan lacks: %+v", k.Name, r)
 		}
 	}
-	// the model itself rests on each key, as the failure it is
+	if len(seen) != 4 {
+		t.Fatalf("four separate requests: %v", seen)
+	}
 	for _, k := range saved.KeyList() {
-		r, ok := RestOf(saved.RestKey(k) + "/deepseek-v4.1-flash")
-		if !ok {
-			t.Errorf("key %s: deepseek-v4.1-flash doesn't rest", k.Name)
-		} else if r.Why != failOther || r.Status != 403 {
-			t.Errorf("key %s: rest %+v", k.Name, r)
+		if r, ok := RestOf(saved.RestKey(k) + "/deepseek-v4.1-flash"); ok {
+			t.Errorf("model rested on %s: %+v", k.Name, r)
 		}
 	}
 	seen = nil
@@ -256,12 +244,8 @@ func TestEscapedWordsReadByTheOtherDeciders(t *testing.T) {
 		t.Errorf("the same refusal unescaped: modelRefused false")
 	}
 	quota := []byte(`{"error":{"message":"\u989d\u5ea6\u5df2\u7528\u5b8c\uff0c\u8bf7\u660e\u5929\u518d\u8bd5","type":"invalid_request_error"}}`)
-	if !retryable(400, quota) {
-		t.Errorf("escaped 额度已用完: retryable false; the next decision model isn't asked")
-	}
-	if !retryable(400, []byte(`{"error":{"message":"额度已用完，请明天再试","type":"invalid_request_error"}}`)) {
-		t.Errorf("the same refusal unescaped: retryable false")
-	}
+	checkErrorOutput(t, 400, quota)
+	checkErrorOutput(t, 400, []byte(`{"error":{"message":"额度已用完，请明天再试","type":"invalid_request_error"}}`))
 }
 
 // The rest of the deciders whose words are Chinese read them escaped as
@@ -292,19 +276,11 @@ func TestEscapedWordsReadByEveryDecider(t *testing.T) {
 		if readError(say("Model m1 has been deprecated, 额度已用完")).modelRetired(410) {
 			t.Errorf("escaped %v: a retirement that says the quota is spent rests the model alone", esc)
 		}
-		if shapeRefused(400, wordsOf(say("Unknown parameter: 'x'. 额度已用完"))) {
-			t.Errorf("escaped %v: a shape refusal that says the quota is spent rests nobody", esc)
-		}
-		p := provider.Provider{ID: "fake", Name: "Fake", Contexts: map[string]int{"m": 100}}
-		if said, ok := tooLongUnsaid(p, "m", 1000, 0, 400, say("该模型不支持当前令牌计划")); ok {
-			t.Errorf("escaped %v: a model the plan doesn't serve told as too long: %s", esc, said)
-		}
+		checkErrorOutput(t, 400, say("该模型不支持当前令牌计划"))
 	}
 }
 
-// Two ChatGPT accounts ticked: the one Codex is signed in to is out of
-// quota, so the request goes to the saved one, signed with its own tokens.
-func TestSubscriptionAccountsTakeOver(t *testing.T) {
+func TestSubscriptionDirectDoesNotChangeAccounts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -350,26 +326,21 @@ func TestSubscriptionAccountsTakeOver(t *testing.T) {
 	defer func() { provider.CodexBase = old }()
 
 	code, body := post(t, "/v1/responses", `{"model":"codex/gpt-5.5","input":"ping"}`)
-	if code != 200 || !strings.Contains(body, "pong") {
+	if code != 429 || !strings.Contains(body, "hit your usage limit") {
 		t.Fatalf("status %d: %s", code, body)
 	}
-	if strings.Join(tried, ",") != "acct-1,acct-2" {
+	if strings.Join(tried, ",") != "acct-1" {
 		t.Fatalf("tried %v", tried)
 	}
 	// the first sits out a minute; the next request goes straight on
 	tried = nil
 	post(t, "/v1/responses", `{"model":"codex/gpt-5.5","input":"ping"}`)
-	if strings.Join(tried, ",") != "acct-2" {
+	if strings.Join(tried, ",") != "acct-1" {
 		t.Fatalf("second request tried %v", tried)
 	}
 }
 
-// Two Claude Max accounts ticked (#177): the one Claude Code is signed in to
-// is out of quota, and the request goes to the saved spare, streamed or not.
-// With magpie wired into Claude Code, `claude auth status` tells of magpie's
-// token and no email: the account is still named from ~/.claude.json, so it
-// is the saved me@example.com, not a "Claude Max" served beside it.
-func TestClaudeAccountsTakeOver(t *testing.T) {
+func TestClaudeDirectDoesNotChangeAccounts(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a shell script stands in for Claude Code")
 	}
@@ -435,12 +406,10 @@ done
 			t.Fatalf("stream=%s: no answer", stream)
 		}
 		b, _ := os.ReadFile(log)
-		if code != 200 || !strings.Contains(body, "pong") {
+		if code != 429 || !strings.Contains(body, "hit your limit") {
 			t.Fatalf("stream=%s: status %d: %s (runs %q)", stream, code, body, b)
 		}
-		// the signed-in account once, then the spare: never it again under
-		// its saved name
-		if runs := strings.Fields(string(b)); strings.Join(runs, ",") != "own,tok-spare" && strings.Join(runs, ",") != "tok-spare" {
+		if runs := strings.Fields(string(b)); len(runs) != 1 || (runs[0] != "own" && runs[0] != "tok-me") {
 			t.Fatalf("stream=%s: runs %v", stream, runs)
 		}
 	}

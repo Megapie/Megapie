@@ -1,30 +1,25 @@
 package settings
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"testing"
+)
 
-// Keep awake (xiao_wang24004 on X) is off by default, saved, and this
-// computer's own.
-func TestKeepAwakeKeptAndOwn(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	if Load().KeepAwake {
-		t.Fatal("on by default")
+func TestRetiredSleepPreferences(t *testing.T) {
+	dockHome(t)
+	if err := os.WriteFile(Path(), []byte(`{"theme":"dark","keepAwake":true,"keepAwakeDisplay":true}`), 0600); err != nil {
+		t.Fatal(err)
 	}
-	s := Load()
-	s.KeepAwake, s.KeepAwakeDisplay = true, true
+	s, err := LoadChecked()
+	if err != nil || s.Theme != "dark" {
+		t.Fatalf("old preferences: theme=%q err=%v", s.Theme, err)
+	}
 	if err := Save(s); err != nil {
 		t.Fatal(err)
 	}
-	if l := Load(); !l.KeepAwake || !l.KeepAwakeDisplay {
-		t.Fatal("not kept")
-	}
-	from := Settings{}
-	from.KeepOwn(Load())
-	if !from.KeepAwake || !from.KeepAwakeDisplay {
-		t.Fatal("KeepOwn dropped it")
-	}
-	from = Settings{KeepAwake: true, KeepAwakeDisplay: true}
-	from.KeepOwn(Settings{})
-	if from.KeepAwake || from.KeepAwakeDisplay {
-		t.Fatal("another computer's turned on here")
+	b, err := os.ReadFile(Path())
+	if err != nil || bytes.Contains(b, []byte(`"keepAwake`)) || Load().Theme != "dark" {
+		t.Fatalf("saved settings: %s %v", b, err)
 	}
 }

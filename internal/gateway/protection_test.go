@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -93,30 +92,15 @@ func TestProtectionRefusalAskedOnceNobodyRests(t *testing.T) {
 	}
 }
 
-// The same compaction on a magpie model served by the ChatGPT accounts:
-// refused so, it is asked again once with the conversation as plain text,
-// as vs's control experiment was answered, and Codex gets its compaction.
-func TestProtectionRefusedCompactionAsText(t *testing.T) {
+func TestProtectionRefusedCompactionReturnsError(t *testing.T) {
 	codexSignedIn(t, "two@example.com")
 	tried := protectionUp(t, `{"error":{"message":"response protection is unavailable","type":"server_error"}}`)
 	code, body := codexPost(t, strings.Replace(protectedCompaction, "%q", `"codex/gpt-5.5"`, 1))
-	if code != 200 || !strings.Contains(body, `"type":"compaction"`) || !strings.Contains(body, magpieCompaction) {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	if len(*tried) != 2 {
-		t.Errorf("asked %d times (%v), not once as it came and once as text", len(*tried), *tried)
+	if code != 502 || !strings.Contains(body, "response protection is unavailable") || len(*tried) != 1 || strings.Contains(body, "encrypted_content") {
+		t.Errorf("%d, accounts %q: %s", code, *tried, body)
 	}
 	if r := restingNow(t); len(r) > 0 {
 		t.Errorf("resting: %v", r)
-	}
-}
-
-func TestProtectionBreakOffDoesNotRest(t *testing.T) {
-	if lateRests("response protection is unavailable") {
-		t.Error("a reply broken off with the backend's refusal of the request rests its account")
-	}
-	if !lateRests("Unable to reach the model provider") {
-		t.Error("a vendor failing mid-reply no longer rests")
 	}
 }
 
@@ -159,38 +143,24 @@ func brokenOffUp(t *testing.T, textFails bool) *[]string {
 	return tried
 }
 
-// #1270: the refusal came after the reply began, so the compaction got a
-// 200 and Codex "502 compaction: the model failed" — the error's nested
-// message unread and the history never asked as text. It is asked as text
-// as the 502 is, and Codex gets its compaction.
-func TestProtectionBrokenOffCompactionAsText(t *testing.T) {
+func TestProtectionBrokenOffCompactionReturnsError(t *testing.T) {
 	codexSignedIn(t, "two@example.com")
 	tried := brokenOffUp(t, false)
 	code, body := codexPost(t, strings.Replace(protectedCompaction, "%q", `"codex/gpt-6.1-sol"`, 1))
-	if code != 200 || !strings.Contains(body, `"type":"compaction"`) || !strings.Contains(body, magpieCompaction) {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	if len(*tried) != 2 {
-		t.Errorf("asked %d times (%v), not once as it came and once as text", len(*tried), *tried)
+	if code != 502 || !strings.Contains(body, "response protection is unavailable") || len(*tried) != 1 || strings.Contains(body, "encrypted_content") {
+		t.Errorf("%d, accounts %q: %s", code, *tried, body)
 	}
 	if r := restingNow(t); len(r) > 0 {
 		t.Errorf("resting: %v", r)
 	}
 }
 
-// Broken off as text too, the summary is magpie's own, and Codex goes on.
-func TestProtectionBrokenOffTwiceCompactsLocally(t *testing.T) {
+func TestProtectionBrokenOffWithoutSummary(t *testing.T) {
 	codexSignedIn(t, "two@example.com")
-	brokenOffUp(t, true)
+	tried := brokenOffUp(t, true)
 	code, body := codexPost(t, strings.Replace(protectedCompaction, "%q", `"codex/gpt-6.1-sol"`, 1))
-	if code != 200 || !strings.Contains(body, `"type":"compaction"`) {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	_, enc, _ := strings.Cut(body, magpieCompaction)
-	enc, _, _ = strings.Cut(enc, `"`)
-	sum, _ := base64.StdEncoding.DecodeString(enc)
-	if !strings.Contains(string(sum), "refactor the parser") || !strings.Contains(string(sum), "response protection is unavailable") {
-		t.Errorf("local summary: %s", sum)
+	if code != 502 || !strings.Contains(body, "response protection is unavailable") || len(*tried) != 1 || strings.Contains(body, "encrypted_content") {
+		t.Errorf("%d, accounts %q: %s", code, *tried, body)
 	}
 }
 

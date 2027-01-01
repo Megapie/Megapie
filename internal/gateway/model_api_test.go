@@ -5,11 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/tidwall/gjson"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/provider/providertest"
 )
@@ -252,5 +254,32 @@ func TestModelAPIGemini(t *testing.T) {
 		if c.hit == toGemini && !strings.Contains(gjson.GetBytes(bs[0], "contents").Raw, "hi there") {
 			t.Errorf("%s: Gemini body %s", c.path, bs[0])
 		}
+	}
+}
+
+func TestModelAPINoConfiguredEndpoint(t *testing.T) {
+	fresh(t)
+	up := &scripted{replies: []reply{{200, "", chatOK}}}
+	scriptedOn(t, "relay", provider.Chat, up)
+	p, err := provider.Find("relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive(p.ID, p.Chat, []catalog.Model{{ID: "m", APIs: []string{"responses"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.APIs("m"); !slices.Equal(got, []provider.Protocol{provider.Responses}) {
+		t.Fatalf("expected Responses-only model, got %v", got)
+	}
+	s := New()
+	const ask = `{"model":"relay/m","messages":[{"role":"user","content":"hi"}]}`
+	if code, body := postAs(t, s, "", ask); code != 403 || !strings.Contains(body, "permission_error") || up.n != 0 {
+		t.Fatalf("%d %s, chat got %d requests", code, body, up.n)
+	}
+	rec := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(ask))
+	code, msg := s.attempt(rec, r, provider.Chat, *p, "m", []byte(ask), &Call{})
+	if code != 502 || rec.Code != 502 || !strings.Contains(msg, "endpoint") || up.n != 0 {
+		t.Fatalf("%d %s, chat got %d requests", code, rec.Body, up.n)
 	}
 }

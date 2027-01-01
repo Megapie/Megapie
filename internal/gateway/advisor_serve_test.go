@@ -19,9 +19,8 @@ import (
 )
 
 // advisedUpstream is a Chat Completions upstream serving executor models,
-// which call advisor() once offered, and advisor models (adv-pro and the
-// group test's adv-long), which answer with advice, or fail with fail when
-// that is set.
+// which call advisor() once offered, and advisor models, which answer
+// with advice or the configured error.
 type advisedUpstream struct {
 	mu        sync.Mutex
 	exec      []string // the executor's requests
@@ -41,7 +40,7 @@ func (u *advisedUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	w.Header().Set("Content-Type", "text/event-stream")
-	if model := q.Get("model").String(); model == "adv-pro" || model == "adv-long" || model == "gemini-4-hydrogen" {
+	if model := q.Get("model").String(); model == "adv-pro" || model == "gemini-4-hydrogen" {
 		u.advisor = append(u.advisor, string(b))
 		if u.fail != 0 {
 			w.WriteHeader(u.fail)
@@ -292,41 +291,31 @@ func TestAdvisorGroupUsesMemberOutputLimitAndReturnsTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := provider.Save(provider.Provider{
-		ID: "adv2", Name: "Adv 2", Key: "k", Chat: apiURL + "/v1", Models: []string{"adv-long"},
+		ID: "adv2", Name: "Adv 2", Key: "k", Chat: apiURL + "/v1", Models: []string{"adv-pro"},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SetModelOutput("adv2/adv-long", 16384); err != nil {
+	if err := provider.SetModelOutput("adv2/adv-pro", 16384); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{
-		ID:      "advisor",
-		Name:    "Advisor",
-		Members: []string{"adv/adv-pro", "adv2/adv-long"},
-		Routing: provider.Ordered,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got := advisorMaxTokens("group/advisor"); got != 16384 {
+	orderedTestGroup(t, "adv-pro", "adv/adv-pro", "adv2/adv-pro")
+	if got := advisorMaxTokens("auto/adv-pro"); got != 16384 {
 		t.Fatalf("group advisor limit %d, want 16384", got)
 	}
 	u.truncated = true
-	blocks := sendAdvised(t, New(), advisorTurn("v/glm-5.1", "group/advisor"), false)
+	blocks := sendAdvised(t, New(), advisorTurn("v/glm-5.1", "auto/adv-pro"), false)
 	if got := blockTypes(blocks); got != "text,server_tool_use,advisor_tool_result,text" {
 		t.Fatalf("blocks %s: %v", got, blocks)
 	}
 	u.mu.Lock()
 	asked := append([]string(nil), u.advisor...)
 	u.mu.Unlock()
-	if len(asked) != 2 {
-		t.Fatalf("%d group members asked, want both: %v", len(asked), asked)
+	if len(asked) != 1 {
+		t.Fatalf("%d group members asked, want the first alone: %v", len(asked), asked)
 	}
-	first, second := gjson.Parse(asked[0]), gjson.Parse(asked[1])
+	first := gjson.Parse(asked[0])
 	if got := first.Get("max_tokens").Int(); got != 8192 || first.Get("model").String() != "adv-pro" {
 		t.Fatalf("first group member max_tokens %d model %q, want its own 8192: %s", got, first.Get("model").String(), first.Raw)
-	}
-	if got := second.Get("max_tokens").Int(); got != 16384 || second.Get("model").String() != "adv-long" {
-		t.Fatalf("second group member max_tokens %d model %q, want its own 16384: %s", got, second.Get("model").String(), second.Raw)
 	}
 	content, _ := blocks[2]["content"].(map[string]any)
 	if content["type"] != "advisor_result" || !strings.Contains(content["text"].(string), "truncated") {
@@ -598,11 +587,11 @@ func TestAdvisorCallInItsRequestsSession(t *testing.T) {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	lead, adv := advisedRoutes(t, s)
-	if lead.Session != session || lead.Kind != "" || !lead.turn {
-		t.Fatalf("the request's own route: session %q, kind %q, turn %t", lead.Session, lead.Kind, lead.turn)
+	if lead.Session != session || lead.Kind != "" || lead.Status != http.StatusOK || len(lead.Tries) != 1 {
+		t.Fatalf("the request's own route: session %q, kind %q, status %d, calls %d", lead.Session, lead.Kind, lead.Status, len(lead.Tries))
 	}
-	if adv.Session != session || adv.Kind != usage.KindAdvisor || adv.turn {
-		t.Fatalf("the advisor's route: session %q, kind %q, turn %t", adv.Session, adv.Kind, adv.turn)
+	if adv.Session != session || adv.Kind != usage.KindAdvisor || adv.Status != http.StatusOK || len(adv.Tries) != 1 || adv.ID == lead.ID {
+		t.Fatalf("the advisor's route: session %q, kind %q, status %d, calls %d", adv.Session, adv.Kind, adv.Status, len(adv.Tries))
 	}
 	var row usage.Record
 	deadline := time.Now().Add(10 * time.Second)
@@ -637,4 +626,61 @@ func advisedRoutes(t *testing.T, s *Server) (lead, adv Route) {
 		t.Fatalf("routes: the request's %d, the advisor's %d", lead.ID, adv.ID)
 	}
 	return lead, adv
+}
+
+func TestAdvisorLeadRefusalKeepsClientError(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(map[bool]string{false: "whole", true: "stream"}[stream], func(t *testing.T) {
+			u := advisedSetup(t)
+			const raw = `{"error":{"message":"Please slow down","type":"rate_limit_error","code":"rate_limit_exceeded","param":"tokens"}}`
+			lead := &scripted{replies: []reply{{429, "application/json", raw}}, limited: http.Header{"X-Request-Id": {"q-limit"}, "Retry-After": {"16"}, "X-Should-Retry": {"false"}, "Set-Cookie": {"internal"}}}
+			scriptedOn(t, "lead", provider.Chat, lead)
+			rec := askAdvisedLead(t, stream)
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			if lead.n != 1 || len(u.advisor) != 0 || rec.Code != 429 {
+				t.Fatalf("lead=%d advisor=%d status=%d %s", lead.n, len(u.advisor), rec.Code, rec.Body)
+			}
+			if h := rec.Header(); h.Get("X-Request-Id") != "q-limit" || h.Get("Retry-After") != "16" || h.Get("X-Should-Retry") != "false" || h.Get("Set-Cookie") != "" {
+				t.Errorf("error headers %v", h)
+			}
+			got := gjson.Get(rec.Body.String(), "error")
+			for _, field := range []string{"message", "type", "code", "param"} {
+				if got.Get(field).String() != gjson.Get(raw, "error."+field).String() {
+					t.Fatalf("lost %s: %s", field, rec.Body)
+				}
+			}
+		})
+	}
+}
+
+func askAdvisedLead(t *testing.T, stream bool) *httptest.ResponseRecorder {
+	t.Helper()
+	body := advisorTurn("lead/m", "adv/adv-pro")
+	if !stream {
+		body = strings.Replace(body, `"stream":true`, `"stream":false`, 1)
+	}
+	r := httptest.NewRequest("POST", "/v1/messages?beta=true", strings.NewReader(body))
+	r.Header.Set("User-Agent", "claude-cli/2.1.316 (external, cli)")
+	r.Header.Set("Authorization", "Bearer "+Token)
+	rec := httptest.NewRecorder()
+	New().Handler().ServeHTTP(rec, r)
+	return rec
+}
+
+func TestAdvisorLeadFailsAfterAdvice(t *testing.T) {
+	u := advisedSetup(t)
+	lead := &scripted{replies: []reply{
+		{200, "text/event-stream", chatSSE("Let me ask.", advisorTool, "{}")},
+		{429, "application/json", `{"error":{"message":"Please slow down","type":"rate_limit_error"}}`},
+	}}
+	scriptedOn(t, "lead", provider.Chat, lead)
+	rec := askAdvisedLead(t, true)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	body := rec.Body.String()
+	if rec.Code != 200 || lead.n != 2 || len(u.advisor) != 1 || !strings.Contains(body, "Let me ask.") || !strings.Contains(body, "Check the tests first.") ||
+		strings.Count(body, "event: error") != 1 || !strings.Contains(body, "Please slow down") || strings.Contains(body, "event: message_stop") {
+		t.Fatalf("lead=%d advisor=%d status=%d %s", lead.n, len(u.advisor), rec.Code, body)
+	}
 }

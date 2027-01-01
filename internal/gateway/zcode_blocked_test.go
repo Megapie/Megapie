@@ -58,7 +58,7 @@ func TestZCodeCountTokensEstimated(t *testing.T) {
 		Account: &provider.Account{Agent: "zcode", User: "trial@example.com", Plan: "Start Plan"}}
 	body := []byte(`{"model":"glm-5.1","messages":[{"role":"user","content":"hello there"}]}`)
 	rec := httptest.NewRecorder()
-	New().countOn(rec, httptest.NewRequest("POST", "/v1/messages/count_tokens", nil), p, "glm-5.1", true, body)
+	New().countOn(rec, httptest.NewRequest("POST", "/v1/messages/count_tokens", nil), p, "glm-5.1", body)
 	if n := estimated(t, rec); n == 999 || len(up.asked()) > 0 {
 		t.Fatalf("zcode.z.ai was asked to count: %v, %d", up.asked(), n)
 	}
@@ -135,12 +135,7 @@ func TestEdgeBlockedSaidPlainly(t *testing.T) {
 	}
 }
 
-// A custom Responses relay refusing with 403 and no message of its own
-// tells the agent what it was, not a bare "403 Forbidden" (maralica on
-// Discord): Cloudflare's block page as a firewall's, another page by its
-// title, an empty body as a refusal with no details. Its JSON error still
-// reads as its message.
-func TestRelayRefusalSaysWhatItWas(t *testing.T) {
+func TestRelayRefusalPreservesRawBodyAndExplainsInTrace(t *testing.T) {
 	cf := `<!DOCTYPE html>
 <html class="no-js" lang="en-US"><head><title>Attention Required! | Cloudflare</title></head>
 <body><div id="cf-error-details"><h1 data-translate="block_headline">Sorry, you have been blocked</h1>
@@ -149,9 +144,9 @@ func TestRelayRefusalSaysWhatItWas(t *testing.T) {
 		name, ct, body string
 		want           []string
 	}{
-		{"cloudflare", "text/html; charset=UTF-8", cf, []string{"Relay: a web page, not an API reply: “Attention Required! | Cloudflare” (HTTP 403)", provider.BlockedHint}},
-		{"page", "text/html", "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>", []string{"Relay: a web page, not an API reply: “403 Forbidden” (HTTP 403)"}},
-		{"empty", "", "", []string{"Relay: HTTP 403\nMegaPie: " + provider.NoDetails}},
+		{"cloudflare", "text/html; charset=UTF-8", cf, []string{"“Attention Required! | Cloudflare”", provider.BlockedHint}},
+		{"page", "text/html", "<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>", []string{"“403 Forbidden”"}},
+		{"empty", "", "", []string{"403", provider.NoDetails}},
 		{"json", "application/json", `{"error":{"message":"this key may not use gpt-5.5","type":"forbidden"}}`, []string{"this key may not use gpt-5.5"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -167,24 +162,22 @@ func TestRelayRefusalSaysWhatItWas(t *testing.T) {
 			if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Models: []string{"gpt-5.5"}, Responses: relay.URL + "/v1"}); err != nil {
 				t.Fatal(err)
 			}
-			code, reply := postTo(t, New(), "/v1/responses", `{"model":"relay/gpt-5.5","input":"hi"}`)
-			if code != http.StatusForbidden || strings.Contains(reply, "<") || strings.Contains(reply, "&lt;") {
-				t.Fatalf("%d %s", code, reply)
+			s := New()
+			code, reply := postTo(t, s, "/v1/responses", `{"model":"relay/gpt-5.5","input":"hi"}`)
+			if code != 403 || reply != c.body {
+				t.Fatalf("response: %d %s", code, reply)
 			}
-			var v struct {
-				Error struct {
-					Message string `json:"message"`
-				} `json:"error"`
+			tries := lastRoute(s).Tries
+			if len(tries) != 1 || tries[0].Status != 403 || tries[0].Rest != nil {
+				t.Fatalf("tries: %+v", tries)
 			}
-			if err := json.Unmarshal([]byte(reply), &v); err != nil {
-				t.Fatalf("%v: %s", err, reply)
-			}
-			if strings.Contains(v.Error.Message, "<") {
-				t.Fatalf("markup in %q", v.Error.Message)
+			why := tries[0].Error
+			if strings.Contains(why, "<") || strings.Contains(why, "&lt;") {
+				t.Errorf("markup in trace %q", why)
 			}
 			for _, w := range c.want {
-				if !strings.Contains(v.Error.Message, w) {
-					t.Errorf("missing %q in %q", w, v.Error.Message)
+				if !strings.Contains(why, w) {
+					t.Errorf("missing %q in trace %q", w, why)
 				}
 			}
 		})
@@ -257,39 +250,6 @@ func TestChatRelayRefusalSaysWhy(t *testing.T) {
 	}
 }
 
-// The ZCode plugin's answer to the Start Plan's 405 code 3012 (0.1.27 on,
-// plugins#348) is an account ZCode's risk control blocked: it rests two
-// hours as restricted, the account rather than one model, and is lifted
-// by hand like WorkBuddy's. The words 0.1.26 gave the same 405 read as any
-// failure does.
-func TestZCodeStartPlanBlockRestsRestricted(t *testing.T) {
-	fresh(t)
-	s := New()
-	p := provider.Provider{ID: "zcode", Name: "ZCode", Account: &provider.Account{Agent: "plugin", User: "u1"}}
-	c := candidate{p: p, model: "GLM-5.3-Flash", rest: p.ID + "#u1"}
-	body := []byte(`{"type":"error","error":{"type":"permission_error","message":"request has been blocked due to unusual activity. (405, code 3012) — ` + provider.ZCodeRestrictedHint + `"}}`)
-	now := time.Now()
-	rest := s.restAfter(&c, 405, nil, body)
-	if rest.Why != failRestricted || rest.By != "restricted" || rest.Key != c.restKey() {
-		t.Fatalf("rests %+v", rest)
-	}
-	if d := restedFor(rest, now); d < restrictedRest-time.Minute || d > restrictedRest+time.Minute {
-		t.Fatalf("rests %v", d)
-	}
-	if !s.Unrest(rest.Key) {
-		t.Fatal("its rest can't be lifted")
-	}
-	old := []byte(`{"type":"error","error":{"type":"permission_error","message":"405 Method Not Allowed — ZCode's Start Plan still turned this request away, though MegaPie sends it as the ZCode app does; it can be a network block of this IP, or ZCode checking for something new. Use an account with a GLM Coding Plan, or add another provider to this group"}}`)
-	prior := readError(old)
-	if f := prior.failureOf(&c, 405); f == failRestricted {
-		t.Fatal("0.1.26's words read as restricted")
-	}
-	text := readError(body)
-	if f := text.failureOf(&c, 200); f == failRestricted {
-		t.Fatal("a 200 read as restricted")
-	}
-}
-
 // The ZCode plugin's 3012 answer keeps ZCode's own words, "request has
 // been blocked due to unusual activity", in front of ZCodeRestrictedHint.
 // Served through the plugin, it reaches the agent and the trace with the
@@ -355,44 +315,20 @@ func TestRestricted4xxFailsOver(t *testing.T) {
 	if provider.EdgeBlocked([]byte(zcodeSuspended)) {
 		t.Fatal("test fixture unexpectedly matches EdgeBlocked")
 	}
-	if !retryable(http.StatusMethodNotAllowed, []byte(zcodeSuspended)) {
-		t.Fatal("retryable(405, ZCodeRestrictedHint) = false, want true")
-	}
-	if !retryable(http.StatusMethodNotAllowed, []byte(wbHint405)) {
-		t.Fatal("retryable(405, WBRestrictedHint) = false, want true")
-	}
-	if !retryable(http.StatusBadRequest, []byte(wbHint405)) {
-		t.Fatal("retryable(400, WBRestrictedHint) = false, want true")
-	}
-	if retryable(http.StatusMethodNotAllowed, []byte(old405)) {
-		t.Fatal("retryable(405, plain 405) = true, want false")
-	}
-	if retryable(http.StatusOK, []byte(zcodeSuspended)) {
-		t.Fatal("retryable(200, ZCodeRestrictedHint) = true, want false")
-	}
+	checkErrorOutput(t, http.StatusMethodNotAllowed, []byte(zcodeSuspended))
+	checkErrorOutput(t, http.StatusMethodNotAllowed, []byte(wbHint405))
+	checkErrorOutput(t, http.StatusBadRequest, []byte(wbHint405))
+	checkErrorOutput(t, http.StatusMethodNotAllowed, []byte(old405))
+	checkErrorOutput(t, http.StatusOK, []byte(zcodeSuspended))
 	// the hint's apostrophe as a JSON encoder may write it
 	escaped := strings.Replace(zcodeSuspended, "'", `\u0027`, 1)
 	if escaped == zcodeSuspended || strings.Contains(escaped, provider.ZCodeRestrictedHint) {
 		t.Fatal("the escaped fixture still has the hint as written")
 	}
-	if !retryable(http.StatusMethodNotAllowed, []byte(escaped)) {
-		t.Fatal("retryable(405, JSON-escaped ZCodeRestrictedHint) = false, want true")
-	}
+	checkErrorOutput(t, http.StatusMethodNotAllowed, []byte(escaped))
 	if !(&provider.Provider{ID: "zcode"}).AccountRestricted(http.StatusMethodNotAllowed, wordsOf([]byte(escaped))) {
 		t.Fatal("AccountRestricted(405, JSON-escaped ZCodeRestrictedHint) = false, want true")
 	}
-
-	// Sibling caller decideFailed must also rest on 405 restricted.
-	t.Run("decideFailed rests on 405 restricted", func(t *testing.T) {
-		fresh(t)
-		s := New()
-		p := provider.Provider{ID: "zcode", Name: "ZCode", Account: &provider.Account{Agent: "plugin", User: "u1"}}
-		c := candidate{p: p, model: "GLM-5.4", rest: p.ID + "#u1"}
-		why, rest, retry := s.decideFailed(&c, http.StatusMethodNotAllowed, nil, []byte(zcodeSuspended))
-		if !retry || why != failRestricted || rest == nil || rest.By != "restricted" || rest.Key != c.restKey() {
-			t.Fatalf("decideFailed = (%q, %+v, retry %v), want failRestricted with rest and retry", why, rest, retry)
-		}
-	})
 
 	// Group failover: ZCode 405 suspension rests account 1, skips the
 	// restricted provider's other accounts, and fails over to the group's

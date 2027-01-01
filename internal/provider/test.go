@@ -1174,9 +1174,6 @@ func (q Provider) routedTo(model string) Provider {
 // log is named for q (the row says who answered, as the gateway's rows do)
 // (#10484).
 func (p *Provider) askedAs(ctx context.Context, q Provider) context.Context {
-	if q.ProxyChoice() != p.ProxyChoice() {
-		ctx = q.Via(ctx)
-	}
 	if q.Account == nil || p.Account != nil && q.Account.User == p.Account.User {
 		return ctx
 	}
@@ -1533,9 +1530,6 @@ func (p *Provider) v1Missable(proto Protocol) string {
 
 func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body []byte, model string, wait time.Duration) (r Result) {
 	ctx = WithModel(ctx, p.ID, model) // the model's own headers, as its requests carry
-	if ModelProxy(p.ID, model) != "" {
-		ctx = p.Via(ctx) // and its own proxy (modelproxy.go)
-	}
 	r = Result{Protocol: proto, Model: model}
 	if model == "" {
 		r.Error = "no model to try: expose one, or refresh the model list"
@@ -1664,10 +1658,9 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 			}
 		}()
 	}
-	p.ResolveRetryDefaults(settings.Ref())
 	res, err := send(req)
 	if err == nil {
-		res, err = p.RetryProtocol(proto, req, res, send)
+		res, err = p.retryTestProtocol(proto, req, res, send)
 	}
 	if err == nil {
 		// Zhipu's Responses API refuses a key 200, in an envelope: the

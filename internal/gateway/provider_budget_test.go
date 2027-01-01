@@ -52,7 +52,7 @@ func budgetHome(t *testing.T, usageIn int, delay time.Duration) (calls func() []
 	if err := provider.Save(provider.Provider{ID: "plan", Name: "Plan", Key: "sk-plan", Chat: planUp.URL + "/v1", Models: []string{"m1"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.Save(provider.Provider{ID: "spare", Name: "Spare", Key: "sk-spare", Chat: spareUp.URL + "/v1", Models: []string{"m2"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "spare", Name: "Spare", Key: "sk-spare", Chat: spareUp.URL + "/v1", Models: []string{"m1", "m2"}}); err != nil {
 		t.Fatal(err)
 	}
 	return func() []string {
@@ -141,13 +141,12 @@ func TestBudgetPassesTheProviderOver(t *testing.T) {
 	if code, body, msg := postBody(t, h, chatReq); code != 429 || !strings.Contains(msg, "of the ¥7.20 monthly budget") {
 		t.Fatalf("a budget in yuan: %d %s", code, body)
 	}
-	// with a fallback, it serves
 	p, _ = provider.Find("plan")
 	p.Fallback = []string{"spare/m2"}
 	if err := provider.Save(*p); err != nil {
 		t.Fatal(err)
 	}
-	if code, body, _ := postBody(t, h, chatReq); code != 200 || strings.Join(calls(), ",") != "spare" {
+	if code, body, msg := postBody(t, h, chatReq); code != 429 || len(calls()) != 0 || !strings.Contains(msg, "of the ¥7.20 monthly budget") {
 		t.Fatalf("with a fallback: %d %s", code, body)
 	}
 	// a group goes on to its next member
@@ -155,10 +154,8 @@ func TestBudgetPassesTheProviderOver(t *testing.T) {
 	if err := provider.Save(*p); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "Pair", Members: []string{"plan/m1", "spare/m2"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	if code, body, _ := postBody(t, h, `{"model":"group/pair","messages":[{"role":"user","content":"hi"}]}`); code != 200 || strings.Join(calls(), ",") != "spare" {
+	orderedTestGroup(t, "m1", "plan/m1", "spare/m1")
+	if code, body, _ := postBody(t, h, `{"model":"auto/m1","messages":[{"role":"user","content":"hi"}]}`); code != 200 || strings.Join(calls(), ",") != "spare" {
 		t.Fatalf("a group: %d %s", code, body)
 	}
 	// taken off, plan serves again
@@ -349,14 +346,13 @@ func TestTokenBudgetHoldsLocalCallsWithNoKey(t *testing.T) {
 		strings.Contains(msg, "local estimate") || !strings.Contains(msg, "renews") || retry == "" {
 		t.Fatalf("at its budget of tokens: %d %s (Retry-After %q)", code, body, retry)
 	}
-	// a fallback serves
 	p, _ := provider.Find("plan")
 	p.Fallback = []string{"spare/m2"}
 	if err := provider.Save(*p); err != nil {
 		t.Fatal(err)
 	}
-	if code, body, _, _ := postLocal(t, h, "", chatReq); code != 200 || strings.Join(calls(), ",") != "spare" {
-		t.Fatalf("with a fallback: %d %s", code, body)
+	if code, body, msg, retry := postLocal(t, h, "", chatReq); code != 429 || len(calls()) != 0 || !strings.Contains(msg, "budget reached") || retry == "" {
+		t.Fatalf("legacy fallback must not bypass budget: %d %s", code, body)
 	}
 	p, _ = provider.Find("plan")
 	p.Fallback = nil

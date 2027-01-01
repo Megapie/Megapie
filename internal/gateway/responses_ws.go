@@ -123,11 +123,12 @@ func (cs *clientSockets) remove(s *responsesSocket) {
 	}
 }
 
-// drain ends every socket once its turn in flight is answered, and waits
+// drainSockets ends every socket once its turn in flight is answered, and waits
 // for them until ctx ends, when the rest are cut. Codex opens a new one
 // for its next turn, to the gateway serving the port then, and sends the
 // conversation whole on it.
-func (cs *clientSockets) drain(ctx context.Context) {
+func (server *Server) drainSockets(ctx context.Context) {
+	cs := &server.sockets
 	cs.mu.Lock()
 	cs.closing = true
 	var done chan struct{}
@@ -149,6 +150,7 @@ func (cs *clientSockets) drain(ctx context.Context) {
 	select {
 	case <-done:
 	case <-ctx.Done():
+		server.active.cut()
 		for _, s := range all {
 			s.c.CloseNow()
 		}
@@ -158,6 +160,7 @@ func (cs *clientSockets) drain(ctx context.Context) {
 // heldTurn is one reply a socket holds: the conversation up to and
 // with it.
 type heldTurn struct {
+	owner groupAccount
 	id    string
 	items []json.RawMessage
 }
@@ -444,13 +447,13 @@ func (t *socketTurnRun) interrupt(id string) bool {
 }
 
 // held is the conversation a reply the socket holds ends.
-func (rs *responsesSocket) held(id string) ([]json.RawMessage, bool) {
+func (rs *responsesSocket) held(id string) *heldTurn {
 	for i := len(rs.turns) - 1; i >= 0; i-- {
 		if rs.turns[i].id == id {
-			return rs.turns[i].items, true
+			return &rs.turns[i]
 		}
 	}
-	return nil, false
+	return nil
 }
 
 // keep holds the reply id ends: the conversation before this turn (held
@@ -458,8 +461,8 @@ func (rs *responsesSocket) held(id string) ([]json.RawMessage, bool) {
 // copied out of the frame it was read from: a view kept it whole, with
 // Codex's tools and instructions, on every turn a socket held, ~39 MB of
 // a long session's live heap.
-func (rs *responsesSocket) keep(id string, prior, fresh, reply []json.RawMessage) {
-	t := heldTurn{id: id, items: make([]json.RawMessage, 0, len(prior)+len(fresh)+len(reply))}
+func (rs *responsesSocket) keep(id string, owner groupAccount, prior, fresh, reply []json.RawMessage) {
+	t := heldTurn{id: id, owner: owner, items: make([]json.RawMessage, 0, len(prior)+len(fresh)+len(reply))}
 	t.items = append(t.items, prior...)
 	t.items = append(t.items, ownItems(fresh)...)
 	t.items = append(t.items, reply...)
@@ -524,19 +527,22 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 		return
 	}
 	input := fresh
+	path := &responsePath{}
 	var held []json.RawMessage
 	if raw := q["previous_response_id"]; len(raw) > 0 && !bytes.Equal(raw, []byte("null")) {
 		var id string
 		json.Unmarshal(raw, &id)
-		prior, ok := rs.held(id)
-		if !ok {
+		prior := rs.held(id)
+		if prior == nil {
 			// Codex opens a new socket and sends the conversation whole
 			rs.writeError(ctx, http.StatusBadRequest, "invalid_request_error", "previous_response_not_found",
 				"Previous response with id '"+id+"' not found.", "previous_response_id")
 			return
 		}
-		held, input = prior, append(prior[:len(prior):len(prior)], fresh...)
+		held = prior.items
+		input = append(held[:len(held):len(held)], fresh...)
 		rs.continued++
+		path.prevID, path.prior = id, prior.owner
 	}
 	// a warmup (generate false) asks for no reply: Codex sends it with
 	// the conversation ahead of its first turn, and that turn follows it
@@ -558,7 +564,7 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 		resp["usage"] = map[string]any{"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
 		b, _ = json.Marshal(map[string]any{"type": "response.completed", "response": resp})
 		if rs.write(ctx, b) == nil {
-			rs.keep(id, held, fresh, nil)
+			rs.keep(id, path.prior, held, fresh, nil)
 		}
 		return
 	}
@@ -580,6 +586,7 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 	turnID := topGet(body, "client_metadata").Get("turn_id").String()
 	// what magpie says of the turn's usage once it is answered
 	// (reasoning_included.go), held to what the upgrade said
+	ctx = context.WithValue(ctx, responsePathKey{}, path)
 	req := rs.request(withReasonedTurn(ctx, &t.reasoned), body)
 	if req.Header.Get("X-Codex-Turn-State") == "" && turnID != "" && turnID == rs.stateTurn {
 		req.Header.Set("X-Codex-Turn-State", rs.turnState)
@@ -594,7 +601,7 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 		if interruptedID != "" {
 			// A continuation can carry results for calls the client already ran,
 			// so those calls stay beside the input while other output is discarded
-			rs.keep(interruptedID, held, fresh, interruptedCalls(out.items))
+			rs.keep(interruptedID, path.served, held, fresh, interruptedCalls(out.items))
 		}
 		return
 	}
@@ -606,7 +613,7 @@ func (rs *responsesSocket) turn(ctx context.Context, t *socketTurnRun, frame []b
 		rs.stateTurn, rs.turnState = turnID, v
 	}
 	if out.id != "" && out.completed {
-		rs.keep(out.id, held, fresh, out.items)
+		rs.keep(out.id, path.served, held, fresh, out.items)
 	}
 }
 
@@ -1060,14 +1067,7 @@ func (w *socketTurnWriter) sendHTTPError() {
 		}
 		e, _ = json.Marshal(map[string]string{"type": "server_error", "message": msg})
 	}
-	headers := map[string]string{}
-	for k := range w.h {
-		lk := strings.ToLower(k)
-		if lk == "retry-after" || lk == "retry-after-ms" || strings.HasPrefix(lk, "x-codex-") ||
-			strings.HasPrefix(lk, "x-ratelimit-") || lk == "x-request-id" || lk == "x-error-json" {
-			headers[lk] = w.h.Get(k)
-		}
-	}
+	headers := frameErrorHeaders(w.h)
 	frame := map[string]any{"type": "error", "status": w.status, "error": e}
 	if len(headers) > 0 {
 		frame["headers"] = headers

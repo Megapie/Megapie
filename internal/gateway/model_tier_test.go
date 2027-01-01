@@ -25,7 +25,7 @@ func TestModelTierSentToEveryAgent(t *testing.T) {
 	})}
 	send := func(agent string) string {
 		t.Helper()
-		postFrom(t, s, agent, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping"}`)
+		postTier(t, s, agent, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping"}`, proOut)
 		return strings.Join(tried(), ",")
 	}
 	if got := send("omp"); got != "acct-plus:" {
@@ -40,7 +40,7 @@ func TestModelTierSentToEveryAgent(t *testing.T) {
 		}
 	}
 	proOut = true
-	if got := send("omp"); got != "acct-pro:ultrafast,acct-plus:priority" {
+	if got := send("omp"); got != "acct-pro:ultrafast" {
 		t.Errorf("pro out: tried %s", got)
 	}
 	proOut = false
@@ -75,10 +75,8 @@ func TestUltrafastFindsTheAccountByGivenID(t *testing.T) {
 	if _, _, err := provider.SetModelID("codex/gpt-6-luna", "luna"); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "u", Name: "U", Members: []string{"codex/luna"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	for _, model := range []string{"group/u", "codex/luna"} {
+	orderedTestGroup(t, "luna", "codex/luna")
+	for _, model := range []string{"auto/luna", "codex/luna"} {
 		postFrom(t, s, "omp", "/v1/responses", `{"model":"`+model+`","input":"ping","service_tier":"ultrafast"}`)
 		if got := strings.Join(tried(), ","); got != "acct-pro:ultrafast" {
 			t.Errorf("%s at ultrafast tried %s, want acct-pro:ultrafast", model, got)

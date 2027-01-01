@@ -18,11 +18,7 @@ import (
 	"github.com/yetone/magpie/internal/testenv"
 )
 
-// Kai on Discord (0.1.1278): Claude Code asks claude/claude-opus-5-5 at
-// high effort, both Claude accounts are out of their limit, and the Claude
-// provider's own Fallback, a Codex subscription model, takes the request —
-// streamed or not.
-func TestClaudeAccountsSpentFallBackToCodex(t *testing.T) {
+func TestClaudeQuotaDoesNotReachLegacyCodexFallback(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a shell script stands in for Claude Code")
 	}
@@ -109,9 +105,6 @@ done
 		again        bool
 	}{
 		{"true", "ping", false}, {"false", "ping", false}, {"true", "ping", true},
-		// a conversation past Codex's window: the fallback is still asked
-		// when every account with room is out of its limit, for the agent
-		// to be told to compact rather than wait hours (Kai)
 		{"true", long, false}, {"false", long, false},
 	} {
 		stream := tc.stream
@@ -124,14 +117,14 @@ done
 		mu.Unlock()
 		s := New()
 		if tc.again {
-			for k := 0; k < 1; k++ {
-				rq := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude/claude-opus-5-5","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"ping"}]}`))
-				rq.Header.Set("User-Agent", "claude-cli/2.1.0 (external, cli)")
-				s.Handler().ServeHTTP(httptest.NewRecorder(), rq)
+			rq := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"claude/claude-opus-5-5","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"ping"}]}`))
+			rq.Header.Set("User-Agent", "claude-cli/2.1.0 (external, cli)")
+			rec := httptest.NewRecorder()
+			s.Handler().ServeHTTP(rec, rq)
+			if rec.Code != 429 || !strings.Contains(rec.Body.String(), "hit your limit") {
+				t.Fatalf("first request: %d %s", rec.Code, rec.Body)
 			}
-			mu.Lock()
-			codex = nil
-			mu.Unlock()
+
 		}
 		done := make(chan struct{})
 		rec := httptest.NewRecorder()
@@ -150,7 +143,11 @@ done
 		mu.Lock()
 		got := len(codex)
 		mu.Unlock()
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") || got == 0 {
+		runs := "own"
+		if tc.again {
+			runs = "own,own"
+		}
+		if rec.Code != 429 || !strings.Contains(rec.Body.String(), "hit your limit") || got != 0 || strings.Join(strings.Fields(string(b)), ",") != runs || len(lastRoute(s).Tries) != 1 {
 			j, _ := json.Marshal(s.Trace(t.Context(), 0, 0))
 			route := string(j)
 			t.Errorf("stream=%s %d bytes again=%v: status %d: %.400s (claude runs %q, codex asked %d)\nroute %.3000s", stream, len(tc.text), tc.again, rec.Code, rec.Body.String(), b, got, route)

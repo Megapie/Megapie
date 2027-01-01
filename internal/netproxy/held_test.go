@@ -55,7 +55,6 @@ func TestHeldDials(t *testing.T) {
 			return err
 		}},
 		"a SOCKS proxy":     {"proxy.invalid:1080", func() error { _, err := DialSOCKS(ctx, socks, "vendor.invalid:443"); return err }},
-		"a proxy's turn":    {"proxy.invalid:8080", func() error { _, err := groupDial(ctx, "tcp", "proxy.invalid:8080"); return err }},
 		"a rule's name":     {"vendor.invalid", func() error { _, err := lookupHost(ctx, "vendor.invalid"); return err }},
 		"a name on the LAN": {"nas.invalid", func() error { _, err := lanLookup(ctx, "nas.invalid"); return err }},
 	} {

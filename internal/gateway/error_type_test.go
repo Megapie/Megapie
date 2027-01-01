@@ -155,50 +155,30 @@ func TestTypedErrorReachesTheAgent(t *testing.T) {
 	}
 }
 
-// An error answered after magpie's keep-alive has only the stream to be
-// said in: its status is sent. The agent is told the canonical type there
-// too, a conversation too long in the words its agent compacts on, and the
-// usage row notes it.
-func TestTypedErrorAfterKeepAlive(t *testing.T) {
+func TestTypedErrorBeforeStreamRetainsHTTPStatus(t *testing.T) {
 	for _, name := range []string{"context_length_exceeded", "max_tokens_exceeded", "content_policy_violation"} {
 		t.Run(name, func(t *testing.T) {
 			fresh(t)
-			keepFast(t, keepaliveGap, 20*time.Millisecond, keepaliveLongest)
-			k := keepHeldAfter
-			keepHeldAfter = 30 * time.Millisecond
-			t.Cleanup(func() { keepHeldAfter = k })
-			heard := make(chan struct{})
+			watchFast(t)
+			status := map[bool]int{true: 403, false: 400}[name == "content_policy_violation"]
+			raw := typedErrors(name, status)[provider.Anthropic]
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.ReadAll(r.Body)
-				select {
-				case <-heard:
-				case <-time.After(5 * time.Second):
-				}
+				time.Sleep(4 * watchEvery)
 				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(map[bool]int{true: 403, false: 400}[name == "content_policy_violation"])
-				io.WriteString(w, typedErrors(name, 400)[provider.Anthropic])
+				w.WriteHeader(status)
+				io.WriteString(w, raw)
 			}))
 			t.Cleanup(up.Close)
 			if err := provider.Save(provider.Provider{ID: "one", Name: "One", Key: "k", Models: []string{"claude-opus-5-5"}, Anthropic: up.URL}); err != nil {
 				t.Fatal(err)
 			}
-			refusalGroup(t, "one/claude-opus-5-5")
-			_, out := ask(t, New(), heard)
-			if !strings.Contains(out, ": keepalive") || !strings.Contains(out, "event: error") {
-				t.Fatalf("not an error after a keep-alive:\n%s", out)
+			code, out := postTo(t, New(), "/v1/messages", strings.Replace(claudeCodeAsk, "group/g", "one/claude-opus-5-5", 1))
+			if code != status || out != raw {
+				t.Errorf("expected HTTP %d %q, got %d %q", status, raw, code, out)
 			}
-			want := name
-			if name == "content_policy_violation" {
-				want = "refused this request (safety filter: content_filter)" // magpie's words for it
-			}
-			if !strings.Contains(out, want) {
-				t.Errorf("the agent wasn't told %s:\n%s", want, out)
-			}
-			if name == "context_length_exceeded" && !strings.Contains(out, "prompt is too long") {
-				t.Errorf("an overflow isn't in Claude Code's words:\n%s", out)
-			}
-			if rows := usageRows(t, "", 1); rows[0].ErrType != name {
-				t.Errorf("noted as %q", rows[0].ErrType)
+			if rows := usageRows(t, "", 1); len(rows) != 1 || rows[0].ErrType != name {
+				t.Errorf("expected one %s usage entry, got %+v", name, rows)
 			}
 		})
 	}

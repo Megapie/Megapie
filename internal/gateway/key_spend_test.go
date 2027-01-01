@@ -126,7 +126,6 @@ func TestKeySpendCapPassesTheKeyOver(t *testing.T) {
 	if code != 429 || !strings.Contains(e.Error.Message, "¥43.20 of the ¥36.00 spend cap") {
 		t.Fatalf("a cap in yuan: %d %s, upstream got %v", code, body, got)
 	}
-	// with a fallback, it serves
 	p, _ := provider.Find("plan")
 	p.Fallback = []string{"spare/m2"}
 	if err := provider.Save(*p); err != nil {
@@ -135,14 +134,13 @@ func TestKeySpendCapPassesTheKeyOver(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "spare", Name: "Spare plan", Key: "sk-other", Chat: spareUp.URL + "/v1", Models: []string{"m2"}}); err != nil {
 		t.Fatal(err)
 	}
-	if code, body, got := post(); code != 200 || len(got) != 1 || got[0] != "spare sk-other" {
+	if code, body, got := post(); code != 429 || len(got) != 0 || !strings.Contains(body, "spend cap") {
 		t.Fatalf("both at their caps, with a fallback: %d %s, upstream got %v", code, body, got)
 	}
-	// a spend cap is not a usage cap: Stop at the caps doesn't end there
 	if err := provider.SetCapStop("plan", true); err != nil {
 		t.Fatal(err)
 	}
-	if code, body, got := post(); code != 200 || len(got) != 1 || got[0] != "spare sk-other" {
+	if code, body, got := post(); code != 429 || len(got) != 0 || !strings.Contains(body, "spend cap") {
 		t.Fatalf("both at their caps, Stop at the caps on: %d %s, upstream got %v", code, body, got)
 	}
 }

@@ -27,7 +27,7 @@ func TestEditInSharedCopyTaken(t *testing.T) {
 	}
 	// where no link could be made, the entry is a marked copy instead:
 	// what copyIn puts in a link's place
-	if err := copyIn(pdf, "pdf"); err != nil {
+	if err := copyIn("agents", pdf, "pdf"); err != nil {
 		t.Fatal(err)
 	}
 	if linked(pdf) || !ours(pdf, "pdf") {

@@ -123,10 +123,7 @@ func TestKeyHeldAwayFromTheModelsAccountNamesItsPlan(t *testing.T) {
 	}
 }
 
-// A model the key's account lists but Copilot refuses it
-// (model_not_supported): Copilot's 400 once, then the 403 that names the
-// account's plan, not the account asked and refused on every request.
-func TestKeyHeldToARefusedCopilotAccountIsToldOnce(t *testing.T) {
+func TestKeyHeldToARefusedCopilotAccountChecksPermissionOnEachTurn(t *testing.T) {
 	tried := copilotTwoPlansListing(t, []string{"gemini-9-pro"})
 	post := heldCopilotKey(t, "octocat")
 	tried()
@@ -136,8 +133,21 @@ func TestKeyHeldToARefusedCopilotAccountIsToldOnce(t *testing.T) {
 	}
 	for range 3 {
 		code, body := post("/v1/chat/completions", "copilot/gemini-9-pro")
-		if got := tried(); got != "" || code != 403 || !strings.Contains(body, "octocat doesn't serve copilot/gemini-9-pro on its plan") {
-			t.Fatalf("after Copilot refused it: %d %s (sent %s)", code, body, got)
+		if got := tried(); code != 400 || !strings.Contains(body, "model_not_supported") || got != "octocat:gemini-9-pro" {
+			t.Fatalf("allowed key: %d %s sent %s", code, body, got)
+		}
+	}
+	acct, err := provider.ResolveAccount("copilot", "octocat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetAccountModels("copilot", strings.TrimPrefix(acct, "copilot/"), []string{"claude-haiku-4.5"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		code, body := post("/v1/chat/completions", "copilot/gemini-9-pro")
+		if got := tried(); got != "" || code != 403 || !strings.Contains(body, "octocat has its own list of models in MegaPie") {
+			t.Fatalf("after restricting the allowed models: %d %s (sent %s)", code, body, got)
 		}
 	}
 }

@@ -1,25 +1,19 @@
 package gateway
 
 import (
+	"github.com/yetone/magpie/internal/provider/providertest"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A model served only on /responses is asked on Chat first and answered on
-// Responses (forwardTranslated's endpoint fallback, Copilot's newest
-// models): the try's protocol still reads Chat, so the summary the reply
-// streamed is only known for one through the upstream that sent it
-// (streamTranslated's summaryUpstream). With no reasoning count, a summary
-// that went unmarked would time the hidden reasoning's tokens as a tool
-// call's speed (#1463); marked, the reply is timed from its request going
-// out, the summary's start telling nothing (Anotiaww on X).
-func TestSummaryAfterEndpointFallbackStaysHidden(t *testing.T) {
+func TestEndpointRefusalDoesNotReplayAndExplicitResponsesTimesHiddenReasoning(t *testing.T) {
 	fresh(t)
 	summary := &paced{events: []string{
 		`data: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}`,
@@ -30,14 +24,17 @@ func TestSummaryAfterEndpointFallbackStaysHidden(t *testing.T) {
 		`data: {"type":"response.function_call_arguments.delta","delta":"{}"}`,
 		`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":5,"output_tokens":1500}}}`,
 	}, gap: 150 * time.Millisecond}
+	var chats, responses atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/chat/completions" {
+			chats.Add(1)
 			io.ReadAll(r.Body)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			io.WriteString(w, `{"error":{"message":"model \"m1\" is not accessible via the /chat/completions endpoint","code":"unsupported_api_for_model"}}`)
 			return
 		}
+		responses.Add(1)
 		summary.ServeHTTP(w, r)
 	}))
 	t.Cleanup(up.Close)
@@ -47,7 +44,15 @@ func TestSummaryAfterEndpointFallbackStaysHidden(t *testing.T) {
 	s := New()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"fake/m1","stream":true,"max_tokens":300,"messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "check") {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "unsupported_api_for_model") || chats.Load() != 1 || responses.Load() != 0 {
+		t.Fatalf("chat=%d responses=%d: %d %s", chats.Load(), responses.Load(), rec.Code, rec.Body)
+	}
+	if err := providertest.SetModelAPI("fake/m1", "responses"); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"fake/m1","stream":true,"max_tokens":300,"messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "check") || chats.Load() != 1 || responses.Load() != 1 {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	u := lastUsage(t)

@@ -21,13 +21,6 @@
 // editor waits for, and app.js when it draws a provider's models without
 // it (they show in the vendor's order for that moment), and an agent's
 // model list as it opens (makerGroups); it weighs nothing on the core.
-// It also holds a model chip's right-click items (modelActs): its API
-// menu (modelAPIPick) and its proxy (modelProxyPick), with its tag, and
-// Model settings… on it alone (modelsheet.js).
-
-// proxyName
-import "./signsheets.js";
-
 // the makers, in the order their groups go, by the logo the server names
 const MAKERS = {
   "claude-color": "Anthropic", openai: "OpenAI", "gemini-color": "Google", "deepseek-color": "DeepSeek", xai: "xAI",
@@ -215,10 +208,6 @@ window.agentGroups = function (models, maker, ordered) {
   return groups;
 };
 
-// modelActs: a model chip's right-click items after Copy model ID, which
-// the editor's menu takes from here as it opens (it weighs nothing on the
-// core): its full id, the API it is asked on, its image input, its kind,
-// and its proxy.
 window.modelActs = function (c, p, id, { apis, apiNow, draw, setImages }) {
   const acts = [], decides = decidesModel(p, id), m = p.models.find((x) => x.id === id) || {};
   // the id the gateway takes for it, its provider's id before it, for an
@@ -235,51 +224,9 @@ window.modelActs = function (c, p, id, { apis, apiNow, draw, setImages }) {
     acts.push({ name: on ? "Turn off image input" : "Turn on image input", icon: "M2.5 3.5h11v9h-11zM2.5 10.5l3-3 2.5 2.5 2-2 3 3", tip: t("Whether agents are told {id} can see images", { id }), run: () => setImages(id, m, !on) });
   }
   if (p.marksKinds && !decides) acts.push(kindAct(c, p, id, draw));
-  const now = modelProxyNow(p, id);
-  acts.push({ name: t("Proxy: {proxy}", { proxy: now ? modelProxyName(now) : t("Provider's proxy") }) + "…", icon: "M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM1.5 8h13M8 1.5c-2 2-2 11 0 13M8 1.5c2 2 2 11 0 13", tip: t("Where this model's requests go out, whatever the provider's other models do"), run: () => modelProxyPick(c, p, id, draw) });
   // its own row of Model settings, in their sheet (jwaitq on Discord)
   acts.push({ name: "Model settings…", icon: "M2.5 4.5h11M2.5 11.5h11M5.5 2.5v4M10.5 9.5v4", run: () => editorModels.open(c, id).catch(statusErr) });
   return acts;
-};
-
-// modelProxyPick: the way one model's requests go out (rigentei on X: a
-// vendor's model only some regions are served), over its provider's:
-// the provider's, direct, the proxy in Settings, or a saved proxy; staged
-// as Model settings stages it.
-function modelProxyPick(c, p, id, draw) {
-  const m = p.models.find((x) => x.id === id) || {}, now = modelProxyNow(p, id);
-  // what the provider's is, unless its keys or accounts have their own
-  const opts = [{ v: "", name: "Provider's proxy", note: Object.keys(p.accountProxies || {}).length ? "" : proxyName(p.proxy || "") },
-    { v: "direct", name: "Direct", note: "Through no proxy" },
-    { v: "global", name: "Global proxy", note: "Follows the proxy in Settings" },
-    ...savedProxyList().map((x) => ({ v: "@" + x.id, name: x.name, literalName: true, note: "" }))];
-  if (now && !opts.some((o) => o.v === now)) opts.push({ v: now, name: modelProxyName(now), literalName: true, note: "" });
-  openProtoMenu(c, opts, now, (v) => {
-    if (v === now) return;
-    const prefs = draft.modelPrefs = draft.modelPrefs || {}, x = prefs[id] = prefs[id] || {};
-    if (v === (m.proxy || "")) delete x.proxy; else x.proxy = v;
-    if (!Object.keys(x).length) delete prefs[id];
-    draw();
-    draft.onModelPrefs?.();
-    status(t("{model} goes through {proxy} once saved", { model: id, proxy: v ? modelProxyName(v) : t("Provider's proxy") }), "ok");
-  }, "Proxy", "model-proxy-menu");
-}
-
-// the model's proxy, staged or saved: "" for the provider's
-function modelProxyNow(p, id) {
-  return draft.modelPrefs?.[id]?.proxy ?? p.models.find((x) => x.id === id)?.proxy ?? "";
-}
-function modelProxyName(v) {
-  return v === "global" ? t("Global proxy") : proxyName(v);
-}
-
-// modelProxyTag: a model chip's tag while it has a proxy of its own
-window.modelProxyTag = function (c, p, id) {
-  const v = modelProxyNow(p, id);
-  if (!v) return;
-  const tag = el("span", "badge mapi-tag mproxy-tag", modelProxyName(v));
-  tag.title = t("Proxy: {proxy}", { proxy: modelProxyName(v) }) + "\n" + t("Right-click to change");
-  c.append(tag);
 };
 
 // mediaActs: a media chip's right-click, as a chat model's has its

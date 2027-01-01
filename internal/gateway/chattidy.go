@@ -119,6 +119,11 @@ import (
 // blank lines; one also carrying choices, usage, or error drops only the
 // magpie_search key.
 //
+// And a chunk of usage alone, which the vendor sends as magpie asked for it
+// (chat_usage_asked.go), is left out for a client that didn't, its blank
+// line with it: a client that asked for none reads choices[0] of every
+// chunk.
+//
 // Lines pass whole, as they came, unless one has any of them.
 type chatTidy struct {
 	buf       stageBuf
@@ -129,7 +134,9 @@ type chatTidy struct {
 	seen      map[[2]int]bool         // the streamed calls, to know a first fragment
 	unnamed   map[[2]int]*unnamedCall // the calls no fragment has named yet, held
 	object    bool                    // a chunk with no object is given one: Copilot's stream
-	dropBlank bool                    // drop the SSE blank separator line after a dropped magpie_search-only chunk
+	dropBlank bool                    // drop the SSE blank separator line after a dropped chunk
+	// usageUnasked: the client didn't ask for the stream's usage
+	usageUnasked bool
 }
 
 var (
@@ -175,13 +182,13 @@ func needsTidy(line []byte) bool {
 		bodyHasBytes(line, magpieSearchField)
 }
 
-// needs is needsTidy, a pending blank-line drop after a stripped
-// magpie_search-only chunk, a finish_reason once a choice made a call, a
-// usage that may tell its cache in names OpenAI's clients don't read, and
-// on Copilot's stream a chunk with no object, read last as it parses each
-// line.
+// needs is needsTidy, a pending blank-line drop after a dropped chunk, a
+// finish_reason once a choice made a call, a usage that may tell its cache
+// in names OpenAI's clients don't read, a usage the client didn't ask for,
+// and on Copilot's stream a chunk with no object, read last as it parses
+// each line.
 func (t *chatTidy) needs(b []byte) bool {
-	return t.dropBlank || needsTidy(b) || len(t.called) > 0 && bodyHasBytes(b, finishReasonField) || mayMendUsage(b) || t.object && missingChatObject(b)
+	return t.dropBlank || needsTidy(b) || len(t.called) > 0 && bodyHasBytes(b, finishReasonField) || mayMendUsage(b) || t.usageUnasked && usageAlone(b) || t.object && missingChatObject(b)
 }
 
 var choicesField = []byte(`"choices"`)
@@ -343,6 +350,10 @@ func (t *chatTidy) line(line []byte) []byte {
 	}
 	if !t.needs(line) {
 		return line
+	}
+	if t.usageUnasked && usageAlone(line) {
+		t.dropBlank = true
+		return nil
 	}
 	body := bytes.TrimRight(line, "\r\n")
 	end := line[len(body):]
@@ -858,22 +869,9 @@ func flattenContent(m map[string]json.RawMessage, whole bool) bool {
 	return true
 }
 
-// chatWhole mends a Chat Completions reply that came whole, not streamed:
-// a message whose content is typed parts (Mistral's thinking, #483) goes
-// on with a string content and its thinking in reasoning_content, and,
-// when the request offered tools (names), calls the model wrote into its
-// text are made the calls they are, as textCallTidy makes them in a
-// stream (#1845), and a call the upstream gave no id is given one, as
-// chatTidy gives it in a stream (#2611), and a usage that tells its cache
-// in other names is told in OpenAI's too (openAIUsage). It is held until it
-// ends; any other reply passes byte for byte.
-type chatWhole struct {
-	names map[string]bool
-}
-
-func (t chatWhole) whole(b []byte) []byte {
+func tidyWholeChat(b []byte) []byte {
 	parts := bodyHasBytes(b, contentParts) || bodyHasBytes(b, contentPartsSpace)
-	if !parts && !mayWriteCalls(b, t.names) && !bodyHasBytes(b, toolCallsField) && !mayMendUsage(b) && !bodyHasBytes(b, magpieSearchField) {
+	if !parts && !bodyHasBytes(b, toolCallsField) && !mayMendUsage(b) && !bodyHasBytes(b, magpieSearchField) {
 		return b
 	}
 	var reply map[string]json.RawMessage
@@ -909,12 +907,6 @@ func (t chatWhole) whole(b []byte) []byte {
 		// it (#1475)
 		dropped := wholeNameless(msg)
 		mended = dropped || mended
-		if wrote, called := wholeTextCalls(msg, t.names); wrote {
-			if called {
-				c["finish_reason"] = json.RawMessage(`"tool_calls"`)
-			}
-			mended = true
-		}
 		// calls the upstream made, ended "stop" (chatTidy)
 		var native []json.RawMessage
 		if string(bytes.TrimSpace(c["finish_reason"])) == `"stop"` && decodeJSON(msg["tool_calls"], &native) == nil && len(native) > 0 {
@@ -1179,16 +1171,6 @@ func reasoningDetailsAsContent(body []byte) []byte {
 	})
 }
 
-// withoutMessageReasoning leaves the thinking fields an upstream refused
-// out of every message of a Chat request; reasoning_details' thinking
-// stays in reasoning_content unless that was refused too.
-func withoutMessageReasoning(body []byte, fields []string) []byte {
-	if slices.Contains(fields, "reasoning_details") && !slices.Contains(fields, "reasoning_content") {
-		body = reasoningDetailsAsContent(body)
-	}
-	return withoutMessageFields(body, fields...)
-}
-
 // editMessages hands each message of a Chat request whose JSON names any
 // of fields to edit, and puts back those edit reports it changed; every
 // other message keeps its bytes. The body comes back as it was if nothing
@@ -1265,21 +1247,6 @@ func offsetIn(outer, inner []byte) (int, bool) {
 		return 0, false
 	}
 	return int(p - o), true
-}
-
-// withoutMessageFields leaves fields out of every message of a Chat
-// request.
-func withoutMessageFields(body []byte, fields ...string) []byte {
-	return editMessages(body, fields, func(m map[string]json.RawMessage) bool {
-		changed := false
-		for _, f := range fields {
-			if _, ok := m[f]; ok {
-				delete(m, f)
-				changed = true
-			}
-		}
-		return changed
-	})
 }
 
 // mistralThinking puts an assistant turn's thinking, sent back in

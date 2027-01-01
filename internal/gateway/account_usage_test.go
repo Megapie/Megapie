@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"net/http"
 	"os"
 	"strings"
 	"testing"
@@ -44,17 +45,21 @@ func TestUsageNamesPinnedAccount(t *testing.T) {
 	}
 }
 
-// After a failover the account that took over is the one recorded, the
-// refused try kept as the first account's.
 func TestUsageNamesAccountThatTookOver(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	if err := provider.SetRouting("codex", provider.Ordered); err != nil {
 		t.Fatal(err)
 	}
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5")
 	var tried []string
-	chatgptRefusing(t, &tried, refusing400)
+	chatgptRefusing(t, &tried, func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(429)
+		w.Write([]byte(`{"error":{"type":"usage_limit_reached","plan_type":"plus","message":"Account exhausted"}}`))
+	})
 	s := New()
-	if code, body := codexAskOn(s, `{"model":"gpt-5.5","stream":true,"input":"ping"}`); code != 200 {
+	if code, body := codexAskOn(s, `{"model":"auto/gpt-5.5","stream":true,"input":"ping"}`); code != 200 || !strings.Contains(body, "pong") || strings.Join(tried, ",") != "acct-1,acct-2" {
 		t.Fatalf("status %d: %s", code, body)
 	}
 	recs := usage.Load(time.Time{})
@@ -66,8 +71,19 @@ func TestUsageNamesAccountThatTookOver(t *testing.T) {
 		t.Fatalf("answer recorded as %q: %+v", last.ProviderAccount, last)
 	}
 	for _, r := range recs[:len(recs)-1] {
-		if r.ProviderAccount != "me@example.com" || r.Status != 400 {
+		if r.ProviderAccount != "me@example.com" || r.Status != 429 || r.Input != 0 || r.Output != 0 {
 			t.Fatalf("refused try recorded as %q: %+v", r.ProviderAccount, r)
 		}
+	}
+}
+
+func TestUsageNamesOnlyTheRefusingAccount(t *testing.T) {
+	codexSignedIn(t, "spare@example.com")
+	var tried []string
+	chatgptRefusing(t, &tried, refusing400)
+	code, body := codexAskOn(New(), `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
+	rows := usage.Load(time.Time{})
+	if code != 400 || body != bioPolicy || strings.Join(tried, ",") != "acct-1" || len(rows) != 1 || rows[0].ProviderAccount != "me@example.com" || rows[0].Status != 400 {
+		t.Fatalf("refusal: %d %q asked %v usage %+v", code, body, tried, rows)
 	}
 }

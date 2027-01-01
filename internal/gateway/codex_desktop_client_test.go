@@ -97,7 +97,7 @@ func TestCodexAppTurnSaysTheAppOnEveryAccount(t *testing.T) {
 	}
 
 	const appUA = "Codex Desktop/0.172.0 (Mac OS 26.6.0; arm64) unknown (Codex Desktop; 26.1126.11402)"
-	app := func() string {
+	app := func(want int) string {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"gpt-6.2-sol","stream":true,"input":"ping","reasoning":{"effort":"max"},"prompt_cache_key":"thread-1"}`))
@@ -107,6 +107,9 @@ func TestCodexAppTurnSaysTheAppOnEveryAccount(t *testing.T) {
 		req.Header.Set("User-Agent", appUA)
 		req.Header.Set("version", "0.172.0")
 		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != want || want == 529 && rec.Header().Get("Retry-After") != "322" {
+			t.Fatalf("got %d with delay %q, want %d", rec.Code, rec.Header().Get("Retry-After"), want)
+		}
 		return rec.Body.String()
 	}
 	sentAsApp := func(try string) bool {
@@ -115,7 +118,7 @@ func TestCodexAppTurnSaysTheAppOnEveryAccount(t *testing.T) {
 			f[2] == "Codex Desktop/"+f[3]+" (Mac OS 26.6.0; arm64) unknown (Codex Desktop; 26.1126.11402)"
 	}
 
-	if out := app(); !strings.Contains(out, "pong") {
+	if out := app(200); !strings.Contains(out, "pong") {
 		t.Fatalf("the app's turn: %s", out)
 	}
 	got := taken()
@@ -123,15 +126,14 @@ func TestCodexAppTurnSaysTheAppOnEveryAccount(t *testing.T) {
 		t.Fatalf("the app's turn went as %q", got)
 	}
 
-	// the account it went to answers 529: the other is asked, as the app too
 	mu.Lock()
 	overloaded = strings.SplitN(got[0], " | ", 2)[0]
 	mu.Unlock()
-	if out := app(); !strings.Contains(out, "pong") {
+	if out := app(529); !strings.Contains(out, "server_is_overloaded") {
 		t.Fatalf("the app's turn, one account overloaded: %s", out)
 	}
 	got = taken()
-	if len(got) != 2 || !strings.HasPrefix(got[0], overloaded+" ") || strings.HasPrefix(got[1], overloaded+" ") {
+	if len(got) != 1 || !strings.HasPrefix(got[0], overloaded+" ") {
 		t.Fatalf("one account overloaded, tried %q", got)
 	}
 	for _, g := range got {
@@ -139,7 +141,9 @@ func TestCodexAppTurnSaysTheAppOnEveryAccount(t *testing.T) {
 			t.Errorf("one account overloaded, a try went as %q", g)
 		}
 	}
-
+	mu.Lock()
+	overloaded = ""
+	mu.Unlock()
 	// another agent's turn on the same accounts: Codex CLI, magpie's own
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"codex/gpt-6.2-sol","stream":true,"input":"ping"}`))

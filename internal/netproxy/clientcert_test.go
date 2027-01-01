@@ -103,7 +103,7 @@ func TestClientCertOnlyItsHost(t *testing.T) {
 	if _, err := body(t, c, mine, own.URL+"/elsewhere"); !certRefused(err) {
 		t.Fatalf("a redirect to another host: want a certificate error, got %v", err)
 	}
-	if _, err := body(t, c, With(mine, ""), own.URL); !certRefused(err) {
+	if _, err := body(t, c, WithoutProvider(mine), own.URL); !certRefused(err) {
 		t.Fatalf("a request made for another provider: want a certificate error, got %v", err)
 	}
 	if _, err := body(t, c, WithClientCert(bg, cert, key, ca, "", "http://"+strings.TrimPrefix(own.URL, "https://")), own.URL); !certRefused(err) {

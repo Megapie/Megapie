@@ -2,9 +2,7 @@ package provider
 
 import "net/http"
 
-// RetryProtocol serves both model tests and live requests. The caller
-// keeps its original transport, measurement and request accounting.
-func (p *Provider) RetryProtocol(proto Protocol, req *http.Request, res *http.Response, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+func (p *Provider) retryTestProtocol(proto Protocol, req *http.Request, res *http.Response, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	if res.StatusCode < 400 {
 		return res, nil
 	}

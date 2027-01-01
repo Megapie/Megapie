@@ -9,10 +9,7 @@ import (
 
 const verifyLinked = `{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/signin/continue?sarp=1&x=2"}}]}}`
 
-// An account Google wants verified (#152) is refused until someone does:
-// the agent is told how, with the link; its reconnects for the next moment
-// are told the same without asking again; the app can lift the rest.
-func TestVerifyRefusalRestsTheLastOne(t *testing.T) {
+func TestVerifyRefusalGoesToTheClient(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{403, "application/json", verifyLinked}}}
 	scriptedOn(t, "a", provider.Chat, a)
@@ -26,53 +23,38 @@ func TestVerifyRefusalRestsTheLastOne(t *testing.T) {
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
 	try := r.Tries[len(r.Tries)-1]
-	if try.Fail != failVerify || try.Rest == nil || try.Rest.By != "verify" || try.Rest.Key != "a" ||
-		try.Rest.Link != "https://accounts.google.com/signin/continue?sarp=1&x=2" {
+	if body != verifyLinked || len(r.Tries) != 1 || try.Fail != failVerify || try.Rest != nil {
 		t.Fatalf("try %+v rest %+v", try, try.Rest)
 	}
 
-	// the agent reconnects at once: held, not sent on, and told the same:
-	// the vendor's words and where to verify (the first reply puts the
-	// vendor's words first, upstreamTold; a held one is magpie's own)
 	for range 3 {
-		if code, again := postAs(t, s, "", req); code != 403 || !sameVerify(provider.APIError([]byte(again), ""), msg) {
+		if code, again := postAs(t, s, "", req); code != 403 || again != verifyLinked || !sameVerify(provider.APIError([]byte(again), ""), msg) {
 			t.Fatalf("%d %s", code, again)
 		}
 	}
-	if a.n != 1 {
-		t.Fatalf("asked again %d times while held", a.n-1)
-	}
-	if rest, ok := restOf("a"); !ok || rest.Why != failVerify {
-		t.Fatalf("%+v %v", rest, ok)
-	}
-
-	// verified, and said so in the app: asked again
-	if !s.Unrest("a") || s.resting("a") {
-		t.Fatal("rest not lifted")
+	if a.n != 4 || s.resting("a") {
+		t.Fatalf("4 client requests: %d calls, resting=%v", a.n, s.resting("a"))
 	}
 	a.replies = []reply{{200, "", chatOK}}
-	if code, body := postAs(t, s, "", req); code != 200 || a.n != 2 {
+	if code, body := postAs(t, s, "", req); code != 200 || a.n != 5 {
 		t.Fatalf("%d after %d: %s", code, a.n, body)
 	}
 }
 
-// Without a link, the agent is told to verify it in the vendor's app; with
-// another to ask, the request goes on to it and the refused one rests.
-func TestVerifyRefusalFallsBack(t *testing.T) {
+func TestVerifyRefusalDoesNotSwitchGroupMembers(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{403, "application/json", `{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED"}}`}}}
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered})
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || a.n != 1 || b.n != 1 {
+	code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 403 || !strings.Contains(body, "Verify your account to continue.") || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d (a %d, b %d): %s", code, a.n, b.n, body)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if rest := r.Tries[0].Rest; r.Tries[0].Fail != failVerify || rest == nil || rest.By != "verify" || rest.Link != "" ||
-		!strings.Contains(rest.said, "open the Antigravity app") {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failVerify || r.Tries[0].Rest != nil {
 		t.Fatalf("tries %+v", r.Tries)
 	}
 	if failure(403, []byte(`{"error":{"message":"The caller does not have permission"}}`)) == failVerify {
@@ -91,7 +73,7 @@ func TestVerifyLinkWhole(t *testing.T) {
 		a := &scripted{replies: []reply{{403, "application/json", body}}}
 		scriptedOn(t, "a", provider.Chat, a)
 		s := New()
-		_, got := postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
+		status, got := postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
 		if msg := provider.APIError([]byte(got), ""); !strings.Contains(msg, " open "+link+" in a browser") {
 			t.Fatalf("%s: %s", amp, msg)
 		}
@@ -99,7 +81,7 @@ func TestVerifyLinkWhole(t *testing.T) {
 			t.Fatalf("%s: read back %q", amp, l)
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
-		if rest := r.Tries[len(r.Tries)-1].Rest; rest == nil || rest.Link != link {
+		if rest := r.Tries[len(r.Tries)-1].Rest; status != 403 || got != body || a.n != 1 || rest != nil {
 			t.Fatalf("%s: rest %+v", amp, rest)
 		}
 	}
@@ -129,7 +111,7 @@ func TestAgyCLIVerifyWords(t *testing.T) {
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
 		try := r.Tries[len(r.Tries)-1]
-		if try.Fail != failVerify || try.Rest == nil || try.Rest.By != "verify" || try.Rest.Link != c.link {
+		if link, _ := provider.Verification([]byte(got)); link != c.link || got != body || try.Fail != failVerify || try.Rest != nil || a.n != 1 {
 			t.Fatalf("try %+v rest %+v", try, try.Rest)
 		}
 	}

@@ -34,9 +34,7 @@ import (
 // store as it was. Anything
 // else goes whole: another history, an edited one, a request that names
 // a previous response itself, a magpie that never said it keeps turns
-// (one from before this), or a route whose magpie refused the id within
-// remoteRefusedWait (it lost it to a restart, or let it go under its own
-// cap), as prevRefused finds it.
+// (one from before this).
 //
 // The other magpie keeps the turn under prevScope, in prevResponses,
 // bounded by prevCap and prevTTL like any other. It takes the header only
@@ -56,9 +54,6 @@ const (
 	KeepTurnHeader = "X-Magpie-Keep-Turn"
 	// KeptTurnHeader on a magpie's reply says it kept the turn when asked
 	KeptTurnHeader = "X-Magpie-Kept-Turn"
-	// remoteRefusedWait is how long a route whose magpie refused the id
-	// is sent whole before a delta is tried again
-	remoteRefusedWait = 30 * time.Minute
 	// remoteSentCap bounds the bytes of what is kept of turns sent
 	remoteSentCap = 32 << 20
 	// remotePerRoute is the most conversations kept per route and scope
@@ -99,18 +94,17 @@ func (t *remoteSent) size() int {
 }
 
 type remoteSentStore struct {
-	mu      sync.Mutex
-	m       map[string][]*remoteSent
-	order   list.List // front the newest
-	size    int
-	refused map[string]time.Time // route: when its magpie refused an id
-	now     func() time.Time
+	mu    sync.Mutex
+	m     map[string][]*remoteSent
+	order list.List // front the newest
+	size  int
+	now   func() time.Time
 }
 
 var remoteTurns = newRemoteSentStore()
 
 func newRemoteSentStore() *remoteSentStore {
-	return &remoteSentStore{m: map[string][]*remoteSent{}, refused: map[string]time.Time{}, now: time.Now}
+	return &remoteSentStore{m: map[string][]*remoteSent{}, now: time.Now}
 }
 
 // match is the newest turn kept under key that items continue: its input
@@ -193,23 +187,6 @@ func (s *remoteSentStore) forget(t *remoteSent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.drop(t)
-}
-
-func (s *remoteSentStore) refuse(route string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.refused[route] = s.now()
-}
-
-func (s *remoteSentStore) waiting(route string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	at, ok := s.refused[route]
-	if ok && s.now().Sub(at) > remoteRefusedWait {
-		delete(s.refused, route)
-		return false
-	}
-	return ok
 }
 
 func sumsEqual(a, b []itemSum) bool {
@@ -319,9 +296,9 @@ func markMatches(w itemMark, item json.RawMessage) bool {
 // sends it: the whole input's digests, and the turn it continues if a
 // delta is sent.
 type remoteTurn struct {
-	key, route string
-	sums       []itemSum
-	from       *remoteSent
+	key  string
+	sums []itemSum
+	from *remoteSent
 	// placed: withReasoningText gave a step its placeholder reasoning
 	placed bool
 }
@@ -347,34 +324,29 @@ func remoteTurnFor(r *http.Request, p provider.Provider, body []byte) *remoteTur
 		return nil
 	}
 	route := prevRoute(p)
-	t := &remoteTurn{key: route + "\x00" + prevScope(r), route: route, sums: make([]itemSum, len(items)), placed: placedReasoning(r.Context())}
+	t := &remoteTurn{key: route + "\x00" + prevScope(r), sums: make([]itemSum, len(items)), placed: placedReasoning(r.Context())}
 	for i, it := range items {
 		t.sums[i] = sha256.Sum256(it)
 	}
 	return t
 }
 
-// delta is body with the input after the turn it continues alone, and
-// that turn's id, when one is kept and its route hasn't refused lately.
-func (t *remoteTurn) delta(body []byte) ([]byte, bool) {
-	if remoteTurns.waiting(t.route) {
-		return body, false
-	}
+func (t *remoteTurn) delta(body []byte) []byte {
 	items, ok := inputList(json.RawMessage(topGet(body, "input").Raw))
 	if !ok || len(items) != len(t.sums) {
-		return body, false
+		return body
 	}
 	from, n := remoteTurns.match(t.key, t.sums, items, t.placed)
 	if from == nil {
-		return body, false
+		return body
 	}
 	var q map[string]json.RawMessage
 	if decodeJSONView(body, &q) != nil {
-		return body, false
+		return body
 	}
 	in, err := json.Marshal(items[n:])
 	if err != nil {
-		return body, false
+		return body
 	}
 	id, _ := json.Marshal(from.id)
 	out := make(map[string]json.RawMessage, len(q)+1)
@@ -384,20 +356,10 @@ func (t *remoteTurn) delta(body []byte) ([]byte, bool) {
 	out["input"], out["previous_response_id"] = in, id
 	nb, err := json.Marshal(out)
 	if err != nil {
-		return body, false
+		return body
 	}
 	t.from = from
-	return nb, true
-}
-
-// refused notes that the route's magpie didn't hold the id: the turn is
-// forgotten, and the route sent whole for remoteRefusedWait.
-func (t *remoteTurn) refused() {
-	if t.from != nil {
-		remoteTurns.forget(t.from)
-		t.from = nil
-	}
-	remoteTurns.refuse(t.route)
+	return nb
 }
 
 // tee reads the reply as it is relayed; finish keeps the turn once it is

@@ -41,11 +41,8 @@ func toolsHaveStrict(q map[string]any) bool {
 // OpenCode 2.0.25 offers every tool with "strict": false, on Chat through
 // @ai-sdk/openai-compatible (magpie's provider for it) and on Responses
 // through @ai-sdk/openai (the fixtures are its requests, recorded against
-// a fake upstream). An upstream that takes no strict on Chat turned every
-// turn away (#1980), and one may on Responses too. It is asked again
-// without it, and the next turn goes without it at once; an upstream that
-// takes it still gets it.
-func TestToolStrictLeftOutWhereRefused(t *testing.T) {
+// a fake upstream).
+func TestToolStrictRefusalKeepsTheSchema(t *testing.T) {
 	for name, c := range map[string]struct{ fixture, path, refusal string }{
 		"OpenCode on Chat":      {"testdata/opencode2_chat_tools.json", "/v1/chat/completions", strictRefusal},
 		"OpenCode on Responses": {"testdata/opencode2_responses_tools.json", "/v1/responses", strictRefusalResponses},
@@ -116,49 +113,19 @@ func TestToolStrictLeftOutWhereRefused(t *testing.T) {
 				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", c.path, strings.NewReader(string(b))))
 				return rec
 			}
-			rec := ask("custom-provider/m1")
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "ok") {
-				t.Fatalf("custom-provider: %d %s", rec.Code, rec.Body)
-			}
-			if len(refusing) != 2 || !toolsHaveStrict(refusing[0]) || toolsHaveStrict(refusing[1]) {
-				t.Fatalf("custom-provider was asked %d times", len(refusing))
-			}
-			if tools, _ := refusing[1]["tools"].([]any); len(tools) != 12 {
-				t.Fatalf("asked again with %d tools", len(tools))
-			}
-			if rec = ask("custom-provider/m1"); rec.Code != 200 || len(refusing) != 3 || toolsHaveStrict(refusing[2]) {
-				t.Fatalf("next turn: %d, asked %d times", rec.Code, len(refusing))
+			var rec *httptest.ResponseRecorder
+			for turn := range 2 {
+				rec = ask("custom-provider/m1")
+				if rec.Code != 400 || rec.Body.String() != c.refusal || len(refusing) != turn+1 || !toolsHaveStrict(refusing[turn]) {
+					t.Fatalf("turn %d: %d %s, requests %d", turn, rec.Code, rec.Body, len(refusing))
+				}
+				if tools, _ := refusing[turn]["tools"].([]any); len(tools) != 12 {
+					t.Fatalf("sent %d tools", len(tools))
+				}
 			}
 			if rec = ask("lax/m1"); rec.Code != 200 || len(taking) != 1 || !toolsHaveStrict(taking[0]) {
 				t.Fatalf("lax: %d, asked %d times", rec.Code, len(taking))
 			}
 		})
-	}
-}
-
-// A refusal of a tool's strict is known however the path is written; a
-// 400 over strict's value or over a schema strict mode can't take is not
-// taken for one.
-func TestToolStrictRefusalWordings(t *testing.T) {
-	for _, body := range []string{
-		strictRefusal,
-		"Unsupported Chat Completions API field: tools[0].***.strict",
-		`{"error":{"message":"Unknown parameter: 'tools[3].function.strict'.","type":"invalid_request_error","param":"tools[3].function.strict","code":"unknown_parameter"}}`,
-		`{"error":{"message":"tools.0.function.strict: Extra inputs are not permitted"}}`,
-		`{"detail":[{"type":"extra_forbidden","loc":["body","tools",0,"function","strict"],"msg":"Extra inputs are not permitted","input":false}]}`,
-		`{"error":{"message":"Unrecognized request argument supplied: tools[0].strict"}}`,
-	} {
-		if !toolStrictRefusal.MatchString(body) {
-			t.Errorf("not a strict refusal: %s", body)
-		}
-	}
-	for _, body := range []string{
-		`{"error":{"message":"Invalid schema for function 'read': In context=(), 'additionalProperties' is required to be supplied and to be false.","type":"invalid_request_error","param":"tools[0].function.parameters","code":"invalid_function_parameters"}}`,
-		`{"error":{"message":"Invalid type for 'tools[0].function.strict': expected a boolean, but got a string instead.","type":"invalid_request_error","param":"tools[0].function.strict","code":"invalid_type"}}`,
-		`{"error":{"message":"Unsupported parameter: 'store'.","type":"invalid_request_error"}}`,
-	} {
-		if toolStrictRefusal.MatchString(body) {
-			t.Errorf("taken for a strict refusal: %s", body)
-		}
 	}
 }

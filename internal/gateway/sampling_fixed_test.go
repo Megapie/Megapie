@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -158,16 +157,10 @@ func fixedAsk(path, model, sampling string) string {
 	case "/v1/messages":
 		return `{"model":"` + model + `","max_tokens":100,` + sampling + `,"messages":[{"role":"user","content":"hi"}],"stream":true}`
 	}
-	return `{"model":"` + model + `",` + sampling + `,"messages":[{"role":"user","content":"hi"}],"stream":true}`
+	return `{"model":"` + model + `",` + sampling + `,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`
 }
 
-// heliar126 on X: Kimi K3.2 Flash takes temperature at one value and an
-// agent's own failed every request. Behind a relay nothing says so before
-// the refusal does, so the request is asked again at the value it names
-// (only_sampling.go), on every API the relay speaks and the client does,
-// before the client hears anything, and the next one says it from the
-// start. The relay's other model, which takes them, keeps both.
-func TestFixedSamplingAskedAgain(t *testing.T) {
+func TestFixedSamplingRejectionIsFinal(t *testing.T) {
 	for _, words := range []struct {
 		name   string
 		refuse func(field, value string) string
@@ -178,30 +171,18 @@ func TestFixedSamplingAskedAgain(t *testing.T) {
 					v := &fixedVendor{refuse: words.refuse, fixed: map[string][][2]string{
 						"kimi-k3.2-flash": {{"temperature", "1"}, {"top_p", "0.95"}}}}
 					s := fixedRelay(t, proto, v, "kimi-k3.2-flash", "glm-5.3")
-					ask := func(model string) {
-						t.Helper()
-						if code, reply := sampledAsk(t, s, path, fixedAsk(path, "relay/"+model, `"temperature":0.3,"top_p":0.8`)); code != 200 || !strings.Contains(reply, "hello") || strings.Contains(reply, "is allowed") {
+					want := "temperature=0.3 top_p=0.8"
+					if proto == provider.Anthropic && path != "/v1/messages" {
+						want = "temperature=0.3"
+					}
+					for _, model := range []string{"kimi-k3.2-flash", "kimi-k3.2-flash", "glm-5.3"} {
+						code, reply := sampledAsk(t, s, path, fixedAsk(path, "relay/"+model, `"temperature":0.3,"top_p":0.8`))
+						if model == "glm-5.3" && code != 200 || model != "glm-5.3" && (code != 400 || !strings.Contains(reply, "temperature")) {
 							t.Fatalf("%s: %d %s", model, code, reply)
 						}
-					}
-					taken, first := "temperature=0.3 top_p=0.8", "temperature=0.3 top_p=0.8 | temperature=1 top_p=0.8 | temperature=1 top_p=0.95"
-					then := "temperature=1 top_p=0.95"
-					if proto == provider.Anthropic && path != "/v1/messages" {
-						// a request translated to Messages names one of the
-						// two, as Claude wants
-						taken, first, then = "temperature=0.3", "temperature=0.3 | temperature=1", "temperature=1"
-					}
-					ask("kimi-k3.2-flash")
-					if got := v.tookSampling(); got != first {
-						t.Errorf("first request sent %q, want %q", got, first)
-					}
-					ask("kimi-k3.2-flash")
-					if got := v.tookSampling(); got != then {
-						t.Errorf("second request sent %q, want %q", got, then)
-					}
-					ask("glm-5.3")
-					if got := v.tookSampling(); got != taken {
-						t.Errorf("the relay's other model was sent %q, want %q", got, taken)
+						if got := v.tookSampling(); got != want {
+							t.Errorf("%s: sent %q, want %q", model, got, want)
+						}
 					}
 				})
 			}
@@ -209,84 +190,33 @@ func TestFixedSamplingAskedAgain(t *testing.T) {
 	}
 }
 
-// Only what is refused changes: the fields a server takes are sent as they
-// came, in the first try after the refusal and from then on. The refused
-// one goes at the value named, or is left out when no server takes it at
-// that (a top_p or top_k of 0).
-func TestFixedSamplingChangesOnlyTheFieldRefused(t *testing.T) {
+func TestFixedSamplingKeepsAllFields(t *testing.T) {
 	values := map[string]string{"temperature": "0.3", "top_p": "0.8", "top_k": "20", "presence_penalty": "0.5", "frequency_penalty": "0.4"}
 	for _, proto := range []provider.Protocol{provider.Chat, provider.Responses, provider.Anthropic} {
 		for _, field := range samplingNames {
 			t.Run(fmt.Sprintf("%s/%s", proto, field), func(t *testing.T) {
 				v := &fixedVendor{refuse: moonshotFixed, fixed: map[string][][2]string{"kimi-k3.2-flash": {{field, "0"}}}}
 				s := fixedRelay(t, proto, v, "kimi-k3.2-flash")
-				var all, kept, members []string
+				var all, members []string
 				for _, f := range samplingNames {
 					members = append(members, `"`+f+`":`+values[f])
 					all = append(all, f+"="+values[f])
-					switch {
-					case f != field:
-						kept = append(kept, f+"="+values[f])
-					case f != "top_p" && f != "top_k":
-						kept = append(kept, f+"=0")
-					}
 				}
 				path := map[provider.Protocol]string{provider.Chat: "/v1/chat/completions", provider.Responses: "/v1/responses", provider.Anthropic: "/v1/messages"}[proto]
 				body := fixedAsk(path, "relay/kimi-k3.2-flash", strings.Join(members, ","))
-				if code, reply := sampledAsk(t, s, path, body); code != 200 {
-					t.Fatalf("%d %s", code, reply)
-				}
-				if got, want := v.tookSampling(), strings.Join(all, " ")+" | "+strings.Join(kept, " "); got != want {
-					t.Errorf("sent %q, want %q", got, want)
-				}
-				sampledAsk(t, s, path, body)
-				if got, want := v.tookSampling(), strings.Join(kept, " "); got != want {
-					t.Errorf("then sent %q, want %q", got, want)
+				for range 2 {
+					if code, reply := sampledAsk(t, s, path, body); code != 400 || !strings.Contains(reply, field) {
+						t.Fatalf("%d %s", code, reply)
+					}
+					if got, want := v.tookSampling(), strings.Join(all, " "); got != want {
+						t.Errorf("sent %q, want %q", got, want)
+					}
 				}
 			})
 		}
 	}
 }
 
-// What is read as a server fixing a field, and what isn't: a range or a
-// list of values is the value's refusal (#9114), and Anthropic's rule on
-// temperature while a Claude thinks is about the thinking.
-func TestFixedSamplingRead(t *testing.T) {
-	request := []byte(`{"model":"kimi-k3.2-flash","temperature":0.1,"top_p":0.8,"top_k":20,"presence_penalty":0.5}`)
-	for _, tt := range []struct {
-		name, reply string
-		want        []string
-	}{
-		{"moonshot", moonshotFixed("temperature", "1"), []string{"temperature"}},
-		{"moonshot thinking off", moonshotFixed("temperature", "0.6"), []string{"temperature"}},
-		{"moonshot top_p", moonshotFixed("top_p", "0.95"), []string{"top_p"}},
-		{"moonshot penalty", moonshotFixed("presence_penalty", "0"), []string{"presence_penalty"}},
-		{"ark", arkFixed("temperature", "1"), []string{"temperature"}},
-		{"in a relay's prose", `upstream 400: {"error":{"message":"invalid temperature: only 1 is allowed for this model"}}`, []string{"temperature"}},
-		{"in a relay's JSON", `{"error":{"message":"bad_response_status_code: {\"error\":{\"message\":\"\"temperature\" only 1 is allowed for this model\"}}"}}`, []string{"temperature"}},
-		{"claude", "{\"error\":{\"message\":\"`temperature` is deprecated for this model.\"}}", []string{"temperature", "top_p", "top_k"}},
-		{"not sent", moonshotFixed("frequency_penalty", "0"), nil},
-		{"range", outOfRangeTemperature, nil},
-		{"range in Moonshot's words", moonshotFixed("temperature", "0 to 1"), nil},
-		{"list", moonshotFixed("temperature", "0.6 or 1"), nil},
-		{"another field", moonshotFixed("max_temperature", "1"), nil},
-		{"thinking", "{\"error\":{\"message\":\"`temperature` may only be set to 1 when thinking is enabled or in adaptive mode.\"}}", nil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := refusedSampling(400, []byte(tt.reply), request); !slices.Equal(got, tt.want) {
-				t.Errorf("refused %v, want %v", got, tt.want)
-			}
-			if got := refusedSampling(429, []byte(tt.reply), request); got != nil {
-				t.Errorf("a 429 refused %v", got)
-			}
-		})
-	}
-}
-
-// A Messages relay names one fault at a time: sampling it fixes and then
-// thinking turned off, or the other way round, both answered before the
-// client hears of either. What it refused while thinking was off says
-// nothing of a turn that thinks, whose value goes until it is refused too.
 func TestFixedSamplingBesideThinkingRefused(t *testing.T) {
 	for _, samplingFirst := range []bool{true, false} {
 		t.Run(fmt.Sprint(samplingFirst), func(t *testing.T) {
@@ -317,12 +247,16 @@ func TestFixedSamplingBesideThinkingRefused(t *testing.T) {
 			}
 			s := fixedRelay(t, provider.Anthropic, v, "kimi-k3.2-flash")
 			off := fixedAsk("/v1/messages", "relay/kimi-k3.2-flash", `"temperature":0.3,"thinking":{"type":"disabled"}`)
-			if code, reply := sampledAsk(t, s, "/v1/messages", off); code != 200 {
+			want := "thinking.type.disabled"
+			if samplingFirst {
+				want = "temperature"
+			}
+			if code, reply := sampledAsk(t, s, "/v1/messages", off); code != 400 || !strings.Contains(reply, want) {
 				t.Fatalf("%d %s", code, reply)
 			}
 			got := v.took()
-			if last := got[len(got)-1]; len(got) > 4 || gjson.Get(last, "temperature").Raw != "1" || gjson.Get(last, "thinking.type").String() == "disabled" {
-				t.Errorf("sent %q, want what each refusal asks", got)
+			if len(got) != 1 || gjson.Get(got[0], "temperature").Raw != "0.3" || gjson.Get(got[0], "thinking.type").String() != "disabled" {
+				t.Errorf("request changed: %q", got)
 			}
 			on := fixedAsk("/v1/messages", "relay/kimi-k3.2-flash", `"temperature":0.3,"thinking":{"type":"enabled","budget_tokens":2000}`)
 			if code, reply := sampledAsk(t, s, "/v1/messages", on); code != 200 {
@@ -384,13 +318,12 @@ func TestListedFixedSamplingOnMessages(t *testing.T) {
 	}
 }
 
-// magpie's own requests go the same way: their temperature 0 to a relay's Kimi is refused once, and the next goes at
-// the value it takes.
-func TestOwnSamplingFixedAskedAgain(t *testing.T) {
+func TestOwnSamplingRejectionIsFinal(t *testing.T) {
 	v := &fixedVendor{refuse: moonshotFixed, fixed: map[string][][2]string{"kimi-k3.2-flash": {{"temperature", "1"}}}}
 	s := fixedRelay(t, provider.Chat, v, "kimi-k3.2-flash")
-	for _, want := range []string{"temperature=0 | temperature=1", "temperature=1"} {
-		if code, out := askOwn(s, "relay/kimi-k3.2-flash"); code != 200 {
+	for range 2 {
+		want := "temperature=0"
+		if code, out := askOwn(s, "relay/kimi-k3.2-flash"); code != 400 || !strings.Contains(out, "temperature") {
 			t.Fatalf("%d %s", code, out)
 		}
 		if sent := v.tookSampling(); sent != want {
@@ -399,20 +332,18 @@ func TestOwnSamplingFixedAskedAgain(t *testing.T) {
 	}
 }
 
-// A plugin's model whose vendor fixes temperature is asked again at its
-// value, and its other model keeps the client's.
-func TestPluginFixedSamplingAskedAgain(t *testing.T) {
+func TestPluginSamplingRejectionIsFinal(t *testing.T) {
 	t.Setenv("FAKE_OFF", "1")
 	v := &fixedVendor{t: t, refuse: moonshotFixed, fixed: map[string][][2]string{"fake-1": {{"temperature", "1"}}}}
 	pid := besideFake(t, "opencode-zen-free", v)
 	s := New()
 	for _, c := range []struct{ path, model, want string }{
-		{"/v1/chat/completions", "fake-1", "temperature=0.3 | temperature=1"},
-		{"/v1/messages", "fake-1", "temperature=1"},
+		{"/v1/chat/completions", "fake-1", "temperature=0.3"},
+		{"/v1/messages", "fake-1", "temperature=0.3"},
 		{"/v1/chat/completions", "fake-on", "temperature=0.3"},
 	} {
 		v.took()
-		if code, reply := sampledAsk(t, s, c.path, fixedAsk(c.path, pid+"/"+c.model, `"temperature":0.3`)); code != 200 {
+		if code, reply := sampledAsk(t, s, c.path, fixedAsk(c.path, pid+"/"+c.model, `"temperature":0.3`)); c.model == "fake-1" && (code != 400 || !strings.Contains(reply, "temperature")) || c.model == "fake-on" && code != 200 {
 			t.Fatalf("%s: %d %s", c.model, code, reply)
 		}
 		if got := v.tookSampling(); got != c.want {
@@ -473,13 +404,13 @@ func TestSamplingTakenGoesAsItWent(t *testing.T) {
 
 // sentBefore is TestSamplingTakenGoesAsItWent's bodies.
 var sentBefore = map[string]string{
-	"chat/gpt-4.1/v1/chat/completions":                  `{"model":"gpt-4.1","temperature":0.3,"top_p":0.8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+	"chat/gpt-4.1/v1/chat/completions":                  `{"model":"gpt-4.1","temperature":0.3,"top_p":0.8,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
 	"chat/gpt-4.1/v1/responses":                         `{"messages":[{"content":"hi","role":"user"}],"model":"gpt-4.1","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","stream":true,"stream_options":{"include_usage":true},"temperature":0.3,"top_p":0.8}`,
 	"chat/gpt-4.1/v1/messages":                          `{"max_tokens":100,"messages":[{"content":"hi","role":"user"}],"model":"gpt-4.1","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","stream":true,"stream_options":{"include_usage":true},"temperature":0.3,"top_p":0.8}`,
-	"chat/claude-haiku-4-5/v1/chat/completions":         `{"model":"claude-haiku-4-5","temperature":0.3,"top_p":0.8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+	"chat/claude-haiku-4-5/v1/chat/completions":         `{"model":"claude-haiku-4-5","temperature":0.3,"top_p":0.8,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
 	"chat/claude-haiku-4-5/v1/responses":                `{"messages":[{"content":"hi","role":"user"}],"model":"claude-haiku-4-5","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","stream":true,"stream_options":{"include_usage":true},"temperature":0.3,"top_p":0.8}`,
 	"chat/claude-haiku-4-5/v1/messages":                 `{"max_tokens":100,"messages":[{"content":"hi","role":"user"}],"model":"claude-haiku-4-5","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","stream":true,"stream_options":{"include_usage":true},"temperature":0.3,"top_p":0.8}`,
-	"chat/deepseek-v4.1-flash/v1/chat/completions":      `{"model":"deepseek-v4.1-flash","temperature":0.3,"top_p":0.8,"messages":[{"role":"user","content":"hi"}],"stream":true}`,
+	"chat/deepseek-v4.1-flash/v1/chat/completions":      `{"model":"deepseek-v4.1-flash","temperature":0.3,"top_p":0.8,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}`,
 	"chat/deepseek-v4.1-flash/v1/responses":             `{"messages":[{"content":"hi","role":"user"}],"model":"deepseek-v4.1-flash","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","stream":true,"stream_options":{"include_usage":true},"temperature":0.3,"top_p":0.8}`,
 	"chat/deepseek-v4.1-flash/v1/messages":              `{"max_tokens":100,"messages":[{"content":"hi","role":"user"}],"model":"deepseek-v4.1-flash","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","stream":true,"stream_options":{"include_usage":true},"temperature":0.3,"top_p":0.8}`,
 	"responses/gpt-4.1/v1/chat/completions":             `{"input":[{"content":[{"text":"hi","type":"input_text"}],"role":"user","type":"message"}],"model":"gpt-4.1","prompt_cache_key":"d0c9d795-a36f-be73-74c2-70b82e693633","store":false,"stream":true,"temperature":0.3,"top_p":0.8}`,

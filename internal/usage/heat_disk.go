@@ -32,7 +32,7 @@ import (
 // the cut (page-v1.json) and Codex's effort (effort-v1.json) are counted.
 // Raise it when a row counts differently. TestSettledCountedAsVersioned
 // checks the stored results against this version (#2278).
-const settledCountVersion = "15"
+const settledCountVersion = "17"
 
 func heatDiskPath() string {
 	return filepath.Join(filepath.Dir(sessions.CachePath()), "heat-v1.json")

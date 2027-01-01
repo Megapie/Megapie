@@ -563,7 +563,7 @@ func GoneAutoGroup(ref string) bool {
 
 func foundGroups(entries []Entry) []Group {
 	available, _ := groupCatalog(entries)
-	return autoGroupsOf(available, nil, 2)
+	return autoGroups(available, nil)
 }
 
 // foundFrom is entries with idle's models it lacks, each provider's in
@@ -600,15 +600,23 @@ func foundFrom(entries, idle []Entry) []Entry {
 	return out
 }
 
-// autoGroups are the models more than one provider serves under the
-// same name — however each vendor spells it (see sameModel), or as the
-// user said one is the same as another (same: settings' ModelSameAs) — in
-// the order the providers were added.
-func autoGroups(entries []Entry, same map[string]string) []Group {
-	return autoGroupsOf(entries, same, 2)
+func accountGroup(e Entry) bool {
+	p := e.Provider
+	if p == nil || p.Account == nil || p.IsRemoteMagpie() {
+		return false
+	}
+	accounts, _, _ := p.AccountsFor(e.Model, nil)
+	for i := range accounts {
+		for j := range i {
+			if accounts[i].Account.SeparateAllowance(accounts[j].Account) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func autoGroupsOf(entries []Entry, same map[string]string, least int) []Group {
+func autoGroups(entries []Entry, same map[string]string) []Group {
 	var order []string
 	by := map[string][]Entry{}
 	for _, e := range entries {
@@ -634,7 +642,7 @@ func autoGroupsOf(entries []Entry, same map[string]string, least int) []Group {
 	var out []Group
 	for _, k := range order {
 		es := by[k]
-		if len(es) < 2 || k == "" {
+		if len(es) == 1 && !accountGroup(es[0]) {
 			continue
 		}
 		// the model's own name: one a user gave it is that provider's alone
@@ -696,106 +704,12 @@ func NoChatMembersOf(g Group) []Member {
 		func(m Member) bool { return !kept(m.Provider, m.Model) })
 }
 
-// FallbackGroup is the routing group a provider's fallback entry names
-// ("group/<id>", 01huadalang on Discord), as the gateway routes it,
-// with its members ready now. ok is false for an entry naming a model,
-// and for a group removed or switched off: such an entry is passed over.
-func FallbackGroup(id string) (Group, []Member, bool) {
-	if _, ok := GroupIDOf(id); !ok {
-		return Group{}, nil, false
-	}
-	g, ms, ok := FindGroup(id)
-	return g, ms, ok
-}
-
 // Alone is p for a request that stays on its own keys and accounts: a
 // token count (another model may count otherwise), a decision, a drawing
 // or a check of the models its keys serve.
 func (p Provider) Alone() Provider {
 	p.Fallback = nil
 	return p
-}
-
-// FallbackModels are the models p's fallbacks reach, in order: an entry
-// naming a model, that model as routing reaches it (ResolveRoute); one
-// naming a routing group, the group's members. An entry that reaches
-// nothing is left out, as the gateway passes it over, and a model met
-// again is listed where it was met first.
-func FallbackModels(p Provider) []Member {
-	var out []Member
-	seen := map[string]bool{}
-	for _, id := range p.Fallback {
-		_, ms, ok := FallbackGroup(id)
-		if !ok {
-			out = withRouted(out, seen, id)
-			continue
-		}
-		for i := range ms {
-			if firstMet(seen, &ms[i].Provider, ms[i].Model) {
-				out = append(out, ms[i:i+1]...)
-			}
-		}
-	}
-	return out
-}
-
-// firstMet notes model of p in seen, and says it wasn't there.
-func firstMet(seen map[string]bool, p *Provider, model string) bool {
-	k := p.ID + "/" + model
-	if seen[k] {
-		return false
-	}
-	seen[k] = true
-	return true
-}
-
-// withRouted is out with the model id reaches (ResolveRoute), unless it is
-// in seen already. Not inlined: a Member is 2 KB, and FallbackModels asks
-// it from the bottom of a request's stack, with fallbacks or none.
-//
-//go:noinline
-func withRouted(out []Member, seen map[string]bool, id string) []Member {
-	p, m, ok := ResolveRoute(id)
-	if !ok || !firstMet(seen, &p, m) {
-		return out
-	}
-	return append(out, Member{ID: id, Provider: p, Model: m})
-}
-
-// GroupsAfter are the routing groups the user built that have id
-// ("provider/model") in them as a member and another member to go on to,
-// as "group/<id>", in the user's order; one magpie found (Auto), hidden
-// or switched off is none. A request for the model that its own accounts
-// can't take (every one held at its usage cap, or Codex's own sign-in out
-// of its allowance) goes on to these when nothing set as its fallback
-// takes it (adorable_piglet on Discord, v0.1.3354): the Codex app asks
-// Codex's own model, never the group built around it. A request that
-// named the provider itself ("claude/…") is not sent on to these
-// (gateway's namedProvider, Anotiaww on X).
-func GroupsAfter(id string) []string {
-	var out []string
-	EachGroupAfter(id, func(gid string, _ []Member) { out = append(out, gid) })
-	return out
-}
-
-// GroupProviders is a group GroupsAfter has, and the provider of each of
-// its members, in the members' order.
-type GroupProviders struct {
-	ID        string
-	Providers []string
-}
-
-// EachGroupAfter calls each with every group GroupsAfter has for id, in
-// its order, and the members FallbackGroup found it: a caller that wants
-// the members too asked FallbackGroup for each group a second time, a
-// whole walk of its members on every request.
-func EachGroupAfter(id string, each func(gid string, ms []Member)) {
-	for _, gid := range MemberGroups()[id] {
-		g, ms, ok := FallbackGroup(gid)
-		if ok && !g.Auto && slices.ContainsFunc(ms, func(m Member) bool { return m.Provider.ID+"/"+m.Model != id }) {
-			each(gid, ms)
-		}
-	}
 }
 
 // GroupFor is the group a model's id without a provider in it names, as

@@ -185,11 +185,7 @@ func TestSilentHTTP2ConnectionIsDropped(t *testing.T) {
 	}
 }
 
-// The same through a routing group, as in the report: a group's first
-// member on a connection gone silent is given up on and the next member
-// answers, where before the request hung until its agent gave up and the
-// next one hung the same way.
-func TestGroupMovesOnFromSilentHTTP2Connection(t *testing.T) {
+func TestGroupDoesNotSwitchOnSilentHTTP2Connection(t *testing.T) {
 	fresh(t)
 	vendor := h2Vendor(t, func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
@@ -202,14 +198,14 @@ func TestGroupMovesOnFromSilentHTTP2Connection(t *testing.T) {
 		Chat: "https://" + path.ln.Addr().String() + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
+	var others atomic.Int32
 	serveOn(t, "b", "k", []string{"m"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		others.Add(1)
 		io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"b","choices":[{"message":{"role":"assistant","content":"from b"}}]}`)
 	}))
-	if err := provider.SaveGroup(provider.Group{Name: "Auto", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	t.Cleanup(s.client.CloseIdleConnections)
 	ask := func() (int, string, time.Duration) {
@@ -217,7 +213,7 @@ func TestGroupMovesOnFromSilentHTTP2Connection(t *testing.T) {
 		defer cancel()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/v1/chat/completions",
-			strings.NewReader(`{"model":"group/auto","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
+			strings.NewReader(`{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx)
 		began := time.Now()
 		s.Handler().ServeHTTP(rec, req)
 		return rec.Code, rec.Body.String(), time.Since(began)
@@ -227,7 +223,7 @@ func TestGroupMovesOnFromSilentHTTP2Connection(t *testing.T) {
 	}
 	path.hush()
 	code, body, took := ask()
-	if code != http.StatusOK || !strings.Contains(body, "from b") {
-		t.Fatalf("group request with a's connection silent: %d %s after %v; want b's reply", code, body, took)
+	if code != 502 || !strings.Contains(body, "connection lost") || others.Load() != 0 || path.conns() != 1 || took >= 10*time.Second {
+		t.Fatalf("got %d %s after %v, %d connections and %d other requests", code, body, took, path.conns(), others.Load())
 	}
 }

@@ -22,8 +22,8 @@ import (
 func TestCindyGroupsKeepTheirIDsUnderOnly(t *testing.T) {
 	fresh(t)
 	for _, p := range []provider.Provider{
-		{ID: "a", Name: "A", Key: "k", Models: []string{"glm-5.3", "only-a"}},
-		{ID: "b", Name: "B", Key: "k", Models: []string{"glm-5.3", "only-b"}},
+		{ID: "a", Name: "A", Key: "k", Models: []string{"glm-5.3", "only-a", "pair"}},
+		{ID: "b", Name: "B", Key: "k", Models: []string{"glm-5.3", "only-b", "pair"}},
 	} {
 		f := &fake{t: t, ctype: "application/json", reply: `{"id":"from-` + p.ID + `","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`}
 		up := httptest.NewServer(f)
@@ -33,10 +33,12 @@ func TestCindyGroupsKeepTheirIDsUnderOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "fast", Name: "Fast", Members: []string{"b/only-b", "a/only-a"}, Routing: provider.Ordered}); err != nil {
+	if err := selectTestGroups(true); err != nil {
 		t.Fatal(err)
 	}
-	if err := selectTestGroups(true); err != nil {
+	if err := provider.RestoreGroups([]provider.Group{
+		{ID: "fast", Name: "Fast", Members: []string{"b/pair", "a/pair"}, Routing: provider.Ordered},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := provider.SetBareIDs(true, true); err != nil {

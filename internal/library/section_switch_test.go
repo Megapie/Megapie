@@ -1,16 +1,43 @@
 package library
 
 import (
+	"bytes"
 	"errors"
+	"image"
+	"image/png"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/library/sections"
 	"github.com/yetone/magpie/internal/pluginrt"
 )
+
+// sectionsOff closes these sections of the Library and opens the others, as
+// their switches do.
+func sectionsOff(t *testing.T, off string) {
+	t.Helper()
+	write(t, pluginrt.Path(), "plugins:\n  - id: library\n    config:\n      disabled: \""+off+"\"\n")
+	if err := ApplySections(sections.Current()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// probePlugin is a plugin with the skill look and the server docs, which
+// runs command.
+func probePlugin(t *testing.T, h, command string) string {
+	t.Helper()
+	dir := filepath.Join(h, "kit/probe")
+	write(t, filepath.Join(dir, ".claude-plugin/plugin.json"), `{"name":"probe","version":"1.0.0"}`)
+	skill(t, filepath.Join(dir, "skills/look"), "look", "Look first")
+	write(t, filepath.Join(dir, ".mcp.json"), `{"mcpServers":{"docs":{"command":"`+command+`"}}}`)
+	return dir
+}
 
 func TestInstructionsAloneLeaveNativePluginsOut(t *testing.T) {
 	nativeCodexHome(t)
@@ -88,6 +115,27 @@ func TestDisabledSkillsSkipUpdateRead(t *testing.T) {
 	write(t, pluginrt.Path(), "plugins:\n  - id: library\n    enabled: true\n")
 	if _, err := AutoUpdateTick(time.Now()); err == nil {
 		t.Error("enabled updater ignored an unreadable library")
+	}
+}
+
+// An agent's instructions file that can't be read is a sync's problem while
+// Instructions is open, and none of its business while it is closed.
+func TestClosedInstructionsAreNotRead(t *testing.T) {
+	h := sandbox(t)
+	text := "Be brief."
+	ok(t)(SaveInstructions(InstructionsChange{Shared: &text, Agents: []string{"codex"}}))
+	sectionsOff(t, "instructions")
+	if err := os.Mkdir(filepath.Join(h, ".codex/AGENTS.md"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok(t)(Sync())
+	write(t, pluginrt.Path(), "plugins:\n  - id: library\n")
+	res, err := Sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(res.Problems, func(p Problem) bool { return p.Agent == "codex" && p.What == "instructions" }) {
+		t.Errorf("open, the sync says %+v", res.Problems)
 	}
 }
 
@@ -251,5 +299,268 @@ func TestLibraryRemovedState(t *testing.T) {
 	}
 	if got := read(t, path()); got != data {
 		t.Fatal("second clean changed the library")
+	}
+}
+
+// While Plugins is closed the other pages show nothing of a plugin's, and
+// nothing done there takes it for gone, or for the user's own.
+func TestClosedPluginsKeepTheirParts(t *testing.T) {
+	h := sandbox(t)
+	ok(t)(InstallPlugins(probePlugin(t, h, "plugin-docs"), nil, []string{"claude"}))
+	for _, name := range []string{"mine", "other"} {
+		ok(t)(CreateSkill(name, "A skill", []string{"claude"}))
+	}
+	ok(t)(GroupSkills("", "Reading", []string{"look", "mine"}))
+	var icon bytes.Buffer
+	if err := png.Encode(&icon, image.NewNRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+		t.Fatal(err)
+	}
+	ok(t)(SetServerIcon("docs", icon.Bytes()))
+	project := filepath.Join(h, "work")
+	if err := os.Mkdir(project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ok(t)(AddProject(project))
+	ok(t)(ProjectSkillsOff(project, []string{"look"}, []string{"claude"}))
+	given := func() (skill, server bool) {
+		_, err := os.Stat(filepath.Join(h, ".claude/skills/look/SKILL.md"))
+		return err == nil, strings.Contains(read(t, filepath.Join(h, ".claude.json")), "plugin-docs")
+	}
+	if skill, server := given(); !skill || !server {
+		t.Fatalf("installed: Claude Code has the skill %v, the server %v", skill, server)
+	}
+
+	sectionsOff(t, "plugins")
+	v, err := Read(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range v.Skills {
+		if s.Name == "look" {
+			t.Errorf("the Skills page lists the plugin's skill, bundle %q", s.Bundle)
+		}
+	}
+	for _, f := range v.FoundSkills {
+		t.Errorf("the page found %s outside the Library", f.Name)
+	}
+	if skill, server := given(); skill || server {
+		t.Errorf("closed: Claude Code has the skill %v, the server %v", skill, server)
+	}
+	if _, err := SaveServer("", Server{Name: "docs", Transport: "stdio", Command: "my-docs", Agents: []string{"claude"}}); err == nil {
+		t.Error("a second server called docs went in")
+	}
+	ok(t)(RemoveSkill("other"))
+	ok(t)(EverySkillAgents([]string{"claude"}, false))
+	ok(t)(EveryServerAgents([]string{"codex"}, true))
+
+	sectionsOff(t, "")
+	if v, err = Read(nil); err != nil {
+		t.Fatal(err)
+	}
+	if skill, server := given(); !skill || !server {
+		t.Errorf("open again: Claude Code has the skill %v, the server %v", skill, server)
+	}
+	if strings.Contains(read(t, filepath.Join(h, ".codex/config.toml")), "plugin-docs") {
+		t.Error("Codex was given the closed plugin's server")
+	}
+	if g := v.SkillGroups; len(g) != 1 || !slices.Equal(slices.Sorted(slices.Values(g[0].Skills)), []string{"look", "mine"}) {
+		t.Errorf("the user's group is now %v", g)
+	}
+	if off := v.Projects[0].SkillsOff["look"]; !slices.Equal(off, []string{"claude"}) {
+		t.Errorf("the project turns look off for %v", off)
+	}
+	i := slices.IndexFunc(v.Servers, func(s ServerView) bool { return s.Name == "docs" })
+	if i < 0 {
+		t.Fatal("the plugin's server is gone")
+	}
+	if name, own := strings.CutPrefix(v.Servers[i].Icon, ownIconPrefix); !own {
+		t.Errorf("the plugin's server shows the icon %q, not the user's", v.Servers[i].Icon)
+	} else if _, err := os.Stat(filepath.Join(ServerIconDir(), name)); err != nil {
+		t.Error(err)
+	}
+	ok(t)(RemovePlugin("probe"))
+	if v, err = Read(nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range v.Skills {
+		if s.Name == "look" {
+			t.Errorf("the removed plugin's skill is still listed, bundle %q", s.Bundle)
+		}
+	}
+	if skill, server := given(); skill || server {
+		t.Errorf("removed: Claude Code has the skill %v, the server %v", skill, server)
+	}
+}
+
+// A plugin installed, updated or removed while MCP or Skills is closed is
+// so whole once the section is open again.
+func TestPluginChangedWhileItsPartsAreClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name, off string
+		before    bool // installed before the section closes
+		change    func(t *testing.T, h string)
+		skill     bool
+		server    string
+	}{
+		{"installed, MCP closed", "mcp", false, func(t *testing.T, h string) {
+			ok(t)(InstallPlugins(probePlugin(t, h, "docs-1"), nil, []string{"claude"}))
+		}, true, "docs-1"},
+		{"installed, Skills closed", "skills", false, func(t *testing.T, h string) {
+			ok(t)(InstallPlugins(probePlugin(t, h, "docs-1"), nil, []string{"claude"}))
+		}, true, "docs-1"},
+		{"updated, MCP closed", "mcp", true, func(t *testing.T, h string) {
+			probePlugin(t, h, "docs-2")
+			ok(t)(UpdatePlugin("probe"))
+		}, true, "docs-2"},
+		{"removed, MCP closed", "mcp", true, func(t *testing.T, h string) {
+			ok(t)(RemovePlugin("probe"))
+		}, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := sandbox(t)
+			if tc.before {
+				ok(t)(InstallPlugins(probePlugin(t, h, "docs-1"), nil, []string{"claude"}))
+			}
+			sectionsOff(t, tc.off)
+			tc.change(t, h)
+			v, err := Read(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range v.Plugins {
+				if len(p.Missing) > 0 {
+					t.Errorf("the page says the user took out %v", p.Missing)
+				}
+			}
+			sectionsOff(t, "")
+			_, err = os.Stat(filepath.Join(h, ".claude/skills/look/SKILL.md"))
+			if (err == nil) != tc.skill {
+				t.Errorf("Claude Code has the skill: %v, want %v", err == nil, tc.skill)
+			}
+			b, _ := os.ReadFile(filepath.Join(h, ".claude.json"))
+			if tc.server == "" && strings.Contains(string(b), "docs") || !strings.Contains(string(b), tc.server) {
+				t.Errorf("want the server %q in Claude Code's: %s", tc.server, b)
+			}
+		})
+	}
+}
+
+// What the user added to a server's entry, and the icon they picked for it,
+// are there again once MCP, or the whole Library, is.
+func TestClosedMCPKeepsWhatTheUserAdded(t *testing.T) {
+	for _, off := range []string{"disabled: mcp", "disabled: \"instructions,mcp,skills,plugins\""} {
+		t.Run(off, func(t *testing.T) {
+			h := sandbox(t)
+			ok(t)(SaveServer("", Server{Name: "tool", Transport: "stdio", Command: "own-tool", Agents: []string{"claude", "codex"}}))
+			claude, codex := filepath.Join(h, ".claude.json"), filepath.Join(h, ".codex/config.toml")
+			for p, edit := range map[string][2]string{
+				claude: {`"command": "own-tool"`, `"command": "own-tool", "alwaysLoad": true`},
+				codex:  {`command = "own-tool"`, "command = \"own-tool\"\ndefault_tools_approval_mode = \"approve\""},
+			} {
+				was := read(t, p)
+				if !strings.Contains(was, edit[0]) {
+					t.Fatalf("no entry in %s: %s", p, was)
+				}
+				write(t, p, strings.Replace(was, edit[0], edit[1], 1))
+			}
+			var icon bytes.Buffer
+			if err := png.Encode(&icon, image.NewNRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+				t.Fatal(err)
+			}
+			ok(t)(SetServerIcon("tool", icon.Bytes()))
+			write(t, pluginrt.Path(), "plugins:\n  - id: library\n    config:\n      "+off+"\n")
+			if err := ApplySections(sections.Current()); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{claude, codex} {
+				if strings.Contains(read(t, p), "own-tool") {
+					t.Fatalf("closed, and still in %s", p)
+				}
+			}
+			ok(t)(CreateSkill("notes", "Take notes", nil))
+			sectionsOff(t, "")
+			if s := read(t, claude); !strings.Contains(s, `"alwaysLoad": true`) {
+				t.Errorf("Claude Code's entry lost the user's field: %s", s)
+			}
+			if s := read(t, codex); !strings.Contains(s, `default_tools_approval_mode = "approve"`) {
+				t.Errorf("Codex's entry lost the user's field: %s", s)
+			}
+			v, err := Read(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if name, own := strings.CutPrefix(v.Servers[0].Icon, ownIconPrefix); !own {
+				t.Errorf("the server shows the icon %q, not the user's", v.Servers[0].Icon)
+			} else if _, err := os.Stat(filepath.Join(ServerIconDir(), name)); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+// Closing MCP takes out of every agent's file what MegaPie wrote there, in
+// whatever words that agent has an address and a command, and only that.
+func TestClosedMCPTakesWhatMegaPieWrote(t *testing.T) {
+	serena := []string{"--from", "git+https://github.com/oraios/serena", "serena", "start-mcp-server"}
+	for _, tc := range []struct {
+		name, has string
+		router    bool
+		s         Server
+	}{
+		{"the router's entry", gateway.HubMCPPath, true, Server{Transport: "stdio", Command: "own-tool"}},
+		{"a server at an address", "https://example.com/mcp", false, Server{Transport: "http", URL: "https://example.com/mcp"}},
+		{"a server by its command", "own-tool", false, Server{Transport: "stdio", Command: "own-tool", Args: []string{"--dir", "~/notes"}}},
+		{"Serena, told which agent it is for", "oraios/serena", false, Server{Transport: "stdio", Command: "uvx", Args: serena}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, _ := antigravity(t)
+			t.Cleanup(hubStopAll)
+			write(t, filepath.Join(h, ".qwen/settings.json"), "{}")
+			write(t, filepath.Join(h, ".cline/data/settings/cline_mcp_settings.json"), "{}")
+			holdCLI(t, h, "cline")
+			files := map[string]string{}
+			for _, tg := range Targets() {
+				if tg.MCP != nil {
+					files[tg.Agent.ID] = tg.MCP.Path
+				}
+			}
+			for _, id := range []string{"claude", "codex", "gemini", "qwen", "goose", "agy", "cline", "opencode", "cursor"} {
+				if files[id] == "" {
+					t.Fatalf("%s isn't here: %v", id, files)
+				}
+			}
+			tc.s.Name, tc.s.Agents = "tool", slices.Collect(maps.Keys(files))
+			ok(t)(SaveServer("", tc.s))
+			ok(t)(SetMCPHub(tc.router))
+			given := map[string]string{}
+			for id, p := range files {
+				given[id] = read(t, p)
+				if !strings.Contains(given[id], tc.has) {
+					t.Errorf("%s wasn't given it: %s", id, given[id])
+				}
+			}
+			sectionsOff(t, "mcp")
+			for id, p := range files {
+				if s := read(t, p); strings.Contains(s, tc.has) {
+					t.Errorf("%s still has it: %s", id, s)
+				}
+			}
+
+			// pointed elsewhere by the user, it is theirs
+			sectionsOff(t, "")
+			for id, p := range files {
+				edited := strings.ReplaceAll(strings.ReplaceAll(given[id], tc.has, "/of-my-own"), "own-tool", "/of-my-own")
+				write(t, p, edited)
+			}
+			write(t, pluginrt.Path(), "plugins:\n  - id: library\n    config:\n      disabled: mcp\n")
+			if err := ApplySections(sections.Current()); err == nil {
+				t.Error("nothing says the edited entries stay")
+			}
+			for id, p := range files {
+				if s := read(t, p); !strings.Contains(s, "/of-my-own") {
+					t.Errorf("%s lost the user's entry: %s", id, s)
+				}
+			}
+		})
 	}
 }

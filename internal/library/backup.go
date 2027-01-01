@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/settings"
@@ -21,8 +22,9 @@ const keepBackups = 30
 func BackupDir() string { return filepath.Join(settings.Dir(), "backups") }
 
 // backups copies each file once, the first time a change is about to
-// write it.
+// write it. The projects are written several at a time.
 type backups struct {
+	mu   sync.Mutex
 	dir  string
 	done map[string]bool
 }
@@ -61,6 +63,8 @@ func freshBackup() (string, error) {
 // keep copies path aside, as the agent had it, before it is written; a
 // file that isn't there has nothing to keep.
 func (b *backups) keep(agent, path string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.done[path] {
 		return nil
 	}
@@ -84,11 +88,15 @@ func (b *backups) keep(agent, path string) error {
 		}
 		b.dir = dir
 	}
-	dst := filepath.Join(b.dir, agent, filepath.Base(path))
-	if _, err := os.Stat(dst); err == nil {
-		// another file by that name (each dsh profile's cordis.patch.yml):
-		// kept under its folder's name
-		dst = filepath.Join(b.dir, agent, filepath.Base(filepath.Dir(path)), filepath.Base(path))
+	dst, folder := filepath.Join(b.dir, agent, filepath.Base(path)), filepath.Base(filepath.Dir(path))
+	for i := 2; ; i++ {
+		if _, err := os.Stat(dst); err != nil {
+			break
+		}
+		// another file by that name (each dsh profile's cordis.patch.yml,
+		// each project's AGENTS.md): kept under its folder's name
+		dst = filepath.Join(b.dir, agent, folder, filepath.Base(path))
+		folder = fmt.Sprintf("%s-%d", filepath.Base(filepath.Dir(path)), i)
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err

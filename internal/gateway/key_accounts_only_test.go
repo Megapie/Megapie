@@ -117,14 +117,13 @@ func TestGatewayKeyAccountsOnlyHoldTheModels(t *testing.T) {
 			t.Errorf("%s: %d %s", model, w.Code, w.Body.String())
 		}
 	}
-	// a fallback to another provider's model is not the key's
+	before := plan.calls
 	plan.code, plan.reply = 429, `{"error":{"message":"slow down"}}`
-	if w := do(secrets[0], "POST", "/v1/chat/completions", chatReq); w.Code == 200 || spare.calls != 0 {
+	if w := do(secrets[0], "POST", "/v1/chat/completions", chatReq); w.Code != 429 || w.Body.String() != plan.reply || plan.calls != before+1 || spare.calls != 0 {
 		t.Errorf("a held key fell back to another provider: %d %s", w.Code, w.Body.String())
 	}
-	// a free key is served everywhere, the fallback too
-	if w := do(secrets[1], "POST", "/v1/chat/completions", chatReq); w.Code != 200 || !strings.Contains(w.Body.String(), "from-spare") {
-		t.Errorf("a free key's fallback: %d %s", w.Code, w.Body.String())
+	if w := do(secrets[1], "POST", "/v1/chat/completions", chatReq); w.Code != 429 || w.Body.String() != plan.reply || plan.calls != before+2 || spare.calls != 0 {
+		t.Errorf("a free key's direct rejection: %d %s", w.Code, w.Body.String())
 	}
 	plan.code, plan.reply = 0, `{"id":"from-plan","choices":[]}`
 

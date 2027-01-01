@@ -61,9 +61,8 @@ func oiOn(at place, dir, path string) *Agent {
 	entry := func() (string, bool) { return edit.GetJSONRaw(path, oiEntry) }
 	// ours: oi runs a model through magpie's entry
 	ours := func() bool {
-		ref, ok := strings.CutPrefix(model(), magpieID+"/")
 		_, has := entry()
-		return ok && has && isMagpie(ref)
+		return has && prefixed(model())
 	}
 	// an api the user set on magpie's entry is theirs (protocolKept)
 	value := theirsKept(path, oiEntry, protocolKept(path, oiEntry, "api", oiServed, func() any { return oiProviderJSON(v1()) }), "models")

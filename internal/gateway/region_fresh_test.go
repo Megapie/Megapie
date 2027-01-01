@@ -164,27 +164,13 @@ func googleOnEdge(t *testing.T, users []string, v *edgeVendor) *Server {
 	return s
 }
 
-// #5182 (ggdayup): Antigravity refused a request for where it came from,
-// and every account after it was sent the same request on the same
-// kept-alive connection, refused the same, and rested, the agent told a
-// 400, while a new connection was answered. The next account now goes out
-// on a new connection and answers, and the account refused rests not.
-func TestAntigravityRegionRefusalAsksTheNextOnANewConnection(t *testing.T) {
+func TestRegionRefusalDoesNotAskASecondAccount(t *testing.T) {
 	v := newEdgeVendor(t, true, googleRegion400)
 	s := googleOnEdge(t, []string{"u1@example.com", "u2@example.com"}, v)
 	code, out := turnOn(t, s, directTurn("You are a helpful assistant.", false))
 	conns, who := v.asked()
-	if code != 200 || !strings.Contains(out, "from u") {
-		t.Fatalf("the turn: %d %s (asked %v on %v)", code, out, who, conns)
-	}
-	if len(conns) != 2 || conns[0] == conns[1] {
-		t.Fatalf("asked %v on %v; want the second on a new connection", who, conns)
-	}
-	if who[0] == who[1] {
-		t.Fatalf("the refused account was asked first again: %v", who)
-	}
-	if !strings.Contains(out, "from "+who[1]) {
-		t.Fatalf("answered by someone else than %s: %s", who[1], out)
+	if code != 400 || !strings.Contains(out, "User location is not supported") || len(conns) != 1 || len(who) != 1 {
+		t.Fatalf("got %d on %v for %v: %s", code, conns, who, out)
 	}
 	for _, u := range []string{"u1@example.com", "u2@example.com"} {
 		if r, ok := restOf("gemini@" + u); ok {
@@ -192,24 +178,24 @@ func TestAntigravityRegionRefusalAsksTheNextOnANewConnection(t *testing.T) {
 		}
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Status != 400 || r.Tries[0].Rest == nil || r.Tries[0].Rest.By != "off" {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 400 || r.Tries[0].Rest != nil {
 		t.Fatalf("tries %+v", r.Tries)
 	}
 }
 
-// #5182: the only account, refused for where the request came from, is
-// asked again a moment later, on a new connection, and answers.
-func TestAntigravityRegionRefusalAsksTheLastAgain(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
+func TestRegionRefusalDropsConnectionForNextClientRequest(t *testing.T) {
 	v := newEdgeVendor(t, true, googleRegion400)
 	s := googleOnEdge(t, []string{"u@example.com"}, v)
 	code, out := turnOn(t, s, directTurn("You are a helpful assistant.", false))
 	conns, who := v.asked()
-	if code != 200 || !strings.Contains(out, "from u@example.com") {
-		t.Fatalf("the turn: %d %s (asked %v on %v)", code, out, who, conns)
+	if code != 400 || !strings.Contains(out, "User location is not supported") || len(conns) != 1 || len(who) != 1 {
+		t.Fatalf("got %d on %v for %v: %s", code, conns, who, out)
 	}
+	code, out = turnOn(t, s, directTurn("You are a helpful assistant.", false))
+	if code != 200 || !strings.Contains(out, "from u@example.com") {
+		t.Fatalf("client's next request: %d %s", code, out)
+	}
+	conns, who = v.asked()
 	if len(conns) != 2 || conns[0] == conns[1] {
 		t.Fatalf("asked on %v; want the second on a new connection", conns)
 	}
@@ -218,9 +204,6 @@ func TestAntigravityRegionRefusalAsksTheLastAgain(t *testing.T) {
 	}
 }
 
-// #5182: a region refusal rests no account, every route's rest alike
-// (restAfter), and counts no failure: the account is asked first again.
-// A 500 on the same account still rests it as before.
 func TestRegionRefusalRestsNoAccount(t *testing.T) {
 	for _, body := range []string{googleRegion400, antigravityRegion400} {
 		s, askedUsage := googleGroup(t, []string{"u1@example.com", "u2@example.com"}, func(w http.ResponseWriter, r *http.Request) {
@@ -230,17 +213,12 @@ func TestRegionRefusalRestsNoAccount(t *testing.T) {
 		})
 		for turn := range 2 {
 			code, out := turnOn(t, s, claudeTurn("m", "You are a helpful assistant."))
-			if code != 200 || !strings.Contains(out, "from the other") {
+			if code != 400 || !strings.Contains(out, "User location is not supported") {
 				t.Fatalf("turn %d: %d %s", turn, code, out)
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 3 || !strings.HasPrefix(r.Tries[0].ID, "gemini") || !strings.HasPrefix(r.Tries[1].ID, "gemini") || r.Tries[0].ID == r.Tries[1].ID || r.Tries[2].ID != "other" {
-				t.Fatalf("turn %d asked %+v; want both accounts, then the other", turn, r.Tries)
-			}
-			for _, try := range r.Tries[:2] {
-				if try.Rest == nil || try.Rest.By != "off" || try.Rest.Failures != 0 {
-					t.Fatalf("turn %d: a try rested %+v", turn, try.Rest)
-				}
+			if len(r.Tries) != 1 || !strings.HasPrefix(r.Tries[0].ID, "gemini") || r.Tries[0].Rest != nil || r.Tries[0].Status != 400 {
+				t.Fatalf("turn %d: got %+v, want one refusal", turn, r.Tries)
 			}
 		}
 		for _, u := range []string{"u1@example.com", "u2@example.com"} {
@@ -252,29 +230,18 @@ func TestRegionRefusalRestsNoAccount(t *testing.T) {
 			t.Fatalf("usage asked again %d times", *askedUsage)
 		}
 	}
-	// the boundary: Google's own failure still rests the account
 	s, _ := googleGroup(t, []string{"u@example.com"}, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		io.WriteString(w, `{"error":{"code":500,"message":"Internal error encountered.","status":"INTERNAL"}}`)
 	})
-	turnOn(t, s, claudeTurn("m", "You are a helpful assistant."))
-	if _, ok := restOf("gemini@u@example.com"); !ok {
-		t.Fatalf("a 500 no longer rests the account: %+v", lastRoute(s).Tries)
+	code, out := turnOn(t, s, claudeTurn("m", "You are a helpful assistant."))
+	if _, ok := restOf("gemini@u@example.com"); ok || code != 500 || !strings.Contains(out, "Internal error encountered.") || len(lastRoute(s).Tries) != 1 {
+		t.Fatalf("got %d %s, tries %+v", code, out, lastRoute(s).Tries)
 	}
 }
 
-// #5182 (taoxiaoxin): Google refuses gemini-3.8-flash from where the
-// user is, on every account and every connection, while the same
-// accounts' Claude models answer. One refusal may be a connection's
-// edge, so one more ask goes out on a new connection; refused again, it
-// is the place: the provider's other accounts aren't asked the model,
-// nobody rests, and the agent is told Google's regional restriction on
-// the model, at the 400 it doesn't retry.
-func TestRegionRefusalOfTheModelEndsAfterOneMoreAsk(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
+func TestRegionRefusalOfTheModelEndsOnFirstError(t *testing.T) {
 	for _, users := range [][]string{{"u@example.com"}, {"u1@example.com", "u2@example.com", "u3@example.com"}} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d accounts/stream=%v", len(users), stream), func(t *testing.T) {
@@ -292,16 +259,14 @@ func TestRegionRefusalOfTheModelEndsAfterOneMoreAsk(t *testing.T) {
 				mu.Lock()
 				asked := slices.Clone(who)
 				mu.Unlock()
-				if len(asked) != 2 {
-					t.Fatalf("asked %v; want one more ask after the first refusal, then none", asked)
+				if len(asked) != 1 {
+					t.Fatalf("asked %v, want one request", asked)
 				}
 				if code != http.StatusBadRequest {
 					t.Fatalf("the agent got %d: %s", code, out)
 				}
-				for _, want := range []string{"User location is not supported", "Google doesn't serve m to requests from the region", "not on the account"} {
-					if !strings.Contains(out, want) {
-						t.Fatalf("the agent isn't told %q: %s", want, out)
-					}
+				if !strings.Contains(out, "User location is not supported for the API use.") || strings.Contains(out, "Google doesn't serve") {
+					t.Fatalf("changed region error: %s", out)
 				}
 				for _, u := range users {
 					if r, ok := restOf("gemini@" + u); ok {
@@ -312,25 +277,6 @@ func TestRegionRefusalOfTheModelEndsAfterOneMoreAsk(t *testing.T) {
 					t.Fatalf("usage asked again %d times", *askedUsage)
 				}
 			})
-		}
-	}
-}
-
-// regionNote names the model and the vendor for a region refusal, and
-// nothing for another 400 or a success that quotes the words.
-func TestRegionNote(t *testing.T) {
-	if n := readError([]byte(googleRegion400)).regionNote("gemini-3.8-flash", 400); !strings.Contains(n, "Google doesn't serve gemini-3.8-flash") {
-		t.Fatalf("Google's: %q", n)
-	}
-	if n := readError([]byte(`{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}`)).regionNote("gpt-5", 403); !strings.HasPrefix(n, "the vendor doesn't serve gpt-5") {
-		t.Fatalf("OpenAI's: %q", n)
-	}
-	for _, c := range []struct {
-		status int
-		body   string
-	}{{400, `{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}`}, {200, googleRegion400}} {
-		if n := readError([]byte(c.body)).regionNote("m", c.status); n != "" {
-			t.Fatalf("%d %s: %q", c.status, c.body, n)
 		}
 	}
 }

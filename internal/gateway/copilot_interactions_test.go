@@ -55,6 +55,10 @@ func (u *copilotIxUp) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/interactions":
 		if u.refuse != 0 {
+			w.Header().Set("Retry-After", "33")
+			w.Header().Set("Retry-After-Ms", "33000")
+			w.Header().Set("X-Request-Id", "ix-17")
+			w.Header().Set("X-Private-Info", "private")
 			w.WriteHeader(u.refuse)
 			io.WriteString(w, `{"error":{"message":"not here","code":"not_found"}}`)
 			return
@@ -323,34 +327,40 @@ func TestCopilotInteractionsUnsaidGoesOnChat(t *testing.T) {
 	_ = s
 }
 
-// A Copilot that doesn't serve /interactions for the account has the
-// request on chat completions, and the next one goes there at once.
 func TestCopilotInteractionsRefusedGoesOnChat(t *testing.T) {
-	u := &copilotIxUp{refuse: http.StatusNotFound}
-	s := copilotIx(t, u)
-	for i := 0; i < 2; i++ {
-		if w := ixPost(t, s.Handler(), "", ixAs(t, "text.req.json", "copilot/gemini-3.8-flash")); w.Code != 200 || !strings.Contains(w.Body.String(), "from chat") {
-			t.Fatalf("turn %d: %d %s", i, w.Code, w.Body.String())
-		}
-	}
-	if got := u.asked(); !reflect.DeepEqual(got, []string{"/interactions", "/chat/completions", "/chat/completions"}) {
-		t.Fatalf("Copilot was asked %v", got)
+	for _, status := range []int{400, 401, 403, 404, 405, 415, 422, 501} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			u := &copilotIxUp{refuse: status}
+			s := copilotIx(t, u)
+			for i := range 2 {
+				if w := ixPost(t, s.Handler(), "", ixAs(t, "text.req.json", "copilot/gemini-3.8-flash")); w.Code != 200 || !strings.Contains(w.Body.String(), "from chat") {
+					t.Fatalf("turn %d: %d %s", i, w.Code, w.Body.String())
+				}
+			}
+			want := []string{"/interactions", "/chat/completions", "/chat/completions"}
+			if status == 401 {
+				want = []string{"/interactions", "/chat/completions", "/interactions", "/chat/completions"}
+			}
+			if got := u.asked(); !reflect.DeepEqual(got, want) {
+				t.Fatalf("Copilot was asked %v, want %v", got, want)
+			}
+		})
 	}
 }
 
-// A limit on /interactions is the account's, told as chat's would be,
-// not asked again on chat.
 func TestCopilotInteractionsLimitIsTold(t *testing.T) {
-	u := &copilotIxUp{refuse: http.StatusTooManyRequests}
-	s := copilotIx(t, u)
-	w := ixPost(t, s.Handler(), "", ixAs(t, "text.req.json", "copilot/gemini-3.8-flash"))
-	if w.Code != http.StatusTooManyRequests {
-		t.Fatalf("%d %s", w.Code, w.Body.String())
-	}
-	for _, p := range u.asked() {
-		if p != "/interactions" {
-			t.Fatalf("Copilot was asked %v", u.asked())
-		}
+	for _, status := range []int{429, 500, 502, 503} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			u := &copilotIxUp{refuse: status}
+			s := copilotIx(t, u)
+			w := ixPost(t, s.Handler(), "", ixAs(t, "text.req.json", "copilot/gemini-3.8-flash"))
+			if w.Body.String() != `{"error":{"message":"not here","code":"not_found"}}` || w.Header().Get("X-Request-Id") != "ix-17" || w.Header().Get("Retry-After") != "33" || w.Header().Get("Retry-After-Ms") != "33000" || w.Header().Get("X-Private-Info") != "" {
+				t.Errorf("unexpected upstream error %d %v %s", w.Code, w.Header(), w.Body.String())
+			}
+			if w.Code != status || !reflect.DeepEqual(u.asked(), []string{"/interactions"}) {
+				t.Fatalf("%d %s, paths %v", w.Code, w.Body.String(), u.asked())
+			}
+		})
 	}
 }
 

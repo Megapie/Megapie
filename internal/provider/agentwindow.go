@@ -61,8 +61,7 @@ func agentWindow(own map[string]int, e Entry) (int, bool) {
 // model's long tier. Full window tells an agent a model's whole window,
 // and these were told the window their vendor serves by default, as with
 // Full window off (Mahiro on Discord). A window the user typed for the
-// model (Entry.WindowSet) stays theirs, and the longest context for every
-// model (settings.ContextCap) still holds.
+// model (Entry.WindowSet) stays theirs.
 func withFullWindows(s settings.Settings, agent string, es []Entry) []Entry {
 	if !s.FullWindowChosen(agentKey(agent)) {
 		return es
@@ -73,15 +72,11 @@ func withFullWindows(s settings.Settings, agent string, es []Entry) []Entry {
 		if e.WindowSet || e.Context <= 0 || e.MaxContext <= e.Context {
 			continue
 		}
-		n := s.Capped(e.MaxContext)
-		if n <= e.Context {
-			continue
-		}
 		if !cloned {
 			// the list may be the catalog's own, which other agents read
 			es, cloned = slices.Clone(es), true
 		}
-		es[i].Context = n
+		es[i].Context = e.MaxContext
 	}
 	return es
 }

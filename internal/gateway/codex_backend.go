@@ -29,7 +29,6 @@ import (
 	"github.com/yetone/magpie/internal/codexsummary"
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/usage"
 )
 
@@ -128,8 +127,8 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 		// as /v1/responses does (gateway.go)
 		body = fastTier(body)
 		// the service tier set for Codex, in place of the one it asked
-		body = codexTiered(r, body, model)
-		body = keyTiered(r, body, model)
+		body = codexTiered(r, body)
+		body = keyTiered(r, body)
 		// The namespace owns the route even if a model is not in the catalog.
 		// Unknown providers/groups must fail locally, never fall through to OpenAI.
 		if strings.Contains(model, "/") {
@@ -279,12 +278,6 @@ func (s *Server) codexBackend(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost && rest == "/responses" {
 		withGatewaySession(w, r)
 		var hooked func()
-		// and the tool loop it may be stuck in spends that sign-in's
-		// allowance as it would a magpie model's
-		var stopped bool
-		if body, stopped = s.toolLoopGuard(w, r, provider.Responses, body); stopped {
-			return
-		}
 		// Codex's own sign-in: the request hooks, not the middleware
 		w, body, hooked = gatewayHooks(w, r, provider.Responses, body)
 		defer hooked()
@@ -438,7 +431,7 @@ func (s *Server) sealedReader(p provider.Provider, model string, sealers []strin
 	if p.Account != nil && p.Account.Agent == "codex" {
 		return true
 	}
-	return provider.CodexMaySeal(p) && slices.Contains(sealers, p.ID) && slices.Contains(s.usable(p, model), provider.Responses)
+	return provider.CodexMaySeal(p) && slices.Contains(sealers, p.ID) && slices.Contains(modelProtocols(p, model), provider.Responses)
 }
 
 // sealedReaders keeps of cands those that can read a sealed subagent task,
@@ -628,18 +621,33 @@ func leadFirst(scope, parent string, cands []candidate, pl planned) ([]candidate
 // are or escaped as \uXXXX, so an item with neither can't have that type.
 // Decoding every item cost a long Codex request about 560 KB each time.
 func hasSealedAgentMessage(body []byte) bool {
+	sealed, _ := sealedAgentMessage(body)
+	return sealed
+}
+
+// MultiAgentV2 labels a send_message with MESSAGE and a task with NEW_TASK
+// (codex-rs protocol.rs to_model_input_item).
+func sealedAgentMessage(body []byte) (sealed, message bool) {
 	// every item is a slice of the body: with no agent_message in it, as
 	// written or through an escape, no item can be one, and its input
 	// isn't walked (~0.9 ms a 2 MB Codex turn, asked up to three times)
 	if !mayBeAgentMessage(body) {
-		return false
+		return false, false
 	}
-	found := false
 	sealedWalk(body, func(raw []byte) bool {
-		found = mayBeAgentMessage(raw) && sealedAgentItem(raw)
-		return !found
+		if !mayBeAgentMessage(raw) || !sealedAgentItem(raw) {
+			return true
+		}
+		sealed = true
+		for _, part := range gjson.GetBytes(raw, "content").Array() {
+			if part.Get("type").Str == "input_text" && strings.HasPrefix(part.Get("text").Str, "Message Type: MESSAGE\n") {
+				message = true
+				break
+			}
+		}
+		return false
 	})
-	return found
+	return sealed, message
 }
 
 // sealedWalk walks a body's input items for hasSealedAgentMessage; a test
@@ -674,101 +682,6 @@ func sealedAgentItem(raw []byte) bool {
 		}
 	}
 	return false
-}
-
-// withoutSealedMessages is a request's input with each sealed agent message
-// that is not a task left out, a note in its place; ok says one was. In
-// MultiAgentV2 an agent on one of Codex's own models has its send_message
-// sealed by the ChatGPT backend, and Codex hands it on as encrypted_content
-// under a plain header (codex-rs protocol.rs to_model_input_item: "Message
-// Type: MESSAGE" for a message, NEW_TASK for a task, spawn_agent's or
-// followup_task's). A lead or subagent served by a model that can't open
-// it was turned away whole, though all it lost was that message: the
-// sender's final result reaches its lead as text all the same (#1613). A
-// task is kept, and still turned away (serve): the subagent would have
-// nothing to do. An item whose header says neither is taken as a task.
-func withoutSealedMessages(body []byte) ([]byte, bool) {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body, false
-	}
-	var items []json.RawMessage
-	if decodePart(q["input"], &items, shareRaw) != nil {
-		return body, false
-	}
-	changed := false
-	for i, raw := range items {
-		if b, ok := withoutSealedAgentMessage(raw, nativeSealedAgentPayload.MatchString); ok {
-			items[i], changed = b, true
-		}
-	}
-	if !changed {
-		return body, false
-	}
-	var err error
-	if q["input"], err = marshalPlain(items); err != nil {
-		return body, false
-	}
-	nb, err := marshalPlain(q)
-	if err != nil {
-		return body, false
-	}
-	return nb, true
-}
-
-// withoutSealedAgentMessage is a single agent_message input item with each
-// matching encrypted_content part replaced by an explanatory note when the
-// item carries Message Type: MESSAGE (leaving NEW_TASK and unlabeled tasks
-// untouched). A nil strip matches any non-empty encrypted_content.
-func withoutSealedAgentMessage(raw []byte, strip func(string) bool) ([]byte, bool) {
-	var item map[string]json.RawMessage
-	if json.Unmarshal(raw, &item) != nil || string(item["type"]) != `"agent_message"` {
-		return nil, false
-	}
-	var parts []map[string]any
-	if json.Unmarshal(item["content"], &parts) != nil {
-		return nil, false
-	}
-	matches := func(c string) bool { return c != "" && (strip == nil || strip(c)) }
-	message, sealed := false, false
-	for _, p := range parts {
-		switch p["type"] {
-		case "input_text":
-			t, _ := p["text"].(string)
-			message = message || strings.HasPrefix(t, "Message Type: MESSAGE\n")
-		case "encrypted_content":
-			c, _ := p["encrypted_content"].(string)
-			sealed = sealed || matches(c)
-		}
-	}
-	if !message || !sealed {
-		return nil, false
-	}
-	var from string
-	json.Unmarshal(item["author"], &from)
-	if from == "" {
-		from = "another agent"
-	}
-	// The note goes upstream in the input, to whichever vendor serves the
-	// turn (OpenAI's own on a foreign-seal retry, #7830), so it names
-	// neither magpie nor a vendor: the server that sealed the message is
-	// a third-party Responses provider as often as the ChatGPT backend.
-	note := "[This message from " + from + " was sealed by the server that answered that agent, and only that server can open it, so it was left out here. An agent's final result still reaches the agent that spawned it as text.]"
-	for j, p := range parts {
-		if c, _ := p["encrypted_content"].(string); p["type"] == "encrypted_content" && matches(c) {
-			parts[j] = map[string]any{"type": "input_text", "text": note}
-		}
-	}
-	b, err := marshalPlain(parts)
-	if err != nil {
-		return nil, false
-	}
-	item["content"] = b
-	b, err = marshalPlain(item)
-	if err != nil {
-		return nil, false
-	}
-	return b, true
 }
 
 // compactSigninHeld is the calling key when its accounts (#905) hold a
@@ -932,13 +845,11 @@ func codexAccounts(r *http.Request, model string) (string, bool) {
 	p, _, ok := provider.Resolve(id)
 	// one account named is found among them however many are on
 	pinned := h.Get(AccountHeader) != ""
-	// an account with a usage cap, or set not to spend its credits, goes
+	// an account held to a limit, or set not to spend its credits, goes
 	// through routing, which holds it there, even alone: relayed as it
 	// came, nothing would
-	if ok && p.Account != nil && p.Account.Agent == "codex" {
-		if provider.HoldCaps(p, "codex", p.Account.User).Holds() {
-			return id, true
-		}
+	if ok && p.Account != nil && p.Account.Agent == "codex" && p.AccountLimited() {
+		return id, true
 	}
 	// the key's holds are served, not relayed past: a key held to some
 	// models or accounts goes through routing, which holds it to them,
@@ -1020,7 +931,6 @@ func sealedCompact(r *http.Request, model string, body []byte) (writer *provider
 		}
 		return cp.Provider
 	}())) == 0 {
-		// the accounts aren't readable here (discovery off): not judged
 		return nil, "", false
 	}
 	// whether the writer can be asked is checkpointGone's walk: for a
@@ -1065,23 +975,6 @@ func withModel(body []byte, model string) []byte {
 	return b
 }
 
-// codexUpstream relays a request as it came, the sign-in included, to where
-// Codex would have sent it.
-// relayOnCredits says whether the account a turn is relayed on — on, or
-// Codex's own sign-in when on is nil — goes on past its allowance on its
-// credits, as its last reading says, and is let spend them (onCredits).
-func relayOnCredits(on *provider.Provider) bool {
-	if on != nil {
-		return (&candidate{p: *on}).onCredits()
-	}
-	who, ok := provider.CodexSignedIn()
-	if !ok {
-		return false
-	}
-	a := allowances("codex")[who]
-	return a.OnCredits() && provider.CodexCredits(who)
-}
-
 func (s *Server) codexUpstream(w http.ResponseWriter, r *http.Request, rest string, body []byte) {
 	s.codexUpstreamOn(w, r, rest, body, nil)
 }
@@ -1099,38 +992,12 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	// Codex's own turns come here from the mux, not through serve: the
 	// row written below sums this call's tries in its own context (#4456)
 	r = r.WithContext(countBytes(r.Context()))
-	w0, body0 := w, body // as they came, for the fallbacks (codexFallBack)
 	// Claude's blocks magpie gave Codex (claudeseal) are Claude's alone:
 	// to OpenAI each item is its summary, as before magpie carried them
 	body = withoutClaudeSeals(body)
 	base := provider.CodexBase
 	if apiKey(r.Header) && rest != "/models" {
 		base = codexAPIBase
-	}
-	// the account ChatGPT limited till a time it named is not asked again
-	// before it: Codex's retries are answered here (codexHolds)
-	holdKey := ""
-	if r.Method == http.MethodPost && (rest == "/responses" || rest == "/responses/compact") {
-		holdKey = codexHoldKey(base, on)
-		h, ok := codexHeld(holdKey, start)
-		if !ok && rest == "/responses" && base == provider.CodexBase && on == nil {
-			// the model the backend said is overloaded, past the turn's
-			// retries, rests on the one account (noteCodexOverload)
-			h, ok = codexHeld(codexOverKey(holdKey, modelOf(body0)), start)
-		}
-		if ok {
-			if rest == "/responses" && base == provider.CodexBase && on == nil && codexFallsBack(body0) {
-				// Codex's own sign-in held, and somewhere for the turn to
-				// go on to: the fallbacks answer, as they did the refusal
-				// that held it, not Codex handed that refusal again while
-				// it lasts (riverleaf88 on X: the turn after went on to
-				// the group no more, nor did the auto-review)
-				s.codexFallBack(w0, r, body0, &keptAlive{proto: provider.Responses, told: start, streams: streamOf(body0)})
-				return
-			}
-			s.writeCodexHeld(w, r, h, base, on, modelOf(body), start)
-			return
-		}
 	}
 	if r.Method == http.MethodPost && rest == "/responses" && base == provider.CodexBase {
 		// a replayed web search the request doesn't declare the tool for
@@ -1176,59 +1043,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	if r.URL.RawQuery != "" {
 		u += "?" + r.URL.RawQuery
 	}
-	// Codex's turn on its own sign-in, the one account it has, with
-	// nobody else to ask (codexAccounts): an overload of the backend's —
-	// a busy status, or server_is_overloaded on a stream that has said
-	// nothing yet (#1418), which Codex doesn't ask again for — is asked
-	// again of it, as the accounts loop asks its last account, the same
-	// bytes with the same sign-in, and then of the subscription's
-	// fallbacks (夜松云 on Discord). One its vendor said is overloaded
-	// past those retries rests the model on the account (restOver), and
-	// the turns after it are answered from that rest (#9333). What a real
-	// Codex asks again for by itself is asked again here only on the way
-	// to a fallback (codexAgain)
-	overload := r.Method == http.MethodPost && rest == "/responses" && base == provider.CodexBase && on == nil
-	overRested := false
-	// restOver rests the model after an overload the turn ends on, once
-	restOver := func(status int, header http.Header, e errorText) {
-		if overload && !overRested && e.vendorOverloaded(status) {
-			overRested = true
-			noteCodexOverload(holdKey, modelOf(body0), status, header, e.raw)
-		}
-	}
 	streams := streamOf(body)
-	kept := &keptAlive{proto: provider.Responses, told: start, streams: streams}
-	busyAgain := 0 // times the turn was asked again for an overload
-	// as often as the user's count says, at a status they leave to be
-	// asked again (retryRules, #10287): Codex's own sign-in's are
-	// Settings', a provider's its own
-	var ruled provider.Provider
-	if on != nil {
-		ruled = *on
-	}
-	ruled.ResolveRetryDefaults(settings.Ref())
-	busyRules := rulesOf(ruled)
-	busyMost := busyRules.most(lastRetries)
-	// codexAgain: a real Codex asks again by itself for a failure of status
-	// told as msg (codexAsksAgain), so it is told at once, and the account
-	// isn't asked again here first, unless the user's retry rules say so.
-	// A model overloaded again after its rest is told at once too
-	// (codexOverloadGoing): Codex asks again for the backend's 529 as a
-	// status, and is answered from the next rest. The first overload of a
-	// spell, often gone a second later, is still asked again here: told at
-	// once, Codex would sit out the whole rest it is given as Retry-After.
-	// One said on the stream ends Codex's turn, and is asked again as ever
-	codexAgain := func(status int, e errorText, inStream bool) bool {
-		if busyRules.says(status) {
-			return false
-		}
-		if e.codexAsksAgain(r, status) {
-			return true
-		}
-		return overload && !inStream && codexTurnHeaders(r.Header) && !kept.sent && status >= 500 &&
-			e.vendorOverloaded(status) && codexOverloadGoing(holdKey, modelOf(body0), time.Now())
-	}
-	var tried []string // what each of those said, for the request log
 	// a turn goes in the Routing view's live trace as the others do, to
 	// the one it can go to: Codex's own sign-in, or its key
 	var tr *Route
@@ -1263,8 +1078,8 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 	}
 	var finishRoute func(*Call)
 	var sentPrompt *Prompt // what the body was made of, read at end (upParts)
-	var tools *toolScan    // whether the reply calls a tool, for a turn's end
 	var live *liveRow      // the reply counted as it reaches Codex (live.go)
+	took := false          // the backend took the turn (estimateUnsaid)
 	if rest == "/responses" {
 		imageProvider := ""
 		if !apiKey(r.Header) {
@@ -1274,7 +1089,6 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		if base == codexAPIBase {
 			who = "Codex's API key"
 		}
-		kept.model = model // only a turn is kept alive (overload)
 		effort = requestEffort(provider.Responses, body)
 		keepAsked(r.Context(), cmp.Or(effortAsked, effort), streams)
 		// the service tier the body goes out at, on the route and on each
@@ -1287,8 +1101,6 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		seat.User = target.account
 		link := s.titlePrompts.observe(r, body, metadata, kind, start)
 		captureTitle = link != nil && isTitleKind(kind)
-		turn, scan := agentTurnOf(r, kind)
-		tools = scan
 		// the window Codex holds the conversation to, not models.dev's
 		// for the id, which is OpenAI's API's (netube on Discord: 922K
 		// on Routing for a Codex Plus account's 272K), known as the turn
@@ -1298,7 +1110,7 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			user = on.Account.User
 		}
 		window := cmp.Or(provider.CodexWindow(user, model), catalog.ContextOf(model))
-		tr = s.trace.beginFor(r, Route{turn: turn, window: window, dirOf: dirOf(provider.Responses, body), tools: tools, imageTurn: drawingTurnID(metadata.Turn), imageCaller: drawingCallerKey(r, caller.agent), imageProvider: imageProvider, TitleLink: link, Time: start, Agent: caller.agent, Session: sessionOf(r.Header), Conv: convOf(r.Header, caller.agent, body, body), ParentSession: titleParentSession(r.Header, metadata, kind), Kind: kind, Model: model, Effort: effort, Tier: tier, Provider: "openai",
+		tr = s.trace.beginFor(r, Route{window: window, dirOf: dirOf(provider.Responses, body), imageTurn: drawingTurnID(metadata.Turn), imageCaller: drawingCallerKey(r, caller.agent), imageProvider: imageProvider, TitleLink: link, Time: start, Agent: caller.agent, Session: sessionOf(r.Header), Conv: convOf(r.Header, caller.agent, body, body), ParentSession: titleParentSession(r.Header, metadata, kind), Kind: kind, Model: model, Effort: effort, Tier: tier, Provider: "openai",
 			Order: []Weighed{seat}, Tries: []Try{{ID: seat.ID, Model: model, Effort: effort, Tier: tier, Start: start}}})
 		first.onFirst = s.trace.firstContent(tr)
 		live = liveBegin(inflightOf(r.Context()), model, provider.Responses)
@@ -1318,13 +1130,9 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			swapped, routed := u.resolveModel(r.Context(), target.provider, model, "")
 			s.trace.update(tr, func(t *Route) {
 				// what masking took: magpie's own time isn't split here
-				// the last try: the turn asked again for an overload has one each
 				tries = len(t.Tries)
 				try := &t.Tries[tries-1]
 				try.Done, try.Status, try.Millis, try.Error = true, status, time.Since(try.Start).Milliseconds(), msg
-				// the try's first token from its own Start, as its timing's
-				// first byte is: a turn asked again for an overload began
-				// after the request did
 				before := try.Start.Sub(start).Milliseconds()
 				fromTry := func(ms int64) int64 {
 					if ms <= 0 {
@@ -1364,23 +1172,16 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 			})
 		}
 	}
-	autoReset := false    // a Codex reset looked at, once
-	creditsAsked := false // asked again onto the account's credits, once (relayOnCredits)
-	resetNote := ""       // what spending it did, for the request log
-	resets := 0           // times a large request ChatGPT closed on was asked again (#1628)
-	sent := len(body)     // the bytes that went, compressed (provider.CodexCompressed)
 	finish := func(call *Call) {
 		if tr != nil {
 			finishRoute(call)
-		}
-		if len(tried) > 0 {
-			call.Fallback = strings.TrimSuffix(strings.Join(append(tried, call.Fallback), "; "), "; ")
 		}
 		s.record(*call)
 		rec := rowFor(call, tries)
 		if res != nil {
 			rec.RequestID = requestID(res.Header)
 		}
+		estimateUnsaid(&rec, took, live.content, func() *Prompt { return sentPrompt })
 		recordTraffic(r, &rec, sentPrompt)
 		appendUsageWith(r, rec, rowExtra(r, rec))
 	}
@@ -1389,471 +1190,186 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		call.Usage.ErrType = provider.ErrorType(refusal)
 		finish(&call)
 	}
-	began := start // when the try now going began
-	// failWith tells Codex of a failure before any reply: as the stream's
-	// error once it was sent the stream's headers while it waited
-	failWith := func(status int, msg string) {
-		if kept.sent {
-			streamError(w, provider.Responses, kept.model, status, msg)
-			return
-		}
-		writeError(w, provider.Responses, status, msg)
-	}
-	markFailed := func(status int, msg, cause string, wait time.Duration) {
-		s.trace.update(tr, func(t *Route) {
-			try := &t.Tries[len(t.Tries)-1]
-			try.Done, try.Status, try.Error, try.Fail = true, status, msg, cause
-			try.Millis, try.Again = time.Since(try.Start).Milliseconds(), wait.Milliseconds()
-			try.Net = nt.written().timing(try.Start, 0)
-		})
-	}
-	handOn := func(call *Call) {
-		rec := rowFor(call, 0)
-		rec.HandedOn = true
-		appendUsageWith(r, rec, rowExtra(r, rec))
-		tried = append(tried, fmt.Sprintf("openai: %d %s", call.Status, call.Error))
-	}
-	fallback := func(status int, msg, cause string) {
-		markFailed(status, msg, cause, 0)
-		failed := newCall(began, status, msg)
-		handOn(&failed)
-		finishRoute(&failed)
-		s.codexFallBack(w0, r, body0, kept)
-	}
-	// askAgain pauses wait, Codex kept alive meanwhile, for the turn to be
-	// asked again; false when Codex went away in it
-	askAgain := func(status int, msg string, wait time.Duration) bool {
-		markFailed(status, msg, failOther, wait)
-		failed := newCall(began, status, msg)
-		busyAgain++
-		if !pauseAlive(r.Context(), w, kept, streams, start, wait, nil) {
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1].Gone = true })
-			recordFailure(canceled(r.Context()))
-			return false
-		}
-		handOn(&failed)
-		began, nt = time.Now(), &netTrace{}
-		s.trace.update(tr, func(t *Route) {
-			again := t.Tries[0]
-			t.Tries = append(t.Tries, Try{ID: again.ID, Model: again.Model, Effort: again.Effort, Tier: again.Tier, Start: began})
-		})
-		first, titleReply = firstToken{start: start, onFirst: s.trace.firstContent(tr)}, capturedBody{}
-		return true
-	}
+	began := start
 	var sniff *usageSniffer
 	// how the last try's reply ended, for the log of one that ended early
 	// (codexEndedEarly): the read of OpenAI's that failed, the write to
 	// the client that did, and the bytes it was passed
 	var readErr, writeErr error
 	var passed int64
-	relayedAcct := "" // magpie's ChatGPT account the turn went out on, if any
-	if rest == "/responses" && base != codexAPIBase {
-		// the account goes on its credits, its week used up: a reset it
-		// spends by itself when the week runs out goes first
-		// (resetBeforeCredits)
-		if who, out, ok := s.resetBeforeCreditsOn(r.Context(), on); ok {
-			autoReset = true
-			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1].Reset = &AutoReset{Who: who, Text: out.Text()} })
-			resetNote = "openai (" + who + "): used one of its resets by itself before its credits (" + out.Text() + ")"
-		}
+	traced := nt.track(r.Context())
+	// through the model's own proxy, when the user gave it one
+	ctx := traced
+	if on != nil {
+		ctx = on.Via(provider.WithModel(traced, on.ID, model))
 	}
-	for {
-		// the try's own, which a stream that failed before its reply ends
-		// (holdWriter.stop)
-		attempt, cancel := context.WithCancel(r.Context())
-		defer cancel()
-		for tries := 0; ; tries++ {
-			// a request asked again within the try (a reset spent, a
-			// dropped one, an item taken out) is its Before
-			traced := nt.track(attempt)
-			// through the model's own proxy, when the user gave it one
-			ctx := provider.ViaSignedInFor(traced, "codex", model)
-			if on != nil {
-				ctx = on.Via(provider.WithModel(traced, on.ID, model))
-			}
-			req, err := http.NewRequestWithContext(ctx, r.Method, u, bytes.NewReader(body))
-			if err != nil {
-				failWith(502, err.Error())
-				recordFailure(502, err.Error())
-				return
-			}
-			copyHeaders(req.Header, r.Header)
-			provider.CodexTurnModelHeader(req.Header, rest, moved)
-			// Orca's Codex as the Codex TUI, when the user asked for it
-			orcaAsTUI(req.Header)
-			if on != nil {
-				// the account's own token and id in place of the sign-in's;
-				// what Codex said it takes back stays as it said it
-				accept := req.Header.Values("Accept")
-				if err := on.Sign(ctx, req, provider.Responses, body); err != nil {
-					msg := codexWho(refusalNames(access.Caller(r.Context())), "", on) + ": " + err.Error()
-					writeError(w, provider.Responses, 502, msg)
-					recordFailure(502, msg)
-					return
-				}
-				// a sign-in its vendor revoked isn't sent again (#1793)
-				if why, ok := provider.RevokedSignIn(on.Account, req); ok {
-					writeError(w, provider.Responses, 401, why)
-					recordFailure(401, why)
-					return
-				}
-				req.Header.Del("Accept")
-				for _, v := range accept {
-					req.Header.Add("Accept", v)
-				}
-				// what holds for the sign-in's account alone stays with
-				// the sign-in, as in codexHeader: its plan's allowance
-				// used up, its turn's routing, its workspace residency
-				for _, k := range []string{"x-openai-codex-luna-reserve", "x-codex-turn-state", "x-openai-account-routing-override"} {
-					req.Header.Del(k)
-				}
-			}
-			if rest == "/responses" && base == provider.CodexBase {
-				// the model and tier the turn goes at, which magpie may
-				// have changed from Codex's (codexTiered,
-				// codexTierTakenOut), as Codex says them
-				provider.CodexRoutingHint(req.Header, body)
-			}
-			// the cookies the account's replies set (codex_cookies.go)
-			cookieAcct := ""
-			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
-				cookieAcct = codexTurnAccount(acct, req.Header)
-			}
-			sendCodexCookies(req, cookieAcct)
-			// left to the transport, the reply comes back plain for the usage in it
-			req.Header.Del("Accept-Encoding")
-			// a turn to ChatGPT goes zstd-compressed again, as Codex sent it
-			// before magpie read it (ylorn on X); an API key's goes plain
-			sent = provider.CodexCompressed(req, body)
-			// counted for the request's ledger row, as forwardOnce's are (#4456)
-			res, err = measuredSend(r.Context(), s.client.Do, req, sent, len(body))
-			if err == nil {
-				heardCodexCookies(cookieAcct, req, res)
-			}
-			if err != nil {
-				msg := "OpenAI: " + err.Error()
-				if overload && busyAgain < busyMost && !busyRules.leftOut(502) && droppedUnanswered(r.Context(), err) && !codexAgain(502, readError([]byte(msg)), false) {
-					// the connection closed with nothing of a reply (a
-					// proxy's or ChatGPT's front's "EOF" on a fresh
-					// connection, which Go doesn't send again by itself):
-					// asked again after a moment on a new one, as the
-					// accounts loop asks its last account again after the
-					// same 502 (aetrox333 on Discord: gpt-6-luna failed
-					// in 43ms every time, auto/gpt-6-luna never)
-					if !askAgain(502, msg, retryPause<<busyAgain) {
-						return
-					}
-					continue
-				}
-				if rest == "/responses" {
-					msg = codexUnreached(model, err)
-				}
-				failWith(502, msg)
-				recordFailure(502, msg)
-				return
-			}
-			if on != nil {
-				// one of magpie's accounts: a revoked sign-in shows on its
-				// row, to sign in again (#1793)
-				noteSignIn(ctx, on.Account, req, res)
-			}
-			if rest == "/responses" && res.StatusCode == http.StatusTooManyRequests {
-				if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
-					// what the refusal says of the account's credits, for
-					// asking again on them below (heardCodexCredits)
-					heardCodexCredits(acct, res.Header)
-				}
-			}
-			if !creditsAsked && rest == "/responses" && base != codexAPIBase && res.StatusCode == http.StatusTooManyRequests && relayOnCredits(on) {
-				// the account holds credits and was refused as out of its
-				// allowance: ChatGPT may turn away the turn that uses the
-				// window up before it spends them, and answers the next
-				// on them (Zhenzhen on Discord). Asked again at once,
-				// before a reset is looked at, rather than the turn ended
-				creditsAsked = true
-				msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-				res.Body.Close()
-				res.Body = io.NopCloser(bytes.NewReader(msg))
-				if failure(res.StatusCode, msg) == failQuota {
-					s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1].Credits = true })
-					continue
-				}
-			}
-			if !autoReset && rest == "/responses" && base != codexAPIBase && res.StatusCode == http.StatusTooManyRequests {
-				// the account is out of its allowance: one it lets spend its
-				// resets by itself, its week used up, spends one and is asked
-				// again — nobody else is there to ask
-				autoReset = true
-				msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-				res.Body.Close()
-				res.Body = io.NopCloser(bytes.NewReader(msg))
-				if failure(res.StatusCode, msg) == failQuota {
-					if who, out, ok := s.autoResetSignedIn(r.Context()); ok {
-						s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1].Reset = &AutoReset{Who: who, Text: out.Text()} })
-						resetNote = "openai (" + who + "): used one of its resets by itself (" + out.Text() + ")"
-						continue
-					}
-				}
-			}
-			if rest == "/responses" && base != codexAPIBase && edgeMayDrop(res.StatusCode, sent) && resets < lastRetries {
-				// ChatGPT closed the connection before answering a large
-				// request, which often passes (#1628), or its front couldn't
-				// retry one that large (#2034): asked again after a moment,
-				// as the accounts loop asks its last one again
-				head, _ := io.ReadAll(io.LimitReader(res.Body, 4<<10))
-				res.Body.Close()
-				res.Body = io.NopCloser(bytes.NewReader(head))
-				if edgeSaidDrop(res.StatusCode, head) && !codexAgain(res.StatusCode, readError(head), false) {
-					wait := retryPause << resets
-					resets++
-					select {
-					case <-time.After(wait):
-						continue
-					case <-r.Context().Done():
-					}
-				}
-			}
-			if overload && busyAgain < busyMost && res.StatusCode >= 400 {
-				// the backend too busy for the turn, said as its status
-				msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-				res.Body.Close()
-				res.Body = io.NopCloser(bytes.NewReader(msg))
-				text := readError(msg)
-				if text.codexBusy(res.StatusCode) && (!codexAgain(res.StatusCode, text, false) || codexFallsBack(body)) {
-					if wait, ok := busyRules.asksAgain(res.StatusCode, res.Header, text, busyAgain, func(n int) (time.Duration, bool) { return text.passing(res.StatusCode, res.Header, n) }); ok {
-						if !askAgain(res.StatusCode, provider.APIError(msg, res.Status), wait) {
-							return
-						}
-						continue
-					}
-				}
-			}
-			if rest != "/responses" || tries >= 3 || (res.StatusCode != 400 && res.StatusCode != 404) {
-				break
-			}
-			// an item OpenAI can't take — sealed by another account, or
-			// another vendor's that it looks up and doesn't have — is taken
-			// out and the rest asked again, rather than the conversation
-			// stuck on it for good
-			msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-			res.Body.Close()
-			res.Body = io.NopCloser(bytes.NewReader(msg))
-			b, ok := withoutUnreadable(body, msg)
-			if !ok {
-				break
-			}
-			body = b
-		}
-		if rest == "/images/generations" || rest == "/images/edits" {
-			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
-				// Codex's own drawing, relayed: the image window its reply
-				// tells is the account's image row (#6412)
-				heardCodexImage(acct, res.Header)
-			}
-		}
-		if rest == "/responses" {
-			if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
-				// the windows the reply tells of the account it went out on
-				// are kept as its usage, and a full one has it read again at
-				// once, as a turn served through magpie's accounts has: with
-				// Codex's sign-in the only account, every turn comes this way,
-				// and the Codex app was moved off a used-up account only at
-				// the next look, minutes on, Send greyed until it was
-				// restarted (unsplashz on Discord)
-				heardCodexLimits(r.Context(), acct, res)
-				relayedAcct = acct.Account.User
-			}
-			// a web page or nothing at all, served 200, is the 502 it stands
-			// for (#1012)
-			res = notAnAPIReply(res, "OpenAI: ")
-			if base != codexAPIBase {
-				// still closed on after that: Codex is told what may help,
-				// at the 503 it asks again for (#1628)
-				res = codexDropped(res, sent)
-			}
-		}
-		defer res.Body.Close()
-		if base == codexAPIBase && res.StatusCode == http.StatusUnauthorized {
-			// Codex signed in with an API key OpenAI refuses — often one a
-			// relay issued, left in ~/.codex/auth.json — and one of Codex's own
-			// models was picked, which goes out with Codex's own sign-in
-			msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-			refusal = msg
-			writeError(w, provider.Responses, res.StatusCode, codexKeyRefused(msg))
-			said := res.Status
-			if tr == nil {
-				said = provider.APIError(msg, res.Status)
-			}
-			recordFailure(res.StatusCode, said)
+	req, err := http.NewRequestWithContext(ctx, r.Method, u, bytes.NewReader(body))
+	if err != nil {
+		writeError(w, provider.Responses, 502, err.Error())
+		recordFailure(502, err.Error())
+		return
+	}
+	copyHeaders(req.Header, r.Header)
+	provider.CodexTurnModelHeader(req.Header, rest, moved)
+	// Orca's Codex as the Codex TUI, when the user asked for it
+	orcaAsTUI(req.Header)
+	if on != nil {
+		// the account's own token and id in place of the sign-in's;
+		// what Codex said it takes back stays as it said it
+		accept := req.Header.Values("Accept")
+		if err := on.Sign(ctx, req, provider.Responses, body); err != nil {
+			msg := codexWho(refusalNames(access.Caller(r.Context())), "", on) + ": " + err.Error()
+			writeError(w, provider.Responses, 502, msg)
+			recordFailure(502, msg)
 			return
 		}
-		if (rest == "/responses" || rest == "/responses/compact") && res.StatusCode >= 400 {
-			msg, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-			refusal = msg
-			res.Body = io.NopCloser(bytes.NewReader(msg))
-			// its credits and resets looked at above, a 429 that names
-			// when the account is back holds it till then (codexHolds)
-			// (the most the user set a limit rests it: its account's, or
-			// the Codex subscription's for Codex's own sign-in, #1421)
-			var most time.Duration
-			onlySpent := false
-			if on != nil {
-				most, onlySpent = on.LimitRestMost(), on.RestsOnlySpent()
-			} else if p, err := provider.Find("codex"); err == nil {
-				most, onlySpent = p.LimitRestMost(), p.RestsOnlySpent()
-			}
-			text := readError(msg)
-			text.noteCodexHold(holdKey, res.StatusCode, res.Header, relayOnCredits(on), onlySpent, most)
-			busy := text.codexBusy(res.StatusCode)
-			if busy {
-				restOver(res.StatusCode, res.Header, text)
-			}
-			if overload && busy && codexFallsBack(body) {
-				// still too busy once asked again: the fallbacks answer
-				said := provider.APIError(msg, res.Status)
-				fallback(res.StatusCode, said, failOther)
-				return
-			}
-			if overload && text.codexAccountOut(res.StatusCode) && codexFallsBack(body) {
-				// the account out of its allowance (its credits and resets
-				// looked at above): the fallbacks answer, as they do for a
-				// turn through magpie's accounts, rather than Codex handed
-				// the refusal (adorable_piglet on Discord)
-				said := provider.APIError(msg, res.Status)
-				fallback(res.StatusCode, said, text.failure(res.StatusCode))
-				return
-			}
-			if said, ok := codexSaidNothing(rest, model, codexWho(refusalNames(access.Caller(r.Context())), base, on), res, msg); ok {
-				// a failure with nothing said of it, which Codex shows as
-				// "Unknown error" alone (#409), or a web page Codex shows
-				// as its markup: said where the turn, or the compaction
-				// (outrageous_piglet on Discord), went
-				failWith(res.StatusCode, said)
-				recordFailure(res.StatusCode, said)
-				return
-			}
+		// a sign-in its vendor revoked isn't sent again (#1793)
+		if why, ok := provider.RevokedSignIn(on.Account, req); ok {
+			writeError(w, provider.Responses, 401, why)
+			recordFailure(401, why)
+			return
 		}
-		// a stream that may still be asked again, or whose Codex has the
-		// stream's headers already, goes through a holdWriter: the frames
-		// before a reply held, its reasoning and text let through as they
-		// come, an error before them held for the turn to be asked again
-		out := w
-		var hw *holdWriter
-		if overload && streams && (busyAgain < busyMost || kept.sent || codexFallsBack(body)) {
-			hw = newHoldWriter(w, true)
-			hw.alive, hw.streams, hw.ctx, hw.stop = kept, true, r.Context(), cancel
-			// reasoning goes to Codex at once, as it always went
-			hw.thinkingShown = true
-			out = hw
+		req.Header.Del("Accept")
+		for _, v := range accept {
+			req.Header.Add("Accept", v)
 		}
-		relayHeaders(out.Header(), res, hopHeader)
-		// the model the backend ran it on, said only when it isn't the
-		// one magpie sent: one magpie moved the turn to is no flag on
-		// the account (backendMovedTo)
-		servedOnlyMoved(out.Header(), codexAskedOf(r.Context()), model)
-		// and in the stream's events (served_events.go)
-		codexEventsOnlyMoved(res, codexAskedOf(r.Context()), model)
-		if r.Method == http.MethodPost && rest == "/responses" && streams && base == provider.CodexBase && res.StatusCode < 400 && res.Header.Get("Content-Type") == "" {
-			// the ChatGPT backend (and codexSocket over it) streams without
-			// saying so: keep text/event-stream even without holdWriter
-			// (RetryCount=0, or the final retry with no fallback), or
-			// socketTurnWriter buffers the whole SSE stream and answers 502
-			// (WaiooT on X)
-			out.Header().Set("Content-Type", "text/event-stream")
+		// what holds for the sign-in's account alone stays with
+		// the sign-in, as in codexHeader: its plan's allowance
+		// used up, its turn's routing, its workspace residency
+		for _, k := range []string{"x-openai-codex-luna-reserve", "x-codex-turn-state", "x-openai-account-routing-override"} {
+			req.Header.Del(k)
 		}
-		if res.StatusCode < 400 && strings.Contains(out.Header().Get("Content-Type"), "event-stream") {
-			if out.Header().Get("Cache-Control") == "" {
-				out.Header().Set("Cache-Control", "no-cache")
-			}
-			if out.Header().Get("X-Accel-Buffering") == "" {
-				out.Header().Set("X-Accel-Buffering", "no")
-			}
-		}
-		s.Agents.modelsEtag(r.Context(), out.Header())
-		out.WriteHeader(res.StatusCode)
-		stopWatch := func() {}
-		if hw != nil {
-			stopWatch = hw.watch()
-		}
+	}
+	if rest == "/responses" && base == provider.CodexBase {
+		// the model and tier the turn goes at, which magpie may
+		// have changed from Codex's (codexTiered,
+		// codexTierTakenOut), as Codex says them
+		provider.CodexRoutingHint(req.Header, body)
+	}
+	// the cookies the account's replies set (codex_cookies.go)
+	cookieAcct := ""
+	if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
+		cookieAcct = codexTurnAccount(acct, req.Header)
+	}
+	sendCodexCookies(req, cookieAcct)
+	// left to the transport, the reply comes back plain for the usage in it
+	req.Header.Del("Accept-Encoding")
+	// a turn to ChatGPT goes zstd-compressed again, as Codex sent it
+	// before magpie read it (ylorn on X); an API key's goes plain
+	sent := provider.CodexCompressed(req, body)
+	// counted for the request's ledger row, as forwardOnce's are (#4456)
+	res, err = measuredSend(r.Context(), s.client.Do, req, sent, len(body))
+	if err == nil {
+		heardCodexCookies(cookieAcct, req, res)
+	}
+	if err != nil {
+		msg := "OpenAI: " + err.Error()
 		if rest == "/responses" {
-			ct := res.Header.Get("Content-Type")
-			if ct == "" && streams { // the ChatGPT backend streams without saying so
-				ct = "text/event-stream"
-			}
-			sniff = newSniffer(provider.Responses, ct)
+			msg = codexUnreached(model, err)
+			took = r.Context().Err() != nil && !nt.written().last.wrote.IsZero()
 		}
-		f, _ := out.(http.Flusher)
-		buf := make([]byte, 32<<10)
-		refusal = nil
-		readErr, writeErr, passed = nil, nil, 0
-		for {
-			n, err := res.Body.Read(buf)
-			if err != nil && err != io.EOF {
-				readErr = err
+		writeError(w, provider.Responses, 502, msg)
+		recordFailure(502, msg)
+		return
+	}
+	if on != nil {
+		// one of magpie's accounts: a revoked sign-in shows on its
+		// row, to sign in again (#1793)
+		noteSignIn(ctx, on.Account, req, res)
+	}
+	if rest == "/responses" && res.StatusCode == http.StatusTooManyRequests {
+		if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
+			// what the refusal says of the account's credits, for
+			// asking again on them below (heardCodexCredits)
+			heardCodexCredits(acct, res.Header)
+		}
+	}
+	if rest == "/images/generations" || rest == "/images/edits" {
+		if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
+			// Codex's own drawing, relayed: the image window its reply
+			// tells is the account's image row (#6412)
+			heardCodexImage(acct, res.Header)
+		}
+	}
+	if rest == "/responses" {
+		if acct, ok := codexRelayedAccount(base, r.Header, on); ok {
+			// the windows the reply tells of the account it went out on
+			// are kept as its usage, and a full one has it read again at
+			// once, as a turn served through magpie's accounts has: with
+			// Codex's sign-in the only account, every turn comes this way,
+			// and the Codex app was moved off a used-up account only at
+			// the next look, minutes on, Send greyed until it was
+			// restarted (unsplashz on Discord)
+			heardCodexLimits(r.Context(), acct, res)
+		}
+		// a web page or nothing at all, served 200, is the 502 it stands
+		// for (#1012)
+		res = notAnAPIReply(res, "OpenAI: ")
+	}
+	defer res.Body.Close()
+	out := w
+	relayHeaders(out.Header(), res, hopHeader)
+	// the model the backend ran it on, said only when it isn't the
+	// one magpie sent: one magpie moved the turn to is no flag on
+	// the account (backendMovedTo)
+	servedOnlyMoved(out.Header(), codexAskedOf(r.Context()), model)
+	// and in the stream's events (served_events.go)
+	codexEventsOnlyMoved(res, codexAskedOf(r.Context()), model)
+	if r.Method == http.MethodPost && rest == "/responses" && streams && base == provider.CodexBase && res.StatusCode < 400 && res.Header.Get("Content-Type") == "" {
+		// the ChatGPT backend (and codexSocket over it) streams without
+		// saying so. Without this header socketTurnWriter buffers the stream and returns 502
+		// (WaiooT on X)
+		out.Header().Set("Content-Type", "text/event-stream")
+	}
+	if res.StatusCode < 400 && strings.Contains(out.Header().Get("Content-Type"), "event-stream") {
+		if out.Header().Get("Cache-Control") == "" {
+			out.Header().Set("Cache-Control", "no-cache")
+		}
+		if out.Header().Get("X-Accel-Buffering") == "" {
+			out.Header().Set("X-Accel-Buffering", "no")
+		}
+	}
+	s.Agents.modelsEtag(r.Context(), out.Header())
+	out.WriteHeader(res.StatusCode)
+	if rest == "/responses" {
+		ct := res.Header.Get("Content-Type")
+		if ct == "" && streams { // the ChatGPT backend streams without saying so
+			ct = "text/event-stream"
+		}
+		sniff = newSniffer(provider.Responses, ct)
+	}
+	f, _ := out.(http.Flusher)
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := res.Body.Read(buf)
+		if err != nil && err != io.EOF {
+			readErr = err
+		}
+		if n > 0 {
+			if captureTitle {
+				titleReply.add(buf[:n])
 			}
-			if n > 0 {
-				if captureTitle {
-					titleReply.add(buf[:n])
-				}
-				if sniff != nil {
-					sniff.write(buf[:n])
-					first.see(buf[:n])
-					tools.add(buf[:n])
-				}
-				if res.StatusCode >= 400 && len(refusal) < 8<<10 {
-					refusal = append(refusal, buf[:n]...)
-				}
-				m, werr := out.Write(buf[:n])
-				passed += int64(m)
-				live.observe(buf[:m])
-				if werr != nil {
-					writeErr = werr
-					break
-				}
-				if f != nil {
-					f.Flush()
-				}
+			if sniff != nil {
+				sniff.write(buf[:n])
+				first.see(buf[:n])
 			}
-			if err != nil {
+			if res.StatusCode >= 400 && len(refusal) < 8<<10 {
+				refusal = append(refusal, buf[:n]...)
+			}
+			m, werr := out.Write(buf[:n])
+			passed += int64(m)
+			live.observe(buf[:m])
+			if werr != nil {
+				writeErr = werr
 				break
 			}
+			if f != nil {
+				f.Flush()
+			}
 		}
-		stopWatch()
-		if hw == nil {
+		if err != nil || sniff != nil && sniff.sse && sniff.failed != "" && res.StatusCode < 400 {
 			break
 		}
-		hw.settle()
-		if hw.mayAskAgain() && hw.failure != 0 && !hw.refused && r.Context().Err() == nil {
-			text := hw.errText()
-			if text.codexBusy(hw.failure) {
-				// the backend too busy for the turn, said on its stream before
-				// any of the reply (#1418)
-				said := "OpenAI: " + string(text.raw)
-				if wait, ok := busyRules.asksAgain(hw.failure, res.Header, text, busyAgain, func(n int) (time.Duration, bool) { return text.passing(hw.failure, res.Header, n) }); ok && (!codexAgain(hw.failure, text, res.StatusCode < 400) || codexFallsBack(body)) {
-					res.Body.Close()
-					if !askAgain(hw.failure, said, wait) {
-						return
-					}
-					continue
-				}
-				restOver(hw.failure, res.Header, text)
-				if codexFallsBack(body) {
-					res.Body.Close()
-					fallback(hw.failure, said, failOther)
-					return
-				}
-			}
-			if text.codexAccountOut(hw.failure) && codexFallsBack(body) {
-				// the account out of its allowance, said on its stream before
-				// any of the reply: the fallbacks answer
-				said := "OpenAI: " + string(text.raw)
-				res.Body.Close()
-				fallback(hw.failure, said, text.failure(hw.failure))
-				return
-			}
-		}
-		hw.release()
-		break
 	}
 	if sniff == nil {
 		if res.StatusCode >= 400 {
@@ -1862,7 +1378,6 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		return
 	}
 	call := newCall(start, res.StatusCode, "")
-	call.Fallback = resetNote
 	call.TTFT, call.FirstText = first.ms()
 	// the ChatGPT backend's own reply: no plugin's marks to believe
 	uu := &call.Usage
@@ -1876,12 +1391,6 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		// the Routing view show why, not just that
 		call.Error = provider.APIError(refusal, res.Status)
 		call.Usage.ErrType = provider.ErrorType(refusal)
-		if relayedAcct != "" && failure(res.StatusCode, refusal) == failQuota {
-			// the account it went out on refused the turn as out of its
-			// allowance: read again now, so magpie takes the turns over
-			// (codex.out) and the Codex app is told without a restart
-			codexMayBeUsedUp(relayedAcct)
-		}
 	} else if r.Context().Err() != nil && !sniff.whole() {
 		// Codex went away mid-reply (Esc, a closed window): nobody
 		// failed, and the row says it was canceled, as a routed turn's
@@ -1891,128 +1400,30 @@ func (s *Server) codexUpstreamOn(w http.ResponseWriter, r *http.Request, rest st
 		// the backend's response.failed (or error event) under a 200:
 		// what it said, as serve tells a routed reply's (#4866)
 		call.Error = sniff.failed
-		text := readError([]byte(sniff.failed))
-		restOver(streamStatusWords(sniff.failed, text.words), res.Header, text)
 	} else if said := codexStreamCut(res, sniff, began, r.Context()); said != "" {
 		// the stream's bytes stopped mid-reply, no failure said and no
 		// last event reached: the client still there hears it as the
 		// stream's failure, not a bare EOF to puzzle over, and the row
 		// says why instead of a clean 200 with no usage (#3377)
 		call.Status, call.Error = http.StatusBadGateway, said
-		// after a blank line, so a line the cut left half written can't
-		// take the events streamError writes into its data (#2446, #2580)
-		w.Write([]byte("\n\n"))
-		streamError(w, provider.Responses, call.Model, call.Status, said)
-	}
-	if overload && call.Status < 400 && call.Error == "" {
-		// answered: an overload after this is a new spell (restOverload)
-		codexOverloadAnswered(holdKey, modelOf(body0))
+		tail := sniff.resp
+		tail.model = cmp.Or(tail.model, call.Model)
+		w.Write(append([]byte("\n\n"), streamFailureAt(provider.Responses, said, tail)...))
 	}
 	if line := codexEndedEarly(res, sniff, call.Model, caller.agent, began, passed, readErr, writeErr, r.Context()); line != "" {
 		log.Print(line)
 	}
 	live.finish(call.Status >= 400, uu.Output)
+	took = res.StatusCode < 400 && sniff.failed == "" && (call.Error == "" || r.Context().Err() != nil)
 	finish(&call)
 }
 
-// codexBusy says a failure of the ChatGPT backend's, said as a status or
-// on a stream before any reply, is it too busy for the turn (busy): no
-// fault of the account's, nor of the request's. Its front closing on the
-// request is no overload: a large request's has its own retries
-// (edgeSaidDrop, codexDropped), and a small one's goes to Codex as the
-// 503 it asks again for (TestCodexResetJudgedByTheBytesSent). A 429 is
-// the account's allowance or rate, which isn't outwaited in seconds.
-func (e errorText) codexBusy(status int) bool {
-	msg := e.body
-	if status == http.StatusTooManyRequests || edgeSaidDrop(status, msg) || codexReset(status, msg) {
-		return false
-	}
-	return e.busy(status)
-}
-
-// codexAccountOut says the ChatGPT backend turned away a turn on Codex's
-// own sign-in for the account, not the request: out of its allowance
-// (usage_limit_reached, a plan without Codex), of its credits, or rate
-// limited — what a turn through magpie's accounts goes on past to the
-// next. A 401 is never one: Codex renews its own sign-in on it.
-func (e *errorText) codexAccountOut(status int) bool {
-	if status == http.StatusUnauthorized {
-		return false
-	}
-	if status == http.StatusForbidden && bodyHas(e.body, "usage_not_included") {
-		return true
-	}
-	switch e.failure(status) {
-	case failQuota, failCredit, failRate:
-		return true
-	}
-	return false
-}
-
-// codexFallsBack says Codex's turn on one of its own models has fallbacks
-// to go on to (codexFallBack): the Codex subscription's, set in magpie, at
-// least one of them found, or a routing group the user built with the
-// model in it (provider.GroupsAfter). A turn compacting natively is the backend's to
-// answer, and goes nowhere else.
-func codexFallsBack(body []byte) bool {
-	model := modelOf(body)
-	if model == "" || strings.Contains(model, "/") || compactionTriggerIn(body) {
-		return false
-	}
-	p, _, ok := provider.Resolve("codex/" + model)
-	if !ok || p.Account == nil || p.Account.Agent != "codex" {
-		return false
-	}
-	return len(provider.FallbackModels(p)) > 0 || len(provider.GroupsAfter(p.ID+"/"+model)) > 0
-}
-
-// codexFallBack serves Codex's turn on its own sign-in, which the backend
-// was too busy for however often it was asked again, from the Codex
-// subscription's fallbacks, as serve goes on to them for a turn through
-// magpie's accounts; the account itself is not asked again (handedOnOf).
-// kept is what Codex was sent while it waited: the stream's headers, once
-// it had them, which the fallback's reply follows.
-func (s *Server) codexFallBack(w http.ResponseWriter, r *http.Request, body []byte, kept *keptAlive) {
-	id := "codex/" + modelOf(body)
-	body, _ = codexInputAs(withModel(body, id), true, s.nativeCompactionFor(id))
-	s.serve(w, r.WithContext(context.WithValue(r.Context(), handedOnKey{}, kept)), provider.Responses, body)
-}
-
-// handedOnKey carries, in a request codexFallBack hands on, what its
-// agent was sent while it waited.
-type handedOnKey struct{}
-
-// handedOnOf is what the agent of a request codexFallBack handed on was
-// sent while it waited, nil for any other request.
 // pickedKey marks a request whose model magpie put a provider on
 // (codexAccounts' codex/<model>), the client having asked it bare.
 type pickedKey struct{}
 
 func providerPicked(r *http.Request) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), pickedKey{}, true))
-}
-
-// namedProvider is whether the client named the provider of the model it
-// asked for ("claude/claude-opus-5-5", a flat or aliased spelling of one),
-// rather than a bare model magpie put on a provider. A provider named so
-// is the one asked: past its usage cap it goes on to its own fallbacks
-// only, never to a routing group that merely has the model in it
-// (Anotiaww on X).
-func namedProvider(r *http.Request, asked string) bool {
-	picked, _ := r.Context().Value(pickedKey{}).(bool)
-	return strings.Contains(asked, "/") && !picked
-}
-
-func handedOnOf(r *http.Request) *keptAlive {
-	k, _ := r.Context().Value(handedOnKey{}).(*keptAlive)
-	return k
-}
-
-// fallbacksOnly is cands without model's own on provider id, pl with
-// them: a request handed on to the fallbacks (codexFallBack) after the
-// account was asked as often as it is asked.
-func fallbacksOnly(cands []candidate, pl planned, id, model string) ([]candidate, planned) {
-	return candsWithout(cands, pl, func(c *candidate) bool { return c.p.ID == id && c.model == model })
 }
 
 // candsWithout is cands and pl without the candidates own reports, each
@@ -2090,219 +1501,6 @@ func codexRelayedAccount(base string, h http.Header, on *provider.Provider) (pro
 	return *p, true
 }
 
-// unreadableItem is the item a refusal names: sealed content OpenAI
-// can't verify, or an id it doesn't have ("Item with id 'rs_…' not
-// found"), which a relay in front of one answers in words of its own
-// ("Referenced reasoning item 'rs_…' was not found or has expired",
-// #3062).
-var unreadableItem = lazyre.New(`(?i)(?:encrypted content for item|item with id|referenced reasoning item) '?([A-Za-z]+_[A-Za-z0-9_-]+)'?`)
-
-// withoutUnreadable is body without what OpenAI's refusal msg says it
-// can't read: the item it names, what another account sealed
-// (withoutSeals: a web search's too, #3887), or a member of Codex's
-// passthrough it doesn't know.
-func withoutUnreadable(body, msg []byte) ([]byte, bool) {
-	if f, ok := refusedPassthrough(msg); ok {
-		// a member of Codex's passthrough the backend doesn't know yet
-		// (passthrough_refused.go)
-		return withoutPassthrough(body, f)
-	}
-	if agentMessageRefused.Match(wordsOf(msg)) {
-		// the ChatGPT backend doesn't run MultiAgentV2 for this model and
-		// turns its agent_message items away: each plain one is asked again
-		// as the user's turn (withoutAgentMessages)
-		return withoutAgentMessages(body)
-	}
-	if !foreignReasoning.Match(msg) && !bodyHas(bytes.ToLower(msg), "not found") {
-		return nil, false
-	}
-	if m := unreadableItem.FindSubmatch(msg); m != nil {
-		if b, ok := withoutItem(body, string(m[1])); ok {
-			return b, true
-		}
-	}
-	if foreignReasoning.Match(msg) {
-		return withoutSeals(body)
-	}
-	return nil, false
-}
-
-// agentMessageRefused is the ChatGPT backend turning an agent_message
-// input item away: a MultiAgentV2 item (a subagent's task, or an agent's
-// message to another) that a model not running V2 doesn't take
-// ("Unsupported input item: agent_message", cyberestro on X). Each plain
-// one is asked again as the user's turn, as Grok's backend's same refusal
-// is handled (grokAgentMessage, plugins#61).
-var agentMessageRefused = lazyre.New(`(?i)unsupported input item\s*:?\s*["']?agent_message`)
-
-// withoutAgentMessages is a request's input with each plain agent_message
-// item rewritten as the user's message a Responses backend takes, and ok
-// set when one was. A sealed, empty, or otherwise-shaped agent_message is
-// left as it came: magpie reads no sealed task, and the sealed-task guard
-// (hasSealedAgentMessage) still sees it. Only a plain one, whose content
-// the model can read, is turned into a message.
-func withoutAgentMessages(body []byte) ([]byte, bool) {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body, false
-	}
-	var items []json.RawMessage
-	if decodePart(q["input"], &items, shareRaw) != nil {
-		return body, false
-	}
-	changed := false
-	for i, raw := range items {
-		if !bodyHas(raw, "agent_message") && !mayEscapeASCII(raw) {
-			continue
-		}
-		var item map[string]any
-		if json.Unmarshal(raw, &item) != nil {
-			continue
-		}
-		msg, ok := agentMessageAsUser(item)
-		if !ok {
-			continue
-		}
-		b, err := marshalPlain(msg)
-		if err != nil {
-			continue
-		}
-		items[i], changed = b, true
-	}
-	if !changed {
-		return body, false
-	}
-	var err error
-	if q["input"], err = marshalPlain(items); err != nil {
-		return body, false
-	}
-	nb, err := marshalPlain(q)
-	if err != nil {
-		return body, false
-	}
-	return nb, true
-}
-
-// agentMessageAsUser is a plain Codex agent_message as the user's message a
-// Responses backend takes — "From <author> to <recipient>" first, then its
-// text and images as they came — true when it is one; nil, false for a
-// sealed, empty, or other-shaped item, left as it came. It mirrors the Grok
-// plugin's grokAgentMessage (plugins#61).
-func agentMessageAsUser(item map[string]any) (map[string]any, bool) {
-	if item["type"] != "agent_message" {
-		return nil, false
-	}
-	if _, sealed := item["encrypted_content"]; sealed {
-		return nil, false
-	}
-	parts, _ := item["content"].([]any)
-	if len(parts) == 0 {
-		return nil, false
-	}
-	for _, p := range parts {
-		pm, ok := p.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		if _, sealed := pm["encrypted_content"]; sealed {
-			return nil, false
-		}
-		_, isText := pm["text"].(string)
-		_, isURL := pm["image_url"].(string)
-		if !(pm["type"] == "input_text" && isText || pm["type"] == "input_image" && isURL) {
-			return nil, false
-		}
-	}
-	from, _ := item["author"].(string)
-	to, _ := item["recipient"].(string)
-	header := ""
-	switch {
-	case from != "" && to != "":
-		header = "From " + from + " to " + to
-	case from != "":
-		header = "From " + from
-	case to != "":
-		header = "To " + to
-	}
-	content := parts
-	if header != "" {
-		content = append([]any{map[string]any{"type": "input_text", "text": header + "\n\n"}}, parts...)
-	}
-	return map[string]any{"type": "message", "role": "user", "content": content}, true
-}
-
-// withoutItem is a Responses request without the input item of this id.
-// A compaction of magpie's own (cmp_magpie_…, hey_boyce on X: one that
-// reached OpenAI as it was written) goes as the summary it holds, so
-// the turn keeps what came before.
-func withoutItem(body []byte, id string) ([]byte, bool) {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return nil, false
-	}
-	var items []json.RawMessage
-	if decodePart(q["input"], &items, shareRaw) != nil {
-		return nil, false
-	}
-	kept, found := items[:0:0], false
-	for _, it := range items {
-		var t struct {
-			ID        string `json:"id"`
-			Type      string `json:"type"`
-			Encrypted string `json:"encrypted_content"`
-		}
-		if decodePart(it, &t, shareRaw) == nil && t.ID == id {
-			found = true
-			if t.Type == "compaction" {
-				if msg, ours := codexsummary.Message(t.Encrypted); ours && msg != nil {
-					if b, err := json.Marshal(msg); err == nil {
-						kept = append(kept, b)
-					}
-				}
-			}
-			continue
-		}
-		kept = append(kept, it)
-	}
-	if !found {
-		return nil, false
-	}
-	q["input"], _ = json.Marshal(kept)
-	b, err := marshalJSON(q)
-	return b, err == nil
-}
-
-// codexKeyRefused says why a model of Codex's own failed with 401: what
-// OpenAI said, and what to do about it.
-func codexKeyRefused(msg []byte) string {
-	var e struct {
-		Error struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	said := strings.TrimSpace(string(msg))
-	if json.Unmarshal(msg, &e) == nil && e.Error.Message != "" {
-		said = e.Error.Message
-	}
-	return "OpenAI refused the API key Codex is signed in with (" + said + "). " +
-		"This is one of Codex's own models, which goes to OpenAI with Codex's own sign-in: " +
-		"pick one of MegaPie's models in Codex (provider/model, or set it in MegaPie's Agents view), " +
-		"or sign Codex in with ChatGPT, or with an OpenAI API key"
-}
-
-// droppedUnanswered says whether err, a request's that got no reply, is
-// one that may pass when asked again: the connection closed or reset
-// before a byte of a reply, or couldn't be made. Not the caller gone, nor
-// a wait for the reply that ran out, which a second try would wait out
-// again.
-func droppedUnanswered(ctx context.Context, err error) bool {
-	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var ne interface{ Timeout() bool }
-	return !errors.As(err, &ne) || !ne.Timeout()
-}
-
 // codexUnreached says why a model of Codex's own failed with 502: OpenAI,
 // where it goes with Codex's own sign-in, couldn't be reached — often from
 // a Codex whose only sign-in is a relay's key, whose own models it still
@@ -2311,16 +1509,6 @@ func codexUnreached(model string, err error) string {
 	return "OpenAI can't be reached (" + err.Error() + "). " + model + " is one of Codex's own models, " +
 		"which goes to OpenAI with Codex's own sign-in: pick one of MegaPie's models in Codex " +
 		"(provider/model, or set it in MegaPie's Agents view), or let Codex reach OpenAI"
-}
-
-// codexFailedEmpty says why a model of Codex's own failed when OpenAI gave
-// an error status and nothing else: where it went, and what to do — a
-// Codex left on its own model while magpie's Agents view picked another
-// for it sends the turn to OpenAI, not to that one (#409).
-func codexFailedEmpty(model, status string) string {
-	return "OpenAI answered " + status + " and said nothing more. " + model + " is one of Codex's own models, " +
-		"which goes to OpenAI with Codex's own sign-in, not to a provider in MegaPie: pick one of MegaPie's models in Codex " +
-		"(provider/model, or set it in MegaPie's Agents view), or try again later"
 }
 
 // codexWho names who a request relayed to OpenAI went to: Codex's own
@@ -2333,37 +1521,6 @@ func codexWho(names *quotaScope, base string, on *provider.Provider) string {
 		return "OpenAI's API"
 	}
 	return "OpenAI"
-}
-
-// codexSaidNothing is what Codex is told of a failure OpenAI answered a
-// turn or a compaction with that it can't show: an empty body, which
-// Codex shows as "unexpected status 502 Bad Gateway: Unknown error"
-// (#409, outrageous_piglet on Discord: a compaction), or a web page in
-// place of an API error, which it shows as markup. ok is false for an
-// error Codex reads as it came.
-func codexSaidNothing(rest, model, who string, res *http.Response, msg []byte) (string, bool) {
-	t := bytes.TrimSpace(msg)
-	page := len(t) > 0 && (htmlStart.Match(t) || strings.HasPrefix(strings.ToLower(res.Header.Get("Content-Type")), "text/html"))
-	if len(t) > 0 && !page {
-		return "", false
-	}
-	if rest == "/responses" && len(t) == 0 && who == "OpenAI" {
-		return codexFailedEmpty(model, res.Status), true
-	}
-	what := "this turn"
-	if rest == "/responses/compact" {
-		what = "this compaction"
-	}
-	said := " and said nothing more"
-	if page {
-		said = " with a web page in place of an API error"
-		if title := provider.PageTitle(msg); title != "" {
-			said += " (“" + title + "”)"
-		}
-	}
-	return who + " answered " + what + " for " + model + " " + res.Status + said +
-		". " + model + " is one of Codex's own models, which goes to OpenAI, not to a provider in MegaPie; try again later, " +
-		"or pick one of MegaPie's models in Codex (provider/model, or set it in MegaPie's Agents view)", true
 }
 
 // codexStreamCut says when a relayed stream was cut mid-reply: an SSE reply
@@ -2664,7 +1821,7 @@ func (s *Server) askCodexList(rctx context.Context, h http.Header, query string,
 	if query != "" {
 		u += "?" + query
 	}
-	ctx, cancel := context.WithTimeout(provider.ViaSignedIn(context.WithoutCancel(rctx), "codex"), codexListFetch)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(rctx), codexListFetch)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
@@ -2830,7 +1987,7 @@ func (clients *Agents) codexMerged(own []any, cached, audio bool) []any {
 	// the windows the user set on the codex provider, as /v1/models says
 	// them (#674); a cached entry, which keeps what magpie handed Codex
 	// last, takes the account's own list's back when none is set
-	window, capAt := provider.CodexNativeWindow(cached), settings.Ref().ContextCap
+	window := provider.CodexNativeWindow(cached)
 	// and the thresholds the user set there, which Codex compacts at
 	// within that window
 	compact := provider.CodexNativeCompact()
@@ -2841,10 +1998,6 @@ func (clients *Agents) codexMerged(own []any, cached, audio bool) []any {
 			top, _ := o["max_context_window"].(float64)
 			if n, most, ok := window(slug, int(base), int(top)); ok {
 				codexcat.Window(o, n, most)
-			} else {
-				// none the user set: the longest context for every model
-				// holds (settings.ContextCap)
-				codexcat.Cap(o, capAt)
 			}
 			codexcat.Compacts(o, compact(slug), cached)
 		}
@@ -3219,31 +2372,6 @@ func localCompactionTurn(meta string) (string, bool) {
 	return strings.Replace(meta, old, `"implementation":"responses"`, 1), true
 }
 
-// previousModelCompaction is whether a compaction is the one Codex runs
-// before a turn on another model, on the model the thread was on: a
-// switch to a model with a smaller window (compaction.reason
-// "model_downshift") or of another compaction hash ("comp_hash_changed"),
-// the only places Codex names either (codex-rs core/src/session/turn.rs,
-// maybe_run_previous_model_inline_compact). When it fails Codex asks the
-// turn's own model instead, but only under its provider named "OpenAI"
-// (compact_model_fallback.rs); under magpie's, the provider Codex has
-// while its sign-in is used up (codex.out), the failure is the turn's,
-// and every turn of the thread asks the old model again.
-func previousModelCompaction(r *http.Request, body []byte) bool {
-	meta := r.Header.Get(turnMetadataHeader)
-	if meta == "" {
-		meta = gjson.GetBytes(body, "client_metadata.x-codex-turn-metadata").Str
-	}
-	if !strings.Contains(meta, `"compaction"`) {
-		return false
-	}
-	switch gjson.Get(meta, "compaction.reason").Str {
-	case "model_downshift", "comp_hash_changed":
-		return true
-	}
-	return false
-}
-
 // localCompactionMeta is a request's client_metadata with its
 // x-codex-turn-metadata made localCompactionTurn's.
 func localCompactionMeta(raw json.RawMessage) (json.RawMessage, bool) {
@@ -3262,31 +2390,6 @@ func localCompactionMeta(raw json.RawMessage) (json.RawMessage, bool) {
 		return raw, false
 	}
 	return out, true
-}
-
-// bareReasoningRefused is how unfit remembers a provider turning away, for
-// model, reasoning items with nothing sealed in them (withoutBareReasoning).
-func bareReasoningRefused(model string) string { return "bare reasoning\x00" + model }
-
-// refusesInput is a 400 refusing a Responses request over its input: the
-// error's param is the input, as OpenAI's own is for an item it can't find
-// and a relay in front of it passes on with a message of its own ("bad
-// response status code 400", #1044), or the error names an item by id.
-func refusesInput(status int, b []byte) bool {
-	if !badRequest(status) {
-		return false
-	}
-	var e struct {
-		Error struct {
-			Param any `json:"param"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(b, &e) == nil {
-		if p, _ := e.Error.Param.(string); p == "input" || strings.HasPrefix(p, "input[") || strings.HasPrefix(p, "input.") {
-			return true
-		}
-	}
-	return unreadableItem.Match(b)
 }
 
 // withoutBareReasoning is a Responses request without the reasoning items
@@ -3417,31 +2520,6 @@ func reasoningOf(it []byte) reasoningLook {
 		typeOK: errT == nil, encOK: errE == nil, contentOK: errC == nil}
 }
 
-// reasoningTextRefused is how unfit remembers a provider turning away, for
-// model, reasoning items with their text in them (withoutReasoningText).
-func reasoningTextRefused(model string) string { return "reasoning text\x00" + model }
-
-// reasoningContentRefusal is OpenAI's refusal of a reasoning item with its
-// text in it, naming the item: "Invalid 'input[1].content': array too
-// long. Expected an array with maximum length 0, but got an array with
-// length 1 instead." (the ChatGPT backend's; a relay's may word the rest
-// otherwise, #1411)
-var reasoningContentRefusal = lazyre.New(`input\[(\d+)\]\.content'?:? array too long`)
-
-// refusesReasoningText is a 400 refusing the reasoning text in a Responses
-// request: the item the refusal names is reasoning with text in it.
-func refusesReasoningText(status int, b, body []byte) bool {
-	if !badRequest(status) {
-		return false
-	}
-	m := reasoningContentRefusal.FindSubmatch(b)
-	if m == nil {
-		return false
-	}
-	it := gjson.GetBytes(body, "input."+string(m[1]))
-	return it.Get("type").String() == "reasoning" && len(it.Get("content").Array()) > 0
-}
-
 // withoutReasoningText is a Responses request without the reasoning items
 // that carry their text (content parts), as another vendor's model wrote
 // them: DeepSeek's, which a routing group handed Codex with its own
@@ -3485,24 +2563,6 @@ func withoutReasoningText(body []byte) []byte {
 		return body
 	}
 	return b
-}
-
-// citationOffsetRefused is how unfit remembers a provider turning away,
-// for model, a citation without the offsets OpenAI's schema wants
-// (withoutOffsetlessCitations).
-func citationOffsetRefused(model string) string { return "citation offsets\x00" + model }
-
-// citationOffsetRefusal is the ChatGPT backend's refusal of an annotation
-// the offsets its schema wants are missing from, as a relay in front of
-// it passes it on: "Invalid response.create payload: Missing required
-// parameter: 'input[221].content[0].annotations[0].start_index'."
-// (#4921)
-var citationOffsetRefusal = lazyre.New(`input\[\d+\]\.content\[\d+\]\.annotations\[\d+\]\.(?:start|end)_index`)
-
-// refusesCitationOffsets is a 400 refusing a Responses request over a
-// citation that lacks the offsets OpenAI's schema wants.
-func refusesCitationOffsets(status int, b []byte) bool {
-	return badRequest(status) && citationOffsetRefusal.Match(b)
 }
 
 // withoutOffsetlessCitations is a Responses request without the
@@ -3667,55 +2727,6 @@ func callItemIDs(body []byte) []byte {
 	}
 	return nb
 }
-
-// itemIDRefusal is OpenAI's refusal of an input item whose id has a
-// character other than [A-Za-z0-9_-], which Copilot passes on as it is
-// (echo_ts, Codex moved from Muse Spark on OpenCode to GPT on Copilot):
-// "Invalid 'input[1].id': 'rs_6aca2fc7533c979d5f0e4f7a:rs_01a125caa544754e9a3c70080100b009'.
-// Expected an ID that contains letters, numbers, underscores, or dashes,
-// but this value contained additional characters."
-// or one longer than the 64 an id may have (isnine's 420, #4525,
-// ghjkllasdf-fake's 444, #4527, JaxWeng's 428, #5812), which a relay
-// that checks as OpenAI does turns the whole turn away over — "string
-// too long. Expected a string with maximum length 64, but got a string
-// with length 428 instead." — and, the tail being the character
-// refusal's alone, every turn of the session after it the same way.
-// A call_id over the 64 is refused in the same words under
-// 'input[n].call_id' ("got a string with length 87", IotXws97689 on X),
-// which boundCallIDs mends as plainItemIDs mends an id.
-// It is the tail within 1000 characters of the head: the regexp
-// .{0,1000}? it was unrolled to 88kB of program, held from start to exit.
-func itemIDRefusal(b []byte) bool {
-	for _, at := range itemIDRefusalHead.FindAllIndex(b, -1) {
-		rest, end := b[at[1]:], 0
-		for n := 0; n < 1000 && end < len(rest); n++ {
-			_, w := utf8.DecodeRune(rest[end:])
-			end += w
-		}
-		for _, tail := range itemIDRefusalTails {
-			if bytes.Contains(rest[:min(len(rest), end+len(tail))], tail) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-var itemIDRefusalHead = lazyre.New(`Invalid 'input\[\d+\]\.(?:call_)?id'`)
-
-// itemIDRefusalTails are the tails an item id refusal words itself in:
-// the id had a character OpenAI's don't have, or was longer than they
-// take. The length tail is OpenAI's own for a string over its schema's
-// bound, which the head's input[n].id and input[n].call_id hold to ids
-// alone.
-var itemIDRefusalTails = [][]byte{
-	[]byte("Expected an ID that contains letters, numbers, underscores, or dashes"),
-	[]byte("Expected a string with maximum length"),
-}
-
-// itemIDsRefused is how unfit remembers a provider turning away, for
-// model, an input item id with another character in it (plainItemIDs).
-func itemIDsRefused(model string) string { return "item ids\x00" + model }
 
 // validatesItemIDs reports whether p checks a Responses input item's id
 // as OpenAI does, without having to be told by a refusal: OpenAI's API,
@@ -4118,203 +3129,44 @@ func forVendorChanges(body []byte) bool {
 
 func userMessage(text string) map[string]any { return codexsummary.UserMessage(text) }
 
-// compactWithin is how long a compaction's summary is waited for before
-// magpie's own goes in its place. Codex hears nothing while the summary is
-// made, and gives up on a stream that says nothing for 300s
-// (stream_idle_timeout_ms; agentQuietMost): a summary later than that is
-// never read, and the local one written after it reached nobody, so Codex
-// sent the same ~3MB history again, each time waiting 300s (#5275,
-// hayden4608: a slow uplink still sending it at 299s). A minute short of
-// it, as agentQuietMost.
+// Codex stops waiting after 300 seconds of silence (stream_idle_timeout_ms).
 var compactWithin = 4 * time.Minute
 
 // codexCompact compacts a conversation held by a magpie model: the model
 // summarises it, and the summary goes back to Codex as the compaction item
 // the backend would have made, marked as magpie's so magpie reads it back
 // in later requests.
-//
-// A provider that answers the summary 404 — a relay that serves the
-// conversation turn by turn but not the summary of it, "Upstream request
-// failed" (#866) — or 405 or 501 (lacksEndpoint), or 400 for an item of it it doesn't have (#1008),
-// or a kind of item it doesn't take (inputKindRefused: Command Code's
-// "unsupported_input_item", #5181, #5259, or its refusal of the input
-// that names no item, inputUnnamedRefused) is
-// asked once more with the conversation as plain text, none of its items'
-// ids or sealed reasoning in it; when that fails too the summary is
-// magpie's own, the conversation's user messages and last reply,
-// so the compaction still completes and Codex goes on. So is one the
-// ChatGPT backend answers 502 "response protection is unavailable" (vs on
-// Discord): the same long history failed so on every account and model,
-// and as plain text was summarised — and one it breaks off with that
-// refusal after the reply began, HTTP 200 and an error event (#1270). Any
-// other failure (401, 429, 500) goes back to Codex with its status, said
-// as the compaction's, with who answered it (compactFailed).
-//
-// The summary is asked for whole (askWhole): a reply that breaks off, or
-// ends incomplete, is a failure the next account or member answers, as
-// one that fails before it begins, and is never taken for the summary.
-// When none is left and the last one's stream broke off, the summary is
-// magpie's own (#3526): Codex, told a 502, asked the same huge summary
-// over until the guard held it, and the conversation could neither compact
-// nor go on. One that ended incomplete is still told so. One conversation's
-// compaction that keeps failing stops being asked for a while
-// (compactFails, #2274).
 func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byte) {
-	key, model := compactKey(body), modelOf(body)
-	// Codex's compaction on the model a thread is leaving: one that fails
-	// is compacted locally, as Codex would have the turn's own model do
-	// it (previousModelCompaction), never the turn's failure. On CodexPath
-	// too (canlee886 on X): Codex's own "OpenAI" provider asks the turn's
-	// model again only on some paths, and when that fails too it shows
-	// the old model's refusal. A ChatGPT account held at the cap the user
-	// set in magpie failed every turn of a thread switched to Grok, then
-	// to Azure, with "You've hit your usage limit", as the old model
-	// stays Codex's previous one until a compaction gets through
-	prev := previousModelCompaction(r, body)
-	if msg, held := s.compactFails.held(key, model); held && !prev {
-		log.Printf("codex compaction: %s", msg)
-		writeError(w, provider.Responses, http.StatusBadRequest, msg)
-		return
-	}
 	if turn, ok := localCompactionTurn(r.Header.Get(turnMetadataHeader)); ok {
 		r = r.Clone(r.Context())
 		r.Header.Set(turnMetadataHeader, turn)
 	}
-	// the summary has compactWithin, Codex hearing nothing meanwhile: past
-	// it, the summary is magpie's own, which Codex still takes (#5275)
 	client := r.Context()
-	budget, stop := context.WithCancelCause(client)
-	timer := time.AfterFunc(compactWithin, func() { stop(sideTimedOut{"compaction summary", compactWithin}) })
-	defer func() {
-		timer.Stop()
-		stop(context.Canceled)
-	}()
-	late := func() bool { _, ok := sideTimeout(budget); return ok }
-	lateSummary := func() string {
-		why := fmt.Sprintf("no summary came in %s, and Codex stops waiting at 5 minutes", compactWithin)
-		log.Printf("codex compaction: %s: %s; compacting locally", model, why)
-		return localSummary(body, why)
-	}
-	r = r.WithContext(budget)
-	r = askWhole(r)
-	r = askCompaction(r)
-	ask := func(r *http.Request, b []byte) (*recorder, compactResult, error) {
-		rec := &recorder{header: http.Header{}, status: 200}
-		s.serve(rec, r, provider.Responses, b)
-		if rec.status >= 400 {
-			return rec, compactResult{}, nil
-		}
-		res, err := compactReply(rec.body.Bytes())
-		if t := bytes.TrimSpace(rec.body.Bytes()); err == nil && res.Status == "" && (len(t) == 0 || t[0] != '{') {
-			// a stream with no response.completed stopped before its end:
-			// what it had said is no summary (#2274)
-			err = errEndedShort
-		}
-		return rec, res, err
-	}
-	rec, res, err := ask(r, body)
-	// A relay of the ChatGPT backend takes developer alone: the summary
-	// ask went to it with the developer messages as system ones
-	// (forVendor, #2955), and it refused every one, 400 "System messages
-	// are not allowed", three of the failures holding the conversation
-	// (compactFails, #5067) — while the turns around it, developer as
-	// they came, are taken. Asked again with the roles as the client
-	// sent them, the swap off, the summary is taken the way the turns
-	// are; when that is refused too, the ask goes on as text, as for the
-	// shapes below. An older sub2api says only "Upstream request failed"
-	// for the same refusal, and one may say it in an error event after a
-	// 200 (roleRefused); a summary with no developer message to give back
-	// is not asked again the same
-	if !summaryTurnLimited(rec.status, rec.body.Bytes()) && roleRefused(rec, err) && !late() && len(developerRoles(body, "input")) != 0 {
-		who, msg := compactFailure(body, rec)
-		if err != nil {
-			msg = "broken off: " + err.Error()
-		}
-		log.Printf("codex compaction: %s answered %d (%s); asking again with the roles as the client sent them", who, rec.status, msg)
-		rec, res, err = ask(askAsSent(r), body)
-	}
-	local := ""
-	compactLocally := func() {
-		who, _ := compactFailure(body, rec)
-		why := provider.APIError(rec.body.Bytes(), "")
-		if err != nil {
-			why = err.Error()
-		}
-		log.Printf("codex compaction: %s: %s; compacting locally", who, why)
-		local = localSummary(body, why)
-		rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
-	}
-	if late() {
-		local = lateSummary()
-		rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
-	} else if summaryTurnLimited(rec.status, rec.body.Bytes()) {
-		// The upstream has capped this session's turns. Changing the input
-		// format cannot let its compaction request through.
-		compactLocally()
-	} else if first := rec.status; lacksEndpoint(first) || itemNotFound(rec) || inputKindRefused(rec, err) || inputUnnamedRefused(body, rec, err) || roleRefused(rec, err) || protectionRefused(first, rec.body.Bytes()) ||
-		summaryTooLarge(rec) || summaryConnReset(body, rec, err) || err != nil && protectionWords.MatchString(err.Error()) {
-		who, msg := compactFailure(body, rec)
-		if err != nil {
-			msg = "broken off: " + err.Error()
-		}
-		log.Printf("codex compaction: %s answered %d (%s, %d bytes); asking again with the conversation as text", who, first, msg, len(body))
-		rec, res, err = ask(r, plainCompact(body))
-		if late() {
-			local = lateSummary()
-			rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
-		} else if rec.status >= 400 || err != nil {
-			again := ""
-			if err != nil {
-				again = "broken off: " + err.Error()
-			} else {
-				_, again = compactFailure(body, rec)
-			}
-			log.Printf("codex compaction: %s answered %d again (%s); compacting locally", who, rec.status, again)
-			local = localSummary(body, fmt.Sprintf("%s answered %d to the summary request: %s", who, first, msg))
-			rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
-		}
-	}
-	if prev && local == "" && (rec.status >= 400 || err != nil) {
-		// the thread's old model can't summarise it — Codex's sign-in used
-		// up, the model gone — and the turn is on another: compacted
-		// locally, the thread goes on on the model it was switched to,
-		// where the refusal failed every turn of it (hiwise_aigc on X)
-		who, msg := compactFailure(body, rec)
-		if err != nil {
-			msg = "broken off: " + err.Error()
-		}
-		log.Printf("codex compaction: %s answered %d (%s) on the model the thread is leaving; compacting locally", who, rec.status, msg)
-		local = localSummary(body, fmt.Sprintf("%s answered %d to the summary request: %s", who, rec.status, msg))
-		rec, res, err = &recorder{header: http.Header{}, status: 200}, compactResult{}, nil
-	}
-	if local == "" && (err != nil && strings.HasSuffix(err.Error(), errEndedShort.Error()) || summaryEndedShort(rec)) {
-		// nobody left, and the last one's stream broke off before its end
-		// (#2274): the words before the cut are no summary, and Codex,
-		// told a 502, asked the same huge summary over, three times, until
-		// the guard held it and the conversation could neither compact nor
-		// go on (#3526). A translated reply that stopped short comes as a
-		// 502 saying so (summaryEndedShort), the same cut. The summary is
-		// magpie's own, as when no model can be asked at all; the summary
-		// as text isn't tried, the cut was in what the model wrote, not in
-		// what it was asked
-		compactLocally()
-	}
-	if rec.status >= 400 {
-		// said as the compaction's failure, with who answered it: a bare
-		// "Fake: 502 Bad Gateway" read as Codex's own, and a body with
-		// nothing in it as "Unknown error" (outrageous_piglet on Discord);
-		// the vendor's code, param and Retry-After go with it
-		who, msg := compactFailure(body, rec)
-		s.compactFails.failed(key, rec.status, msg)
-		for k, vs := range rec.header {
-			if k != "Content-Length" && k != "Content-Type" {
-				w.Header()[k] = vs
-			}
-		}
-		writeVendorError(w, provider.Responses, rec.status, compactFailed(who, rec.status, msg), rec.body.Bytes())
+	budget, stop := context.WithTimeoutCause(client, compactWithin, sideTimedOut{"compaction summary", compactWithin})
+	defer stop()
+	rec := &recorder{header: http.Header{}, status: 200}
+	s.serve(rec, askCompaction(askWhole(r.WithContext(budget))), provider.Responses, body)
+	if client.Err() != nil {
 		return
 	}
-	if err == nil && local == "" && res.Status == "incomplete" {
+	if timeout, ok := sideTimeout(budget); ok {
+		writeError(w, provider.Responses, http.StatusGatewayTimeout, "compaction: "+timeout.Error())
+		return
+	}
+	if rec.status >= 400 {
+		copyErrorHeaders(w.Header(), rec.header)
+		if ct := rec.header.Get("Content-Type"); ct != "" {
+			w.Header().Set("Content-Type", ct)
+		}
+		w.WriteHeader(rec.status)
+		w.Write(rec.body.Bytes())
+		return
+	}
+	res, err := compactReply(rec.body.Bytes())
+	if t := bytes.TrimSpace(rec.body.Bytes()); err == nil && res.Status == "" && (len(t) == 0 || t[0] != '{') {
+		err = errEndedShort
+	}
+	if err == nil && res.Status == "incomplete" {
 		// cut short — its output limit — it's no summary (#2274)
 		why := "unknown"
 		var d struct {
@@ -4325,85 +3177,21 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 		}
 		err = fmt.Errorf("%s (%s)", incompleteReply, why)
 	}
-	if err != nil && prev {
-		who, _ := compactFailure(body, rec)
-		log.Printf("codex compaction: %s: %v on the model the thread is leaving; compacting locally", who, err)
-		local, err = localSummary(body, who+": "+err.Error()), nil
-	}
 	if err != nil {
-		who, _ := compactFailure(body, rec)
-		msg := "compaction: " + who + ": " + err.Error() + ", so there is no summary"
-		s.compactFails.failed(key, http.StatusBadGateway, err.Error())
-		writeError(w, provider.Responses, 502, msg)
+		writeError(w, provider.Responses, http.StatusBadGateway, "compaction: "+err.Error())
 		return
 	}
-	if local == "" && strings.TrimSpace(res.summary()) == "" && calledTool(res.Output) {
-		// a model deep in a conversation of tool calls goes on calling
-		// them, offered none or not: DeepSeek through a group answered the
-		// summary request with reasoning and an exec_command call, 3 times
-		// in a row (Lucy on Discord, auto-deepseek-v4-1-flash). Whatever
-		// let it — an upstream that reads calls out of its text with no
-		// tools offered, a history tool declared as a stub that it calls
-		// anyway — the history's calls are what it follows. Asked again
-		// with the conversation as text, there's no exchange of calls to
-		// go on with; when it still writes no summary, magpie compacts
-		// without a model, so Codex goes on rather than failing over and
-		// over
-		who, _ := compactFailure(body, rec)
-		called := answeredWith(res.Output)
-		log.Printf("codex compaction: %s wrote no summary%s; asking again with the conversation as text", who, called)
-		prec, pres, perr := ask(r, plainCompact(body))
-		switch {
-		case late():
-			local = lateSummary()
-		case perr == nil && prec.status < 400 && pres.Status != "incomplete" && strings.TrimSpace(pres.summary()) != "":
-			rec, res = prec, pres
-		default:
-			again := "no summary" + answeredWith(pres.Output)
-			if perr != nil {
-				again = perr.Error()
-			} else if prec.status >= 400 {
-				_, msg := compactFailure(body, prec)
-				again = fmt.Sprintf("%d: %s", prec.status, msg)
-			}
-			log.Printf("codex compaction: %s asked again as text: %s; compacting locally", who, again)
-			local = localSummary(body, who+" wrote no summary"+called+", asked again as text: "+again)
-		}
-	}
-	var sum strings.Builder
-	if local != "" {
-		sum.WriteString(local)
-	} else {
-		sum.WriteString(res.summary())
-	}
-	if strings.TrimSpace(sum.String()) == "" && prev {
-		sum.WriteString(localSummary(body, "the model wrote no summary"+answeredWith(res.Output)))
-	}
-	if strings.TrimSpace(sum.String()) == "" {
-		why := "the model wrote no summary" + answeredWith(res.Output)
-		s.compactFails.failed(key, http.StatusBadGateway, why)
-		writeError(w, provider.Responses, 502, "compaction: "+why)
+	sum := res.summary()
+	if strings.TrimSpace(sum) == "" {
+		writeError(w, provider.Responses, http.StatusBadGateway, "compaction: the model wrote no summary"+answeredWith(res.Output))
 		return
 	}
-	if client.Err() != nil {
-		// Codex left before it was answered: what was made never reaches
-		// it, so the conversation is no shorter and is no success; Codex
-		// asks the same huge summary again (#5275)
-		why := "Codex left before the summary reached it"
-		if local != "" {
-			why += " (MegaPie's own)"
-		}
-		log.Printf("codex compaction: %s: %s", model, why)
-		s.compactFails.failed(key, 499, why)
-		return
-	}
-	s.compactFails.done(key)
 	id := res.ID
 	if id == "" {
 		id = fmt.Sprintf("resp_magpie_%d", time.Now().UnixNano())
 	}
 	item := map[string]any{"type": "compaction", "id": "cmp_" + strings.TrimPrefix(id, "resp_"),
-		"encrypted_content": codexsummary.Encrypted(sum.String())}
+		"encrypted_content": codexsummary.Encrypted(sum)}
 	done := map[string]any{"id": id, "object": "response", "status": "completed", "output": []any{item}}
 	if len(res.Usage) > 0 {
 		done["usage"] = res.Usage
@@ -4424,210 +3212,6 @@ func (s *Server) codexCompact(w http.ResponseWriter, r *http.Request, body []byt
 	if f, ok := w.(http.Flusher); ok {
 		f.Flush()
 	}
-}
-
-// compactFailed is what Codex is told of a summary request that failed:
-// that it was the compaction's, who answered it and what they said —
-// never nothing, which Codex shows as "Unknown error".
-func compactFailed(who string, status int, msg string) string {
-	if strings.TrimSpace(msg) == "" {
-		msg = "nothing more"
-	}
-	return fmt.Sprintf("compaction: %s answered the summary request %d %s: %s", who, status, http.StatusText(status), msg)
-}
-
-// lacksEndpoint is a status saying the provider has no summary request to
-// answer at that address: 404, 405 (a relay that takes GETs there) or 501.
-// The summary is asked again as plain text, and made without a model when
-// that fails too, as for a relay's 404 (#866).
-func lacksEndpoint(status int) bool {
-	return status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented
-}
-
-// summaryEndedShort is a summary ask answered 502 because the reply
-// stopped before its end: a translated one serve held whole and found
-// cut (errEndedShort, #3526, Edward4226's third shape). The words end
-// the vendor's line of the error, before what upstreamTold names it by.
-func summaryEndedShort(rec *recorder) bool {
-	if rec.status != http.StatusBadGateway {
-		return false
-	}
-	line := beforeMagpieSays(provider.APIError(rec.body.Bytes(), ""))
-	line = strings.TrimSuffix(line, " (HTTP 502)")
-	return strings.HasSuffix(line, errEndedShort.Error())
-}
-
-// upstreamFailed is a relay's own word that the provider behind it turned
-// the request away, without saying why: "flyapi: Upstream request failed"
-// came as a 404 (#866), "apex: Upstream request failed" as a 400
-// invalid_request_error (#1511), Open Design's "[code=upstream_error]
-// Provider returned error" as a 400 (vendorUnsaidWords). Codex asking the
-// same relay itself compacts, so the summary request is asked again as
-// text, and compacted without a model when that fails too.
-func upstreamFailed(rec *recorder) bool {
-	return rec.status >= 400 && rec.status < 500 && rec.status != http.StatusUnauthorized &&
-		rec.status != http.StatusForbidden && rec.status != http.StatusTooManyRequests &&
-		(upstreamFailedWords.Match(rec.body.Bytes()) || vendorUnsaidWords.Match(rec.body.Bytes()))
-}
-
-var upstreamFailedWords = lazyre.New(`(?i)upstream request failed`)
-
-// roleRefused is a summary ask a relay turned away in words that may be
-// the role the swap gave it: a relay of the ChatGPT backend takes
-// developer alone, and the summary went to it with the developer messages
-// as system ones (forVendor, #2955), refused "System messages are not
-// allowed" (#5067) as a current sub2api passes it on, or "Upstream request
-// failed" as an older one words every refusal (upstreamFailed) — as a 4xx,
-// or as an error event in the summary's 200 stream, which had counted
-// toward the guard without either retry. The summary is asked again the
-// way the turns go (askAsSent), and as text when that is refused too.
-func roleRefused(rec *recorder, err error) bool {
-	if rec.status >= 400 {
-		return upstreamFailed(rec) || rec.status == http.StatusBadRequest && systemRefusedWords.Match(rec.body.Bytes())
-	}
-	return err != nil && (systemRefusedWords.MatchString(err.Error()) || upstreamFailedWords.MatchString(err.Error()) || vendorUnsaidWords.MatchString(err.Error()))
-}
-
-var systemRefusedWords = lazyre.New(`(?i)system messages are not allowed`)
-
-// summaryTooLarge is a summary request refused for its size: past the
-// vendor's byte cap (413; DeepSeek's "Failed to buffer the request body:
-// length limit exceeded", celestial_eagle_99230 on Discord), past the
-// model's window (overflowed), or a vendor's input-length 400/422 such as
-// "Check the input length and parameters" (AGI_on_the_way on X, a 900k-token
-// persistent Codex session). Codex's remote compaction asks nothing smaller
-// after either (it trims only by its token estimate against the catalog's
-// window, and a 1M window holds more bytes than the cap takes), so told
-// of it, Codex could neither compact nor go on. The summary is asked
-// again as text, its images left out and long outputs cut
-// (plainCompact), and compacted without a model when that is refused
-// too.
-func summaryTooLarge(rec *recorder) bool {
-	if rec.status == http.StatusRequestEntityTooLarge {
-		return true
-	}
-	if rec.status != http.StatusBadRequest && rec.status != http.StatusUnprocessableEntity {
-		return false
-	}
-	words := wordsOf(rec.body.Bytes())
-	return overflowed(rec.status, words) || summaryInputLengthWords.Match(words)
-}
-
-var summaryInputLengthWords = lazyre.New(`(?i)\b(?:check (?:the )?)?input length\b|request (?:body |payload )?(?:is )?too large|payload too large|entity too large|body too large`)
-
-// summaryConnResetMin is the smallest summary request body that falls back to
-// plainCompact when the upstream or proxy drops the connection mid-flight.
-// Small requests experiencing a transient network blip stay 502 so Codex can
-// retry them without degrading to a lossy local summary.
-const summaryConnResetMin = 256 << 10
-
-// summaryResetWords matches a confirmed TCP/socket drop or reset (not an
-// offline host or refused port), as a proxy or upstream closes a connection
-// carrying a multi-megabyte compaction payload (AGI_on_the_way on X: 900k-token
-// persistent session hitting ECONNRESET and deadlocking the thread).
-var summaryResetWords = lazyre.New(`(?i)\b(?:ECONNRESET|ECONNABORTED|EPIPE|ConnectionClosed)\b|connection (?:was )?(?:reset|aborted|closed)|forcibly closed|broken pipe|unexpected EOF|http2: (?:client connection lost|client connection force closed|server sent GOAWAY)`)
-
-// summaryConnReset is a large summary request whose connection was reset or
-// closed unexpectedly while sending or waiting for the summary.
-func summaryConnReset(body []byte, rec *recorder, err error) bool {
-	if len(body) < summaryConnResetMin {
-		return false
-	}
-	if rec.status == http.StatusBadGateway {
-		return summaryResetWords.Match(wordsOf(rec.body.Bytes()))
-	}
-	return err != nil && summaryResetWords.MatchString(err.Error())
-}
-
-func summaryTurnLimited(status int, body []byte) bool {
-	return status == http.StatusBadRequest && topGet(body, "error").Get("code").String() == "session_turn_limit_exceeded"
-}
-
-// itemNotFound is a 400 refusing an item of the input by its id, as Azure
-// OpenAI's and OpenAI's API answer one they never stored ("Item with id
-// 'rs_…' not found", #1008), which a relay in front of them passes on.
-func itemNotFound(rec *recorder) bool {
-	b := rec.body.Bytes()
-	return rec.status == http.StatusBadRequest && unreadableItem.Match(b) && bodyHas(bytes.ToLower(b), "not found")
-}
-
-// inputKindRefused is a summary request turned away for a kind of item in
-// its input the provider doesn't take, whatever else the conversation
-// holds: Command Code's /responses takes messages, function calls, their
-// outputs and reasoning, and answers anything else 400
-// "unsupported_input_item" with param "input" (#5181, Edward4226; #5259,
-// Mmx233, a Codex subagent's history), and Grok's backend an
-// agent_message 422 "unknown item type", and a local Qwen server's
-// Responses API 400 "Unsupported input item: agent_message" (cyberestro
-// on X). It comes as that status, as
-// another magpie's message in front of it ("Remote magpie: Command Code:
-// {…}", a 400 or its 502), or as an error event in the summary's stream.
-// hy4-openai says the kinds it does take, 400 "input[261].type must be one
-// of: message, function_call, …", with another code and no param, for the
-// custom_tool_call items a compaction after apply_patch replays (#8008).
-// The conversation as text is messages alone, which it takes. A refusal
-// of the key or account (401, 403, 429) is no such answer.
-func inputKindRefused(rec *recorder, err error) bool {
-	return inputRefusal(rec, err) && inputKindWords.Match(rec.body.Bytes())
-}
-
-// inputRefusal is whether a summary request's failure came the ways a
-// refusal of its input does, whatever it said (inputKindRefused).
-func inputRefusal(rec *recorder, err error) bool {
-	switch rec.status {
-	case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusBadGateway:
-		return true
-	}
-	return err != nil && rec.status < 400
-}
-
-// inputUnnamedRefused is Command Code turning a summary request's input
-// away without a word of which item it was (unnamedInput, #5181). It comes
-// the ways inputKindRefused does, and is asked again only where the
-// conversation as text is another request, one with an item in it that
-// isn't a message, and there is something in it to summarise.
-func inputUnnamedRefused(body []byte, rec *recorder, err error) bool {
-	if !inputRefusal(rec, err) || !unnamedInput(rec.body.Bytes()) {
-		return false
-	}
-	_, items := compactItems(body)
-	other, said := false, false
-	for _, it := range items {
-		if k, _ := it["type"].(string); k != "" && k != "message" {
-			other = true
-		}
-		if _, s := itemText(it); s != codexCompactPrompt && strings.TrimSpace(s) != "" {
-			said = true
-		}
-	}
-	return other && said
-}
-
-var inputKindWords = lazyre.New(`(?i)unsupported[ _]input[ _]item|unknown item type|input items? of type\s+['"][^'"]+['"]\s+(?:is|are)\s+not supported|invalid value:\s*'[^']+'\.?\s*supported values are:\s*(?:'[^']+'\s*,\s*)*(?:and\s+)?'message'|\binput\[\d+\]\.type must be one of\b`)
-
-// compactFailure names who answered a summary request with a failure — the
-// provider, the model and the provider's base URL — and what it said.
-func compactFailure(body []byte, rec *recorder) (who, msg string) {
-	model := modelOf(body)
-	who = cmp.Or(rec.header.Get(providerHeader), strings.SplitN(model, "/", 2)[0]) +
-		" (" + cmp.Or(rec.header.Get(modelHeader), model)
-	if p, _, ok := provider.Resolve(model); ok {
-		if u := cmp.Or(p.Base(provider.Responses), p.Base(provider.Chat), p.Base(provider.Anthropic)); u != "" {
-			who += ", " + u
-		}
-	}
-	return who + ")", provider.APIError(rec.body.Bytes(), http.StatusText(rec.status))
-}
-
-// compactItems is a summary request and its input's items.
-func compactItems(body []byte) (map[string]json.RawMessage, []map[string]any) {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return nil, nil
-	}
-	var items []map[string]any
-	json.Unmarshal(q["input"], &items)
-	return q, items
 }
 
 // itemText is what an input item says, as text: a message's text parts, a
@@ -4670,114 +3254,9 @@ func itemText(it map[string]any) (role, text string) {
 	return "", ""
 }
 
-// plainCompact is a summary request with the conversation in it as text, in
-// one user message, and Codex's request to summarise it after: no item ids,
-// sealed reasoning or calls a provider may look up and not find.
-func plainCompact(body []byte) []byte {
-	q, items := compactItems(body)
-	if q == nil {
-		return body
-	}
-	var b strings.Builder
-	for _, it := range items {
-		role, text := itemText(it)
-		if strings.TrimSpace(text) == "" || text == codexCompactPrompt {
-			continue
-		}
-		fmt.Fprintf(&b, "[%s]\n%s\n\n", role, text)
-	}
-	t := b.String()
-	if len(t) > plainCompactMax {
-		t = "…\n" + t[len(t)-plainCompactMax:]
-	}
-	q["input"], _ = json.Marshal([]map[string]any{
-		userMessage("This is the conversation so far:\n\n" + t),
-		userMessage(codexCompactPrompt),
-	})
-	delete(q, "previous_response_id")
-	nb, err := marshalJSON(q)
-	if err != nil {
-		return body
-	}
-	return nb
-}
-
 // plainCompactMax bounds the conversation's text a plain summary request
 // carries; the oldest of it is left out.
 const plainCompactMax = 400_000
-
-// localSummaryMax bounds the user's messages a local summary keeps, the
-// latest of them, as Codex's own compaction does.
-const localSummaryMax = 80_000
-
-// localSummary is a summary made without a model: what the user asked (the
-// summaries before this one with it), the latest of it kept, and the last
-// reply.
-func localSummary(body []byte, why string) string {
-	_, items := compactItems(body)
-	var asked []string
-	last := ""
-	for _, it := range items {
-		role, text := itemText(it)
-		if role == "user" {
-			text = itemUserWords(it, text)
-		}
-		text = strings.TrimSpace(text)
-		switch {
-		case text == "" || text == codexCompactPrompt:
-		case role == "user":
-			asked = append(asked, text)
-		case role == "assistant":
-			last = text
-		}
-	}
-	from, n := len(asked), 0
-	for from > 0 && n+len(asked[from-1]) <= localSummaryMax {
-		from--
-		n += len(asked[from])
-	}
-	var b strings.Builder
-	b.WriteString("MegaPie compacted this conversation without a model (" + why + "), so this is no summary: it is what the user asked")
-	if from > 0 {
-		fmt.Fprintf(&b, " (the latest %d of %d messages)", len(asked)-from, len(asked))
-	}
-	b.WriteString(" and the last reply. Look at the workspace for where the work stands before going on.\n\n## The user's messages\n")
-	for _, a := range asked[from:] {
-		b.WriteString("\n" + a + "\n")
-	}
-	if last != "" {
-		b.WriteString("\n## The last reply\n\n" + last + "\n")
-	}
-	return b.String()
-}
-
-// itemUserWords is what the user said in a user message, part by part
-// (userWords): the context Codex puts in as the user (AGENTS.md, the
-// environment, a turn aborted) is left out, as Codex's own local
-// compaction leaves it out (collect_user_messages) and puts it back after
-// the compaction; a summary holding it carries it twice, and a large
-// AGENTS.md takes the room of what the user asked (plugins#1414). A
-// summary before this one is kept. A subagent's task, an agent_message,
-// is kept as it is.
-func itemUserWords(it map[string]any, text string) string {
-	if s, _ := it["type"].(string); s != "message" && s != "" {
-		return text
-	}
-	ps, ok := it["content"].([]any)
-	if !ok {
-		return userWords(text)
-	}
-	var said []string
-	for _, p := range ps {
-		m, _ := p.(map[string]any)
-		if t, _ := m["text"].(string); t != "" {
-			if w := userWords(t); w != "" {
-				said = append(said, w)
-			}
-		}
-	}
-	return strings.Join(said, "\n")
-}
 
 type compactOutput struct {
 	Type      string `json:"type"`
@@ -4815,12 +3294,6 @@ func (res compactResult) summary() string {
 		}
 	}
 	return b.String()
-}
-
-// calledTool is whether a summary reply called a tool: a function_call,
-// custom_tool_call, tool_search_call, a hosted tool's call.
-func calledTool(out []compactOutput) bool {
-	return slices.ContainsFunc(out, func(o compactOutput) bool { return strings.HasSuffix(o.Type, "_call") })
 }
 
 // answeredWith says what a summary reply without a summary held instead

@@ -81,15 +81,15 @@ func plainOpenInTray(showMain, plain bool, s settings.Settings) bool {
 var Started func()
 
 type host struct {
-	tray                       *mygo.Tray
-	panel                      *mygo.Window
-	tab, period, metric, split int
-	placer                     compositor.Panel
-	lastClick                  time.Time
-	browserLink                func(string) (string, error)
-	query                      string
-	ready                      chan struct{}
-	quitAt                     atomic.Int64
+	tray                  *mygo.Tray
+	panel                 *mygo.Window
+	period, metric, split int
+	placer                compositor.Panel
+	lastClick             time.Time
+	browserLink           func(string) (string, error)
+	query                 string
+	ready                 chan struct{}
+	quitAt                atomic.Int64
 
 	flapping, birdActive atomic.Bool
 	birdBeat             atomic.Pointer[[]byte]
@@ -188,7 +188,7 @@ func (h *host) second(args []string, _ string) {
 		h.openLink(link)
 	case slices.Equal(args, []string{"tray"}):
 	case slices.Equal(args, []string{"panel"}):
-		h.togglePanel("")
+		h.togglePanel()
 	case slices.Equal(args, shortcut.UninstallArgs):
 		h.ShowMain(gui.UninstallView)
 	case len(args) == 2 && (args[0] == "gui" || args[0] == "app"):
@@ -273,7 +273,7 @@ func Run(version string, showMain bool, link string) error {
 		} else if OpenUninstall {
 			h.ShowMain(gui.UninstallView)
 		} else if OpenPanel {
-			h.togglePanel("")
+			h.togglePanel()
 		} else if showMain && !plainOpenInTray(showMain, PlainOpen, settings.Shared()) {
 			h.ShowMain(gui.ArgView(OpenView))
 		}
@@ -310,7 +310,7 @@ func (h *host) menu(version string) *mygo.Menu {
 	}
 	return mygo.NewMenu([]*mygo.MenuItem{
 		item(labels.Open, func() { h.ShowMain("") }),
-		item(word("Quick panel"), func() { h.togglePanel("") }),
+		item(word("Quick panel"), h.togglePanel),
 		item(labels.Pause, h.pause),
 		mygo.Separator(),
 		{Label: labels.Version, Disabled: true},
@@ -328,7 +328,7 @@ func (h *host) startTray(version string) error {
 		return fmt.Errorf("tray: %w", err)
 	}
 	h.tray.SetVisible(true)
-	h.tray.OnClick(func() { h.click("") })
+	h.tray.OnClick(h.click)
 	updateMenu := func() {
 		if runtime.GOOS == "linux" {
 			h.tray.SetMenu(h.menu(version))
@@ -343,7 +343,6 @@ func (h *host) startTray(version string) error {
 			h.tray.PopUpMenu()
 		})
 	}
-	trayOwnClicks()
 	refresh := h.watchTrayUsage()
 	unobserve := gui.ObserveTray(gui.TrayEvents{
 		Menu: updateMenu, Fonts: h.HidePanel, Activity: func() { go h.followTrayBusy() }, Usage: refresh,
@@ -356,7 +355,7 @@ func (h *host) startTray(version string) error {
 	return nil
 }
 
-func (h *host) click(card string) {
+func (h *host) click() {
 	if cmdClick() {
 		return
 	}
@@ -367,14 +366,10 @@ func (h *host) click(card string) {
 	double := trayDoubleClicks(runtime.GOOS) && now.Sub(h.lastClick) < 500*time.Millisecond
 	h.lastClick = now
 	if settings.Shared().Tray == "window" || double {
-		if card != "" {
-			h.ShowMain(gui.QuotaView(card))
-		} else {
-			h.ShowMain("")
-		}
+		h.ShowMain("routing")
 		return
 	}
-	h.togglePanel(card)
+	h.togglePanel()
 }
 
 // flap plays trayFlap on the tray icon, a frame every 30ms as they were

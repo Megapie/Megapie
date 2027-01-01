@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 // hubStream opens the hub's event stream at srv as an MCP client does
@@ -135,5 +138,52 @@ func TestHubEventsGuarded(t *testing.T) {
 	w := hubPost(h, "claude", here, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"magpie","version":"1"}}}`)
 	if !strings.Contains(w.Body.String(), `"tools":{"listChanged":true}`) {
 		t.Errorf("initialize: %s", w.Body)
+	}
+}
+
+func TestHubEventsEndWithAccess(t *testing.T) {
+	for _, tc := range []string{"sharing off", "rotate-key", "mcp-key", "access-key"} {
+		t.Run(tc, func(t *testing.T) {
+			fresh(t)
+			keys, secrets := newCaller(t, "Remote hub")
+			key := keys[0].ID
+			if _, err := access.Update("mcp-key", access.Change{Key: key, MCP: []string{"docs"}}); err != nil {
+				t.Fatal(err)
+			}
+			f := &fakeHub{on: true, version: "1", updates: make(chan struct{}, 1)}
+			srv := httptest.NewServer(lanGuard(withHub(f).Handler()))
+			t.Cleanup(srv.Close)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, "GET", srv.URL+HubMCPAll, nil)
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set("X-Forwarded-For", "203.0.113.9")
+			req.Header.Set("Authorization", "Bearer "+secrets[0])
+			res, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if res.StatusCode != 200 {
+				t.Fatal(res.Status)
+			}
+			sc := bufio.NewScanner(res.Body)
+			if !sc.Scan() || sc.Text() != ": MegaPie" || !sc.Scan() || sc.Text() != "" {
+				t.Fatalf("stream did not open: %q %v", sc.Text(), sc.Err())
+			}
+			if tc == "sharing off" {
+				err = settings.Edit(func(s *settings.Settings) error { s.LAN = false; return nil })
+			} else {
+				_, err = access.Update(tc, access.Change{Key: key, ReadOnly: true})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.setVersion("2")
+			f.updates <- struct{}{}
+			if sc.Scan() || sc.Err() != nil {
+				t.Fatalf("want EOF after access changed, got %q %v", sc.Text(), sc.Err())
+			}
+		})
 	}
 }

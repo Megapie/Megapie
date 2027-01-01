@@ -41,42 +41,35 @@ func mixedGroup(t *testing.T, status int, body string) (*Server, *atomic.Int32, 
 		io.WriteString(w, `{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"from other"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`)
 	}))
 	t.Cleanup(up.Close)
-	if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Models: []string{"m"}, Chat: up.URL + "/v1", Key: "k"}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "other", Name: "Other", Models: []string{"fake-1"}, Chat: up.URL + "/v1", Key: "k"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "Mixed", Members: []string{pid + "/fake-1", "other/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "fake-1", pid+"/fake-1", "other/fake-1")
 	return New(), &plugin, &other
 }
 
-const mixedAsk = `{"model":"group/mixed","messages":[{"role":"user","content":"hi"}]}`
+const mixedAsk = `{"model":"auto/fake-1","messages":[{"role":"user","content":"hi"}]}`
 
-// A plugin's refusal said as magpie's content_filter convention goes to
-// the group's member on another provider, which answers; the plugin's
-// provider is asked once and rests for nothing.
-func TestPluginContentFilterGoesToAnotherProvider(t *testing.T) {
+func TestPluginContentFilterStopsOnItsOriginalProvider(t *testing.T) {
 	s, plugin, other := mixedGroup(t, http.StatusBadRequest, qoderBlocked)
 	status, got := sendTo(s, "/v1/chat/completions", mixedAsk)
-	if status != http.StatusOK || !strings.Contains(got, "from other") {
+	if status != 400 || got != qoderBlocked {
 		t.Fatalf("status %d: %s", status, got)
 	}
-	if plugin.Load() != 1 || other.Load() != 1 {
-		t.Fatalf("the plugin was asked %d times, the other provider %d; want 1 and 1", plugin.Load(), other.Load())
+	if plugin.Load() != 1 || other.Load() != 0 {
+		t.Fatalf("the plugin was asked %d times, the other provider %d; want 1 and 0", plugin.Load(), other.Load())
 	}
 	route := lastRoute(s)
-	if len(route.Tries) != 2 || route.Tries[0].Fail != failRefused || route.Tries[0].Rest != nil || route.Tries[1].Status != http.StatusOK {
+	if len(route.Tries) != 1 || route.Tries[0].Status != 400 || route.Tries[0].Fail != failRefused || route.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", route.Tries)
 	}
 }
 
-// With Settings' RefusalRetries at 0 the refusal is the answer: the other
-// provider isn't asked.
-func TestPluginContentFilterHonorsZeroRetries(t *testing.T) {
+func TestPluginContentFilterIgnoresLegacyRetries(t *testing.T) {
 	s, plugin, other := mixedGroup(t, http.StatusBadRequest, qoderBlocked)
-	refusalRetries(t, 0)
+	refusalRetries(t, 5)
 	status, got := sendTo(s, "/v1/chat/completions", mixedAsk)
-	if status != refusedStatus || !strings.Contains(got, "Session blocked") {
+	if status != 400 || got != qoderBlocked || !strings.Contains(got, "Session blocked") {
 		t.Fatalf("status %d: %s", status, got)
 	}
 	if plugin.Load() != 1 || other.Load() != 0 {
@@ -92,8 +85,8 @@ func TestPluginContentFilterHonorsZeroRetries(t *testing.T) {
 // may mean otherwise. The group ends at it, as pedh's did on 0.2.71.
 func TestPluginBare406IsNoRefusal(t *testing.T) {
 	s, plugin, other := mixedGroup(t, http.StatusNotAcceptable, qoderBlockedBefore)
-	status, _ := sendTo(s, "/v1/chat/completions", mixedAsk)
-	if status != http.StatusNotAcceptable || plugin.Load() != 1 || other.Load() != 0 {
+	status, got := sendTo(s, "/v1/chat/completions", mixedAsk)
+	if status != http.StatusNotAcceptable || got != qoderBlockedBefore || plugin.Load() != 1 || other.Load() != 0 {
 		t.Fatalf("status %d, the plugin asked %d times, the other provider %d", status, plugin.Load(), other.Load())
 	}
 }

@@ -31,13 +31,6 @@ func reviewedTextReply(review string) string {
 		`event: message_stop`+"\n"+`data: {"type":"message_stop"}`)
 }
 
-// A reply Anthropic reviewed for Claude Code's auto mode reaches it as it
-// came: no call is made out of its text, whose id the review never
-// judged and Claude Code could match to no verdict (xybio on Discord:
-// "this session isn't eligible because your requests go through
-// 127.0.0.1:3425"), and its stop_reason and safeguard_results are as they
-// were. The same reply without results still has its written call made
-// (packinggoodsllc_07668, textcalls_anthropic.go).
 func TestAutoModeReviewedReplyMakesNoCall(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -71,6 +64,7 @@ func TestAutoModeReviewedReplyMakesNoCall(t *testing.T) {
 	var got struct {
 		Content []struct {
 			Type string `json:"type"`
+			Text string `json:"text"`
 		} `json:"content"`
 		StopReason string          `json:"stop_reason"`
 		Results    json.RawMessage `json:"safeguard_results"`
@@ -78,14 +72,15 @@ func TestAutoModeReviewedReplyMakesNoCall(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("%v: %s", err, rec.Body)
 	}
-	if len(got.Content) != 1 || got.Content[0].Type != "text" || got.StopReason != "end_turn" || !sameReview(got.Results, []byte(reviewed)) {
+	if len(got.Content) != 1 || got.Content[0].Type != "text" || got.Content[0].Text != "I'd run it like this: "+writtenBash || got.StopReason != "end_turn" || !sameReview(got.Results, []byte(reviewed)) {
 		t.Errorf("reviewed whole reply changed: %s", rec.Body)
 	}
 
-	// no review: the written call is made, as for any relayed reply
 	f.reply, f.ctype = reviewedTextReply(""), ""
 	rec = askReview(t, New(), "/v1/messages?beta=true", reviewAsk("ant/claude-sonnet-5"))
-	if raw := rec.Body.String(); !strings.Contains(raw, `"tool_use"`) || !strings.Contains(raw, `"stop_reason":"tool_use"`) {
-		t.Errorf("unreviewed stream had no call made:\n%s", raw)
+	raw = rec.Body.String()
+	text, names, _, stop = anthropicRead(t, raw)
+	if rec.Code != 200 || reviewIn(t, raw) != "" || len(names) != 0 || stop != "end_turn" || text != "I'd run it like this: "+writtenBash {
+		t.Errorf("unreviewed stream changed: %d %s", rec.Code, raw)
 	}
 }

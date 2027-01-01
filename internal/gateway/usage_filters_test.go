@@ -61,6 +61,9 @@ func TestUsageFiltersCombine(t *testing.T) {
 		{"callerKey=" + a + "&agent=Infinitary&model=m1", 1, 100, 1, 1},
 		{"agent=Infinitary&agent=codex&callerKey=" + a, 3, 117, 2, 1},
 		{"agent=codex&callerKey=" + b, 0, 0, 0, 0},
+		// a model as the summary's models are named
+		{"model=relay/m2", 1, 10, 1, 1},
+		{"model=relay/m2&model=elsewhere/m1", 1, 10, 1, 1},
 		{"callerKey=none", 0, 0, 0, 0},
 		// a narrowed summary leaves the cached whole one as it was
 		{"", 6, 1125, 2, 3},

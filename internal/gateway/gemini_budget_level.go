@@ -7,18 +7,9 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/catalog"
-	"github.com/yetone/magpie/internal/lazyre"
+
 	"github.com/yetone/magpie/internal/provider"
 )
-
-// budgetRefusal is a Gemini 4's 400 for a thinkingBudget, on Vertex AI and
-// Google AI Studio alike: "Thinking budget is not supported for this
-// model. Use thinking level instead." (#2083, #9964).
-var budgetRefusal = lazyre.New(`(?i)thinking[ _]?budget is not supported`)
-
-// budgetRefused is the fits key of a model that turned a thinkingBudget
-// away: from then on it is asked a level from the start.
-func budgetRefused(model string) string { return "thinking budget\x00" + model }
 
 // geminiBudgetAsLevel asks a Gemini 4 or later model on Gemini's own API
 // (Vertex AI, Google AI Studio, a custom provider's Gemini URL) for a

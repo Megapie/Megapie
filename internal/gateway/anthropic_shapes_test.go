@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -60,12 +61,22 @@ func (v *strictRelay) all() []map[string]any {
 	return slices.Clone(v.bodies)
 }
 
-// Keenc on Discord: Claude Code 2.1.288 through magpie to a relay got
-// "thinking.adaptive.display: Input should be 'summarized', 'omitted'" (its
-// display "updates") and "messages.1.output_config: Extra inputs are not
-// permitted" (a turn's effort on a system message). magpie asks the relay
-// again without them, and from then on sends it none; the request's own
-// effort and a system message's text stay.
+func checkMessageShape(t *testing.T, body string, sent []map[string]any, turn int) {
+	t.Helper()
+	if len(sent) != turn {
+		t.Fatalf("after %d turns: %d requests", turn, len(sent))
+	}
+	var want map[string]any
+	if err := json.Unmarshal([]byte(body), &want); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"messages", "system", "output_config", "thinking"} {
+		if got := sent[turn-1][key]; !reflect.DeepEqual(got, want[key]) {
+			t.Errorf("%s changed: got %v, want %v", key, got, want[key])
+		}
+	}
+}
+
 func TestRelayRefusingClaudeCodesNewShapes(t *testing.T) {
 	fresh(t)
 	up := &strictRelay{}
@@ -85,56 +96,13 @@ func TestRelayRefusingClaudeCodesNewShapes(t *testing.T) {
 		`{"role":"assistant","content":[{"type":"text","text":"pong"}]},` +
 		`{"role":"user","content":[{"type":"text","text":"again"}]},` +
 		`{"role":"system","content":[],"output_config":{"effort":"low"}}]}`
-	check := func(t *testing.T, got map[string]any) {
-		t.Helper()
-		if th, _ := json.Marshal(got["thinking"]); string(th) != `{"type":"adaptive"}` {
-			t.Errorf("thinking = %s, want display left out", th)
-		}
-		if oc, _ := json.Marshal(got["output_config"]); string(oc) != `{"effort":"low"}` {
-			t.Errorf("output_config = %s, want the request's own", oc)
-		}
-		msgs, _ := got["messages"].([]any)
-		var roles []string
-		for _, x := range msgs {
-			m := x.(map[string]any)
-			roles = append(roles, m["role"].(string))
-			if _, ok := m["output_config"]; ok {
-				t.Errorf("a message kept its output_config: %v", m)
-			}
-		}
-		if r := strings.Join(roles, ","); r != "user,system,assistant,user" {
-			t.Errorf("roles = %s, want the empty system message dropped and the environment kept", r)
-		}
-		if c, _ := msgs[1].(map[string]any)["content"].([]any); len(c) != 1 || c[0].(map[string]any)["text"] != "# Environment <cwd>" {
-			t.Errorf("system message content = %v", c)
-		}
+	s := New()
+	for turn := 1; turn <= 2; turn++ {
+		code, out := postTo(t, s, "/v1/messages", body)
+		checkReply(t, code, out, 400, "thinking.adaptive.display")
+		checkReply(t, code, out, 400, "messages.1.output_config")
+		checkMessageShape(t, body, up.all(), turn)
 	}
-
-	h := New().Handler() // one gateway, which learns
-	post := func(body string) (int, string) {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-		return rec.Code, rec.Body.String()
-	}
-	code, out := post(body)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) < 2 {
-		t.Fatalf("relay asked %d times, want again after its 400", len(sent))
-	}
-	check(t, sent[len(sent)-1])
-
-	// learned: the next request goes as the relay takes it, the first time
-	n := len(sent)
-	if code, out = post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if sent = up.all(); len(sent) != n+1 {
-		t.Fatalf("relay asked %d more times, want once", len(sent)-n)
-	}
-	check(t, sent[len(sent)-1])
 }
 
 // A provider that takes them (Anthropic's own API, a relay passing them
@@ -240,12 +208,7 @@ func (v *commandCodeAPI) all() []map[string]any {
 	return slices.Clone(v.bodies)
 }
 
-// #1407: Command Code answered Claude Code's system message inside messages
-// with 400 "Invalid input at messages.1.role". magpie asks again with its
-// text at the end of the top-level system (one after the first reply said
-// where it stood) and an empty one (a turn's effort alone) left out, and
-// sends it that way from then on.
-func TestSystemMessageRefusedGoesOnTop(t *testing.T) {
+func TestSystemMessageRefusalPreservesPosition(t *testing.T) {
 	fresh(t)
 	up := &commandCodeAPI{}
 	srv := httptest.NewServer(up)
@@ -254,22 +217,13 @@ func TestSystemMessageRefusedGoesOnTop(t *testing.T) {
 		Models: []string{"claude-sonnet-5-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
-	post := func(body string) (int, string) {
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-		return rec.Code, rec.Body.String()
+	s := New()
+	post := func(turn int, body string) {
+		code, out := postTo(t, s, "/v1/messages", body)
+		checkReply(t, code, out, 400, "Invalid input at messages.1.role")
+		checkMessageShape(t, body, up.all(), turn)
 	}
-	roles := func(got map[string]any) string {
-		var rs []string
-		for _, x := range got["messages"].([]any) {
-			rs = append(rs, x.(map[string]any)["role"].(string))
-		}
-		return strings.Join(rs, ",")
-	}
-
-	// the issue's request, byte for byte but the model's provider
-	code, out := post(`{
+	post(1, `{
     "model": "commandcode/claude-sonnet-5-5",
     "max_tokens": 32,
     "messages": [
@@ -278,60 +232,15 @@ func TestSystemMessageRefusedGoesOnTop(t *testing.T) {
       {"role": "user", "content": "Reply OK."}
     ]
   }`)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) != 2 {
-		t.Fatalf("Command Code asked %d times, want again once after its 400", len(sent))
-	}
-	got := sent[1]
-	if r := roles(got); r != "user,user" {
-		t.Errorf("roles = %s, want the system message out of messages", r)
-	}
-	if sys, _ := json.Marshal(got["system"]); string(sys) != `[{"text":"Use concise answers.","type":"text"}]` {
-		t.Errorf("system = %s, want the system message's text", sys)
-	}
-
-	// learned: Claude Code's own shape (a top-level system, the turn's
-	// effort on an empty system message, the issue's other row) goes as
-	// Command Code takes it the first time
-	n := len(sent)
-	code, out = post(`{"model":"commandcode/claude-sonnet-5-5","max_tokens":32,` +
-		`"system":[{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],"messages":[` +
-		`{"role":"user","content":"Say OK."},` +
-		`{"role":"system","content":[],"output_config":{"effort":"high"}},` +
-		`{"role":"assistant","content":[{"type":"text","text":"OK."}]},` +
-		`{"role":"user","content":"Reply OK."},` +
+	post(2, `{"model":"commandcode/claude-sonnet-5-5","max_tokens":32,`+
+		`"system":[{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],"messages":[`+
+		`{"role":"user","content":"Say OK."},`+
+		`{"role":"system","content":[],"output_config":{"effort":"high"}},`+
+		`{"role":"assistant","content":[{"type":"text","text":"OK."}]},`+
+		`{"role":"user","content":"Reply OK."},`+
 		`{"role":"system","content":[{"type":"text","text":"# Environment <cwd>"}]}]}`)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if sent = up.all(); len(sent) != n+1 {
-		t.Fatalf("Command Code asked %d more times, want once", len(sent)-n)
-	}
-	got = sent[n]
-	if r := roles(got); r != "user,assistant,user" {
-		t.Errorf("roles = %s", r)
-	}
-	if sys, _ := marshalPlain(got["system"]); string(sys) != `[{"cache_control":{"type":"ephemeral"},"text":"You are Claude Code.","type":"text"}]` {
-		t.Errorf("system = %s, want the agent's own alone", sys)
-	}
-	// after the first reply, a system message stays where it stood
-	last, _ := marshalPlain(got["messages"].([]any)[2])
-	if string(last) != `{"content":[{"text":"Reply OK.","type":"text"},{"text":"<system-reminder>\n# Environment <cwd>\n</system-reminder>","type":"text"}],"role":"user"}` {
-		t.Errorf("last message = %s, want the system message's text said after the prompt", last)
-	}
 }
 
-// diufantu on Discord: Claude Code adds "<total_tokens>N tokens left
-// </total_tokens>" as a system message after every result and prompt, and
-// keeps the old ones in later turns. Sent on top, each turn's new one went
-// at the end of the system, so the system changed every turn and nothing
-// of the conversation read from the cache (0.9%; 222,282 of 222,285 with
-// the notices taken out). Two turns of that shape to a provider that
-// learned system messages refused: the first's system and messages, as
-// sent, are a byte-exact prefix of the second's.
 func TestSystemMessagesRefusedKeepTheCachePrefix(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
@@ -356,8 +265,8 @@ func TestSystemMessagesRefusedKeepTheCachePrefix(t *testing.T) {
 		Models: []string{"claude-sonnet-5-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
-	post := func(msgs ...string) []byte {
+	h := New().Handler()
+	post := func(turn int, msgs ...string) []byte {
 		t.Helper()
 		body := `{"model":"relay/claude-sonnet-5-5","max_tokens":32,` +
 			`"system":[{"type":"text","text":"You are Claude Code.","cache_control":{"type":"ephemeral"}}],` +
@@ -365,12 +274,13 @@ func TestSystemMessagesRefusedKeepTheCachePrefix(t *testing.T) {
 			`"messages":[` + strings.Join(msgs, ",") + `]}`
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-		if rec.Code != 200 {
-			t.Fatalf("status %d: %s", rec.Code, rec.Body)
-		}
+		checkReply(t, rec.Code, rec.Body.String(), 400, "Invalid input at messages.1.role")
 		mu.Lock()
 		defer mu.Unlock()
-		return bodies[len(bodies)-1]
+		if len(bodies) != turn {
+			t.Fatalf("after %d turns: %d sends", turn, len(bodies))
+		}
+		return bodies[turn-1]
 	}
 	turn1 := []string{
 		`{"role":"user","content":[{"type":"text","text":"List the files."}]}`,
@@ -385,7 +295,7 @@ func TestSystemMessagesRefusedKeepTheCachePrefix(t *testing.T) {
 		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_2","content":".git a.go"}]}`,
 		`{"role":"system","content":"<total_tokens>14984377 tokens left</total_tokens>"}`,
 	)
-	one, two := post(turn1...), post(turn2...)
+	one, two := post(1, turn1...), post(2, turn2...)
 	if s1, s2 := gjson.GetBytes(one, "system").Raw, gjson.GetBytes(two, "system").Raw; s1 != s2 {
 		t.Errorf("the system changed between turns:\n%s\n%s", s1, s2)
 	}
@@ -503,7 +413,7 @@ func emptyBlockGateway(t *testing.T) (*emptyBlockRelay, func(string) (int, strin
 		Models: []string{"claude-sonnet-5-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
+	h := New().Handler()
 	return up, func(body string) (int, string) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
@@ -511,22 +421,8 @@ func emptyBlockGateway(t *testing.T) (*emptyBlockRelay, func(string) (int, strin
 	}
 }
 
-// esc4u_official on X: Claude Code sends a turn's effort as an empty system
-// message, {"role":"system","content":[],"output_config":{"effort":
-// "medium"}}, and a relay answered "messages.1: system content must contain
-// at least one block". The refusal names message 1, a system message as
-// sent, so magpie asks again with the system messages on top (the empty one
-// left out) and sends them so from then on, as it does for "Invalid input at
-// messages.1.role" (#1407).
-func TestEmptySystemMessageRefusedGoesOnTop(t *testing.T) {
+func TestEmptySystemMessageRefusalPreservesPosition(t *testing.T) {
 	up, post := emptyBlockGateway(t)
-	roles := func(got map[string]any) string {
-		var rs []string
-		for _, x := range got["messages"].([]any) {
-			rs = append(rs, x.(map[string]any)["role"].(string))
-		}
-		return strings.Join(rs, ",")
-	}
 	body := `{"model":"relay/claude-sonnet-5-5","max_tokens":32,"output_config":{"effort":"medium"},` +
 		`"system":[{"type":"text","text":"You are Claude Code."}],"messages":[` +
 		`{"role":"user","content":[{"type":"text","text":"Say OK."}]},` +
@@ -534,34 +430,10 @@ func TestEmptySystemMessageRefusedGoesOnTop(t *testing.T) {
 		`{"role":"assistant","content":[{"type":"text","text":"OK."}]},` +
 		`{"role":"user","content":[{"type":"text","text":"Reply OK."}]},` +
 		`{"role":"system","content":[{"type":"text","text":"# Environment <cwd>"}]}]}`
-	code, out := post(body)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	sent := up.all()
-	if len(sent) != 2 {
-		t.Fatalf("relay asked %d times, want again once after its 400", len(sent))
-	}
-	got := sent[1]
-	if r := roles(got); r != "user,assistant,user" {
-		t.Errorf("roles = %s, want the system messages out of messages", r)
-	}
-	if sys, _ := marshalPlain(got["system"]); string(sys) != `[{"text":"You are Claude Code.","type":"text"}]` {
-		t.Errorf("system = %s, want the agent's own alone", sys)
-	}
-	if last, _ := marshalPlain(got["messages"].([]any)[2]); string(last) != `{"content":[{"text":"Reply OK.","type":"text"},{"text":"<system-reminder>\n# Environment <cwd>\n</system-reminder>","type":"text"}],"role":"user"}` {
-		t.Errorf("last message = %s, want the environment said after the prompt", last)
-	}
-	if oc, _ := marshalPlain(got["output_config"]); string(oc) != `{"effort":"medium"}` {
-		t.Errorf("output_config = %s, want the request's own kept", oc)
-	}
-
-	// learned: the next turn goes as the relay takes it the first time
-	if code, out = post(body); code != 200 {
-		t.Fatalf("status %d: %s", code, out)
-	}
-	if n := len(up.all()); n != 3 {
-		t.Fatalf("relay asked %d times in all, want once more", n)
+	for turn := 1; turn <= 2; turn++ {
+		code, out := post(body)
+		checkReply(t, code, out, 400, "messages.1: system content must contain")
+		checkMessageShape(t, body, up.all(), turn)
 	}
 }
 

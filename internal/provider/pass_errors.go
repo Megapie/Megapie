@@ -1,24 +1,6 @@
 package provider
 
-import (
-	"strings"
-
-	"github.com/yetone/magpie/internal/settings"
-)
-
-// ResolveRetryDefaults applies to the selected account's local copy only.
-// A settings edit while it answers takes effect on the next selection.
-func (p *Provider) ResolveRetryDefaults(s *settings.Settings) {
-	if p.RetryCount == nil {
-		p.RetryCount = s.RetryCount
-	}
-	if strings.TrimSpace(p.RetryCodes) == "" {
-		p.RetryCodes = s.RetryCodes
-	}
-	if strings.TrimSpace(p.PassCodes) == "" {
-		p.PassCodes = s.PassCodes
-	}
-}
+import "github.com/yetone/magpie/internal/settings"
 
 // TakesPassErrors says PassErrors can be set for p: a provider of an API
 // key, a preset vendor's or one the user added. A signed-in account and a

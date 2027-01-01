@@ -11,10 +11,11 @@ import (
 // Routing page to show while it is out (#4951, Canda15): how many bytes
 // the agent has had, when the model last wrote content, and what that
 // content is worth in output tokens. A reply mid-reasoning or a long one
-// otherwise looks stuck. It counts and drops: no byte is kept or changed.
+// otherwise looks stuck. It counts and drops: no byte is changed, and only a
+// whole JSON reply's are kept, until it ends.
 //
 // captureResponseWriter.Write, which every byte to the agent passes,
-// calls observe; it may be called from a held stream's keepalive and the
+// calls observe. It may be called from an open stream's keepalive and the
 // try's goroutine in turn, so everything is under mu, which nothing that
 // blocks is called under.
 type liveRow struct {
@@ -142,6 +143,17 @@ func (l *liveRow) totals() (bytes, content, contentAt int64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.bytes, l.counter.total, l.contentAt
+}
+
+// content is what the content of all the agent was written came to, once no
+// more of it is being written.
+func (l *liveRow) content() int64 {
+	if l == nil {
+		return 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.counter.content()
 }
 
 // tokens is the reply's content so far as output tokens, at its model's

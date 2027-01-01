@@ -35,8 +35,6 @@ import (
 // fields or API for the model, or a refusal that isn't a limit, leaves the
 // request on Chat as before.
 
-// ixProto is Copilot's Interactions API, as a try's To and in the routing
-// marks (fits): magpie's own word for it, not a protocol it is asked in.
 const ixProto provider.Protocol = "interactions"
 
 type ixAskedKey struct{}
@@ -52,28 +50,9 @@ func ixAsked(ctx context.Context) bool {
 	return v
 }
 
-// copilotIxServes says model at p is asked on Copilot's /interactions: a
-// Copilot account's model whose list names it, not refused there, with no
-// API or fields of the user's own for it.
-func (s *Server) copilotIxServes(ctx context.Context, p provider.Provider, model, upstream string) bool {
-	if p.Account == nil || p.Account.Agent != "copilot" || p.IsPlugin() || len(p.ExtraBody) > 0 {
-		return false
-	}
-	if _, set := p.ModelAPI(model); set {
-		return false
-	}
-	if !s.fits(p.ID, model, ixProto) || !s.fits(p.ID, apiRefused, ixProto) {
-		return false
-	}
-	return p.Account.CopilotInteractions(ctx, upstream)
-}
-
-// copilotInteractions asks Copilot's /interactions for a request that came
-// in on the Interactions route, when copilotIxServes. done is false when
-// nothing was written and the request goes on as before (to Chat).
 func (s *Server) copilotInteractions(w http.ResponseWriter, r *http.Request, p provider.Provider, model string, body []byte, call *Call) (status int, msg string, done bool) {
 	upstream := provider.UpstreamNameIn(modelIDsOf(r.Context()), p.ID, model)
-	if !s.copilotIxServes(r.Context(), p, model, upstream) {
+	if !s.copilotIX.Serves(r.Context(), p, model, upstream) {
 		return 0, "", false
 	}
 	// the image size the user set, as every other route to the account
@@ -98,48 +77,18 @@ func (s *Server) copilotInteractions(w http.ResponseWriter, r *http.Request, p p
 	u := &call.Usage
 	u.RequestID = requestID(res.Header)
 	if res.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-		if !ixLimit(res.StatusCode) {
-			// a refusal of the endpoint, or of something in this body:
-			// asked on Chat, as before. Not served there is for good;
-			// any other refusal is asked again after a while.
-			switch {
-			case res.StatusCode == http.StatusUnauthorized:
-			case ixGone(res.StatusCode, b):
-				s.markUnfit(p.ID, model, ixProto)
-			default:
-				s.markNoChannel(p.ID, model, ixProto)
-			}
+		failure := readRefusal(res)
+		if failure.err == nil && s.copilotIX.UseChat(p.ID, model, res.StatusCode, failure.body) {
 			u.RequestID = ""
 			return 0, "", false
 		}
 		call.To = ixProto
-		text := readError(b)
-		msg := text.explained(p, model, res)
-		text.keepRetry(w.Header(), res.Header)
-		u.ErrType = provider.ErrorType(b)
-		return text.writeVendorErrorFrom(w, provider.Gemini, provider.Gemini, p, res, msg), msg, true
+		status, msg = failure.pass(w, p, provider.Gemini, provider.Gemini, u)
+		return status, msg, true
 	}
 	call.To = ixProto
 	status, msg = ixGeminiReply(w, r, p, model, streamOf(body), res, u)
 	return status, msg, true
-}
-
-// ixLimit is a refusal that says the account waits or the vendor failed,
-// which Chat would say too: told as any try's, for the routing to rest or
-// pass the account over.
-func ixLimit(status int) bool {
-	return status == http.StatusTooManyRequests || status >= 500 && status != http.StatusNotImplemented
-}
-
-// ixGone is a refusal that says the endpoint isn't served at all, for the
-// model or the account.
-func ixGone(status int, b []byte) bool {
-	switch status {
-	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType, http.StatusNotImplemented:
-		return true
-	}
-	return wrongEndpoint(status, b)
 }
 
 // sendCopilotIx posts the Interactions body to the account's /interactions,

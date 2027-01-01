@@ -525,7 +525,7 @@ func fetchJSONFaithful(ctx context.Context, u string, limit int64) ([]byte, erro
 
 func fetchJSONFrom(ctx context.Context, u string, limit int64, do func(*http.Client, *http.Request) (*http.Response, error)) ([]byte, error) {
 	// through plugin downloads' proxy, where Settings sets one
-	ctx = netproxy.Downloads(ctx)
+	ctx = netproxy.WithoutProvider(ctx)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err

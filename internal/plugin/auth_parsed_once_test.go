@@ -32,7 +32,6 @@ func TestAuthParsedOncePerVersion(t *testing.T) {
 		Auths("fakeco")
 		Auths("other")
 		SignedIn("other")
-		listingProxies()
 	}
 	if got := authParses.Load() - n; got != 0 {
 		t.Fatalf("an unchanged plugin-auth.json was parsed %d more times", got)

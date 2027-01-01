@@ -7,22 +7,17 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-func providerReply(p *provider.Provider, to provider.Protocol, req *http.Request, res *http.Response, send func(*http.Request) (*http.Response, error)) (*http.Response, error) {
-	if res.StatusCode >= 400 && provider.OpenCodeRequest(req) {
-		logOpenCodeRefusal(*p, req, res.StatusCode)
+func providerReply(p *provider.Provider, req *http.Request, res *http.Response) *http.Response {
+	if res.StatusCode >= 400 {
+		if provider.OpenCodeRequest(req) {
+			provider.OpenCodeAccountRefused(req, res)
+			logOpenCodeRefusal(*p, req, res.StatusCode)
+		}
+		return res
 	}
-	res, err := p.RetryProtocol(to, req, res, send)
-	if err != nil || p.PassesStatus(res.StatusCode) {
-		return res, err
-	}
-	res = openCodeBareRefusal(req, res)
 	res = provider.ZhipuEnveloped(req, res)
 	res = clineUnwrapped(*p, res)
-	res = notAnAPIReply(res, "")
-	if (to == provider.Chat || to == provider.Responses) && res.StatusCode == http.StatusBadGateway {
-		return provider.RetryMissingV1(*p, to, req, res, send)
-	}
-	return res, nil
+	return notAnAPIReply(res, "")
 }
 
 // notAnAPIReply turns a 2xx reply that can't be a model API's answer into
@@ -36,15 +31,6 @@ func notAnAPIReply(res *http.Response, name string) *http.Response {
 
 // eventsStart tells whether a body begins as server-sent events.
 func eventsStart(head []byte) bool { return provider.EventsStart(head) }
-
-// htmlStart is how a web page begins.
-var htmlStart = provider.HTMLStart
-
-// asBadGateway is res as the 502 it stands for, saying why in an error
-// body every reader of one finds its message in.
-func asBadGateway(res *http.Response, name, why string) *http.Response {
-	return provider.AsBadGateway(res, name, why)
-}
 
 // readCloser reads through a buffer in front of a body, and closes the
 // body.

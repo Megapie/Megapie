@@ -88,26 +88,13 @@ func goClaudeAsk(s *Server, model string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// 51bit.eth's case: Claude Code asking one of Zen's free models on an
-// OpenCode Go provider. Go answers "Model is unavailable"; the request is
-// asked again at Zen's free tier, where OpenCode asks it, with the user's
-// key as OpenCode holding it sends it, and Claude Code gets Zen's reply.
-func TestOpenCodeGoFreeModelAskedAtZen(t *testing.T) {
+func TestOpenCodeGoFreeModelRefusedAtGo(t *testing.T) {
 	s, asked := goFreeServer(t, []string{"deepseek-v4.1-flash-free"}, nil, 200, "")
 	rec := goClaudeAsk(s, "go/deepseek-v4.1-flash-free")
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from zen") {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
+	checkReply(t, rec.Code, rec.Body.String(), 400, "Model is unavailable")
 	a := asked()
-	// on the API Go was asked on, at Zen's free tier
-	want := map[string]string{"opencode.ai/inference/go/anthropic/v1/messages": "opencode.ai/inference/anthropic/v1/messages",
-		"opencode.ai/inference/go/openai/v1/chat/completions": "opencode.ai/inference/openai/v1/chat/completions"}
-	if len(a) != 2 || want[a[0].url] == "" || a[1].url != want[a[0].url] {
-		t.Fatalf("asked %+v", a)
-	}
-	z := a[1]
-	if z.auth != "Bearer sk-go-users-own" || z.apiKey != "" && z.apiKey != "sk-go-users-own" {
-		t.Fatalf("Zen asked with %+v", z)
+	if len(a) != 1 || !strings.HasPrefix(a[0].url, "opencode.ai/inference/go/") || a[0].auth != "Bearer sk-go-users-own" || a[0].apiKey != "" && a[0].apiKey != "sk-go-users-own" {
+		t.Fatalf("Go asked with %+v", a)
 	}
 }
 
@@ -123,21 +110,18 @@ func TestOpenCodeGoOwnFreeModelStaysOnGo(t *testing.T) {
 	}
 }
 
-// Refused at Zen too, the refusal says what both said and where the model
-// is served; a paid model Go doesn't serve isn't asked at Zen at all, and
-// its refusal says to pick one of Go's.
-func TestOpenCodeGoUnavailableSaysWhere(t *testing.T) {
+func TestOpenCodeGoUnavailableReturnsTheSameErrorForPaidAndFree(t *testing.T) {
 	s, asked := goFreeServer(t, []string{"glm-5-free", "claude-opus-5"}, nil, 400,
 		`{"error":{"type":"server_error","message":"Upstream request failed: Model is unavailable."}}`)
 	rec := goClaudeAsk(s, "go/glm-5-free")
 	body := rec.Body.String()
-	if rec.Code < 400 || !strings.Contains(body, "OpenCode Go doesn't serve glm-5-free") || !strings.Contains(body, "OpenCode Zen provider, which needs no key") {
+	if rec.Code != 400 || !strings.Contains(body, "Upstream request failed: Model is unavailable.") || len(asked()) != 1 {
 		t.Fatalf("%d %s", rec.Code, body)
 	}
 	n := len(asked())
 	rec = goClaudeAsk(s, "go/claude-opus-5")
 	body = rec.Body.String()
-	if rec.Code < 400 || !strings.Contains(body, "OpenCode Go doesn't serve claude-opus-5: pick a model the OpenCode Go provider lists") {
+	if rec.Code != 400 || !strings.Contains(body, "Upstream request failed: Model is unavailable.") || len(asked()) != n+1 {
 		t.Fatalf("%d %s", rec.Code, body)
 	}
 	for _, a := range asked()[n:] {
@@ -153,10 +137,7 @@ func TestOpenCodeGoUnavailableSaysWhere(t *testing.T) {
 // (CorrectRoad on X: magpie's free requests were told apart from
 // OpenCode's on the same account). withtee on X saw the environment
 // block's "Prefer /tmp/opencode" said back when it was added alone; it
-// now goes inside OpenCode's whole message. A free model Go lists but
-// doesn't serve is asked at Zen after Go's refusal, with the same
-// message, and a paid model of Go's gets nothing of OpenCode's in its
-// body.
+// now goes inside OpenCode’s whole message.
 func TestOpenCodeGoOwnFreeModelAsOpenCodeAsksIt(t *testing.T) {
 	s, asked := goFreeServer(t, []string{"beam-free", "glm-5-free", "kimi-k3"}, []string{"beam-free", "kimi-k3"}, 200, "")
 	writeCatalog(t, `{"opencode-go":{"models":{"beam-free":{"id":"beam-free","name":"Beam Free","cost":{"input":0,"output":0}},"kimi-k3":{"id":"kimi-k3","cost":{"input":1,"output":4}}}}}`)
@@ -176,7 +157,7 @@ func TestOpenCodeGoOwnFreeModelAsOpenCodeAsksIt(t *testing.T) {
 	if !strings.Contains(a[0].body, provider.OpenCodeStub) {
 		t.Fatalf("Go's own free model wasn't offered OpenCode's tools: %.300s", a[0].body)
 	}
-	if rec := goClaudeAsk(s, "go/glm-5-free"); rec.Code != 200 {
+	if rec := goClaudeAsk(s, "go/glm-5-free"); rec.Code != 400 || !strings.Contains(rec.Body.String(), "Model is unavailable") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	a = asked()
@@ -188,9 +169,9 @@ func TestOpenCodeGoOwnFreeModelAsOpenCodeAsksIt(t *testing.T) {
 		tmp = real
 	}
 	prefer, _ := json.Marshal("Prefer " + filepath.Join(tmp, "opencode") + " over generic system temporary directories such as /tmp")
-	if len(a) != 3 || !strings.Contains(a[2].body, strings.Trim(string(prefer), `"`)) || !strings.Contains(a[2].body, provider.OpenCodeStub) ||
-		!strings.Contains(systemOf(t, a[2].body), "\n- Model ID: glm-5-free\n") {
-		t.Fatalf("Zen's free model at Zen: %+v", a)
+	if len(a) != 2 || !strings.Contains(a[1].body, strings.Trim(string(prefer), `"`)) || !strings.Contains(a[1].body, provider.OpenCodeStub) ||
+		!strings.Contains(systemOf(t, a[1].body), "\n- Model ID: glm-5-free\n") {
+		t.Fatalf("free model at Go: %+v", a)
 	}
 	n := len(a)
 	if rec := goClaudeAsk(s, "go/kimi-k3"); rec.Code != 200 {

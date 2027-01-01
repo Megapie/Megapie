@@ -1,13 +1,6 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // #5781 (faithleysath, from matrix0487 on Discord), #10309, #10767 (jacpty):
 // a provider that supports the Responses WebSocket has a "WebSocket" picker
-// under Advanced › Connection offering Default (showing its effective default:
-// Auto or Off), Auto, Every turn (on), and Off. OpenAI's API and built-in
-// ChatGPT/Codex default to Auto; relays and remote magpie default to Off.
-// When the host is in an active auto HTTP fallback window (p.socketFallback),
-// the notice shows under the picker only while effective mode is auto. One
-// without a Responses URL, Mistral, and a non-socket account show none and
-// send no socket field. Every language, wide and narrow.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -24,7 +17,7 @@ const base = {
 const relay = { ...base, id: "relay", name: "Relay Hub", responses: "http://relay.example/v1", takesSocket: true, socketDefault: false, socket: "" };
 const secure = { ...base, id: "secure", name: "Secure Hub", responses: "https://secure.example/v1", takesSocket: true, socketDefault: false, socket: "" };
 const remote = { ...base, id: "office", name: "Office MegaPie", preset: "remote-magpie", responses: "https://magpie.example/v1", takesSocket: true, socketDefault: false, socket: "" };
-const kept = { ...base, id: "kept", name: "Kept Hub", responses: "https://kept.example/v1", takesSocket: true, socketDefault: false, socket: "on" };
+const kept = { ...base, id: "kept", name: "Kept Hub", responses: "https://kept.example/v1", takesSocket: true, socketDefault: false, socket: "auto" };
 const oai = {
   ...base, id: "oai", name: "OpenAI Key", responses: "https://api.openai.com/v1",
   takesSocket: true, socketDefault: true, socket: "",
@@ -70,17 +63,13 @@ function serve(lang, posts) {
 
 const strings = [
   "WebSocket",
-  "Auto",
-  "Every turn",
+  "On",
   "Off",
   "Default ({mode})",
-  "Use this provider's default: try WebSocket first, fall back to HTTP",
+  "Follow the provider default for streaming over WebSocket",
   "Use this provider's default: HTTP only",
-  "Try WebSocket first, fall back to HTTP for a while after a failed handshake",
-  "Try WebSocket on every eligible turn, falling back to HTTP if it fails",
+  "Use WebSocket for supported requests. Return connection errors to the client.",
   "HTTP only",
-  "Using HTTP until {when} ({in})",
-  "Using HTTP until {when} ({in}) · {reason}",
 ];
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -130,9 +119,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         for (let i = 0; i < 50 && posts.length === n; i++) await page.waitForTimeout(50);
         return posts.at(-1);
       };
-      const defLabel = (w, on) => w["Default ({mode})"].replace("{mode}", on ? w.Auto : w.Off);
+      const defLabel = (w, on) => w["Default ({mode})"].replace("{mode}", on ? w.On : w.Off);
 
-      test(`${engine} ${lang} ${width}: a Responses provider picks default / auto / on / off under Advanced`, async (t) => {
+      test(`${engine} ${lang} ${width}: a Responses provider picks default / on / off under Advanced`, async (t) => {
         const { page, errors, posts, w } = await open(t, "Relay Hub");
         if (lang !== "en") {
           const missing = await page.evaluate(([lang, ks]) => ks.filter((k) => !(I18N[lang] || {})[k]), [lang, strings]);
@@ -149,31 +138,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.ok(r.width > 60 && r.x >= 0 && r.x + r.width <= width, `the picker fits: ${JSON.stringify(r)}`);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
 
-        // Open menu and verify all 4 options + descriptions render cleanly
         await pick(page).click();
         const menu = page.locator(".proto-menu.sess-menu");
         await menu.waitFor({ state: "visible" });
-        assert.equal(await menu.locator("button.pm-item").count(), 4);
-        await menu.locator("button.pm-item", { has: page.locator(".pm-name", { hasText: exact(w.Auto) }) }).click();
+        assert.equal(await menu.locator("button.pm-item").count(), 3);
+        await menu.locator("button.pm-item", { has: page.locator(".pm-name", { hasText: exact(w.On) }) }).click();
         await menu.waitFor({ state: "detached" });
-        assert.equal(await pick(page).getAttribute("data-value"), "auto");
+        assert.equal(await pick(page).getAttribute("data-value"), "on");
         await page.waitForFunction((want) => document.querySelector(".editor .bar .ed-cancel")?.textContent === want, w.Cancel);
         let saved = await save(page, posts, w);
         assert.equal(saved.action, "save");
         assert.equal(saved.body.id, "relay");
-        assert.equal(saved.body.socket, "auto");
-
-        // Re-open and test selecting Every turn (on) and Off (off)
-        await page.locator(".editor .bar").waitFor({ state: "detached" });
-        await page.locator(".row.provider", { hasText: "Relay Hub" }).click();
-        await page.locator(".editor .bar").waitFor();
-        await unfold(page);
-        await pick(page).waitFor({ state: "visible" });
-        await choose(page, w["Every turn"]);
-        assert.equal(await pick(page).getAttribute("data-value"), "on");
-        saved = await save(page, posts, w);
         assert.equal(saved.body.socket, "on");
-
         await page.locator(".editor .bar").waitFor({ state: "detached" });
         await page.locator(".row.provider", { hasText: "Relay Hub" }).click();
         await page.locator(".editor .bar").waitFor();
@@ -186,14 +162,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(errors, []);
       });
 
-      test(`${engine} ${lang} ${width}: one set on opens Advanced, keeps on, and returns to default`, async (t) => {
+      test(`${engine} ${lang} ${width}: legacy auto opens Advanced as On and returns to default`, async (t) => {
         const { page, errors, posts, w } = await open(t, "Kept Hub");
         await adv(page).waitFor();
         await pick(page).waitFor({ state: "visible" });
         assert.equal(await pick(page).getAttribute("data-value"), "on");
-        assert.equal((await pick(page).innerText()).trim(), w["Every turn"]);
+        assert.equal((await pick(page).innerText()).trim(), w.On);
         let saved = await save(page, posts, w);
-        assert.equal(saved.body.socket, "on", "a Save leaves on as it was");
+        assert.equal(saved.body.socket, "auto", "saving leaves the existing value as it was");
         await page.locator(".editor .bar").waitFor({ state: "detached" });
         await page.locator(".row.provider", { hasText: "Kept Hub" }).click();
         await page.locator(".editor .bar").waitFor();
@@ -206,14 +182,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(errors, []);
       });
 
-      test(`${engine} ${lang} ${width}: OpenAI Key shows Default (Auto), active fallback status, and hides it in on/off`, async (t) => {
+      test(`${engine} ${lang} ${width}: OpenAI Key defaults to WebSocket and ignores old fallback state`, async (t) => {
         const { page, errors, posts, w } = await open(t, "OpenAI Key");
         await unfold(page);
         await pick(page).waitFor({ state: "visible" });
         assert.equal(await pick(page).getAttribute("data-value"), "");
         assert.equal((await pick(page).innerText()).trim(), defLabel(w, true));
-        assert.equal(await fallback(page).isVisible(), true, "active fallback notice shows in Default (Auto)");
-        assert.ok((await fallback(page).innerText()).includes("403 Forbidden"));
+        assert.equal(await fallback(page).count(), 0);
 
         await choose(page, w.Off);
         assert.equal(await fallback(page).isVisible(), false, "fallback notice hides in Off");
@@ -226,10 +201,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator(".editor .bar").waitFor();
         await unfold(page);
         await pick(page).waitFor({ state: "visible" });
-        await choose(page, w["Every turn"]);
-        assert.equal(await fallback(page).isVisible(), false, "fallback notice hides in Every turn (on)");
+        await choose(page, w.On);
         await choose(page, defLabel(w, true));
-        assert.equal(await fallback(page).isVisible(), true, "fallback notice returns in Default (Auto)");
+        assert.equal(await fallback(page).count(), 0);
         saved = await save(page, posts, w);
         assert.equal(saved.body.socket, "");
         assert.deepEqual(errors, []);
@@ -241,10 +215,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await unfold(page);
           await pick(page).waitFor({ state: "visible" });
           assert.equal((await pick(page).innerText()).trim(), defLabel(w, false), "a relay defaults to Off (#10309)");
-          await choose(page, w.Auto);
+          await choose(page, w.On);
           let saved = await save(page, posts, w);
           assert.equal(saved.body.id, "secure");
-          assert.equal(saved.body.socket, "auto");
+          assert.equal(saved.body.socket, "on");
           assert.deepEqual(errors, []);
         }
         {
@@ -259,15 +233,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         }
       });
 
-      test(`${engine} ${lang} ${width}: built-in Codex has WebSocket picker and fallback status; non-socket providers have none`, async (t) => {
+      test(`${engine} ${lang} ${width}: built-in Codex has WebSocket picker without fallback status; non-socket providers have none`, async (t) => {
         {
           const { page, errors, posts, w } = await open(t, "Codex");
           await unfold(page);
           await pick(page).waitFor({ state: "visible" });
           assert.equal((await pick(page).innerText()).trim(), defLabel(w, true));
-          assert.equal(await fallback(page).isVisible(), true, "Codex shows active fallback notice");
-          assert.ok((await fallback(page).innerText()).includes("upgrade rejected"));
-          await choose(page, w["Every turn"]);
+          assert.equal(await fallback(page).count(), 0);
+          await choose(page, w.On);
           assert.equal(await fallback(page).isVisible(), false);
           const saved = await save(page, posts, w);
           assert.equal(saved.body.id, "codex");

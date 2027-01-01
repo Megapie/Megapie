@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -189,20 +190,21 @@ func TestStandalonePlainEncoding(t *testing.T) {
 	}
 }
 
-// A failed third-party attempt must not carry its normalized body into a
-// native ChatGPT fallback for the same request.
-func TestStandaloneNativeFallback(t *testing.T) {
+func TestStandaloneNativeNeverReceivesThirdPartyRefusal(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
-	var third, native []byte
+	var third, native [][]byte
+	var mu sync.Mutex
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		defer mu.Unlock()
 		if r.URL.Path == "/v1/responses" {
-			third = b
+			third = append(third, b)
 			w.WriteHeader(429)
 			io.WriteString(w, `{"error":{"message":"rate limited"}}`)
 			return
 		}
-		native = b
+		native = append(native, b)
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, sse(`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}`))
 	}))
@@ -214,10 +216,12 @@ func TestStandaloneNativeFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, response := post(t, "/v1/responses", `{"model":"third/m1","stream":true,"input":[{"type":"function_call_output","name":"send_message_to_thread","namespace":"codex_app","output":"notice"}]}`)
-	if code != 200 {
+	if code != 429 || response != `{"error":{"message":"rate limited"}}` {
 		t.Fatalf("%d %s", code, response)
 	}
-	if !bytes.Contains(third, []byte(`"role":"user"`)) || !bytes.Contains(native, []byte(`"type":"function_call_output"`)) || !bytes.Contains(native, []byte(`"namespace":"codex_app"`)) {
+	mu.Lock()
+	defer mu.Unlock()
+	if len(native) != 0 || len(third) != 1 || !bytes.Contains(third[0], []byte(`"role":"user"`)) || !bytes.Contains(third[0], []byte("notice")) {
 		t.Fatalf("third=%s native=%s", third, native)
 	}
 }

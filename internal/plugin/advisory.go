@@ -497,7 +497,7 @@ func hostOf(u string) string {
 // askedThrough is the proxy a plugin download of u goes through, without
 // its login, "direct" for none and "" when that can't be told.
 func askedThrough(ctx context.Context, u string) string {
-	req, err := http.NewRequestWithContext(netproxy.Downloads(ctx), "GET", u, nil)
+	req, err := http.NewRequestWithContext(netproxy.WithoutProvider(ctx), "GET", u, nil)
 	if err != nil {
 		return ""
 	}
@@ -536,7 +536,7 @@ func askBulk(ctx context.Context, u, token string, want map[string]string) (map[
 		body[n] = []string{v}
 	}
 	b, _ := json.Marshal(body)
-	ctx = netproxy.Downloads(ctx)
+	ctx = netproxy.WithoutProvider(ctx)
 	req, err := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(b))
 	if err != nil {
 		return nil, err

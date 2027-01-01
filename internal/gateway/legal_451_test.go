@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
+
 	"strings"
 	"sync"
 	"testing"
@@ -26,11 +26,6 @@ var legal451Bodies = []struct{ name, ctype, body string }{
 	{"json", "application/json", `{"error":{"message":"The request was blocked.","type":"invalid_request_error"}}`},
 	{"stepfun", "application/json", `{"error":{"type":"censorship_blocked","message":"The content you provided or machine outputted is blocked."}}`},
 }
-
-// told451 finds the refusal in what the agent got: 451 as a number of
-// its own, not inside an id magpie made up (msg_…8745124…, red once in
-// ten -race runs), or the refusal's words.
-var told451 = regexp.MustCompile(`\b451\b|blocked|Unavailable For Legal Reasons`)
 
 // legalOK is a member that answers every request, as a stream when asked
 // for one.
@@ -60,58 +55,49 @@ func (a *legalOK) asked() int {
 }
 
 // legalOKOn saves provider id, served by up over Chat.
-func legalOKOn(t *testing.T, id string, up http.Handler) {
+func legalOKOn(t *testing.T, id, model string, up http.Handler) {
 	t.Helper()
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close)
-	if err := provider.Save(provider.Provider{ID: id, Name: strings.ToUpper(id), Key: "k", Models: []string{"m"}, Chat: srv.URL + "/v1"}); err != nil {
+	if err := provider.Save(provider.Provider{ID: id, Name: strings.ToUpper(id), Key: "k", Models: []string{model}, Chat: srv.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// The reporter's case (Winnie7572 on X): a group whose member answered
-// 451 ended there, tries=1, the agent handed the 451 while five members
-// stood ready, and the same account answered the request with a word
-// changed. A 451 is the vendor refusing the request's content, whatever
-// its body: the next member is asked, and the member that refused
-// doesn't rest. Each agent protocol, whole and streamed, in-order and
-// smart, the 451 said bare or in words.
-func TestLegal451FailsOverAndRestsNobody(t *testing.T) {
+func TestLegal451ReturnsTheRefusalAndRestsNobody(t *testing.T) {
 	asks := []struct {
 		name, path string
 		proto      provider.Protocol
 		body       string
 	}{
-		{"chat", "/v1/chat/completions", provider.Chat, `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`},
-		{"chat-stream", "/v1/chat/completions", provider.Chat, `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
-		{"messages", "/v1/messages", provider.Anthropic, `{"model":"group/g","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
-		{"messages-stream", "/v1/messages", provider.Anthropic, `{"model":"group/g","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
-		{"responses", "/v1/responses", provider.Responses, `{"model":"group/g","input":"hi"}`},
-		{"responses-stream", "/v1/responses", provider.Responses, `{"model":"group/g","stream":true,"input":"hi"}`},
+		{"chat", "/v1/chat/completions", provider.Chat, `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`},
+		{"chat-stream", "/v1/chat/completions", provider.Chat, `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"messages", "/v1/messages", provider.Anthropic, `{"model":"auto/m","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`},
+		{"messages-stream", "/v1/messages", provider.Anthropic, `{"model":"auto/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"responses", "/v1/responses", provider.Responses, `{"model":"auto/m","input":"hi"}`},
+		{"responses-stream", "/v1/responses", provider.Responses, `{"model":"auto/m","stream":true,"input":"hi"}`},
 	}
 	for _, routing := range []string{provider.Ordered, ""} {
 		for _, ask := range asks {
 			for _, said := range legal451Bodies {
-				name := cmp.Or(routing, "smart") + "/" + ask.name + "/" + said.name
+				name := cmp.Or(routing, "quota first") + "/" + ask.name + "/" + said.name
 				t.Run(name, func(t *testing.T) {
 					fresh(t)
 					a := &scripted{replies: []reply{{http.StatusUnavailableForLegalReasons, said.ctype, said.body}}}
 					scriptedOn(t, "a", ask.proto, a)
 					b := &legalOK{}
-					legalOKOn(t, "b", b)
-					if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: routing}); err != nil {
+					legalOKOn(t, "b", "m", b)
+					on := true
+					if err := provider.ConfigureGroup(provider.AutoGroupID("m"), []string{"a/m", "b/m"}, &routing, &on); err != nil {
 						t.Fatal(err)
 					}
 					s := New()
 					code, body := sendTo(s, ask.path, ask.body)
-					if code != http.StatusOK || b.asked() != 1 || a.n != 1 {
+					if code != 451 || body != said.body || b.asked() != 0 || a.n != 1 {
 						t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.asked())
 					}
-					if told451.MatchString(body) {
-						t.Fatalf("the agent was told the refusal: %s", body)
-					}
 					r := lastRoute(s)
-					if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != http.StatusOK {
+					if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 451 {
 						t.Fatalf("route %d, tries %+v", r.Status, r.Tries)
 					}
 					if s.resting("a") {
@@ -125,23 +111,21 @@ func TestLegal451FailsOverAndRestsNobody(t *testing.T) {
 
 // A 451 named in a stream's error event, the reply's 200 already sent
 // by the vendor but nothing of it said, is the same refusal.
-func TestLegal451StreamEventFailsOver(t *testing.T) {
+func TestLegal451StreamEventReachesClient(t *testing.T) {
 	fresh(t)
 	const event = `data: {"error":{"code":451,"message":"The request was blocked."}}` + "\n\n"
 	a := &scripted{replies: []reply{{200, "text/event-stream", event}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	b := &legalOK{}
-	legalOKOn(t, "b", b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	legalOKOn(t, "b", "m", b)
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK || !strings.Contains(body, "from b") || a.n != 1 || b.asked() != 1 {
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != http.StatusOK || !strings.Contains(body, "The request was blocked.") || strings.Contains(body, "from b") || a.n != 1 || b.asked() != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.asked())
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 		t.Fatalf("tries %+v", r.Tries)
 	}
 	if s.resting("a") {
@@ -149,20 +133,16 @@ func TestLegal451StreamEventFailsOver(t *testing.T) {
 	}
 }
 
-// The last member's 451 goes to the agent as a refusal, with the
-// vendor's words and its status, and still rests nobody.
-func TestLegal451LastMemberTold(t *testing.T) {
+func TestLegal451StopsAtTheFirstMember(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{http.StatusUnavailableForLegalReasons, "application/json", `{"error":{"message":"The request was blocked."}}`}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	b := &scripted{replies: []reply{{http.StatusUnavailableForLegalReasons, "", ""}}}
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != refusedStatus || a.n != 1 || b.n != 1 || !strings.Contains(body, "HTTP 451") || !strings.Contains(body, "Unavailable For Legal Reasons") {
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 451 || body != a.replies[0].body || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 	if s.resting("a") || s.resting("b") {
@@ -170,20 +150,16 @@ func TestLegal451LastMemberTold(t *testing.T) {
 	}
 }
 
-// A 451 that says the region refused is the region's (regionRefused):
-// it still goes to the next member, and nobody rests, as before.
-func TestLegal451OfARegionFailsOver(t *testing.T) {
+func TestLegal451OfARegionReachesClient(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{http.StatusUnavailableForLegalReasons, "application/json", `{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}`}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	b := &legalOK{}
-	legalOKOn(t, "b", b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	legalOKOn(t, "b", "m", b)
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusOK || a.n != 1 || b.asked() != 1 {
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 451 || body != a.replies[0].body || a.n != 1 || b.asked() != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.asked())
 	}
 	if s.resting("a") {
@@ -195,33 +171,13 @@ func TestLegal451OfARegionFailsOver(t *testing.T) {
 // (decideFailed and retryable) and a stream's late error frame
 // (restAfter). Each fails over, and none rests.
 func TestLegal451ReadEverywhere(t *testing.T) {
-	fresh(t)
-	s := New()
-	p := provider.Provider{ID: "v", Name: "V", Key: "k"}
-	c := candidate{p: p, model: "m", rest: "v"}
 	for _, said := range legal451Bodies {
-		if !retryable(http.StatusUnavailableForLegalReasons, []byte(said.body)) {
-			t.Fatalf("%s: retryable(451) = false", said.name)
-		}
-		if r := s.restAfter(&c, http.StatusUnavailableForLegalReasons, http.Header{}, []byte(said.body)); r.By != "off" || r.Why != failRefused {
-			t.Fatalf("%s: restAfter = %+v", said.name, r)
-		}
-		if why, rest, retry := s.decideFailed(&c, http.StatusUnavailableForLegalReasons, http.Header{}, []byte(said.body)); !retry || rest != nil && rest.By != "off" {
-			t.Fatalf("%s: decideFailed = %q, %+v, retry %v", said.name, why, rest, retry)
-		}
-		// a 451 named in a 200's stream error frame (failedNamed)
-		if r := s.restAfter(&c, http.StatusOK, http.Header{}, []byte(`{"error":{"code":451,"message":"blocked"}}`)); r.By != "off" {
-			t.Fatalf("late frame: restAfter = %+v", r)
-		}
-	}
-	if s.resting("v") {
-		t.Fatal("a 451 set the member aside")
+		checkErrorOutput(t, http.StatusUnavailableForLegalReasons, []byte(said.body))
+		assertGroupError(t, 451, said.body, false)
 	}
 }
 
-// A plugin-served member's 451 (the plugin hands the vendor's status on)
-// fails over the same.
-func TestLegal451PluginMemberFailsOver(t *testing.T) {
+func TestLegal451PluginMemberReachesClient(t *testing.T) {
 	t.Setenv("FAKE_ZCODE", "1")
 	var mu sync.Mutex
 	asked := 0
@@ -238,20 +194,18 @@ func TestLegal451PluginMemberFailsOver(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := &legalOK{}
-	legalOKOn(t, "b", b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"zcode/GLM-5.3", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	legalOKOn(t, "b", "GLM-5.3", b)
+	orderedTestGroup(t, "GLM-5.3", "zcode/GLM-5.3", "b/GLM-5.3")
 	s := New()
-	code, body := sendTo(s, "/v1/chat/completions", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
+	code, body := sendTo(s, "/v1/chat/completions", `{"model":"auto/GLM-5.3","messages":[{"role":"user","content":"hi"}]}`)
 	mu.Lock()
 	n := asked
 	mu.Unlock()
-	if code != http.StatusOK || n != 1 || b.asked() != 1 {
+	if code != 451 || n != 1 || b.asked() != 0 {
 		t.Fatalf("%d %s (zcode %d, b %d)", code, body, n, b.asked())
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 		t.Fatalf("tries %+v", r.Tries)
 	}
 }

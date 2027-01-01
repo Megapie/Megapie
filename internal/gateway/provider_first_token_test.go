@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"context"
+
 	"io"
 	"net"
 	"net/http"
@@ -70,9 +72,9 @@ func keyedOn(t *testing.T, id string, firstToken int, h http.Handler, keys ...st
 // server isn't told of a hang-up before it has read the body). Any other
 // key is answered at once.
 type slowBody struct {
-	took       time.Duration
-	stops      chan struct{}
-	slow, fast atomic.Int32
+	took           time.Duration
+	blocked, stops chan struct{}
+	slow, fast     atomic.Int32
 }
 
 func (b *slowBody) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -83,6 +85,7 @@ func (b *slowBody) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		chunk := make([]byte, r.ContentLength/75+1)
 		for i := range 50 {
 			if b.stops != nil && i == 25 {
+				close(b.blocked)
 				<-b.stops
 				return
 			}
@@ -100,10 +103,6 @@ func (b *slowBody) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, `data: {"id":"s","choices":[{"index":0,"delta":{"role":"assistant","content":"`+text+`"},"finish_reason":"stop"}]}`+"\n\n"+"data: [DONE]\n\n")
 }
 
-// The time a request's body takes to go up isn't the vendor's to begin
-// its answer in (cxzlw on Discord: tries let go at their first-token time
-// with nearly all of it spent sending, and sent again whole): one still on its
-// way is waited for, and one that no longer moves is let go as before.
 func TestFirstTokenDoesntCountTheUpload(t *testing.T) {
 	// over what the sockets of both sides hold
 	body := `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"` + strings.Repeat("a word ", 16<<20/7) + `"}]}`
@@ -118,45 +117,34 @@ func TestFirstTokenDoesntCountTheUpload(t *testing.T) {
 	})
 	t.Run("stopped", func(t *testing.T) {
 		fresh(t)
-		h := &slowBody{took: time.Second, stops: make(chan struct{})}
+		h := &slowBody{took: time.Second, blocked: make(chan struct{}), stops: make(chan struct{})}
 		keyedOn(t, "a", 3, h, "slow", "fast")
-		t.Cleanup(func() { close(h.stops) }) // before the server's own
-		began := time.Now()
-		code, out := postAs(t, New(), "", body)
-		if took := time.Since(began); took > 30*time.Second {
-			t.Errorf("took %s", took)
+		defer close(h.stops)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		req := httptest.NewRequestWithContext(ctx, "POST", "/v1/chat/completions", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+		done := make(chan struct{})
+		handler := New().Handler()
+		go func() { defer close(done); handler.ServeHTTP(rec, req) }()
+		select {
+		case <-h.blocked:
+			cancel()
+		case <-done:
+			t.Fatalf("upload stopped before cancellation: %d", rec.Code)
+		case <-time.After(8 * time.Second):
+			t.Fatal("upload did not start")
 		}
-		if code != 200 || !strings.Contains(out, "from fast") || h.slow.Load() != 1 || h.fast.Load() != 1 {
-			t.Fatalf("%d %.300s (slow %d, fast %d)", code, out, h.slow.Load(), h.fast.Load())
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("client canceled but upload kept running")
 		}
-	})
-}
+		if h.slow.Load() != 1 || h.fast.Load() != 0 || strings.Contains(rec.Body.String(), "from fast") {
+			t.Fatalf("canceled upload: slow %d, fast %d", h.slow.Load(), h.fast.Load())
+		}
 
-// firstLeft adds what the try's own bodies took to go up, no more than the
-// group's walk has left, and nothing to a wait the walk had cut already.
-func TestFirstLeft(t *testing.T) {
-	sent := 5 * time.Second
-	at := func(h *holdWriter) (time.Duration, bool) {
-		h.firstWait = 10 * time.Second
-		h.sending = func() time.Duration { return sent }
-		left, budget := h.firstLeft(time.Now().Add(-12*time.Second), time.Second)
-		return left.Round(time.Second), budget
-	}
-	for _, c := range []struct {
-		name   string
-		h      *holdWriter
-		left   time.Duration
-		budget bool
-	}{
-		{"four seconds of it sending", &holdWriter{}, 2 * time.Second, false},
-		{"the walk ends first", &holdWriter{firstBy: time.Now().Add(-time.Second)}, -time.Second, true},
-		{"the walk ends later", &holdWriter{firstBy: time.Now().Add(time.Minute)}, 2 * time.Second, false},
-		{"cut to the walk's end", &holdWriter{budgeted: true}, -2 * time.Second, false},
-	} {
-		if left, budget := at(c.h); left != c.left || budget != c.budget {
-			t.Errorf("%s: %s left, budget %v; want %s, %v", c.name, left, budget, c.left, c.budget)
-		}
-	}
+	})
 }
 
 const streamHi = `"stream":true,"messages":[{"role":"user","content":"hi"}]}`
@@ -166,46 +154,19 @@ const streamHi = `"stream":true,"messages":[{"role":"user","content":"hi"}]}`
 // the agent and the provider's next key answers, through no group; the
 // last key left is asked again once (uk.jent on Discord), then waited for;
 // with none set, a slow key is waited for as before.
-func TestProviderFirstTokenFailsOver(t *testing.T) {
-	t.Run("next key", func(t *testing.T) {
+func TestSlowFirstTokenDoesNotChangeKeys(t *testing.T) {
+	for _, keys := range [][]string{{"slow"}, {"slow", "fast"}} {
 		fresh(t)
-		h := &slowKey{wait: 10 * time.Second}
-		keyedOn(t, "a", 1, h, "slow", "fast")
+		h := &slowKey{wait: 1500 * time.Millisecond}
+		keyedOn(t, "a", 1, h, keys...)
 		s := New()
-		began := time.Now()
 		code, body := postAs(t, s, "", `{"model":"a/m",`+streamHi)
-		if took := time.Since(began); took > 5*time.Second {
-			t.Fatalf("took %s", took)
+		if code != 200 || !strings.Contains(body, "slow answer") || h.slow.Load() != 1 || h.fast.Load() != 0 || len(lastRoute(s).Tries) != 1 {
+			t.Errorf("status %d %.180s slow %d fast %d", code, body, h.slow.Load(), h.fast.Load())
 		}
-		if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "slow answer") || h.slow.Load() != 1 || h.fast.Load() != 1 {
-			t.Fatalf("%d %s (slow %d, fast %d)", code, body, h.slow.Load(), h.fast.Load())
-		}
-		r := s.trace.routes[len(s.trace.routes)-1]
-		if len(r.Tries) != 2 || r.Tries[0].Fail != failSlow || !strings.HasSuffix(r.Tries[0].Error, "no first token in 1s") || r.Tries[1].Status != 200 {
-			t.Fatalf("tries: %+v", r.Tries)
-		}
-	})
-	t.Run("the last key is asked again, then waited for", func(t *testing.T) {
-		fresh(t)
-		h := &slowKey{wait: 1500 * time.Millisecond}
-		keyedOn(t, "a", 1, h, "slow")
-		if code, body := postAs(t, New(), "", `{"model":"a/m",`+streamHi); code != 200 || !strings.Contains(body, "slow answer") || h.slow.Load() != 2 {
-			t.Fatalf("%d %s (slow %d)", code, body, h.slow.Load())
-		}
-	})
-	t.Run("none set waits", func(t *testing.T) {
-		fresh(t)
-		h := &slowKey{wait: 1500 * time.Millisecond}
-		keyedOn(t, "a", 0, h, "slow", "fast")
-		if code, body := postAs(t, New(), "", `{"model":"a/m",`+streamHi); code != 200 || !strings.Contains(body, "slow answer") || h.fast.Load() != 0 {
-			t.Fatalf("%d %s (fast %d)", code, body, h.fast.Load())
-		}
-	})
+	}
 }
 
-// The provider's first-token time is a setting saved with it: kept to
-// what the gateway can give (0 to FirstTokenLongest) and carried to its
-// subscription accounts as its other settings are.
 func TestProviderFirstTokenSaved(t *testing.T) {
 	fresh(t)
 	for _, c := range []struct{ in, want int }{{0, 0}, {30, 30}, {-5, 0}, {9999, provider.FirstTokenLongest}} {

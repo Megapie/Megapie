@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -129,10 +130,12 @@ func prefillServer(t *testing.T, f *noPrefill) func(path, body string) (int, str
 	}
 }
 
-// #1447's repro: a Responses request ending with the assistant's message,
-// to a model served over Anthropic Messages that takes no prefill, is
-// answered after it, with a user turn the model takes, rather than ending
-// with the refusal; and the next such request goes so at once.
+func (f *noPrefill) checkPrefill(t testing.TB, code int, body string, calls int) {
+	t.Helper()
+	if code != 400 || f.calls() != calls || f.lastUser(calls-1) != "" || topGet([]byte(body), "error").Get("message").String() != topGet([]byte(f.refuse), "error").Get("message").String() {
+		t.Fatalf("status %d, calls %d, want %d unchanged requests: %s", code, f.calls(), calls, body)
+	}
+}
 func TestTrailingAssistantToNoPrefillModel(t *testing.T) {
 	f := &noPrefill{proto: provider.Anthropic, refuse: openCodeGoPrefillRefusal}
 	post := prefillServer(t, f)
@@ -140,28 +143,13 @@ func TestTrailingAssistantToNoPrefillModel(t *testing.T) {
 		{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with exactly: OK"}]},
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"O"}]}]}`
 	code, body := post("/v1/responses", ask)
-	if code != 200 || !strings.Contains(body, `"OK"`) {
-		t.Fatalf("status %d, want the model's answer: %s", code, body)
-	}
-	if f.calls() != 2 || f.lastUser(1) != continueText {
-		t.Fatalf("calls %d, the retry's last user turn %q: want it asked again with a user turn after the assistant's", f.calls(), f.lastUser(1))
-	}
-	// remembered: asked so at once, streamed and on Chat as well
+	f.checkPrefill(t, code, body, 1)
 	code, body = post("/v1/chat/completions", `{"model":"up/m","stream":true,"messages":[
 		{"role":"user","content":"Reply with exactly: OK"},{"role":"assistant","content":"O"}]}`)
-	if code != 200 || chatTextOf(body) != "OK" {
-		t.Fatalf("status %d, want the model's answer: %s", code, body)
-	}
-	if f.calls() != 3 || f.lastUser(2) != continueText {
-		t.Fatalf("calls %d: the model that refused a prefill was asked one again", f.calls())
-	}
-	// only that model: another of the provider's still gets the
-	// conversation as it was
-	post("/v1/chat/completions", `{"model":"up/other","messages":[
+	f.checkPrefill(t, code, body, 2)
+	code, body = post("/v1/chat/completions", `{"model":"up/other","messages":[
 		{"role":"user","content":"hi"},{"role":"assistant","content":"O"}]}`)
-	if f.lastUser(3) != "" {
-		t.Fatalf("another model of the provider lost its prefill: %v", f.bodies[3])
-	}
+	f.checkPrefill(t, code, body, 3)
 }
 
 // An Anthropic client's prefill is its own ask: the refusal reaches it as
@@ -179,9 +167,6 @@ func TestAnthropicPrefillToNoPrefillModel(t *testing.T) {
 	}
 }
 
-// Volcengine's Agent Plan refuses Codex's resumed reply on Responses,
-// relayed as it is (#1447): asked again with a user turn after it, and so
-// from then on. Chat's relay likewise.
 func TestTrailingAssistantRelayedToNoPrefillModel(t *testing.T) {
 	for _, c := range []struct {
 		proto      provider.Protocol
@@ -196,30 +181,24 @@ func TestTrailingAssistantRelayedToNoPrefillModel(t *testing.T) {
 		t.Run(string(c.proto), func(t *testing.T) {
 			f := &noPrefill{proto: c.proto, refuse: volcenginePrefillRefusal}
 			post := prefillServer(t, f)
-			code, body := post(c.path, c.body)
-			if code != 200 || !strings.Contains(body, `"OK"`) {
-				t.Fatalf("status %d, want the model's answer: %s", code, body)
-			}
-			if f.calls() != 2 || f.lastUser(1) != continueText {
-				t.Fatalf("calls %d, retry's last user turn %q", f.calls(), f.lastUser(1))
-			}
-			if code, _ := post(c.path, c.body); code != 200 || f.calls() != 3 || f.lastUser(2) != continueText {
-				t.Fatalf("status %d, calls %d: the refusal wasn't remembered", code, f.calls())
+			for n := 1; n <= 2; n++ {
+				code, body := post(c.path, c.body)
+				f.checkPrefill(t, code, body, n)
+				if body != f.refuse {
+					t.Errorf("changed refusal: %s", body)
+				}
 			}
 		})
 	}
 }
 
-// magpie's own continuation of a cut reply, to a model that takes no
-// prefill, ends with what cut it, not with the refusal of an ask the
-// client never made; the next cut on that model isn't asked to go on.
 func TestStreamCutOnNoPrefillModel(t *testing.T) {
 	f := &noPrefill{proto: provider.Anthropic, refuse: openCodeGoPrefillRefusal, cut: true}
 	post := prefillServer(t, f)
 	ask := `{"model":"up/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	code, body := post("/v1/chat/completions", ask)
-	if code != 200 || f.calls() != 2 {
-		t.Fatalf("status %d, calls %d, want the cut asked to go on once: %s", code, f.calls(), body)
+	if code != 200 || f.calls() != 1 {
+		t.Fatalf("status %d after %d calls: %s", code, f.calls(), body)
 	}
 	if got := chatTextOf(body); got != "hel" {
 		t.Fatalf("client's text = %q, want %q", got, "hel")
@@ -228,42 +207,13 @@ func TestStreamCutOnNoPrefillModel(t *testing.T) {
 		t.Fatalf("the reply didn't end with what cut it: %s", body)
 	}
 	f.cut, f.bodies = true, nil
-	post("/v1/chat/completions", ask)
-	if f.calls() != 1 {
-		t.Fatalf("calls = %d: a model that refused the prefill was asked to go on again", f.calls())
+	code, body = post("/v1/chat/completions", ask)
+	if code != 200 || f.calls() != 1 || chatTextOf(body) != "hel" || !strings.Contains(body, "error") {
+		t.Fatalf("status %d, calls %d: %s", code, f.calls(), body)
 	}
 }
 
-// userLastBody adds the user turn only after the assistant's message, not
-// after a call or a tool's output.
-func TestUserLastBody(t *testing.T) {
-	for _, c := range []struct {
-		chat bool
-		body string
-		want bool
-	}{
-		{true, `{"messages":[{"role":"user","content":"a"},{"role":"assistant","content":"b"}]}`, true},
-		{true, `{"messages":[{"role":"user","content":"a"}]}`, false},
-		{true, `{"messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c"}]}]}`, false},
-		{false, `{"input":[{"role":"assistant","content":"b"}]}`, true},
-		{false, `{"input":[{"type":"function_call","call_id":"c","name":"x","arguments":"{}"}]}`, false},
-		{false, `{"input":"hi"}`, false},
-	} {
-		out, ok := userLastBody(c.chat, []byte(c.body))
-		if ok != c.want {
-			t.Errorf("userLastBody(%s) = %v, want %v", c.body, ok, c.want)
-		}
-		if ok && !strings.Contains(string(out), continueText) {
-			t.Errorf("userLastBody(%s) = %s, no user turn", c.body, out)
-		}
-	}
-}
-
-// #10836: a custom Gemini /v1beta upstream that refuses a trailing model turn
-// ("Requests ending with a model turn are not supported") retries via
-// geminiUserLastBody and remembers prefillRefused on later requests to that
-// model, matching Chat and Responses passthrough.
-func TestGeminiRelayedModelTurnRefusedThenRewritten(t *testing.T) {
+func TestGeminiRelayedModelTurnRefusal(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	var bodies []map[string]any
@@ -304,44 +254,27 @@ func TestGeminiRelayedModelTurnRefusedThenRewritten(t *testing.T) {
 		return rec.Code, rec.Body.String()
 	}
 
-	// 1. Trailing model functionResponse turn (with trailing text) gets refused
-	// once, retried with geminiUserLastBody (splitting into user turns), and
-	// succeeds.
 	ask := `{"contents":[{"role":"user","parts":[{"text":"run"}]},{"role":"model","parts":[{"functionCall":{"name":"get_val","args":{}}}]},{"role":"model","parts":[{"functionResponse":{"name":"get_val","response":{"result":"ok"}}},{"text":"note"}]}]}`
-	code, resp := send("m", ask)
-	if code != http.StatusOK || !strings.Contains(resp, `"OK"`) {
-		t.Fatalf("first call: status %d, body %s", code, resp)
-	}
-	mu.Lock()
-	n1 := len(bodies)
-	b1 := bodies[n1-1]
-	mu.Unlock()
-	if n1 != 2 {
-		t.Fatalf("first call made %d upstream requests, want 2 (refusal + rewrite)", n1)
-	}
-	contents1, _ := b1["contents"].([]any)
-	if last, _ := contents1[len(contents1)-1].(map[string]any); len(contents1) != 4 || last["role"] != "user" {
-		t.Fatalf("retried contents = %v, want 4 turns ending with user", contents1)
-	}
-
-	// 2. Subsequent request to the same model remembers prefillRefused and
-	// rewrites upfront in 1 upstream request (also covering plain model turn).
 	askPlain := `{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"partial"}]}]}`
-	code, resp = send("m", askPlain)
-	if code != http.StatusOK || !strings.Contains(resp, `"OK"`) {
-		t.Fatalf("second call: status %d, body %s", code, resp)
-	}
-	mu.Lock()
-	n2 := len(bodies)
-	b2 := bodies[n2-1]
-	mu.Unlock()
-	if n2 != 3 {
-		t.Fatalf("second call made %d total upstream requests, want 3 (remembered upfront)", n2)
-	}
-	contents2, _ := b2["contents"].([]any)
-	last2, _ := contents2[len(contents2)-1].(map[string]any)
-	if last2["role"] != "user" {
-		t.Fatalf("remembered contents did not end with user: %v", contents2)
+	for i, input := range []string{ask, askPlain} {
+		code, resp := send("m", input)
+		if code != 400 || resp != `{"error":{"message":"Requests ending with a model turn are not supported.","code":400}}` {
+			t.Fatalf("%d: status %d body %s", i, code, resp)
+		}
+		mu.Lock()
+		n := len(bodies)
+		var contents any
+		if n == i+1 {
+			contents = bodies[i]["contents"]
+		}
+		mu.Unlock()
+		var expected map[string]any
+		if err := json.Unmarshal([]byte(input), &expected); err != nil {
+			t.Fatal(err)
+		}
+		if n != i+1 || !reflect.DeepEqual(contents, expected["contents"]) {
+			t.Fatalf("%d: calls %d, changed contents %v", i, n, contents)
+		}
 	}
 
 	// 3. Snake-case function_response is also recognized by geminiUserLastBody.

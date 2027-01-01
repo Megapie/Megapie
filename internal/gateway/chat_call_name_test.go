@@ -101,10 +101,6 @@ func TestNamelessCallWholeDropped(t *testing.T) {
 	}
 }
 
-// The whole reply a vendor gave after the agent was kept alive goes out
-// as the stream the agent asked for (wholeAsStream): its call naming no
-// function is dropped there too, and the finish with no call left ends
-// stop.
 func TestNamelessCallWholeAsStreamDropped(t *testing.T) {
 	up := `{"id":"c1","object":"chat.completion","created":1791370000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"Let me.","tool_calls":[{"id":"call_up","type":"function","function":{"name":null,"arguments":"{\"cmd\":\"ls\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
 	var sawToolCalls, saidNull bool

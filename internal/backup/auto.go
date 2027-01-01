@@ -516,10 +516,7 @@ func autoCollect(app string) (Bundle, error) {
 	b, err := Collect(false, app)
 	if err == nil && b.Settings != nil {
 		s := *b.Settings
-		s.Proxy, s.ProxyCustom = "", ""
-		s.PluginProxy, s.PluginProxyCustom = "", ""
-		s.SyncProxy, s.SyncProxyCustom = "", ""
-		s.Proxies = nil
+		s.Proxy = ""
 		b.Settings = &s
 	}
 	return b, err

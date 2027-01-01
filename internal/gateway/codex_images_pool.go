@@ -20,7 +20,7 @@ import (
 // is spent (planSide), signed with that account's own token and id.
 // False leaves the call to the relay: an API key, a request signed by an
 // account magpie doesn't have, or, when nothing holds the request to some
-// of Codex's accounts, one named account or a sign-in alone.
+// of Codex's accounts, one named account or a sign-in alone with no limit.
 func (s *Server) codexDrawsOnPool(w http.ResponseWriter, r *http.Request, rest string, body []byte) bool {
 	held := accountHoldsOn(r, "codex")
 	if apiKey(r.Header) || r.Header.Get(AccountHeader) != "" && !held {
@@ -34,9 +34,9 @@ func (s *Server) codexDrawsOnPool(w http.ResponseWriter, r *http.Request, rest s
 		return false
 	}
 	// with the sign-in alone there is no pool, but one held to some of
-	// Codex's accounts, or kept from it altogether, is held as its turns are
-	// (codexAccounts): the relay asks nobody
-	if len(p.AlsoOn()) == 0 && !held {
+	// Codex's accounts, or kept from it altogether, or a sign-in held to a
+	// limit, is held as its turns are (codexAccounts): the relay asks nobody
+	if len(p.AlsoOn()) == 0 && !held && !p.AccountLimited() {
 		return false
 	}
 	model := modelOf(body)

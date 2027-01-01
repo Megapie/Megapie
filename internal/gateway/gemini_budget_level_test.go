@@ -325,10 +325,7 @@ func TestGemini4CompatBudgetAsLevel(t *testing.T) {
 	}
 }
 
-// A model whose id names no generation (an alias that is a Gemini 4 by
-// now) turns a budget away: it is asked again at once, at a level, and
-// its later requests are asked a level from the start.
-func TestGeminiBudgetRefusedAskedALevel(t *testing.T) {
+func TestGeminiBudgetRefusalKeepsTheRequestedBudget(t *testing.T) {
 	u := &budgetUp{refusing: map[string]bool{"gemini-flash-latest": true}}
 	s := budgetServe(t, u)
 	ask := func(prov string) {
@@ -336,78 +333,40 @@ func TestGeminiBudgetRefusedAskedALevel(t *testing.T) {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1beta/models/"+prov+"/gemini-flash-latest:streamGenerateContent?alt=sse",
 			strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true,"thinkingBudget":8192}}}`)))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "pong") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Thinking budget is not supported") {
 			t.Fatalf("%s: %d %s", prov, rec.Code, rec.Body)
 		}
 	}
 	for _, prov := range []string{"gv", "google-vertex"} {
-		before := u.count()
-		ask(prov)
-		if n := u.count() - before; n != 2 {
-			t.Errorf("%s: asked %d times, want the budget turned away and a level after", prov, n)
-		}
-		if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingLevel": "medium"}; !sameThinking(got, want) {
-			t.Errorf("%s: asked again with %v, want %v", prov, got, want)
-		}
-		before = u.count()
-		ask(prov)
-		if n := u.count() - before; n != 1 {
-			t.Errorf("%s: the next request was asked %d times, want once at a level", prov, n)
+		for turn := range 2 {
+			before := u.count()
+			ask(prov)
+			if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingBudget": 8192}; u.count() != before+1 || !sameThinking(got, want) {
+				t.Errorf("%s turn %d: %d calls, config %v, want %v", prov, turn, u.count()-before, got, want)
+			}
 		}
 	}
 }
 
-// Translated Chat and Anthropic requests with an effort to a Gemini model
-// whose id names no generation (gemini-helium) send thinkingBudget first;
-// when the upstream refuses it with HTTP 400 (budgetRefusal), the translate
-// path retries once with thinkingLevel and remembers it for later requests
-// (#10778).
-func TestTranslatedGeminiBudgetRefusedAskedALevel(t *testing.T) {
+func TestTranslatedGeminiBudgetRefusalDoesNotTeachADifferentLevel(t *testing.T) {
 	u := &budgetUp{refusing: map[string]bool{"gemini-helium": true}}
 	s := budgetServe(t, u)
-	ask := func(path, body string) {
+	ask := func(path, body string, budget int) {
 		t.Helper()
+		before := u.count()
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "pong") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Thinking budget is not supported") {
 			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body)
 		}
+		if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingBudget": budget}; u.count() != before+1 || !sameThinking(got, want) {
+			t.Errorf("%s: %d calls, thinkingConfig %v, want %v", path, u.count()-before, got, want)
+		}
 	}
-	// First translated Chat request to gv/gemini-helium hits 400 once, then retries with thinkingLevel: high.
-	before := u.count()
-	ask("/v1/chat/completions", `{"model":"gv/gemini-helium","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`)
-	if n := u.count() - before; n != 2 {
-		t.Errorf("chat first: asked %d times, want 2 (budget refused, then level)", n)
-	}
-	if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingLevel": "high"}; !sameThinking(got, want) {
-		t.Errorf("chat retry: thinkingConfig %v, want %v", got, want)
-	}
-	// Next translated Anthropic request to the same provider/model sends thinkingLevel on the first try.
-	before = u.count()
-	ask("/v1/messages", `{"model":"gv/gemini-helium","stream":true,"max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":10000},"messages":[{"role":"user","content":"hi"}]}`)
-	if n := u.count() - before; n != 1 {
-		t.Errorf("messages second: asked %d times, want 1 (remembered level)", n)
-	}
-	if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingLevel": "medium"}; !sameThinking(got, want) {
-		t.Errorf("messages second: thinkingConfig %v, want %v", got, want)
-	}
-	// Fresh Gemini-protocol provider (gv2) starting from Anthropic Messages retries on 400 and remembers for Chat.
-	before = u.count()
-	ask("/v1/messages", `{"model":"gv2/gemini-helium","stream":true,"max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":24000},"messages":[{"role":"user","content":"hi"}]}`)
-	if n := u.count() - before; n != 2 {
-		t.Errorf("gv2 messages first: asked %d times, want 2 (budget refused, then level)", n)
-	}
-	if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingLevel": "high"}; !sameThinking(got, want) {
-		t.Errorf("gv2 messages retry: thinkingConfig %v, want %v", got, want)
-	}
-	before = u.count()
-	ask("/v1/chat/completions", `{"model":"gv2/gemini-helium","stream":true,"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`)
-	if n := u.count() - before; n != 1 {
-		t.Errorf("gv2 chat second: asked %d times, want 1 (remembered level)", n)
-	}
-	if got, want := gemini4Thinking(u.last(t).body), map[string]any{"includeThoughts": true, "thinkingLevel": "low"}; !sameThinking(got, want) {
-		t.Errorf("gv2 chat second: thinkingConfig %v, want %v", got, want)
-	}
+	ask("/v1/chat/completions", `{"model":"gv/gemini-helium","stream":true,"reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`, 24000)
+	ask("/v1/messages", `{"model":"gv/gemini-helium","stream":true,"max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":10000},"messages":[{"role":"user","content":"hi"}]}`, 10000)
+	ask("/v1/messages", `{"model":"gv2/gemini-helium","stream":true,"max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":24000},"messages":[{"role":"user","content":"hi"}]}`, 24000)
+	ask("/v1/chat/completions", `{"model":"gv2/gemini-helium","stream":true,"reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`, 4096)
 }
 
 func gemini4Thinking(body map[string]any) map[string]any {

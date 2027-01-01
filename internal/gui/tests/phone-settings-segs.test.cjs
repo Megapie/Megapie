@@ -20,17 +20,23 @@ const { openPart, settingsDrawn, watchSettingsReads } = require("./reader.cjs");
 const assets = path.resolve(process.env.MAGPIE_ASSETS || path.join(__dirname, "../assets"));
 const LANGS = (process.env.LANGS || "en,zh").split(",");
 const WIDTHS = [390, 320, 375, 430, 360];
-// how many strips a tab has at least, so one that didn't draw is no pass
-const TABS = { general: 10, usage: 3, network: 3, models: 6, privacy: 5, otel: 1, sync: 5, about: 1 };
+const sections = (lang) => ({
+  general: ["themeSegs", "contrastSegs", "colorblindSegs", "reduceMotionSegs", "birdSegs", "textSizeSegs", "gatewayModeSegs", "fullContextSegs", "nameLinksSegs"],
+  usage: ["quotaReadsSegs", "currencySegs", ...(lang === "zh" ? ["unitsSegs"] : [])],
+  network: ["proxySegs", "portList", "localKeyList", "bareIdsSegs"],
+  privacy: ["agentTelemetryAllRow", "signInOpenRow", "skillCheckRow"],
+  sync: ["syncList", "syncList", "syncList"],
+  about: [],
+});
 // split evenly on purpose where they don't fit in most languages
-const EVEN = { busyLoadRow: "3+3", "sync-auto-row": "4+3" };
+const EVEN = { "sync-auto-row": "4+3" };
 const minAgo = new Date(Date.now() - 60000).toISOString();
 
 function serve(lang) {
   const model = { id: "codex/gpt-5", name: "GPT-5", provider: "codex", providerName: "Codex" };
   const settings = {
     theme: "light", lang, tray: "panel", currency: "usd", textSize: 100, version: "test", dir: "/tmp/magpie", gateway: "http://127.0.0.1:3425",
-    proxy: "socks5://127.0.0.1:7890", proxyNow: "none", proxySource: "none", pluginProxy: "socks5://127.0.0.1:7890", updateEvery: 360,
+    proxy: "direct", proxyNow: "", proxySource: "off", updateEvery: 360,
     redact: true, redactPersonal: true, redactWords: ["acme"], redactRules: [{ name: "key", prefix: "oc_sk_" }],
     usageAlert: 80, balanceAlert: 5, resetReminder: 24, turnDoneAlert: 60, lanURLs: [], searchVendors: [], searchAPIs: [],
     visionModels: [model], imageGenModels: [{ id: "codex/gpt-image-2", name: "GPT Image", provider: "codex", providerName: "Codex", vendorPicks: true }],
@@ -89,7 +95,10 @@ const measure = ({ tab, EVEN }) => {
     if (b.left < left - 0.5 || b.right > right + 0.5) say("runs past its row");
     for (const f of row.querySelectorAll("input, button")) {
       const k = f.getBoundingClientRect();
-      if (k.width && !f.matches(".opt") && k.right > right + 0.5) say(`${f.placeholder || f.textContent} beside it runs past the row`);
+      if (k.width && f.closest(".lan-copy")) {
+        const icon = f.querySelector("svg").getBoundingClientRect();
+        if (icon.right > right + 0.5 || k.width < 44 || Math.abs(r.right - k.right - 4) > 0.5) say("copy icon or touch target misplaced");
+      } else if (k.width && !f.matches(".opt") && k.right > right + 0.5) say(`${f.placeholder || f.textContent} beside it runs past the row`);
     }
     const on = s.querySelector(":scope > .opt.on")?.getBoundingClientRect(), th = s.querySelector(":scope > .thumb")?.getBoundingClientRect();
     if (on && !th) say("no highlight");
@@ -115,12 +124,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=settings&tab=general");
       await settingsDrawn(page);
       const wrong = [];
-      for (const [tab, least] of Object.entries(TABS)) {
+      for (const [tab, expected] of Object.entries(sections(lang))) {
         await openPart(page, tab);
         await page.waitForFunction(([tab, least]) => {
           for (const d of document.querySelectorAll(`#setPage-${tab} details`)) d.open = true;
           return [...document.querySelectorAll(`#setPage-${tab} .row.pref .segs`)].filter((s) => s.getClientRects().length).length >= least;
-        }, [tab, least]).catch(() => wrong.push(`${tab}: fewer than ${least} strips`));
+        }, [tab, expected.length]);
+        const drawn = await page.locator(`#setPage-${tab} .row.pref .segs:visible`).evaluateAll((segs) => segs.map((s) => s.closest("[id]")?.id));
+        assert.deepEqual(drawn.sort(), [...expected].sort(), tab);
         for (const width of WIDTHS) {
           await page.setViewportSize({ width, height: 844 });
           // a turn moves the highlights once the page has been laid out

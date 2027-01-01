@@ -20,7 +20,6 @@ const openAIRefusal = `{"error":{"message":"Unsupported parameter: 'max_tokens' 
 // max_completion_tokens; DeepSeek's, Zhipu's and a relay's go as they came.
 func TestOpenAIChatGetsMaxCompletionTokens(t *testing.T) {
 	fresh(t)
-	s := New()
 	body := []byte(`{"model":"m","max_tokens":4096,"messages":[{"role":"user","content":"what is \"max_tokens\"?"}]}`)
 	for _, c := range []struct {
 		base string
@@ -33,7 +32,7 @@ func TestOpenAIChatGetsMaxCompletionTokens(t *testing.T) {
 		{"https://notopenai.com/v1", "max_tokens"},
 	} {
 		p := provider.Provider{ID: "x", Chat: c.base}
-		got := s.chatTokenField(p, provider.Chat, body)
+		got := chatTokenField(p, provider.Chat, body)
 		if n := gjson.GetBytes(got, c.want).Int(); n != 4096 {
 			t.Errorf("%s: sent %s", c.base, got)
 		}
@@ -46,16 +45,12 @@ func TestOpenAIChatGetsMaxCompletionTokens(t *testing.T) {
 	}
 	// another API's body is never touched
 	p := provider.Provider{ID: "x", Chat: "https://api.openai.com/v1"}
-	if got := s.chatTokenField(p, provider.Anthropic, body); string(got) != string(body) {
+	if got := chatTokenField(p, provider.Anthropic, body); string(got) != string(body) {
 		t.Errorf("anthropic body changed: %s", got)
 	}
 }
 
-// A relay in front of OpenAI's newer models passes on its 400 for
-// max_tokens: the request is asked once more with max_completion_tokens,
-// and the next one goes with it at once. A vendor that takes max_tokens
-// gets the body as it came, in one request.
-func TestChatTokenFieldRetriedWhenNamed(t *testing.T) {
+func TestChatTokenFieldRefusalDoesNotRenameIt(t *testing.T) {
 	fresh(t)
 	ok := sse(
 		`data: {"id":"test","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"}}]}`,
@@ -89,34 +84,32 @@ func TestChatTokenFieldRetriedWhenNamed(t *testing.T) {
 		}
 	}
 	h := New().Handler()
-	ask := func(path, body string) {
+	ask := func(path, body string, want int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
-		if rec.Code != 200 {
+		if rec.Code != want || want == 400 && !strings.Contains(rec.Body.String(), "max_completion_tokens") {
 			t.Fatalf("%s: HTTP %d: %s", body, rec.Code, rec.Body.String())
 		}
 	}
 	chat := `{"model":"relay/gpt-6.1-sol","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`
-	ask("/v1/chat/completions", chat)
+	ask("/v1/chat/completions", chat, 400)
+	if len(bodies) != 1 {
+		t.Fatalf("relay asked %d times: %q", len(bodies), bodies)
+	}
+	last := bodies[0]
+	if gjson.GetBytes(last, "max_tokens").Int() != 4096 || gjson.GetBytes(last, "max_completion_tokens").Exists() {
+		t.Fatalf("changed token field: %s", last)
+	}
+	ask("/v1/messages", `{"model":"relay/gpt-6.1-sol","stream":true,"max_tokens":300,"messages":[{"role":"user","content":"hi"}]}`, 400)
 	if len(bodies) != 2 {
 		t.Fatalf("relay asked %d times: %q", len(bodies), bodies)
 	}
-	last := bodies[1]
-	if gjson.GetBytes(last, "max_tokens").Exists() || gjson.GetBytes(last, "max_completion_tokens").Int() != 4096 {
-		t.Fatalf("retry sent %s", last)
-	}
-	// remembered: the next request, translated from Claude's API, goes
-	// with max_completion_tokens at once
-	ask("/v1/messages", `{"model":"relay/gpt-6.1-sol","stream":true,"max_tokens":300,"messages":[{"role":"user","content":"hi"}]}`)
-	if len(bodies) != 3 {
-		t.Fatalf("relay asked %d times: %q", len(bodies), bodies)
-	}
-	if gjson.GetBytes(bodies[2], "max_tokens").Exists() || !gjson.GetBytes(bodies[2], "max_completion_tokens").Exists() {
-		t.Fatalf("second request sent %s", bodies[2])
+	if gjson.GetBytes(bodies[1], "max_tokens").Int() != 300 || gjson.GetBytes(bodies[1], "max_completion_tokens").Exists() {
+		t.Fatalf("second request sent %s", bodies[1])
 	}
 	// another vendor, which reads max_tokens, gets it as sent
-	ask("/v1/chat/completions", `{"model":"zhipu-like/glm-5","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`)
+	ask("/v1/chat/completions", `{"model":"zhipu-like/glm-5","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`, 200)
 	if len(otherGot) != 1 {
 		t.Fatalf("other asked %d times", len(otherGot))
 	}

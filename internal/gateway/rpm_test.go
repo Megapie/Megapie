@@ -404,22 +404,25 @@ func TestMaxRPMAgentGoneWhileWaiting(t *testing.T) {
 	}
 }
 
-// What magpie sends on its own counts too: a retry after the vendor's 503
-// is a request of the minute, and so is a count_tokens that reaches the
-// vendor. With 3 a minute, one request tried twice and one count leave no
-// room, so the next chat waits for the minute.
-func TestMaxRPMCountsRetriesAndCounts(t *testing.T) {
+func TestMaxRPMCountsFailedCallsAndCounts(t *testing.T) {
 	window := 1500 * time.Millisecond
 	slackMinute(t, window, time.Minute)
 	v := &minuteVendor{fail: 1, late: 150 * time.Millisecond, clock: holdMinute(t)}
 	_, gw := rpmGateway(t, v, 3)
 	clk := v.clock
 	t0 := clk.Now()
-	if r := clk.atOnce(t, "the first", askRPM(context.Background(), gw, rlPath, rlBody)); r.err != nil || r.code != 200 {
+	if r := clk.atOnce(t, "the first", askRPM(context.Background(), gw, rlPath, rlBody)); r.err != nil || r.code != 503 || !strings.Contains(r.body, "busy a moment") {
+
 		t.Fatalf("first: %v %d %s", r.err, r.code, r.body)
 	}
+	if n := len(v.times()); n != 1 {
+		t.Fatalf("one request made %d attempts", n)
+	}
+	if r := clk.atOnce(t, "another client call", askRPM(context.Background(), gw, rlPath, rlBody)); r.err != nil || r.code != 200 {
+		t.Fatalf("second: %v %d %s", r.err, r.code, r.body)
+	}
 	if n := len(v.times()); n != 2 {
-		t.Fatalf("the vendor saw %d, want the 503 and its retry", n)
+		t.Fatalf("vendor saw %d calls, want 2", n)
 	}
 	r := clk.atOnce(t, "the count, with room in the minute,", askRPM(context.Background(), gw, "/v1/messages/count_tokens", rlBody))
 	var count struct {
@@ -429,19 +432,17 @@ func TestMaxRPMCountsRetriesAndCounts(t *testing.T) {
 	if r.err != nil || count.InputTokens != 7 {
 		t.Fatalf("count = %d (%v %s), want the vendor's 7", count.InputTokens, r.err, r.body)
 	}
-	// with no room in the minute, a count doesn't wait: the estimate
-	// answers, and the vendor isn't asked
 	r = clk.atOnce(t, "a count with no room", askRPM(context.Background(), gw, "/v1/messages/count_tokens", rlBody))
-	if r.err != nil || r.code != 200 {
+	if r.err != nil || r.code != 429 || !strings.Contains(r.body, "per minute") || strings.Contains(r.body, "input_tokens") {
 		t.Fatalf("a count with no room: %v %d %s", r.err, r.code, r.body)
 	}
 	if n := len(v.times()); n != 3 {
-		t.Fatalf("the vendor saw %d, want the count estimated", n)
+		t.Fatalf("count over RPM limit reached upstream, calls=%d", n)
 	}
 	last := askRPM(context.Background(), gw, rlPath, rlBody)
 	until := clk.waitsUntil(t, "the last")
 	if want := t0.Add(window + rpmSlack); !until.Equal(want) {
-		t.Fatalf("the last waits to go %s after the first, want the window and slack, %s: the retry or the count wasn't counted", until.Sub(t0), want.Sub(t0))
+		t.Fatalf("the last waits to go %s after the first, want the window and slack, %s: the refusal or the count wasn't counted", until.Sub(t0), want.Sub(t0))
 	}
 	clk.advance(until.Sub(clk.Now()))
 	if r := rpmAnswered(t, "the last", last); r.err != nil || r.code != 200 {
@@ -452,7 +453,7 @@ func TestMaxRPMCountsRetriesAndCounts(t *testing.T) {
 		t.Fatalf("the vendor saw %d (%v), want 4", len(at), v.path)
 	}
 	if d := at[3].Sub(at[0]); d < window {
-		t.Fatalf("the last went %s after the first, inside the %s window: the retry or the count wasn't counted", d, window)
+		t.Fatalf("the last went %s after the first, inside the %s window: the refusal or the count wasn't counted", d, window)
 	}
 }
 
@@ -613,9 +614,14 @@ func TestRPMReserve(t *testing.T) {
 	shortMinute(t, time.Minute, 2*time.Minute)
 	var l rpms
 	t0 := time.Now()
+	places := map[time.Duration]*rpmPlace{}
 	at := func(d time.Duration, longest time.Duration) (time.Duration, error) {
 		got, err := l.reserve("x", 2, longest, t0.Add(d))
-		return got.Sub(t0), err
+		if err != nil {
+			return 0, err
+		}
+		places[got.at.Sub(t0)] = got
+		return got.at.Sub(t0), nil
 	}
 	for _, c := range []struct{ now, want time.Duration }{
 		{0, 0}, {10 * time.Second, 10 * time.Second}, // room
@@ -636,8 +642,8 @@ func TestRPMReserve(t *testing.T) {
 	if !ok || e.retryAfter() != "150" {
 		t.Fatalf("past the longest: %v, want an errRPM in 150s", err)
 	}
-	l.giveBack("x", t0.Add(130*time.Second))
-	l.giveBack("x", t0.Add(120*time.Second))
+	l.giveBack("x", places[130*time.Second])
+	l.giveBack("x", places[120*time.Second])
 	if got, err := at(31*time.Second, 2*time.Minute); err != nil || got != 120*time.Second {
 		t.Fatalf("after two given back: %s %v, want 120s", got, err)
 	}
@@ -659,14 +665,17 @@ func TestRPMReserveKeepsTheSlack(t *testing.T) {
 		{70 * time.Second, 122 * time.Second}, // a minute and the slack after 61
 	} {
 		got, err := l.reserve("x", 1, 0, t0.Add(c.now))
-		if err != nil || got.Sub(t0) != c.want {
-			t.Fatalf("at %s: %s %v, want %s", c.now, got.Sub(t0), err, c.want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.at.Sub(t0) != c.want {
+			t.Fatalf("at %s: %s %v, want %s", c.now, got.at.Sub(t0), err, c.want)
 		}
 	}
 	l = rpms{}
 	l.reserve("x", 1, 0, t0)
-	if got, _ := l.reserve("x", 1, 0, t0.Add(60500*time.Millisecond)); got.Sub(t0) != 61*time.Second {
-		t.Fatalf("half a second into the slack: %s, want 61s", got.Sub(t0))
+	if got, _ := l.reserve("x", 1, 0, t0.Add(60500*time.Millisecond)); got.at.Sub(t0) != 61*time.Second {
+		t.Fatalf("half a second into the slack: %s, want 61s", got.at.Sub(t0))
 	}
 }
 
@@ -689,5 +698,62 @@ func TestRPMTicketOfATry(t *testing.T) {
 	tk, _ := got.Value(rpmKey{}).(*rpmTicket)
 	if tk == nil || tk.who != meterWho(other) || tk.paid.Load() {
 		t.Fatalf("another provider's request on the way: %+v", tk)
+	}
+}
+
+func TestMaxRPMWaitingRequestTakesCanceledPlace(t *testing.T) {
+	shortMinute(t, 10*time.Second, time.Minute)
+	clk := holdMinute(t)
+	v := &minuteVendor{clock: clk}
+	s, gw := rpmGateway(t, v, 1)
+	if r := clk.atOnce(t, "first", askRPM(t.Context(), gw, rlPath, rlBody)); r.err != nil || r.code != 200 {
+		t.Fatal(r)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	second := askRPM(ctx, gw, rlPath, rlBody)
+	clk.waitsUntil(t, "second")
+	third := askRPM(t.Context(), gw, rlPath, rlBody)
+	rpmEventually(t, "third queued", func() bool { return len(clk.waiting()) == 2 })
+	cancel()
+	if r := rpmAnswered(t, "canceled", second); r.err == nil {
+		t.Fatal("canceled request answered")
+	}
+	who := meterWho(provider.Provider{ID: "rl", Key: "k"})
+	rpmEventually(t, "third moved to the canceled opening", func() bool {
+		w := clk.waiting()
+		return s.rpms.used(who) == 2 && len(w) == 1 && w[0].Equal(clk.Now().Add(10*time.Second))
+	})
+	clk.advance(10 * time.Second)
+	if r := clk.atOnce(t, "third at the first opening", third); r.err != nil || r.code != 200 {
+		t.Fatal(r)
+	}
+	if got := v.times(); len(got) != 2 || got[1].Sub(got[0]) != 10*time.Second {
+		t.Fatalf("vendor arrival times %v", got)
+	}
+}
+
+func TestRPMReturnedPlaceStillSpacesLaterRequests(t *testing.T) {
+	shortMinute(t, time.Minute, 4*time.Minute)
+	clk := holdMinute(t)
+	var l rpms
+	first := clk.Now()
+	book := func() *rpmPlace {
+		t.Helper()
+		p, err := l.reserve("x", 1, 0, clk.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	a, b, c, d := book(), book(), book(), book()
+	clk.advance(5 * time.Second)
+	l.giveBack("x", a)
+	l.giveBack("x", c)
+	if !b.at.Equal(clk.Now()) || d.at.Sub(b.at) != time.Minute {
+		t.Fatalf("after two cancellations, remaining requests go at %s and %s", b.at.Sub(first), d.at.Sub(first))
+	}
+	if next := book(); next.at.Sub(d.at) != time.Minute {
+		t.Fatalf("new request can go %s after the previous one", next.at.Sub(d.at))
 	}
 }

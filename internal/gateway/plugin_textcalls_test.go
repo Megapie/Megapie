@@ -8,12 +8,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/yetone/magpie/internal/provider"
 )
 
-// A plugin's model that writes its tool call into the text is answered as
-// a built-in's is (#823, Dazzle-sys: Trae CN's DeepSeek V4.1 Flash in a
-// group, in Pi): the plugin's text goes through the same reading, so the
-// agent gets the call, whether it speaks Chat or Anthropic Messages.
 func TestPluginTextWrittenCall(t *testing.T) {
 	// as the screenshot had it: Hermes' block, closed with DeepSeek's tags
 	text := "<tool_call>{\"name\":\"bash\",\"arguments\":{\"command\":\"cd /e/Project && echo \\\"### $spec\\\"; done\"}}</｜DSML｜parameter>\n</｜DSML｜invoke"
@@ -34,31 +32,8 @@ func TestPluginTextWrittenCall(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer MegaPie")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		body := rec.Body.String()
-		if rec.Code != 200 || strings.Contains(body, "DSML") || strings.Contains(body, "tool_call>") ||
-			!strings.Contains(body, `"tool_calls"`) || !strings.Contains(body, `"finish_reason":"tool_calls"`) {
-			t.Fatalf("%d %s", rec.Code, body)
-		}
-		var args string
-		for _, line := range strings.Split(body, "\n") {
-			var c struct {
-				Choices []struct {
-					Delta struct {
-						ToolCalls []struct {
-							Function struct{ Name, Arguments string }
-						} `json:"tool_calls"`
-					}
-				}
-			}
-			if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &c) == nil && len(c.Choices) > 0 {
-				for _, tc := range c.Choices[0].Delta.ToolCalls {
-					args += tc.Function.Arguments
-				}
-			}
-		}
-		var a map[string]string
-		if json.Unmarshal([]byte(args), &a) != nil || a["command"] != `cd /e/Project && echo "### $spec"; done` {
-			t.Fatalf("arguments %q", args)
+		if got, calls := clientGiven(provider.Chat, rec.Body.String()); rec.Code != 200 || got != text || len(calls) != 0 {
+			t.Fatalf("%d, calls %v, text %q, want %q", rec.Code, calls, got, text)
 		}
 	})
 	t.Run("chat whole", func(t *testing.T) {
@@ -68,24 +43,8 @@ func TestPluginTextWrittenCall(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer MegaPie")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		body := rec.Body.String()
-		var out struct {
-			Choices []struct {
-				Message struct {
-					ToolCalls []struct {
-						Function struct{ Name, Arguments string }
-					} `json:"tool_calls"`
-				}
-				FinishReason string `json:"finish_reason"`
-			}
-		}
-		if rec.Code != 200 || json.Unmarshal([]byte(body), &out) != nil || len(out.Choices) != 1 || strings.Contains(body, "DSML") || strings.Contains(body, "tool_call>") ||
-			len(out.Choices[0].Message.ToolCalls) != 1 || out.Choices[0].FinishReason != "tool_calls" {
-			t.Fatalf("%d %s", rec.Code, body)
-		}
-		var a map[string]string
-		if json.Unmarshal([]byte(out.Choices[0].Message.ToolCalls[0].Function.Arguments), &a) != nil || a["command"] != `cd /e/Project && echo "### $spec"; done` {
-			t.Fatalf("arguments %s", body)
+		if got, calls := clientGiven(provider.Chat, rec.Body.String()); rec.Code != 200 || got != text || len(calls) != 0 {
+			t.Fatalf("%d, calls %v, text %q, want %q", rec.Code, calls, got, text)
 		}
 	})
 	t.Run("messages", func(t *testing.T) {
@@ -93,9 +52,8 @@ func TestPluginTextWrittenCall(t *testing.T) {
 		req.Header.Set("x-api-key", "magpie")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		body := rec.Body.String()
-		if rec.Code != 200 || strings.Contains(body, "DSML") || !strings.Contains(body, `"tool_use"`) {
-			t.Fatalf("%d %s", rec.Code, body)
+		if got, calls := clientGiven(provider.Anthropic, rec.Body.String()); rec.Code != 200 || got != text || len(calls) != 0 {
+			t.Fatalf("%d, calls %v, text %q, want %q", rec.Code, calls, got, text)
 		}
 	})
 }

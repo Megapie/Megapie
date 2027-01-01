@@ -285,7 +285,7 @@ func TestCodexAudioRead(t *testing.T) {
 			if p.Kind == File {
 				heard = append(heard, p.MediaType+" "+p.Data)
 			}
-			for _, a := range p.Audio {
+			for _, a := range p.Files {
 				heard = append(heard, "tool "+a.MediaType+" "+a.Data)
 			}
 		}

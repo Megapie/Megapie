@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
@@ -26,9 +27,11 @@ func TestPreviousResponseIDOfTwoConversations(t *testing.T) {
 		return 200, "text/event-stream", chatSSEReply("noted")
 	})
 	s := prevSandbox(t, provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}, Chat: up.srv.URL + "/v1"})
-	if err := provider.SaveGroup(provider.Group{ID: "never-stuck", Name: "Never stuck", Routing: provider.Ordered, Members: []string{"fake/m1"}}); err != nil {
-		t.Fatal(err)
-	}
+	serveOn(t, "unused", "key-unused", []string{"m1"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unselected member received the conversation")
+		w.WriteHeader(500)
+	}))
+	orderedTestGroup(t, "m1", "fake/m1", "unused/m1")
 	ask := func(agent, body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body))
@@ -43,7 +46,7 @@ func TestPreviousResponseIDOfTwoConversations(t *testing.T) {
 	var wg sync.WaitGroup
 	for agent, topic := range topics {
 		wg.Go(func() {
-			rec := ask(agent, `{"model":"group/never-stuck","input":"`+topic+`"}`)
+			rec := ask(agent, `{"model":"auto/m1","input":"`+topic+`"}`)
 			if rec.Code != 200 {
 				t.Errorf("%s: %d %s", agent, rec.Code, rec.Body)
 				return
@@ -64,7 +67,7 @@ func TestPreviousResponseIDOfTwoConversations(t *testing.T) {
 	// each names its own turn: neither is given the other's conversation
 	for agent := range topics {
 		before := up.calls()
-		rec := ask(agent, `{"model":"group/never-stuck","previous_response_id":"`+ids[agent]+`","input":"and then?"}`)
+		rec := ask(agent, `{"model":"auto/m1","previous_response_id":"`+ids[agent]+`","input":"and then?"}`)
 		up.mu.Lock()
 		sent := up.got[before:]
 		up.mu.Unlock()

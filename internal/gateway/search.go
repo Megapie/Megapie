@@ -3,8 +3,8 @@ package gateway
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -22,11 +22,7 @@ import (
 type CallFor struct {
 	Agent string `json:"agent"`
 	Model string `json:"model"`
-	// Unknown, on an image's description, is that the model was counted
-	// text-only because nothing magpie knows says whether it sees images
-	// (blindTo), not because its list or the user says it takes text only.
-	// The Routing view says which, so a user whose model does see knows
-	// to say so (#1287).
+	// Older routing records distinguish an unknown image capability.
 	Unknown bool `json:"unknown,omitempty"`
 	// Missing, on an image's description, is the Image recognition model
 	// the user picked in Settings that magpie can't find any more: the
@@ -423,73 +419,33 @@ func falseFirst(a, b bool) int {
 	return -1
 }
 
-// round asks the model once and gives its reply's events, or the status
-// and message of a failure.
-type round func(ctx context.Context, req *Request) (<-chan Event, int, string)
+type round func(context.Context, *Request) (<-chan Event, *upstreamRefusal)
 
-// textCallRound is a round whose reply has the calls written into its
-// text made calls (textCallSee), as the replies of the routes without a
-// search have them (streamTranslated, forwardTranslated): every search
-// route's every round passes here, whatever protocol the client asked
-// on, and a model that writes its calls out had them reach the client
-// as the text they were (#4562).
-// The names are each round's own: a round can offer fewer tools than the
-// first (searchRounds).
-func textCallRound(ask round) round {
-	return func(ctx context.Context, req *Request) (<-chan Event, int, string) {
-		names := textCallNames(req.Tools)
-		in, status, msg := ask(ctx, req)
-		if in == nil || names == nil {
-			return in, status, msg
-		}
-		out := make(chan Event, 16)
-		t := &textCallSee{names: names, see: func(ev Event) {
-			select {
-			case out <- ev:
-			case <-ctx.Done():
-			}
-		}}
-		go func() {
-			defer close(out)
-			for ev := range in {
-				select {
-				case <-ctx.Done():
-				default:
-					t.event(ev)
-				}
-			}
-			// a round that ended without its stop still hands on the
-			// text held from a mark begun, as the routes without a
-			// search do at their reply's end
-			t.release()
-		}()
-		return out, status, msg
-	}
-}
-func (s *Server) advisorReply(w http.ResponseWriter, r *http.Request, from provider.Protocol, p provider.Provider, req *Request, usage *Usage, ask round) (int, string) {
+func (s *Server) advisorReply(w http.ResponseWriter, r *http.Request, from, to provider.Protocol, p provider.Provider, req *Request, usage *Usage, ask round) (int, string) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	ctx = withAdviseFor(ctx, r.Header)
 	q := *req
 	q.Tools = slices.Clone(q.Tools)
-	if q.Advisor != "" {
-		withAdvisorTool(&q)
-	}
+	withAdvisorTool(&q)
 	q.Messages = slices.Clone(q.Messages)
-	ask = textCallRound(ask)
-	first, status, msg := ask(ctx, &q)
-	if first == nil {
-		return writeError(w, from, status, msg), msg
+	first, failure := ask(ctx, &q)
+	if failure != nil {
+		if failure.res == nil {
+			return writeForwardError(w, from, p, failure.err)
+		}
+		usage.RequestID = requestID(failure.res.Header)
+		return failure.pass(w, p, from, to, usage)
 	}
 	events := make(chan Event, 16)
 	go func() {
 		defer close(events)
-		s.advisorRounds(ctx, &q, first, ask, events)
+		s.advisorRounds(ctx, p, &q, first, ask, events)
 	}()
 	req.toldTo(r, p)
 	return relay(w, r, from, p.Name, req, events, usage, cancel, nil, func(string, string, bool) {})
 }
-func (s *Server) advisorRounds(ctx context.Context, q *Request, in <-chan Event, ask round, out chan<- Event) {
+func (s *Server) advisorRounds(ctx context.Context, p provider.Provider, q *Request, in <-chan Event, ask round, out chan<- Event) {
 	send := func(ev Event) bool {
 		select {
 		case out <- ev:
@@ -500,9 +456,6 @@ func (s *Server) advisorRounds(ctx context.Context, q *Request, in <-chan Event,
 	}
 	var before, this Usage
 	started, said := false, false
-	ours := func(name string) bool {
-		return q.Advisor != "" && name == advisorTool
-	}
 	advised := 0 // the advisor's calls so far
 	for n := 1; ; n++ {
 		var col collector
@@ -536,14 +489,12 @@ func (s *Server) advisorRounds(ctx context.Context, q *Request, in <-chan Event,
 				ev.Usage = ev.Usage.carryUpdate(this, before)
 			case KText:
 				if gap && ev.Text != "" {
-					// what it says after a search goes on from what it
-					// said before it
 					ev.Text = "\n\n" + strings.TrimLeft(ev.Text, "\n")
 					gap = false
 				}
 				said = said || ev.Text != ""
 			case KToolStart:
-				mine = ours(ev.Name)
+				mine = ev.Name == advisorTool
 				theirs = theirs || !mine
 				if mine {
 					continue
@@ -567,7 +518,7 @@ func (s *Server) advisorRounds(ctx context.Context, q *Request, in <-chan Event,
 		var calls []Part
 		var at []int // where in the reply each call is
 		for i, p := range res.Parts {
-			if p.Kind == ToolCall && ours(p.Name) {
+			if p.Kind == ToolCall && p.Name == advisorTool {
 				if p.ID == "" {
 					res.Parts[i].ID = fmt.Sprintf("call_%s_%d_%d", advisorTool, n, i)
 				}
@@ -575,8 +526,6 @@ func (s *Server) advisorRounds(ctx context.Context, q *Request, in <-chan Event,
 				at = append(at, i)
 			}
 		}
-		// a reply that calls the client's tools goes to the client: it
-		// can't answer a search, and doesn't see the ones left out
 		if len(calls) == 0 || theirs || n > 7 {
 			if stop == "" || (len(calls) > 0 && !theirs) {
 				stop = "stop"
@@ -600,40 +549,36 @@ func (s *Server) advisorRounds(ctx context.Context, q *Request, in <-chan Event,
 		}
 		q.Messages = append(q.Messages, Message{Role: "assistant", Parts: res.Parts}, Message{Role: "user", Parts: results})
 		before, this = before.plus(this, false), Usage{}
-		var status int
-		var msg string
-		if in, status, msg = ask(ctx, q); in == nil {
-			send(Event{Kind: KError, Text: fmt.Sprintf("%s (%d)", msg, status)})
+		var failure *upstreamRefusal
+		if in, failure = ask(ctx, q); failure != nil {
+			status, err := failure.explain(p)
+			send(Event{Kind: KError, Status: status, Text: fmt.Sprintf("%s (%d)", err, status)})
 			return
 		}
 	}
 }
 
-// askTranslated is a round for a provider asked on to.
-func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model string, in http.Header, reply http.Header) round {
-	first := true
-	return func(ctx context.Context, req *Request) (<-chan Event, int, string) {
+func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model string, in http.Header) round {
+	return func(ctx context.Context, req *Request) (<-chan Event, *upstreamRefusal) {
 		q := *req
 		q.Stream = true
-		res, actual, err := s.forwardTranslated(ctx, p, to, &q, model, in)
+		res, err := s.forwardTranslated(ctx, p, to, &q, model, in)
 		if err != nil {
-			return nil, 502, nameOnce(p, err.Error())
+			return nil, &upstreamRefusal{err: err}
 		}
 		if res.StatusCode >= 400 {
-			b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-			res.Body.Close()
-			if first {
-				readError(b).keepRetry(reply, res.Header)
-			}
-			return nil, res.StatusCode, providerError(p, res.Status, b)
+			defer res.Body.Close()
+			failure := readRefusal(res)
+			return nil, &failure
 		}
-		first = false
-		to = actual
 		rd, sse := eventStream(res)
 		if !sse {
-			b, _ := io.ReadAll(io.LimitReader(rd, 1<<20))
-			res.Body.Close()
-			return nil, 502, p.Name + " " + didNotStream + ": " + provider.APIError(b, "unexpected reply")
+			defer res.Body.Close()
+			b, err := readErrorBody(rd)
+			if err == nil {
+				err = errors.New(didNotStream + ": " + p.MaskError(provider.APIError(b, "unexpected reply")))
+			}
+			return nil, &upstreamRefusal{err: err}
 		}
 		events := make(chan Event, 16)
 		// read here, on the request's goroutine: the reader below can
@@ -642,7 +587,6 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 		go func() {
 			defer close(events)
 			defer res.Body.Close()
-			dec := decoderFor(p, actual, q.Tools)
 			send := func(ev Event) error {
 				select {
 				case events <- ev:
@@ -663,16 +607,17 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 					told = time.Now()
 				}
 			})
+			reply := newReplyRead(p, to, model, q.MaxTokens, decoderFor(p, to, &q), func(ev Event) {
+				if failed == nil {
+					failed = send(ev)
+					told = time.Now()
+				}
+			}, new(Usage))
 			err := readSSEAlive(rd, func(_, data string) error {
 				mu.Lock()
 				defer mu.Unlock()
 				heard()
-				if err := dec(data, func(ev Event) {
-					if failed == nil {
-						failed = send(ev)
-						told = time.Now()
-					}
-				}); err != nil {
+				if err := reply.event(data); err != nil {
 					return err
 				}
 				return failed
@@ -689,10 +634,10 @@ func (s *Server) askTranslated(p provider.Provider, to provider.Protocol, model 
 				}
 			})
 			stopKeep()
-			if err != nil && failed == nil && ctx.Err() == nil {
+			if err = reply.over(ctx, err); err != nil && failed == nil && ctx.Err() == nil {
 				send(Event{Kind: KError, Text: nameOnce(p, err.Error())})
 			}
 		}()
-		return events, 0, ""
+		return events, nil
 	}
 }

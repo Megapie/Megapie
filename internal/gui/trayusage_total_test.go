@@ -46,8 +46,8 @@ func TestTrayTotals(t *testing.T) {
 		rows []string
 	}{{"usage:7d", []string{"Σ47M", "$128"}}, {"usage:today", []string{"Σ6.3M", "$3.40+"}}} {
 		c := cells[i]
-		if c.ID != want.id || !slices.Equal(c.Rows, want.rows) {
-			t.Errorf("cell %d: %q %q, want %q %q", i, c.ID, c.Rows, want.id, want.rows)
+		if cards[i].Provider != want.id || !slices.Equal(c.Rows, want.rows) {
+			t.Errorf("cell %d: %q %q, want %q %q", i, cards[i].Provider, c.Rows, want.id, want.rows)
 		}
 		// the bird beside it is whose it is: no vendor's logo nor letter
 		if !c.Plain || c.Icon != nil || c.Letter != "" {
@@ -72,8 +72,6 @@ func TestTrayTotals(t *testing.T) {
 		t.Errorf("cny: %q", q.Balance)
 	}
 
-	// clicked, it opens the Usage page at its period, not a card of a
-	// provider named "usage:today"
 	if got := QuotaView("usage:7d"); got != "usage&tab=requests&period=7d" {
 		t.Errorf("quotaView: %q", got)
 	}
@@ -111,7 +109,7 @@ func TestTrayCount(t *testing.T) {
 }
 
 // The menu bar's total is the one the Requests tab and the panel's Usage
-// tab show, which a click opens: the calls an agent's own session file
+// tab show. The calls an agent's own session file
 // records count, and so do the cache's tokens. Summed as the Overview
 // sums, it left the former out and the latter aside, and its number was
 // neither the page's input nor its total (NextCommit on Discord).

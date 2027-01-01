@@ -17,7 +17,7 @@ const assets = path.resolve(__dirname, "../assets");
 
 
 function serve(lang, saved, gateway) {
-  const settings = { lang, theme: "light", keepAwake: true, gatewayOn: gateway };
+  const settings = { lang, theme: "light", signInLinkOnly: true, gatewayOn: gateway };
   const state = { agents: [], profiles: [], settings };
   return async (r) => {
     const url = new URL(r.request().url());
@@ -68,10 +68,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         for (let i = 0; i < 50 && !saved.length; i++) await page.waitForTimeout(50);
         assert.equal(saved.length, 1, "saved once");
         assert.equal(saved[0].claudePrintMode, true);
-        assert.equal(saved[0].keepAwake, true, "the rest kept");
+        assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
         assert.equal(saved[0].lang, lang);
         assert.deepEqual(await page.evaluate(() => [scrollX, scrollY, document.scrollingElement.scrollTop]), before, "the click moved nothing");
         await page.waitForFunction(() => document.querySelectorAll(".editor .claude-mode .cc-pick .opt")[1]?.getAttribute("aria-pressed") === "true");
+        await row.locator(".cc-said").waitFor();
         await row.locator(".cc-pick .opt").first().click();
         for (let i = 0; i < 50 && saved.length < 2; i++) await page.waitForTimeout(50);
         assert.equal(saved.length, 2, "saved again");

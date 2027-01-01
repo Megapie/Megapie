@@ -4,10 +4,14 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/yetone/magpie/internal/sessions"
 )
 
 func TestCindyLink(t *testing.T) {
@@ -49,6 +53,39 @@ func TestCindyLink(t *testing.T) {
 		t.Fatal("cindy().ListsModels = false, want true")
 	} else if got := a.V1("http://127.0.0.1:3425"); got != wantV1 {
 		t.Fatalf("cindy().V1 = %q, want %q: megapie models cindy prints the address the link gives", got, wantV1)
+	}
+}
+
+// Cindy names a provider it imports by the link's id and eight hex digits of
+// a new UUID, and its Pi writes that name on each reply. A reply through the
+// link is the gateway's, which counted it; the user's own stay Cindy's.
+func TestCindyCallsThroughTheLinkAreTheGateways(t *testing.T) {
+	syncHome(t)
+	data, _ := strings.CutPrefix(CindyLink("http://127.0.0.1:3425"), CindyScheme+"v=1&data=")
+	b, err := base64.RawURLEncoding.DecodeString(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var link struct{ ID string }
+	if err := json.Unmarshal(b, &link); err != nil || link.ID == "" {
+		t.Fatalf("%v: %s", err, b)
+	}
+	lines := `{"type":"session","version":3,"id":"019a4c2e-5b1d-7f3a-9c6e-2d8f0a1b3c4d","timestamp":"2026-11-03T09:30:52.410Z","cwd":"/work/app"}` + "\n"
+	for i, p := range []string{link.ID + "-beedee1a", "magpie-beedee1a", link.ID + "-relay"} {
+		lines += fmt.Sprintf(`{"type":"message","id":"c3d4e5f%d","parentId":null,"timestamp":"2026-11-03T09:31:0%d.122Z","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],"provider":%q,"model":"zcode/GLM-5.3","usage":{"input":135,"output":37,"cacheRead":84736,"cacheWrite":0},"stopReason":"stop"}}`+"\n", i, i, p)
+	}
+	dir := filepath.Join(CindyFolders()[1], "pi-agent-home", "sessions")
+	os.MkdirAll(dir, 0o755)
+	if err := os.WriteFile(filepath.Join(dir, "2026-11-03T09-30-52-410Z_019a4c2e-5b1d-7f3a-9c6e-2d8f0a1b3c4d.jsonl"), []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sessions.Reset()
+	var got []string
+	for _, c := range sessions.Calls(time.Time{}) {
+		got = append(got, c.Agent+" "+c.Upstream)
+	}
+	if want := "cindy " + link.ID + "-relay"; len(got) != 1 || got[0] != want {
+		t.Fatalf("counted beside the gateway's: %q, want %q alone", got, want)
 	}
 }
 

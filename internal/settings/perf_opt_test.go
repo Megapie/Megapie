@@ -63,28 +63,25 @@ func TestSharedDefaultTextSizeSwap(t *testing.T) {
 
 func TestSettingsCloneDeepCopy(t *testing.T) {
 	limit := 12
-	n := 3
 	orig := Settings{
-		Theme:          "dark",
-		RetryAfterCap:  &limit,
-		RefusalRetries: &n,
-		CardHide:       []string{"a", "b"},
-		ClockZones:     map[string]string{"checkinAt": "UTC"},
-		ModelNames:     map[string]string{"m1": "Model 1"},
-		Visible:        map[string][]string{"claude": {"a", "b"}},
-		ModelHeaders:   map[string]map[string]string{"m1": {"X-A": "1"}},
+		Theme:               "dark",
+		ProviderUngroupedAt: &limit,
+		CardHide:            []string{"a", "b"},
+		ClockZones:          map[string]string{"checkinAt": "UTC"},
+		ModelNames:          map[string]string{"m1": "Model 1"},
+		Visible:             map[string][]string{"claude": {"a", "b"}},
+		ModelHeaders:        map[string]map[string]string{"m1": {"X-A": "1"}},
 	}
 	cp := orig.clone()
-	*orig.RetryAfterCap = 0
-	*orig.RefusalRetries = 99
+	*orig.ProviderUngroupedAt = 0
 	orig.CardHide[0] = "mut"
 	orig.ClockZones["checkinAt"] = "Asia/Tokyo"
 	orig.ModelNames["m1"] = "Mutated"
 	orig.Visible["claude"][0] = "mut"
 	orig.ModelHeaders["m1"]["X-A"] = "2"
 
-	if *cp.RetryAfterCap != 12 || *cp.RefusalRetries != 3 {
-		t.Fatalf("pointer fields aliased: cap=%d retries=%d", *cp.RetryAfterCap, *cp.RefusalRetries)
+	if *cp.ProviderUngroupedAt != 12 {
+		t.Fatalf("pointer field aliased: ungrouped=%d", *cp.ProviderUngroupedAt)
 	}
 	if cp.CardHide[0] != "a" || cp.ClockZones["checkinAt"] != "UTC" || cp.ModelNames["m1"] != "Model 1" {
 		t.Fatalf("top-level slice/map aliased: %+v %+v %+v", cp.CardHide, cp.ClockZones, cp.ModelNames)

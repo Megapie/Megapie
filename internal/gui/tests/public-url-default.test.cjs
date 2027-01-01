@@ -77,7 +77,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await settingsTab("about");
         assert.doesNotMatch(await shown("#about"), /127\.0\.0\.1|magpie\.example\.com/);
         await fits("About");
-        await settingsTab("models");
+        await settingsTab("general");
         assert.equal(await page.locator("#searchMcpRow").count(), 0);
         assert.deepEqual(errors, []);
       });
@@ -106,7 +106,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await settingsTab("about");
       await page.locator("#about .row").first().waitFor();
       assert.doesNotMatch(await shown("#about"), /magpie\.example\.com|127\.0\.0\.1/);
-      await settingsTab("models");
+      await settingsTab("general");
       assert.equal(await page.locator("#searchMcpRow").count(), 0);
       assert.deepEqual(errors, []);
     });

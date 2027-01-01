@@ -79,10 +79,10 @@ func TestUnroutedStoodStillNotCountedUnknown(t *testing.T) {
 func TestUnroutedStoodStillNotCountedMost(t *testing.T) {
 	unroutedLimits(t, 20*time.Millisecond, notCutOffLimit)
 	ran := stoodStillFor(t, stoodStillStall)
-	s, release := heldBeforeRoute(t)
+	_, h, release := heldBeforeRoute(t)
 	defer release()
-	body := chat("write tests", nil, 0, "")
-	srv := httptest.NewServer(s.Handler())
+	body := heldChat("write tests")
+	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
 
 	got := posted(srv, strings.NewReader(body))

@@ -113,14 +113,19 @@ func stashWrite(m map[string]string) error {
 		return err
 	}
 	p := stashPath()
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
 	// stashLoad reads a file that doesn't unmarshal into the stash (a JSON
 	// array too, not only one cut short) as empty: it is copied aside, and
 	// one that can't be copied isn't written over
 	if err := lastgood.KeepUnparsed(p, lastgood.Into[map[string]string]); err != nil {
 		log.Printf("stash.json wasn't written over: %v", err)
+		return err
+	}
+	return writeOwn(p, b)
+}
+
+// writeOwn has p, a file of magpie's own, hold b, whole or not at all.
+func writeOwn(p string, b []byte) error {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return err
 	}
 	// made 0600 first: WriteAtomic keeps a file's mode, and the stash holds

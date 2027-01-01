@@ -8,6 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/library/sections"
+	"github.com/yetone/magpie/internal/pluginrt"
 )
 
 // Joren on Discord: with skills given as copies, an agent's edit of one was
@@ -93,12 +96,12 @@ func TestSkillCopyEditReachesTheOthers(t *testing.T) {
 	}
 }
 
-// backedUp is whether a SKILL.md with text in it is in the backups.
+// backedUp is whether a file with text in it is in the backups.
 func backedUp(t *testing.T, text string) bool {
 	t.Helper()
 	found := false
 	filepath.WalkDir(BackupDir(), func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.Name() == "SKILL.md" {
+		if err == nil && d.Type().IsRegular() {
 			if b, _ := os.ReadFile(p); strings.Contains(string(b), text) {
 				found = true
 			}
@@ -339,5 +342,138 @@ func TestTakeEditsSkipsSymlinkRealDir(t *testing.T) {
 	}
 	if got := read(t, filepath.Join(skillDir("te-copy"), "SKILL.md")); got != wantEdited {
 		t.Fatalf("project copy edit did not propagate to library: %q", got)
+	}
+}
+
+// An edit made in a copy magpie gave is still the user's when the copy
+// goes, whatever takes it away: the library has it, or, with nothing there
+// to take it, the backups.
+func TestSkillCopyEditOutlivesTheCopy(t *testing.T) {
+	const edit = "MY OWN NEW STEP"
+	inLibrary := func(t *testing.T) bool {
+		b, _ := os.ReadFile(filepath.Join(skillDir("reports"), "SKILL.md"))
+		return strings.Contains(string(b), edit)
+	}
+	closeAll := func(t *testing.T) {
+		write(t, pluginrt.Path(), "plugins:\n  - id: library\n    enabled: false\n")
+		if err := ApplySections(sections.Current()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		project bool // the copy is a project's, not Claude Code's
+		before  func(t *testing.T, dir string)
+		away    func(t *testing.T, dir string)
+		library bool // the library takes the edit; else the backups have it
+	}{
+		{"the agent is unticked", false, nil, func(t *testing.T, _ string) { ok(t)(SkillAgents("reports", []string{"codex"})) }, true},
+		{"Skills is closed", false, nil, func(t *testing.T, _ string) { sectionsOff(t, "skills") }, true},
+		{"the Library is closed", false, nil, func(t *testing.T, _ string) { closeAll(t) }, true},
+		{"the skill is removed", false, nil, func(t *testing.T, _ string) { ok(t)(RemoveSkill("reports")) }, false},
+		{"the skill is deleted for good", false, nil, func(t *testing.T, _ string) { ok(t)(DeleteSkill("reports", false)) }, false},
+		{"the project is unticked", true, nil, func(t *testing.T, dir string) { ok(t)(ProjectSkill(dir, "reports", nil)) }, true},
+		{"the project is removed", true, nil, func(t *testing.T, dir string) { ok(t)(RemoveProject(dir, false)) }, true},
+		{"the project was forgotten, and is added again", true, func(t *testing.T, dir string) {
+			ok(t)(RemoveProject(dir, true))
+		}, func(t *testing.T, dir string) {
+			ok(t)(AddProject(dir))
+			ok(t)(ProjectSkill(dir, "reports", []string{"claude"}))
+		}, false},
+		{"it kept its file's old time, and the library's skill changes", false, nil, func(t *testing.T, dir string) {
+			p := filepath.Join(filepath.Dir(dir), ".claude/skills/reports")
+			at := time.Now().Add(-time.Hour)
+			for _, f := range []string{filepath.Join(p, "SKILL.md"), p} {
+				if err := os.Chtimes(f, at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			skill(t, filepath.Join(filepath.Dir(dir), "src/reports"), "reports", "Run reports, better")
+			ok(t)(Sync())
+		}, false},
+	} {
+		for _, edited := range []bool{true, false} {
+			name := tc.name
+			if !edited {
+				name += ", with nothing edited"
+			}
+			t.Run(name, func(t *testing.T) {
+				h := sandbox(t)
+				src, dir := filepath.Join(h, "src"), filepath.Join(h, "work")
+				skill(t, filepath.Join(src, "reports"), "reports", "Run reports")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				p := filepath.Join(h, ".claude/skills/reports/SKILL.md")
+				if tc.project {
+					ok(t)(InstallSkills(src, []string{"reports"}, nil))
+					ok(t)(AddProject(dir))
+					ok(t)(ProjectCopy(dir, true))
+					ok(t)(ProjectSkill(dir, "reports", []string{"claude"}))
+					p = filepath.Join(dir, ".claude/skills/reports/SKILL.md")
+				} else {
+					ok(t)(SetSkillHow("", HowCopy))
+					ok(t)(InstallSkills(src, []string{"reports"}, []string{"codex", "claude"}))
+				}
+				if isLink(t, filepath.Dir(p)) {
+					t.Fatal("it is a link, not a copy")
+				}
+				if tc.before != nil {
+					tc.before(t, dir)
+				}
+				if edited {
+					time.Sleep(20 * time.Millisecond)
+					write(t, p, read(t, p)+"\n"+edit+"\n")
+				}
+				tc.away(t, dir)
+				if b, err := os.ReadFile(p); err == nil && strings.Contains(string(b), edit) {
+					t.Fatal("the copy hasn't gone")
+				}
+				if got := inLibrary(t); got != (edited && tc.library) {
+					t.Errorf("the library has the edit: %v", got)
+				}
+				if got := backedUp(t, edit); got != (edited && !tc.library) {
+					t.Errorf("the backups have the edit: %v", got)
+				}
+			})
+		}
+	}
+}
+
+// So is one in a copy that stands where the skill's own folder goes back:
+// in the agent it was brought in from, or in ~/.agents/skills.
+func TestSkillCopyEditKeptAsTheSkillGoesBack(t *testing.T) {
+	const edit = "MY OWN NEW STEP"
+	for _, tc := range []struct {
+		name, from string
+		bringIn    func() (*Result, error)
+		giveBack   func() (*Result, error)
+	}{
+		{"to its agent", ".claude/skills/notes",
+			func() (*Result, error) { return ImportSkill("notes") },
+			func() (*Result, error) { return RemoveSkill("notes") }},
+		{"to the shared folder", ".agents/skills/notes",
+			func() (*Result, error) { return HandOverSkills([]string{"notes"}) },
+			func() (*Result, error) { return HandBackSkill("notes") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := sandbox(t)
+			p := filepath.Join(h, tc.from)
+			skill(t, p, "notes", "Take notes")
+			ok(t)(tc.bringIn())
+			ok(t)(SetSkillHow("", HowCopy))
+			if !marked(p) {
+				t.Fatalf("no copy of MegaPie's at %s", p)
+			}
+			time.Sleep(20 * time.Millisecond)
+			write(t, filepath.Join(p, "SKILL.md"), read(t, filepath.Join(p, "SKILL.md"))+"\n"+edit+"\n")
+			ok(t)(tc.giveBack())
+			if marked(p) || linked(p) || readMetaOf(t, p) != "Take notes" {
+				t.Errorf("the skill didn't go back to %s", p)
+			}
+			if !backedUp(t, edit) {
+				t.Error("the edit is lost")
+			}
+		})
 	}
 }

@@ -39,31 +39,7 @@ const codexMidLoop = `{"model":"%s","stream":false,"reasoning":{"effort":"high"}
 	{"type":"function_call","call_id":"call_1","name":"shell","arguments":"{\"command\":\"ls\"}"},
 	{"type":"function_call_output","call_id":"call_1","output":"main.go"}]}`
 
-func TestThinkingBackRefusalRead(t *testing.T) {
-	for _, s := range []string{deepseekThinkingBackLive, deepseekReasoningBackLive, qisishiqiError,
-		`{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API."}}`} {
-		if !thinkingBackRefusal.Match(wordsOf([]byte(s))) {
-			t.Errorf("not read as asking for thinking back: %s", s)
-		}
-	}
-	for _, s := range []string{
-		"The `reasoning_text` in the thinking mode must be passed back", // DeepSeek's Responses, its own path
-		"messages.1.content.0: Invalid signature in thinking block",
-		"prompt is too long",
-	} {
-		if thinkingBackRefusal.MatchString(s) {
-			t.Errorf("%q read as asking for thinking back", s)
-		}
-	}
-}
-
-// qisishiqi (Discord): a routing group fell from a rate-limited Codex
-// subscription to "My Claude", an Anthropic endpoint whose host and
-// model don't say DeepSeek, mid tool loop. DeepSeek's model behind it
-// asked for the call's thinking, which Codex's sealed reasoning can't
-// give. magpie asks once more with a space for it, and from then on
-// sends it at once; a provider that never asked is sent none.
-func TestThinkingBackLearnedBehindAnotherName(t *testing.T) {
+func TestThinkingBackRequiresKnownSupport(t *testing.T) {
 	for _, model := range []string{"claude-sonnet-4-6", "relay-model"} {
 		t.Run(model, func(t *testing.T) {
 			plan := &fake{t: t, ctype: "application/json", code: 429, reply: `{"error":{"message":"rate limited"}}`}
@@ -80,7 +56,7 @@ func TestThinkingBackLearnedBehindAnotherName(t *testing.T) {
 			plainSrv := httptest.NewServer(plain)
 			t.Cleanup(plainSrv.Close)
 			for _, p := range []provider.Provider{
-				{ID: "plan", Name: "Plan", Key: "k", Models: []string{"gpt-5.5"}, Responses: up.URL + "/v1"},
+				{ID: "plan", Name: "Plan", Key: "k", Models: []string{model}, Responses: up.URL + "/v1"},
 				{ID: "myclaude", Name: "My Claude", Key: "k", Models: []string{model}, Anthropic: mineSrv.URL},
 				{ID: "plain", Name: "Plain", Key: "k", Models: []string{model}, Anthropic: plainSrv.URL},
 			} {
@@ -88,26 +64,20 @@ func TestThinkingBackLearnedBehindAnotherName(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := provider.SaveGroup(provider.Group{ID: "cc", Name: "cc", Members: []string{"plan/gpt-5.5", "myclaude/" + model}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, model, "plan/"+model, "myclaude/"+model)
 			srv := New()
-			req := strings.Replace(codexMidLoop, "%s", "group/cc", 1)
+			req := strings.Replace(codexMidLoop, "%s", "auto/"+model, 1)
 			code, body := postTo(t, srv, "/v1/responses", req)
-			if code != 200 || mine.calls != 2 {
-				t.Fatalf("%d after %d calls to My Claude, want 200 on the second: %s", code, mine.calls, body)
+			if code != 429 || plan.calls != 1 || mine.calls != 0 || !strings.Contains(body, "rate limited") {
+				t.Fatalf("plan %d, mine %d: %d %s", plan.calls, mine.calls, code, body)
 			}
-			turn := gjson.GetBytes(mine.got, `messages.#(role=="assistant")`)
-			if th := turn.Get(`content.#(type=="thinking")`); th.Get("thinking").String() != noReasoning || turn.Get("content.0.type").String() != "thinking" {
-				t.Errorf("the tool turn went as %s, want a thinking block first", turn.Raw)
+			req = strings.Replace(codexMidLoop, "%s", "myclaude/"+model, 1)
+			for turn := range 2 {
+				code, body = postTo(t, srv, "/v1/responses", req)
+				if code != 400 || !strings.Contains(body, "thinking") || mine.calls != turn+1 || strings.Contains(string(mine.got), `"thinking":" "`) {
+					t.Fatalf("turn %d: %d after %d calls: %s", turn, code, mine.calls, body)
+				}
 			}
-
-			// learned: the next request is taken the first time
-			mine.calls = 0
-			if code, body = postTo(t, srv, "/v1/responses", req); code != 200 || mine.calls != 1 {
-				t.Fatalf("%d after %d calls, want 200 on the first: %s", code, mine.calls, body)
-			}
-
 			// a provider that never asked gets the turn as before
 			if code, body = postTo(t, srv, "/v1/responses", strings.Replace(codexMidLoop, "%s", "plain/"+model, 1)); code != 200 {
 				t.Fatalf("plain: %d %s", code, body)
@@ -119,10 +89,7 @@ func TestThinkingBackLearnedBehindAnotherName(t *testing.T) {
 	}
 }
 
-// The sibling on Chat: DeepSeek's model behind a Chat provider whose host
-// and model don't say so, given Codex's loop, asks for reasoning_content
-// back; magpie asks once more with it, and from then on.
-func TestReasoningBackLearnedBehindAnotherName(t *testing.T) {
+func TestReasoningBackRequiresKnownSupport(t *testing.T) {
 	f := &fake{t: t, reply: chatStreamOK, refuse: func(b []byte) (int, string) {
 		if code, _ := deepseekRefuseToolTurns(b); code == 400 {
 			return 400, deepseekReasoningBackLive
@@ -133,15 +100,11 @@ func TestReasoningBackLearnedBehindAnotherName(t *testing.T) {
 	chatProvider(t, up.URL, provider.Provider{ID: "relay", Models: []string{"relay-model"}})
 	srv := New()
 	req := strings.Replace(codexMidLoop, "%s", "relay/relay-model", 1)
-	code, body := postTo(t, srv, "/v1/responses", req)
-	if code != 200 || f.calls != 2 {
-		t.Fatalf("%d after %d calls, want 200 on the second: %s", code, f.calls, body)
+	for turn := range 2 {
+		code, body := postTo(t, srv, "/v1/responses", req)
+		if code != 400 || !strings.Contains(body, "reasoning_content") || f.calls != turn+1 || gjson.GetBytes(f.got, `messages.#(role=="assistant").reasoning_content`).Exists() {
+			t.Fatalf("turn %d: %d after %d calls: %s", turn, code, f.calls, body)
+		}
 	}
-	if rc := gjson.GetBytes(f.got, `messages.#(role=="assistant").reasoning_content`); !rc.Exists() || rc.String() != noReasoning {
-		t.Errorf("the tool turn's reasoning_content = %s, want a space: %s", rc.Raw, f.got)
-	}
-	f.calls = 0
-	if code, body = postTo(t, srv, "/v1/responses", req); code != 200 || f.calls != 1 {
-		t.Fatalf("%d after %d calls, want 200 on the first: %s", code, f.calls, body)
-	}
+
 }

@@ -23,6 +23,9 @@ import (
 )
 
 func (s *Server) drawMuse(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
+	if err := d.layerRefusal(model); err != nil {
+		return drawn{}, http.StatusBadRequest, err
+	}
 	var input any = d.Prompt
 	if len(d.Images) > 0 {
 		parts := []map[string]any{{"type": "input_text", "text": d.Prompt}}

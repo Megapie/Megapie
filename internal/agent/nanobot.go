@@ -86,10 +86,7 @@ func nanobotAt(at place) *Agent {
 		return gjson.GetBytes(raw, "providers."+magpieID).Raw
 	}
 	// on: magpie's — the model one of magpie's, asked of its provider
-	on := func() bool {
-		ref, ok := strings.CutPrefix(model(), magpieID+"/")
-		return ok && isMagpie(ref) && provider() == magpieID
-	}
+	on := func() bool { return prefixed(model()) && provider() == magpieID }
 	// window is the context magpie knows ref to take, 0 when unknown
 	window := func(ref string) int {
 		for _, m := range sharedModels("nanobot") {

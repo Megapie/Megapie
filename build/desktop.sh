@@ -8,6 +8,7 @@ mkdir -p dist
 case "${1:-}" in
     mac)
         [[ $(uname) == Darwin ]] || { echo 'mac requires macOS' >&2; exit 1; }
+        [[ $arch == arm64 ]] || { echo 'MegaPie releases for macOS require arm64' >&2; exit 1; }
         # Signed with MegaPie's own self-signed certificate (mac-identity.sh),
         # never with one that names a person unless MAC_SIGN_IDENTITY says so.
         identity=${MAC_SIGN_IDENTITY:-} keychain=()

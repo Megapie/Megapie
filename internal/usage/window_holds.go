@@ -198,7 +198,7 @@ type dryRun struct {
 // and the Gemini rows said "not enough data" though the account has no
 // credits (tmr11235 on X). A window the card no longer has may have
 // counted any call.
-func (d dryRun) draws(ws []provider.QuotaWindow, model string, own func(string) string) bool {
+func (d dryRun) draws(ws []provider.QuotaWindow, model, own string) bool {
 	for _, w := range ws {
 		if w.Family == "" && w.LineName() == d.line {
 			return w.CountsCall(ws, model, own)
@@ -299,13 +299,6 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 	held := heldWindowsOf(qs, now, first)
 	want, why, byAccount := held.want, held.why, held.byAccount
 	cards := map[string][]provider.QuotaWindow{} // account → its card's windows
-	owns := map[string]func(string) string{}
-	ownOf := func(pid string) func(string) string {
-		if owns[pid] == nil {
-			owns[pid] = provider.OwnModelIDs(pid)
-		}
-		return owns[pid]
-	}
 	for _, q := range qs {
 		cards[q.Provider+"\x00"+strings.ToLower(q.User)] = q.Windows
 	}
@@ -321,6 +314,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 	paidOtherwise := map[runKey]bool{} // the vendor answered a call after a reading of none left
 	inRun := map[heldSlot][]runKey{}   // the dry runs a counted call fell in
 	var keys acctKeys
+	var owns sentIDs
 	var counts callCounts
 	read(func(r Record) {
 		if r.IsRejected() || r.IsReported() || r.Input+r.Output == 0 {
@@ -328,7 +322,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		// who answered, not who a merge shows it under (Renames.Own)
 		r.Provider = renamed.Own(r.Provider, r.Time)
-		own := ownOf(r.Provider)
+		own := owns.of(&r)
 		// the call answers as the account it went out as, or, when it went
 		// on a key (which names no account, #557), as the key: a plan's
 		// card is on the key, named as the ledger names it (#3747)
@@ -349,7 +343,7 @@ func windowHolds(qs []provider.SubscriptionQuota, now, first time.Time, priceOf 
 		}
 		for _, s := range byAccount[acct] {
 			b := want[s]
-			if r.Time.Before(b.start) || r.Time.After(b.end) || !counts.of(qs, s.q, s.w, r.Provider, r.Model, own) {
+			if r.Time.Before(b.start) || r.Time.After(b.end) || !counts.of(qs, s.q, s.w, r.Model, own) {
 				continue
 			}
 			inRun[s] = append(inRun[s], runs...)
@@ -490,7 +484,8 @@ func baseRates(pr catalog.Price) catalog.Price {
 	return pr
 }
 
-// apiPricer is each call's model at its API list price: its maker's, else
+// apiPricer is each call's model at its API list price, as the model it went
+// out as (Provider.AsSent): its maker's, else
 // the provider's own list, else the maker's of the model the user said it
 // is the same as (provider.SamePriceIn), never a price the user set for the
 // subscription (which may well be nothing) nor a rate it bills at. A model
@@ -517,20 +512,26 @@ func apiPricer() func(Record) *catalog.Price {
 		}
 		return p
 	}
-	one := func(providerID, model string) *catalog.Price {
+	one := func(providerID, model, wire string) *catalog.Price {
+		p := provider.Provider{ID: providerID}
+		known := find(providerID)
+		if known != nil {
+			p = *known
+		}
+		p = p.AsSent(model, wire)
 		// what the user said it is, where that goes before its maker's
-		v, ok := provider.SaidBeforeDated(&st, providerID, model)
+		v, ok := p.SaidBeforeDated(&st, model)
 		if !ok {
-			v, ok = provider.MakerPrice(model)
+			v, ok = p.MakerPrice(model)
 		}
 		if !ok || v.Cost(1e6, 1e6, 0, 0) == 0 {
 			ok = false
-			if p := find(providerID); p != nil {
+			if known != nil {
 				v, ok = p.ListPrice(model)
 			}
 		}
 		if !ok || v.Cost(1e6, 1e6, 0, 0) == 0 { // the model the user said it is (#2344)
-			v, ok = provider.SamePriceIn(&st, providerID, model)
+			v, ok = p.SamePrice(&st, model)
 		}
 		if !ok || v.Cost(1e6, 1e6, 0, 0) == 0 {
 			return nil
@@ -554,13 +555,13 @@ func apiPricer() func(Record) *catalog.Price {
 		// that one has none
 		var pr *catalog.Price
 		if swapped, _ := ModelOutcome(id, r.Model, r.Wire, served); swapped {
-			pr = one(id, served)
+			pr = one(id, served, "")
 		}
 		if pr == nil {
-			pr = one(id, r.Model)
+			pr = one(id, r.Model, r.Wire)
 		}
 		if pr == nil && served != "" {
-			pr = one(id, served)
+			pr = one(id, served, "")
 		}
 		// a Fast call is worth Fast's API price (Pricer)
 		pr = tierPriced(pr, tier, r.PriceTime(), served, r.Model)
@@ -598,26 +599,47 @@ func (a *acctKeys) of(provider, who string) string {
 	return k.key
 }
 
-// callCounts is CountsCall of card q's window w, remembered for each
-// provider and model a call names: a pass asks it for every logged call
-// against every window of its account, and a log names few models. The
-// answer is the same for each (one own per provider, one qs a pass).
-// Its keys are its own copies, as acctKeys' are.
+// sentIDs is provider.SentModelID, remembered for each model a provider's
+// calls name: a pass asks it for every logged call, and a log names few
+// models. What it keeps is its own copy, as acctKeys' is.
+type sentIDs map[sentID]string
+
+type sentID struct{ provider, model, wire string }
+
+func (s *sentIDs) of(r *Record) string {
+	k := sentID{r.Provider, r.Model, r.Wire}
+	own, ok := (*s)[k]
+	if !ok {
+		k = sentID{strings.Clone(k.provider), strings.Clone(k.model), strings.Clone(k.wire)}
+		own = provider.SentModelID(k.provider, k.model, k.wire)
+		if *s == nil {
+			*s = sentIDs{}
+		}
+		(*s)[k] = own
+	}
+	return own
+}
+
+// callCounts is CountsCall of card q's window w, remembered for each model a
+// call names, by the listed id and the provider's own: a pass asks it for
+// every logged call against every window of its account. The answer is the
+// same for each (one qs a pass). Its keys are its own copies, as acctKeys'
+// are.
 type callCounts map[callCount]bool
 
 type callCount struct {
-	q, w            int
-	provider, model string
+	q, w       int
+	model, own string
 }
 
-func (c *callCounts) of(qs []provider.SubscriptionQuota, q, w int, pid, model string, own func(string) string) bool {
-	if v, ok := (*c)[callCount{q, w, pid, model}]; ok {
+func (c *callCounts) of(qs []provider.SubscriptionQuota, q, w int, model, own string) bool {
+	if v, ok := (*c)[callCount{q, w, model, own}]; ok {
 		return v
 	}
 	v := qs[q].Windows[w].CountsCall(qs[q].Windows, model, own)
 	if *c == nil {
 		*c = callCounts{}
 	}
-	(*c)[callCount{q, w, strings.Clone(pid), strings.Clone(model)}] = v
+	(*c)[callCount{q, w, strings.Clone(model), strings.Clone(own)}] = v
 	return v
 }

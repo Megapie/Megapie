@@ -72,7 +72,7 @@ function serve(lang, providers = [provider]) {
 }
 
 // openAt: a page of its own for each view the test looks at. A second
-// goto on one page cuts off the first one's reads (savings, passkeys,
+// goto on one page cuts off the first one's reads (savings,
 // update), which WebKit reports as page errors (#8955)
 async function openAt(browser, view, routes, errors) {
   const page = await (await browser.newContext({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" })).newPage();

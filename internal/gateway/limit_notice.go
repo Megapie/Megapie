@@ -2,8 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"github.com/yetone/magpie/internal/provider"
-	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/yetone/magpie/internal/provider"
 
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/steady"
@@ -61,7 +61,7 @@ var noticesSaving struct {
 	loaded     map[string]bool
 }
 
-func noticesPath() string { return filepath.Join(filepath.Dir(restsPath()), "limit-notices.json") }
+func noticesPath() string { return filepath.Join(filepath.Dir(provider.Path()), "limit-notices.json") }
 
 // live says n is still to be shown at now.
 func (n LimitNotice) live(now time.Time) bool {
@@ -69,39 +69,6 @@ func (n LimitNotice) live(now time.Time) bool {
 		return now.Before(n.Until)
 	}
 	return now.Sub(n.At) < noticeKeep
-}
-
-// limitEnd is when a refusal's limit lifts, as the vendor said it, not
-// cut to how long magpie rests on its word; zero when it said nothing.
-func limitEnd(r Rest, header http.Header, reset time.Duration, now time.Time) time.Time {
-	var end time.Time
-	switch r.By {
-	case "resets", "retry-after", "window":
-		end = r.Until
-	}
-	if d := max(retryAfterSaid(header, now), resetsNoted(header, now), reset); d > 0 {
-		if t := now.Add(min(d, provider.MaxMonthlyReset)); t.After(end) {
-			end = t
-		}
-	}
-	return end
-}
-
-// noteLimit keeps r, a rate limit or quota refusal just rested, as its
-// key's notice. A refusal naming no time keeps the time an earlier one
-// named, while that stands.
-func noteLimit(r Rest, header http.Header, reset time.Duration, now time.Time) {
-	if r.Key == "" || r.Why != failRate && r.Why != failQuota {
-		return
-	}
-	n := LimitNotice{Key: r.Key, Why: r.Why, Status: r.Status, Error: r.Error, Rate: r.Rate, Model: r.Model, At: now, Until: limitEnd(r, header, reset, now), Agent: r.agent, User: r.user}
-	limitNotices.Lock()
-	if prev, ok := limitNotices.m[r.Key]; ok && n.Until.IsZero() && prev.Until.After(now) {
-		n.Until = prev.Until
-	}
-	limitNotices.m[r.Key] = n
-	limitNotices.Unlock()
-	saveNotices()
 }
 
 // dropNotice lets key's notice go, and says whether there was one.
@@ -260,17 +227,16 @@ func loadNoticesLocked(path string) {
 	// It is let go; a paid model refused again is noted by itself. Found
 	// before the lock is taken: it reads providers.json
 	oldRule := map[string]bool{}
-	var alone func(string) bool
-	for k, n := range saved {
-		if n.Why != failQuota || strings.Contains(k, "/") {
-			continue
-		}
-		if alone == nil {
-			if _, alone, _ = restKeysStored(); alone == nil {
-				break // unread: each kept as it was
+	if ps, err := provider.Stored(); err == nil {
+		for _, p := range ps {
+			if !p.ModelsRestAlone() {
+				continue
+			}
+			for _, key := range p.KeyList() {
+				oldRule[p.ID] = true
+				oldRule[p.ID+"#"+key.ID] = true
 			}
 		}
-		oldRule[k] = alone(k)
 	}
 	limitNotices.Lock()
 	defer limitNotices.Unlock()
@@ -278,7 +244,7 @@ func loadNoticesLocked(path string) {
 		if _, ok := limitNotices.m[k]; ok || n.At.After(now) || !n.live(now) {
 			continue
 		}
-		if oldRule[k] || queueNotice(k, n) {
+		if n.Why == failQuota && oldRule[k] || queueNotice(k, n) {
 			noticesDropped.Store(true)
 			continue
 		}

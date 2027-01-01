@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -215,24 +214,21 @@ func TestSignatureGoesOnlyToItsSigner(t *testing.T) {
 	nobodyResting(t)
 }
 
-// A signature whose giver isn't known (an id from before signers were
-// noted) that AI Studio turns away as corrupted is tried once more with
-// the calls as ones it didn't make, and rests nobody.
-func TestCorruptedSignatureTriedWithout(t *testing.T) {
+func TestCorruptedSignatureIsReturnedUnchanged(t *testing.T) {
 	fresh(t)
 	u := &studioUp{}
 	studioServe(t, u)
 	s := New()
 	ids := []string{signedID("call_1", "c2lnbmF0dXJlLW9uZQ=="), "call_2"}
 	body := strings.Replace(piTurn(ids), "group/g", "google-aistudio-paid/gemini-3.8-flash", 1)
-	if code, out := postAs(t, s, "", body); code != http.StatusOK {
+	if code, out := postAs(t, s, "", body); code != http.StatusBadRequest || !strings.Contains(out, "Corrupted thought signature.") {
 		t.Fatalf("%d %s", code, out)
 	}
-	if u.count() != 2 {
-		t.Fatalf("AI Studio was asked %d times, want the one turned away and the one after", u.count())
+	if u.count() != 1 {
+		t.Fatalf("AI Studio was asked %d times, want one", u.count())
 	}
-	if got := u.last(t); len(got) == 0 || got[0] != skipSignature {
-		t.Errorf("tried again with %q, want %s", got, skipSignature)
+	if got := u.last(t); len(got) == 0 || got[0] != "c2lnbmF0dXJlLW9uZQ==" {
+		t.Errorf("changed caller signature: %q", got)
 	}
 	nobodyResting(t)
 }
@@ -240,17 +236,8 @@ func TestCorruptedSignatureTriedWithout(t *testing.T) {
 // A 400 for a signature is about the request's history, not the account:
 // it rests nobody and the group goes on to its next member.
 func TestCorruptedSignatureNotTheAccount(t *testing.T) {
-	if !shapeRefused(http.StatusBadRequest, wordsOf([]byte(studioCorrupted))) {
-		t.Error("a corrupted signature isn't taken as the request's shape")
-	}
-	if !shapeRefused(http.StatusBadRequest, wordsOf([]byte(vertexBadSig))) {
-		t.Error("an invalid signature isn't taken as the request's shape")
-	}
-	fresh(t)
-	s := New()
-	c := candidate{p: provider.Provider{ID: "google-aistudio-paid", Key: "k"}, model: "gemini-3.8-flash", rest: "google-aistudio-paid"}
-	if r := s.restAfter(&c, http.StatusBadRequest, http.Header{}, []byte(studioCorrupted)); r.By != "off" || r.Until.After(time.Now()) {
-		t.Errorf("a corrupted signature rests the account by %q until %v", r.By, r.Until)
+	for _, body := range []string{studioCorrupted, vertexBadSig} {
+		assertGroupError(t, 400, body, false)
 	}
 }
 

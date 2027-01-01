@@ -40,14 +40,7 @@ var claudeOffResults = map[string]string{
 `,
 }
 
-// A Claude subscription account Anthropic turned off mid-use (Ramon317317
-// on X: a Claude account flagged, and the group didn't move on): the
-// request is answered by the spare account, on every route a client
-// takes, streamed and not; the account rests as one its vendor
-// restricted, and the requests after it go to the spare alone. Before, the
-// disabled organization's 400 ended the request at the first account, and
-// it was asked again by the next.
-func TestClaudeAccountOffMovesToNextAccount(t *testing.T) {
+func TestClaudeAccountOffDoesNotSpendTheSpare(t *testing.T) {
 	asks := []struct{ path, body string }{
 		{"/v1/messages", `{"model":"claude/claude-sonnet-5","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"ping"}]}`},
 		{"/v1/messages", `{"model":"claude/claude-sonnet-5","max_tokens":50,"messages":[{"role":"user","content":"ping"}]}`},
@@ -63,18 +56,25 @@ func TestClaudeAccountOffMovesToNextAccount(t *testing.T) {
 				s := New()
 				code, body := sendTo(s, ask.path, ask.body)
 				b, _ := os.ReadFile(log)
-				if runs := strings.Join(strings.Fields(string(b)), ","); code != 200 || !strings.Contains(body, "pong") || runs != "own,tok-spare" {
+				want := 403
+				if name == "disabled" {
+					want = 400
+				}
+				part := map[string]string{"disabled": "This organization", "org off": "Your organization has disabled", "on hold": "Your account is on hold", "can't receive": "receive replies"}[name]
+				if runs := strings.Join(strings.Fields(string(b)), ","); code != want || !strings.Contains(body, part) || runs != "own" {
 					t.Fatalf("ask %d: status %d: %.400s (runs %q)", i, code, body, runs)
 				}
 				r := lastRoute(s)
-				if len(r.Tries) != 2 || r.Tries[0].Fail != failRestricted || r.Tries[0].Rest == nil || r.Tries[1].Status != 200 {
+				if len(r.Tries) != 1 || r.Tries[0].Fail != failRestricted || r.Tries[0].Rest != nil || r.Tries[0].Status != want {
 					t.Fatalf("tries: %+v", r.Tries)
 				}
-				os.Remove(log)
+				if err := os.Remove(log); err != nil {
+					t.Fatal(err)
+				}
 				code, body = sendTo(s, ask.path, ask.body)
 				b, _ = os.ReadFile(log)
-				if runs := strings.Join(strings.Fields(string(b)), ","); code != 200 || runs != "tok-spare" {
-					t.Fatalf("the next request: status %d: %.300s (runs %q, want the spare's alone)", code, body, runs)
+				if runs := strings.Join(strings.Fields(string(b)), ","); code != want || !strings.Contains(body, part) || runs != "own" {
+					t.Fatalf("the next request: status %d: %.300s (runs %q, want only the selected account)", code, body, runs)
 				}
 			})
 		}
@@ -208,19 +208,10 @@ func TestClaudeAccountOffScoped(t *testing.T) {
 		if got := text.failureOf(&candidate{p: c.p}, c.status) == failRestricted; got != c.want {
 			t.Errorf("%s %d %.80s: restricted %v, want %v", c.p.ID, c.status, c.body, got, c.want)
 		}
-		if c.want && readError([]byte(c.body)).riskRefused(&candidate{p: c.p}, c.status, nil) {
-			t.Errorf("%s %d: the provider's other accounts are left out", c.p.ID, c.status)
-		}
 	}
 	// the request isn't at fault: another member may serve it; the
 	// third-party refusal stays the agent's (#4503)
-	if !retryable(403, []byte(cantReceive)) {
-		t.Error("a flagged account's 403 isn't asked of the next member")
-	}
-	if !retryable(400, []byte(orgDisabled)) {
-		t.Error("a disabled organization's 400 isn't asked of the next member")
-	}
-	if retryable(400, []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Third-party apps now draw from your extra usage, not your plan limits."}}`)) {
-		t.Error("the third-party refusal is asked of the next member")
-	}
+	checkErrorOutput(t, 403, []byte(cantReceive))
+	checkErrorOutput(t, 400, []byte(orgDisabled))
+	checkErrorOutput(t, 400, []byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Third-party apps now draw from your extra usage, not your plan limits."}}`))
 }

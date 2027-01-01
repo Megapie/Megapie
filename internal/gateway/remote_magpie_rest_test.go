@@ -7,7 +7,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -78,24 +77,5 @@ func TestRemoteMagpieQuotaRestsTheModel(t *testing.T) {
 	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
 	if code != 200 || !strings.Contains(body, "from kimi/kimi-k3") || len(other.tried) != 0 {
 		t.Fatalf("the group: %d %s; the remote was asked %v, other %v", code, body, asked, other.tried)
-	}
-}
-
-// UnrestAll lifts a key's own rest and each of its models', and with them
-// each one's sink: a model that sank alone comes back to the front too.
-func TestUnrestAllUnsinksTheModels(t *testing.T) {
-	forgetSinks(t)
-	now := time.Now()
-	sink("office/glm/glm-5", now)
-	sink("office", now)
-	sink("officer/glm/glm-5", now)
-	New().UnrestAll("office")
-	for _, k := range []string{"office/glm/glm-5", "office"} {
-		if _, ok := sunk.m[k]; ok {
-			t.Errorf("%s still sunk after UnrestAll", k)
-		}
-	}
-	if _, ok := sunk.m["officer/glm/glm-5"]; !ok {
-		t.Errorf("another key's sink was lifted")
 	}
 }

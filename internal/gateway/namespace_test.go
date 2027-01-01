@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -139,22 +141,12 @@ func TestNamespacedCallRendered(t *testing.T) {
 	}
 }
 
-func TestWholeReplyWithNamespacesKeepsTextCalls(t *testing.T) {
+func TestWholeReplyWithNamespacesKeepsText(t *testing.T) {
 	fresh(t)
 	const reply = `{"id":"r1","object":"response","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking.<tool_call>{\"name\":\"exec_command\",\"arguments\":{\"cmd\":\"pwd\"}}</tool_call>"}]}]}`
 	setup(t, provider.Responses, &fake{t: t, ctype: "application/json", reply: reply})
 	code, got := post(t, "/v1/responses", `{"model":"fake/m1","input":"where?","stream":false,`+namespacedTools+`}`)
-	var r struct {
-		Output []struct {
-			Type, Name, Arguments string
-			Content               []struct{ Text string }
-		}
-	}
-	if err := json.Unmarshal([]byte(got), &r); err != nil || code != 200 || len(r.Output) != 2 {
-		t.Fatalf("want message and tool call, got %d %s (%v)", code, got, err)
-	}
-	if m, call := r.Output[0], r.Output[1]; len(m.Content) != 1 || m.Content[0].Text != "Checking." ||
-		call.Type != "function_call" || call.Name != "exec_command" || call.Arguments != `{"cmd":"pwd"}` {
-		t.Fatalf("lost text or call: %s", got)
+	if code != 200 || gjson.Get(got, "output.#").Int() != 1 || gjson.Get(got, "output.0.type").Str != "message" || gjson.Get(got, "output.0.content.0.text").Str != gjson.Get(reply, "output.0.content.0.text").Str {
+		t.Fatalf("got %d %s, want original text", code, got)
 	}
 }

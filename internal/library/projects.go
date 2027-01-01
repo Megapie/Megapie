@@ -68,6 +68,16 @@ type Project struct {
 	// PiRecs are the entries magpie wrote in the project's
 	// .pi/settings.json for its plugins (project_pi.go)
 	PiRecs []PiRec `json:"piRecs,omitempty"`
+	// Servers are the MCP servers Magpie gave the project, and for which
+	// agents, ServersOff the Library's it turned off there. Wrote (by the
+	// project's file), CodexOff (in its .codex/config.toml) and Claude (in
+	// Claude Code's record of it) are what it wrote for them
+	// (project_servers.go)
+	Servers    map[string][]string `json:"servers,omitempty"`
+	ServersOff map[string][]string `json:"serversOff,omitempty"`
+	Wrote      map[string][]string `json:"wrote,omitempty"`
+	CodexOff   []string            `json:"codexOff,omitempty"`
+	Claude     *claudeLocal        `json:"claude,omitempty"`
 	// reshaped: claudePlugins was read in another build's shape
 	// (project_shapes.go)
 	reshaped bool
@@ -176,7 +186,7 @@ func (l *Library) projectsNeedInstr() bool {
 	return false
 }
 
-func (l *Library) syncProjects(res *Result) {
+func (l *Library) syncProjects(b *backups, res *Result) {
 	if len(l.Projects) == 0 {
 		return
 	}
@@ -187,7 +197,7 @@ func (l *Library) syncProjects(res *Result) {
 	}
 	if workers <= 1 {
 		for _, p := range l.Projects {
-			l.syncProject(p, res)
+			l.syncProject(p, b, res)
 		}
 		return
 	}
@@ -216,7 +226,7 @@ func (l *Library) syncProjects(res *Result) {
 		sem <- struct{}{}
 		defer func() { <-sem }()
 		for _, idx := range groups[0] {
-			l.syncProject(l.Projects[idx], &perProject[idx])
+			l.syncProject(l.Projects[idx], b, &perProject[idx])
 		}
 	} else {
 		ch := make(chan []int, len(groups))
@@ -252,7 +262,7 @@ func (l *Library) syncProjects(res *Result) {
 				}()
 				for grp := range ch {
 					for _, idx := range grp {
-						l.syncProject(l.Projects[idx], &perProject[idx])
+						l.syncProject(l.Projects[idx], b, &perProject[idx])
 					}
 				}
 			}()
@@ -267,7 +277,7 @@ func (l *Library) syncProjects(res *Result) {
 	}
 }
 
-func (l *Library) syncProject(p *Project, res *Result) {
+func (l *Library) syncProject(p *Project, b *backups, res *Result) {
 	l.pruneSkillsOff(p)
 	if fi, err := os.Stat(p.Dir); err != nil || !fi.IsDir() {
 		if len(p.Skills) > 0 || len(p.Plugins) > 0 || len(p.ClaudePlugins) > 0 || len(p.SkillsOff) > 0 || p.Instr != "" && len(p.InstrAgents) > 0 || p.holds() {
@@ -280,14 +290,14 @@ func (l *Library) syncProject(p *Project, res *Result) {
 	skills := p.Skills
 	p.Skills = l.withPlugins(p)
 	defer func() { p.Skills = skills }()
-	l.syncFolder(p, res)
-	l.syncTrees(p, res)
+	l.syncFolder(p, b, res)
+	l.syncTrees(p, b, res)
 	if err := p.keepOutOfGit(); err != nil {
 		res.Problems = append(res.Problems, Problem{Agent: p.Dir, What: "project:", Error: "keeping it out of git: " + err.Error()})
 	}
 }
 
-func (l *Library) syncFolder(p *Project, res *Result) {
+func (l *Library) syncFolder(p *Project, b *backups, res *Result) {
 	fail := func(name string, err error) {
 		res.Problems = append(res.Problems, Problem{Agent: p.Dir, What: "project:" + name, Error: err.Error()})
 	}
@@ -330,7 +340,7 @@ func (l *Library) syncFolder(p *Project, res *Result) {
 			placed = append(placed, e)
 			continue
 		}
-		if err := unlink(abs); err != nil {
+		if err := dropEntry("project", abs, name); err != nil {
 			fail(name, err)
 			placed = append(placed, e)
 		}
@@ -360,9 +370,11 @@ func (l *Library) syncFolder(p *Project, res *Result) {
 	sort.Strings(placed)
 	p.Placed = placed
 	l.syncSkillsOff(p, fail)
-	l.syncProjectInstr(p, fail)
+	l.syncProjectInstr(p, b, fail)
 	l.syncProjectClaudePlugins(p, fail)
 	l.syncProjectPi(p, fail)
+	l.syncProjectServers(p, b, fail)
+	p.dropMadeFiles(fail)
 	p.tidy()
 }
 
@@ -430,12 +442,12 @@ func (p *Project) place(e, name string, asCopy bool, named string, guard *folder
 		return err
 	}
 	if !asCopy {
-		if err := unlink(abs); err != nil {
+		if err := dropEntry("project", abs, name); err != nil {
 			return err
 		}
 		return link(abs, name)
 	}
-	return copyInAs(abs, name, named)
+	return copyInAs("project", abs, name, named)
 }
 
 // evalSymlinks is filepath.EvalSymlinks; tests swap it to count resolutions.
@@ -707,13 +719,25 @@ func RemoveProject(dir string, keep bool) (*Result, error) {
 		// A folder that couldn't be looked at (no permission, a drive
 		// that answers with an error) isn't known to be gone: its records
 		// stay, and the removal goes as before.
+		if l.kept == nil {
+			l.kept = newBackups()
+		}
 		if fi, err := os.Stat(p.Dir); errors.Is(err, os.ErrNotExist) || err == nil && !fi.IsDir() {
+			// Claude Code's record of it isn't in the folder
+			if err := p.clearClaudeLocal(l.kept); err != nil {
+				return err
+			}
 			l.Projects = slices.DeleteFunc(l.Projects, func(x *Project) bool { return x == p })
 			return nil
 		}
+		res := &Result{}
+		// an edit made in one of its copies is the library's to take first,
+		// as in any sync
+		l.takeEdits(nil, res)
 		p.Skills, p.SkillsOff, p.InstrAgents, p.Plugins, p.ClaudePlugins = nil, nil, nil, nil, nil
-		l.syncProject(p, &Result{})
-		if !p.holds() && !slices.ContainsFunc(p.Trees, (*Project).holds) {
+		p.Servers, p.ServersOff = nil, nil
+		l.syncProject(p, l.kept, res)
+		if !p.holds() {
 			l.Projects = slices.DeleteFunc(l.Projects, func(x *Project) bool { return x == p })
 		}
 		return nil
@@ -794,11 +818,14 @@ func ProjectMainOnly(dir string, on bool) (*Result, error) {
 
 // ProjectView is a project as the page shows it.
 type ProjectView struct {
-	Dir       string              `json:"dir"`
-	Name      string              `json:"name"`
-	Copy      bool                `json:"copy"`
-	Skills    map[string][]string `json:"skills"`
-	Placed    []string            `json:"placed"`
+	Dir    string              `json:"dir"`
+	Name   string              `json:"name"`
+	Copy   bool                `json:"copy"`
+	Skills map[string][]string `json:"skills"`
+	Placed []string            `json:"placed"`
+	// Holds is whether anything MegaPie put there is in it still, which
+	// removing the project takes out or keeps
+	Holds     bool                `json:"holds,omitempty"`
 	SkillsOff map[string][]string `json:"skillsOff"`
 	// Trees are the project's folder in the repository's other git
 	// worktrees, which follow it
@@ -879,7 +906,7 @@ func projectViews(l *Library, problems []Problem, state sections.State) []Projec
 		for _, t := range p.Trees {
 			v.Trees = append(v.Trees, t.Dir)
 		}
-		v.MainOnly = p.MainOnly
+		v.MainOnly, v.Holds = p.MainOnly, p.holds()
 		if fi, err := os.Stat(p.Dir); err != nil || !fi.IsDir() {
 			v.Missing = true
 		} else {

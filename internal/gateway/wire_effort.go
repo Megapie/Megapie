@@ -11,18 +11,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// thinkingBackOn is req with the thinking off it asked for taken back, for
-// a model that refused it: at the least the model has, as a request asking
-// none was sent before thinking could be turned off (#1636).
-func thinkingBackOn(p provider.Provider, model string, req *Request) *Request {
-	r := *req
-	r.ThinkOff = false
-	if r.Effort == "" || offEffort(r.Effort) {
-		r.Effort = onEffort(p, model)
-	}
-	return &r
-}
-
 // wireAt is where a translated request leaves the reasoning it was built
 // at, for the log (wireEffortOf); set says it was.
 type wireAt struct {

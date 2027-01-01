@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/yetone/magpie/internal/agent"
 )
 
@@ -236,9 +238,9 @@ func TestPluginAntigravityRefusesStaysLoose(t *testing.T) {
 }
 
 // What agy's install leaves out is in the copy it is given: the plugin's
-// folder in the text it reads and in the hooks' commands, the hooks the
-// manifest names or holds, the name the library has it under. The library's
-// own copy isn't changed.
+// folder in the skills it reads, as in the skill the library gives by itself,
+// and the name the library has it under. The plugin's files in the library
+// aren't changed.
 func TestAntigravityPluginCopy(t *testing.T) {
 	_, plugins := agyPlugins(t, "1.6.4")
 	was := cmdOS
@@ -246,11 +248,12 @@ func TestAntigravityPluginCopy(t *testing.T) {
 	t.Cleanup(func() { cmdOS = was })
 	src := filepath.Join(t.TempDir(), "acme")
 	writeNativePlugin(t, src)
-	write(t, filepath.Join(src, ".claude-plugin/plugin.json"), `{"name":"Acme Kit","version":"1.2.0",
+	write(t, filepath.Join(src, ".claude-plugin/plugin.json"), `{"name":"Acme Kit","version":"1.2.0","skills":"./more",
   "mcpServers":{"acme-web":{"type":"http","url":"https://example.com/mcp"}}}`)
 	write(t, filepath.Join(src, "plugin.json"), `{"name":"left by another tool"}`)
 	text := "See ${CLAUDE_PLUGIN_ROOT}/docs and ${CLAUDE_PLUGIN_DATA}.\n"
 	write(t, filepath.Join(src, "skills/tdd/SKILL.md"), pluginTestSkill("tdd")+text)
+	write(t, filepath.Join(src, "more/deploy/SKILL.md"), pluginTestSkill("deploy")+text)
 	write(t, filepath.Join(src, "docs/plugins.md"), text)
 	if err := os.Chmod(filepath.Join(src, "skills/tdd/SKILL.md"), 0o444); err != nil {
 		t.Fatal(err)
@@ -265,13 +268,15 @@ func TestAntigravityPluginCopy(t *testing.T) {
 	at := func(p string) string { return filepath.Join(plugins, name, p) }
 	root := pluginDir(name)
 	there(t, at(nativeMark))
+	for _, p := range []string{at("skills/tdd/SKILL.md"), at("more/deploy/SKILL.md"), filepath.Join(skillDir("tdd"), "SKILL.md")} {
+		if got := read(t, p); !strings.Contains(got, "See "+root+"/docs and "+pluginData(name)+".") {
+			t.Errorf("%s:\n%s", p, got)
+		}
+	}
 	gone(t, at("plugin.json"))
 	man := read(t, at(".claude-plugin/plugin.json"))
 	if !strings.Contains(man, `"`+name+`"`) || strings.Contains(man, "mcpServers") || strings.Contains(man, "SessionStart") {
 		t.Errorf("manifest:\n%s", man)
-	}
-	if got := read(t, at("skills/tdd/SKILL.md")); got != pluginTestSkill("tdd")+text {
-		t.Errorf("skill was changed: %s", got)
 	}
 	if got := read(t, at("docs/plugins.md")); got != text {
 		t.Errorf("the plugin's own docs were changed: %s", got)
@@ -279,6 +284,24 @@ func TestAntigravityPluginCopy(t *testing.T) {
 	gone(t, at("hooks/hooks.json"))
 	if got := read(t, filepath.Join(root, "skills/tdd/SKILL.md")); !strings.Contains(got, text) {
 		t.Errorf("the library's copy was changed:\n%s", got)
+	}
+}
+
+// MegaPie gave Antigravity copies whose skills still said
+// ${CLAUDE_PLUGIN_ROOT}: they are made again, the plugin unchanged.
+func TestAntigravityPluginCopyThatNamesNoFolder(t *testing.T) {
+	_, plugins := agyPlugins(t, "1.6.4")
+	src := filepath.Join(t.TempDir(), "acme")
+	writeNativePlugin(t, src)
+	skill := pluginTestSkill("tdd") + "Run ${CLAUDE_PLUGIN_ROOT}/scripts/look.sh\n"
+	write(t, filepath.Join(src, "skills/tdd/SKILL.md"), skill)
+	at, _ := agyGiven(t, src, plugins)
+	write(t, at("skills/tdd/SKILL.md"), skill)
+	b := gjson.Get(read(t, path()), "plugins.0")
+	write(t, nativeStateFile(), fmt.Sprintf(`{"lanes":{"agy":"agy"},"given":{"agy":{"acme-kit":"%s|%s|%s|3"}}}`, b.Get("hash"), b.Get("installed"), b.Get("version")))
+	ok(t)(Sync())
+	if got := read(t, at("skills/tdd/SKILL.md")); !strings.Contains(got, "Run "+pluginDir("acme-kit")+"/scripts/look.sh") {
+		t.Errorf("Antigravity still reads:\n%s", got)
 	}
 }
 

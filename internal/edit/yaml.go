@@ -16,13 +16,14 @@ import (
 // Nested YAML keys are edited through yaml.v3's node tree, which keeps
 // comments and key order; indentation comes out as two spaces.
 
-// GetYAML reads a dot-separated key path to a scalar from a YAML file.
+// GetYAML reads a dot-separated key path to a scalar from a YAML file. A dot
+// in a key itself is escaped as gjson.Escape writes it, as for SetYAML.
 func GetYAML(path, keyPath string) (string, bool) {
 	root, err := loadYAML(path)
 	if err != nil || root == nil {
 		return "", false
 	}
-	n := root.lookup(strings.Split(keyPath, "."))
+	n := root.lookup(tomlPathParts(keyPath))
 	if n == nil || n.kind != yaml.ScalarNode {
 		return "", false
 	}

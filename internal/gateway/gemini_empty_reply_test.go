@@ -12,13 +12,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A Gemini reply that says nothing — a STOP with no parts, only reasoning,
-// or no candidate at all — is a failure, asked again and then told the
-// agent as an error in its own protocol, never a turn ended as it should
-// (#667: antigravity/gemini-3.8-flash handed pi content [] and zero usage
-// as a normal stop, and the agent's run ended mid-task). Antigravity's
-// Code Assist and a Gemini API share the decoder and translate; a Gemini
-// API of the user's own is the one a test can point at a fake upstream.
 func TestGeminiEmptyReplyIsAnError(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -49,15 +42,16 @@ func TestGeminiEmptyReplyIsAnError(t *testing.T) {
 		for _, a := range asks {
 			f.calls = 0
 			code, body := post(t, a.path, a.body)
-			if code == 200 && (strings.Contains(body, a.ended) || !strings.Contains(body, "an empty reply")) {
+			if (code != 200 && code != 502) || strings.Contains(body, a.ended) || !strings.Contains(body, "an empty reply") {
 				t.Errorf("%s, %s: a normal end, not an error: %d %s", what, a.name, code, body)
 			}
-			if f.calls < 2 {
-				t.Errorf("%s, %s: asked %d times, not again", what, a.name, f.calls)
+			if f.calls != 1 {
+				t.Errorf("%s, %s: asked %d times, want once", what, a.name, f.calls)
 			}
 		}
+		f.calls = 0
 		code, body := post(t, "/v1/chat/completions", `{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 502 || !strings.Contains(body, "an empty reply") {
+		if code != 502 || f.calls != 1 || !strings.Contains(body, "an empty reply") {
 			t.Errorf("%s, not streamed: %d %s", what, code, body)
 		}
 	}
@@ -75,13 +69,7 @@ func TestGeminiEmptyReplyIsAnError(t *testing.T) {
 	}
 }
 
-// A Gemini reply that says nothing several times running is asked again
-// on the same account before the request's own tries run out: on a long
-// conversation antigravity/gemini-3.8-flash ended with only its reasoning
-// three times in a row, the error stopped Pi's run, and the user had to
-// type "continue" (#667, tianshuo886). One that never says anything still
-// ends with the error, asked a bounded number of times.
-func TestGeminiEmptyRepliesAskedAgain(t *testing.T) {
+func TestGeminiEmptyRepliesOnlyRetriedByClients(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -110,9 +98,15 @@ func TestGeminiEmptyRepliesAskedAgain(t *testing.T) {
 		{"anthropic", "/v1/messages", `{"model":"` + model + `","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		calls, emptyFor = 0, 3
+		for turn := range 3 {
+			code, body := post(t, a.path, a.body)
+			if calls != turn+1 || (code != 200 && code != 502) || strings.Contains(body, "hello") || !strings.Contains(body, "an empty reply") {
+				t.Fatalf("%s turn %d: %d calls, %d %s", a.name, turn, calls, code, body)
+			}
+		}
 		code, body := post(t, a.path, a.body)
-		if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "an empty reply") {
-			t.Errorf("%s: three empty replies running weren't asked past: %d calls, %d %s", a.name, calls, code, body)
+		if calls != 4 || code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "an empty reply") {
+			t.Errorf("%s: fourth client request: %d calls, %d %s", a.name, calls, code, body)
 		}
 		if a.name == "anthropic" && strings.Count(body, "event: message_start") != 1 {
 			t.Errorf("%s: not one message: %s", a.name, body)
@@ -123,28 +117,16 @@ func TestGeminiEmptyRepliesAskedAgain(t *testing.T) {
 		if !strings.Contains(body, "an empty reply") {
 			t.Errorf("%s: a model that never answers isn't told as the error: %d %s", a.name, code, body)
 		}
-		if calls > 6 {
+		if calls != 1 {
 			t.Errorf("%s: a model that never answers asked %d times", a.name, calls)
 		}
 	}
 }
 
-func TestLateRestsEmptyReply(t *testing.T) {
-	if lateRests("Antigravity: an empty reply (the model answered nothing; try again)") {
-		t.Errorf("lateRests should be false for empty reply")
-	}
-	if !lateRests("some generic provider failure") {
-		t.Errorf("lateRests should be true for generic provider failure")
-	}
-}
-
-// When Antigravity accounts answer Gemini with only thinking and an empty STOP,
-// the accounts must not be put into rest backoff, and the routing group must
-// fall over to another member to answer (#1221).
-func TestGeminiEmptyReplyGroupFailover(t *testing.T) {
+func TestGeminiEmptyReplyGroupDoesNotSwitch(t *testing.T) {
 	for _, stream := range []bool{true, false} {
 		t.Run(map[bool]string{true: "stream", false: "nostream"}[stream], func(t *testing.T) {
-			s, _ := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
+			s, askedUsage := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				io.WriteString(w, sse(
 					`data: {"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"thinking...","thought":true}]}}]}}`,
@@ -153,15 +135,19 @@ func TestGeminiEmptyReplyGroupFailover(t *testing.T) {
 			reqBody := fmt.Sprintf(`{"model":"auto/gemini-3.8-flash","stream":%t,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`, stream)
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(reqBody)))
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from the other") {
+			want := 502
+			if stream {
+				want = 200
+			}
+			if rec.Code != want || !strings.Contains(rec.Body.String(), "an empty reply") || strings.Contains(rec.Body.String(), "from the other") || strings.Contains(rec.Body.String(), "event: message_stop") || *askedUsage != 0 {
 				t.Fatalf("status %d, body %s", rec.Code, rec.Body.String())
 			}
 			r := lastRoute(s)
-			if len(r.Tries) != 2 {
-				t.Fatalf("expected exactly 2 tries, got %d: %+v", len(r.Tries), r.Tries)
+			if len(r.Tries) != 1 {
+				t.Fatalf("expected exactly one try, got %d: %+v", len(r.Tries), r.Tries)
 			}
-			if r.Tries[0].ID != "gemini" || r.Tries[1].ID != "other" {
-				t.Fatalf("expected tries [gemini, other], got [%s, %s]", r.Tries[0].ID, r.Tries[1].ID)
+			if r.Tries[0].ID != "gemini" {
+				t.Fatalf("unexpected member %s", r.Tries[0].ID)
 			}
 			for i, try := range r.Tries {
 				if try.Rest != nil {

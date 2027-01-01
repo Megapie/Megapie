@@ -23,9 +23,6 @@ func TestKeyPlansEachToItsOwnEndpoint(t *testing.T) {
 	restingUntil.Lock()
 	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
 	restingUntil.Unlock()
-	routed.Lock()
-	routed.failures = map[string]int{}
-	routed.Unlock()
 	home := map[string]string{"k-coding": "/api/coding/v3", "k-api": "/api/v3", "k-agent": "/api/plan/v3"}
 	var mu sync.Mutex
 	var seen []string
@@ -68,13 +65,17 @@ func TestKeyPlansEachToItsOwnEndpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	send := func(model string) (int, string, []string) {
+	send := func(model string, pin ...string) (int, string, []string) {
 		mu.Lock()
 		seen = nil
 		mu.Unlock()
 		rec := httptest.NewRecorder()
 		body := `{"model":"volc/` + model + `","messages":[{"role":"user","content":"hi"}]}`
-		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body))
+		if len(pin) > 0 {
+			r.Header.Set(AccountHeader, provider.KeyID(pin[0]))
+		}
+		s.Handler().ServeHTTP(rec, r)
 		mu.Lock()
 		defer mu.Unlock()
 		return rec.Code, rec.Body.String(), append([]string(nil), seen...)
@@ -87,21 +88,21 @@ func TestKeyPlansEachToItsOwnEndpoint(t *testing.T) {
 	if code, body, tried := send("deepseek-v3-250324"); code != 200 || !strings.Contains(body, "from-k-api") || strings.Join(tried, ",") != "k-api /api/v3 deepseek-v3-250324" {
 		t.Fatalf("pay-as-you-go model: %d %s, tried %v", code, body, tried)
 	}
-	// failover: the Coding Plan key limited, the next key at its own endpoint
 	mu.Lock()
 	limited["k-coding"] = true
 	mu.Unlock()
-	if code, body, tried := send("kimi-k3.1-pro"); code != 200 || !strings.Contains(body, "from-k-api") ||
-		strings.Join(tried, ",") != "k-coding /api/coding/v3 kimi-k3.1-pro,k-api /api/v3 kimi-k3.1-pro" {
-		t.Fatalf("failover: %d %s, tried %v", code, body, tried)
+	if code, body, tried := send("kimi-k3.1-pro"); code != 429 || body != `{"error":{"message":"rate limited"}}` || strings.Join(tried, ",") != "k-coding /api/coding/v3 kimi-k3.1-pro" {
+		t.Fatalf("coding plan: %d %s, tried %v", code, body, tried)
 	}
-	// and on to the Agent Plan's
+	if code, body, tried := send("kimi-k3.1-pro", "k-api"); code != 200 || !strings.Contains(body, "from-k-api") || strings.Join(tried, ",") != "k-api /api/v3 kimi-k3.1-pro" {
+		t.Fatalf("API: %d %s, tried %v", code, body, tried)
+	}
 	mu.Lock()
 	limited["k-api"] = true
 	mu.Unlock()
-	code, body, tried := send("kimi-k3.1-pro")
-	if code != 200 || !strings.Contains(body, "from-k-agent") {
-		t.Fatalf("second failover: %d %s, tried %v", code, body, tried)
+	code, body, tried := send("kimi-k3.1-pro", "k-agent")
+	if code != 200 || len(tried) != 1 || !strings.Contains(body, "from-k-agent") {
+		t.Fatalf("agent plan: %d %s, tried %v", code, body, tried)
 	}
 	for _, x := range tried {
 		f := strings.Fields(x)

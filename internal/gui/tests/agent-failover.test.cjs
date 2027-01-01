@@ -1,13 +1,4 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// #1385 (shenghsi): Codex isn't connected, yet magpie set openai_base_url for
-// it so a request its ChatGPT account has no allowance for goes on to the
-// user's other ChatGPT accounts on in magpie. The row says it goes through
-// magpie for that alone, its title says what turns it off, and its
-// account switch (the Switch accounts only menu) has Only switch Codex's
-// sign-in and Manage accounts…, which opens Providers › ChatGPT, where
-// those accounts are switched off. A Codex
-// not failing over says what it said before. In every language, at a narrow
-// width too, in Chromium and WebKit; no click moves the page.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -56,8 +47,8 @@ const codexProvider = {
   },
 };
 
-const said = "Goes through MegaPie only to fail over to your other ChatGPT accounts";
-const title = "MegaPie set openai_base_url in {agent}'s config.toml, so a request the ChatGPT account {agent} is signed in to has no allowance for goes on to your other ChatGPT accounts on in MegaPie. {agent} keeps to its own models. To stop it, tick Only switch {agent}'s sign-in under Providers › ChatGPT, or switch those accounts off; connecting {agent} adds MegaPie's models.";
+const said = "Uses an earlier MegaPie gateway setting";
+const title = "MegaPie previously set openai_base_url in {agent}'s config.toml. Direct requests stay on the signed-in account. To switch accounts when quota runs out, choose a routing group for the model.";
 const manage = "Manage accounts…";
 const only = "Only switch {agent}'s sign-in";
 const plain = "{agent} uses its own settings";
@@ -66,7 +57,7 @@ const row = (id) => `.row.agent[data-id="${id}"]`;
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh"]) {
     for (const width of [980, 420]) {
-      test(`${engine} ${lang} ${width}px: a Codex there for failover alone says so and how to stop it`, async (t) => {
+      test(`${engine} ${lang} ${width}px: a legacy Codex URL explains that only groups switch accounts`, async (t) => {
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         t.after(() => browser.close());
         const page = await (await browser.newContext({ viewport: { width, height: 640 }, reducedMotion: "reduce" })).newPage();

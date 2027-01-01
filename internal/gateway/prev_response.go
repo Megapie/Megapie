@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -57,6 +56,7 @@ type prevKey struct{ scope, id string }
 
 // prevTurn is one response kept: the conversation up to and with it.
 type prevTurn struct {
+	owner groupAccount
 	key   prevKey
 	items []json.RawMessage // input, then the response's output
 	own   int               // bytes this turn added to what it follows
@@ -313,15 +313,14 @@ func prevRoute(p provider.Provider) string {
 // previous_response_id: OpenAI's API and Azure OpenAI, and Ark's own
 // /api/v3 (tried with a real key on 10-29: a stored response's word came
 // back after its id, and an unknown id is a 400 PreviousResponseNotFound);
-// and a relay (prevRelay) until it answers a delta not as one. A
-// subscription's or a plugin's account is never asked so.
+// and a relay that confirms the previous response (prevEchoed).
 var prevKeptBy = prevKeeps
 
 func prevKeeps(p provider.Provider) bool {
 	if p.Account != nil || p.PluginProvider() != "" {
 		return false
 	}
-	return prevVendorKeeps(p) || prevRelay(p) && !prevDeltaLapsed(prevRoute(p))
+	return prevVendorKeeps(p) || prevRelay(p)
 }
 
 func prevVendorKeeps(p provider.Provider) bool {
@@ -338,50 +337,13 @@ func prevVendorKeeps(p provider.Provider) bool {
 // keeps it, or drop it. DeepSeek's Responses API drops it (tried 11-21):
 // the reply to the new input alone has lost the conversation, with a 200,
 // a made-up id's too. So a relay's delta is handed on only once its reply
-// names the response it was sent after (prevEchoed), as OpenAI's does;
-// one that doesn't, or turns the field away (prevRefused), is sent each
-// turn whole for prevDeltaLapse.
+// names the response it was sent after (prevEchoed), as OpenAI’s does.
 // Mistral's is none: its responses are not stored, as its docs say
 // (provider.MistralResponses), so its turns are sent whole from the first.
 func prevRelay(p provider.Provider) bool {
 	return p.Account == nil && p.PluginProvider() == "" && !p.IsRemoteMagpie() && !prevVendorKeeps(p) && !p.MistralResponses()
 }
 
-// prevDeltaLapse is how long a relay that answered a delta not as one is
-// sent whole.
-var prevDeltaLapse = 24 * time.Hour
-
-var (
-	prevNoDeltaMu sync.Mutex
-	// prevNoDelta is until when a relay's route (prevRoute) is sent
-	// whole
-	prevNoDelta = map[string]time.Time{}
-)
-
-func prevDeltaIgnored(p provider.Provider, why string) {
-	route := prevRoute(p)
-	prevNoDeltaMu.Lock()
-	_, was := prevNoDelta[route]
-	prevNoDelta[route] = time.Now().Add(prevDeltaLapse)
-	prevNoDeltaMu.Unlock()
-	if !was {
-		log.Printf("gateway: %s %s after previous_response_id; its turns go whole for %s", p.Name, why, prevDeltaLapse)
-	}
-}
-
-func prevDeltaLapsed(route string) bool {
-	prevNoDeltaMu.Lock()
-	defer prevNoDeltaMu.Unlock()
-	until, ok := prevNoDelta[route]
-	if ok && time.Now().After(until) {
-		delete(prevNoDelta, route)
-		return false
-	}
-	return ok
-}
-
-// prevEchoHead bounds what of a streamed reply is read for its
-// response.created.
 const prevEchoHead = 256 << 10
 
 // prevEchoed reads the head of res, a relay's 200 to a turn sent after
@@ -402,7 +364,7 @@ func prevEchoed(res *http.Response, id string) bool {
 			line, err := br.ReadBytes('\n')
 			if data, has := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:")); has {
 				if v := topGet(data, "type").String(); v != "codex.rate_limits" && v != "codex.response.metadata" {
-					ok = v == "response.created" && topGet(data, "response").Get("previous_response_id").String() == id
+					ok = v == "response.failed" || v == "error" || v == "response.incomplete" || v == "response.created" && topGet(data, "response").Get("previous_response_id").String() == id
 					break
 				}
 			}
@@ -412,7 +374,7 @@ func prevEchoed(res *http.Response, id string) bool {
 		}
 	} else {
 		b, err := io.ReadAll(br)
-		ok = err == nil && int64(len(b)) < limit && topGet(b, "previous_response_id").String() == id
+		ok = err == nil && int64(len(b)) < limit && (topGet(b, "previous_response_id").String() == id || topGet(b, "error").IsObject() || topGet(b, "status").String() == "failed")
 	}
 	rest := res.Body
 	res.Body = struct {
@@ -449,21 +411,6 @@ type prevAskKey struct{}
 func prevAskOf(ctx context.Context) *prevAsk {
 	a, _ := ctx.Value(prevAskKey{}).(*prevAsk)
 	return a
-}
-
-// prevHeld is whether the request named a response magpie holds and was
-// given its conversation whole.
-func prevHeld(r *http.Request) bool {
-	a := prevAskOf(r.Context())
-	return a != nil && a.known
-}
-
-// prevClientWhole is whether the client replayed the conversation whole
-// itself (store false, no previous_response_id), nothing of it magpie's
-// to take back.
-func prevClientWhole(r *http.Request) bool {
-	a := prevAskOf(r.Context())
-	return a != nil && a.clientWhole
 }
 
 // prevLost is the id a request named that magpie doesn't hold, which a
@@ -538,7 +485,16 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		r = r.WithContext(context.WithValue(r.Context(), prevAskKey{}, ask))
 	}
 	var store bool
-	if json.Unmarshal(q["store"], &store) == nil && !store && !keepsTurnFor(r) {
+	discard := json.Unmarshal(q["store"], &store) == nil && !store && !keepsTurnFor(r)
+	path := responsePathOf(r)
+	if path == nil && (!discard || ask.id != "") {
+		path = &responsePath{prevID: ask.id}
+		if priorTurn != nil {
+			path.prior = priorTurn.owner
+		}
+		r = r.WithContext(context.WithValue(r.Context(), responsePathKey{}, path))
+	}
+	if discard {
 		// a client replaying its whole conversation itself (Codex's
 		// store-off history) echoes ids the upstream handed out for
 		// earlier turns: a cross-resource refusal of one is still
@@ -581,7 +537,7 @@ func previousResponse(w http.ResponseWriter, r *http.Request, from provider.Prot
 		if !ok {
 			return
 		}
-		t := &prevTurn{key: prevKey{scope, id}, items: kept.items, own: kept.own, chunks: kept.chunks, ends: kept.ends}
+		t := &prevTurn{owner: path.served, key: prevKey{scope, id}, items: kept.items, own: kept.own, chunks: kept.chunks, ends: kept.ends}
 		t.add(output)
 		ask.mu.Lock()
 		if ask.answered != "" {
@@ -855,30 +811,6 @@ func prevCut(a *prevAsk, items []json.RawMessage, placed bool) (int, bool) {
 		cut--
 	}
 	return cut, true
-}
-
-// prevRefused is an upstream's answer that it doesn't hold the previous
-// response, or takes no such field: the conversation is sent whole.
-func prevRefused(status int, b []byte) bool {
-	if !badRequest(status) && status != http.StatusNotFound {
-		return false
-	}
-	s := strings.ToLower(string(b))
-	return strings.Contains(s, "previous_response") || strings.Contains(s, "previousresponse")
-}
-
-// prevForeign is an upstream's refusal of an item, or the response named,
-// that another of its resources made: Azure OpenAI's, behind a relay that
-// spreads one key over several resources (hykql on Discord: "The
-// requested item was created under a different Azure OpenAI resource. Use
-// the same resource that created the item to access it."). The text is
-// the report's; it was not reproduced against Azure itself.
-func prevForeign(status int, b []byte) bool {
-	if !badRequest(status) && status != http.StatusNotFound {
-		return false
-	}
-	s := strings.ToLower(string(b))
-	return strings.Contains(s, "created under a different") && strings.Contains(s, "resource")
 }
 
 // prevElsewhere is body, a Responses request magpie gave its conversation

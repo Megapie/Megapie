@@ -88,20 +88,14 @@ func (v *formatRefuser) all() []map[string]any {
 	return append([]map[string]any(nil), v.bodies...)
 }
 
-// A request passed through as the client sent it (Codex's Responses to
-// Xiaomi MiMo's Responses API, #2126) whose schema the upstream turns away
-// is asked again for any JSON object, the schema in its instructions, and
-// so from then on; one whose object is turned away too, with the format in
-// the instructions alone. Before, the 400 went to the client.
-func TestPassthroughSchemaRefusedAskedAsObject(t *testing.T) {
+func TestPassthroughSchemaRefusalPreservesInstructions(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		object bool // json_object turned away too
-		first  int  // requests on the first turn
-		want   any  // text.format sent once it is taken
+		want   string
 	}{
-		{"object taken", false, 2, map[string]any{"type": "json_object"}},
-		{"object refused too", true, 3, nil},
+		{"object taken", false, "text.format type 'json_schema' is not supported"},
+		{"object refused too", true, "This response_format type is unavailable now"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			fresh(t)
@@ -117,24 +111,21 @@ func TestPassthroughSchemaRefusedAskedAsObject(t *testing.T) {
 			for turn, path := range []string{"/v1/responses", CodexPath + "/responses"} {
 				rec := httptest.NewRecorder()
 				h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(mimoProbe)))
-				if rec.Code != 200 || !strings.Contains(rec.Body.String(), `ok`) {
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), c.want) {
 					t.Fatalf("turn %d: status %d: %s", turn, rec.Code, rec.Body.String())
 				}
 				bodies := up.all()
-				if turn == 0 && len(bodies) != c.first {
-					t.Fatalf("%d requests on the first turn, want %d", len(bodies), c.first)
-				}
-				if turn == 1 && len(bodies) != c.first+1 {
-					t.Fatalf("second turn took %d requests, want 1: the refusal wasn't remembered", len(bodies)-c.first)
+				if len(bodies) != turn+1 {
+					t.Fatalf("turn %d: %d requests", turn, len(bodies))
 				}
 				last := bodies[len(bodies)-1]
 				text, _ := last["text"].(map[string]any)
-				if jsonOf(text["format"]) != jsonOf(c.want) {
-					t.Fatalf("turn %d: text.format = %s, want %s", turn, jsonOf(text["format"]), jsonOf(c.want))
+				if !sameFormat(t, jsonOf(text["format"]), `{"type":"json_schema","name":"compat_probe","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}}`) {
+					t.Fatalf("turn %d: schema changed: %s", turn, jsonOf(text["format"]))
 				}
 				ins, _ := last["instructions"].(string)
-				if !strings.HasPrefix(ins, "You are Codex.\n\n") || !strings.Contains(ins, `matching this JSON schema`) || !strings.Contains(ins, `"required":["ok"]`) {
-					t.Fatalf("turn %d: schema not told in the instructions: %q", turn, ins)
+				if ins != "You are Codex." {
+					t.Fatalf("turn %d: instructions changed: %q", turn, ins)
 				}
 				if last["input"] != "Return a JSON object whose ok field is true." {
 					t.Fatalf("turn %d: input changed: %s", turn, jsonOf(last["input"]))
@@ -144,9 +135,6 @@ func TestPassthroughSchemaRefusedAskedAsObject(t *testing.T) {
 	}
 }
 
-// The same on Chat's response_format, passed through to a Chat upstream,
-// and on Anthropic's output_config.format, which takes a schema only and
-// so goes to the system prompt at once.
 func TestPassthroughFormatRefusedChatAndAnthropic(t *testing.T) {
 	t.Run("chat", func(t *testing.T) {
 		fresh(t)
@@ -158,17 +146,17 @@ func TestPassthroughFormatRefusedChatAndAnthropic(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(strings.Replace(sdkChatParse, "%s", "xiaomi/mimo-v2.6-flash", 1))))
-		if rec.Code != 200 {
+		if rec.Code != 400 || rec.Body.String() != mimoSchemaRefusal {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 		}
 		bodies := up.all()
 		last := bodies[len(bodies)-1]
-		if len(bodies) != 2 || jsonOf(last["response_format"]) != `{"type":"json_object"}` {
+		if len(bodies) != 1 || !sameFormat(t, jsonOf(last["response_format"]), `{"type":"json_schema","json_schema":{"name":"CalendarEvent","schema":`+calendarSchema+`,"strict":true}}`) {
 			t.Fatalf("%d requests, last response_format %s", len(bodies), jsonOf(last["response_format"]))
 		}
 		msgs, _ := last["messages"].([]any)
 		first, _ := msgs[0].(map[string]any)
-		if len(msgs) != 2 || first["role"] != "system" || !strings.HasPrefix(first["content"].(string), "Extract the event information.\n\n") || !strings.Contains(first["content"].(string), `"CalendarEvent"`) {
+		if len(msgs) != 2 || first["role"] != "system" || first["content"] != "Extract the event information." {
 			t.Fatalf("messages = %s", jsonOf(msgs))
 		}
 	})
@@ -185,51 +173,24 @@ func TestPassthroughFormatRefusedChatAndAnthropic(t *testing.T) {
 		for turn := range 2 {
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-			if rec.Code != 200 {
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "output_config.format: Extra inputs are not permitted") {
 				t.Fatalf("turn %d: status %d: %s", turn, rec.Code, rec.Body.String())
 			}
 		}
 		bodies := up.all()
-		if len(bodies) != 3 {
-			t.Fatalf("%d requests, want 3: one refused, then two told in words", len(bodies))
+		if len(bodies) != 2 {
+			t.Fatalf("%d requests, want one per turn", len(bodies))
 		}
-		last := bodies[2]
-		if jsonOf(last["output_config"]) != `{"effort":"low"}` {
-			t.Fatalf("output_config = %s", jsonOf(last["output_config"]))
-		}
-		sys := jsonOf(last["system"])
-		if !strings.Contains(sys, "Extract the event information.") || !strings.Contains(sys, "matching this JSON schema") {
-			t.Fatalf("system = %s", sys)
+		for _, last := range bodies {
+			if !sameFormat(t, jsonOf(last["output_config"]), `{"effort":"low","format":{"type":"json_schema","schema":`+calendarSchema+`}}`) {
+				t.Fatalf("output_config = %s", jsonOf(last["output_config"]))
+			}
+			sys := jsonOf(last["system"])
+			if !strings.Contains(sys, "Extract the event information.") || strings.Contains(sys, "matching this JSON schema") {
+				t.Fatalf("system = %s", sys)
+			}
 		}
 	})
-}
-
-// #10991: refusesFormat must match upstream capability refusals while ignoring
-// per-request schema validation/complexity 400s and prompt-content errors.
-func TestRefusesFormatDistinguishesCapabilityFromSchemaError(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		body string
-		want bool
-	}{
-		{"mimo json_schema unsupported", mimoSchemaRefusal, true},
-		{"deepseek response_format unavailable", `{"error":{"message":"This response_format type is unavailable now"}}`, true},
-		{"anthropic output_config.format extra inputs", `{"type":"error","error":{"type":"invalid_request_error","message":"output_config.format: Extra inputs are not permitted"}}`, true},
-		{"openai unsupported enum value", `{"error":{"message":"Invalid value: 'json_schema'. Supported values are: 'text' and 'json_object'."}}`, true},
-		{"pydantic enum restriction", `{"detail":"response_format.type: Input should be 'text' or 'json_object'"}`, true},
-		{"zh unsupported json_schema", `{"error":{"message":"当前模型不支持 json_schema"}}`, true},
-		{"openai invalid schema additionalProperties", `{"error":{"message":"Invalid schema for response_format 'probe_schema': In context=(), 'additionalProperties' is required to be supplied and to be false.","type":"invalid_request_error","param":"text.format.schema"}}`, false},
-		{"openai invalid schema unsupported keyword", `{"error":{"message":"Invalid schema for response_format 'probe_schema': In context=('properties', 'x'), 'oneOf' is not permitted.","type":"invalid_request_error"}}`, false},
-		{"openai complex schema grammar limit", `{"error":{"message":"Invalid schema for response_format 'big_schema': grammar compilation failed, schema exceeds maximum allowed states.","type":"invalid_request_error"}}`, false},
-		{"text.format.schema too many states", `{"error":{"message":"The specified text.format.schema exceeds the maximum number of states allowed for structured outputs."}}`, false},
-		{"output_config.format.schema keyword", `{"type":"error","error":{"message":"output_config.format.schema: unsupported keyword 'patternProperties'"}}`, false},
-		{"json_object prompt missing json word", `{"error":{"message":"'messages' must contain the word 'json' in some form, to use 'response_format' of type 'json_object'."}}`, false},
-		{"invalid text.format.name", `{"error":{"message":"Invalid 'text.format.name': string does not match pattern"}}`, false},
-	} {
-		if got := refusesFormat(400, []byte(c.body)); got != c.want {
-			t.Errorf("%s: refusesFormat = %v, want %v", c.name, got, c.want)
-		}
-	}
 }
 
 // #10991: A single invalid/complex strict json_schema request that triggers a

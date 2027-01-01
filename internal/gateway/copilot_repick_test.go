@@ -46,12 +46,7 @@ const copilotStudentModels = `{"data":[
 
 const copilotNotSupported = `{"error":{"message":"The requested model is not supported.","code":"model_not_supported","param":"model","type":"invalid_request_error"}}`
 
-// #256 (infinitr0us, a real Student account): Auto picked gpt-5.3-codex,
-// served on /responses alone, which Copilot refused the account; Auto then
-// picked gpt-4.1, served on chat completions alone, and the request was
-// sent again on /responses, to be refused "model gpt-4.1 is not supported
-// via Responses API". The new pick is asked for on its own API.
-func TestCopilotAutoRepickTakesItsAPI(t *testing.T) {
+func TestCopilotAutoRefusalStaysOnThePickedAPI(t *testing.T) {
 	var mu sync.Mutex
 	var asked []string // "<path> <model>"
 	copilotFake(t, "gho_student256repick", func(w http.ResponseWriter, r *http.Request) {
@@ -83,12 +78,10 @@ func TestCopilotAutoRepickTakesItsAPI(t *testing.T) {
 	})
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"copilot/auto","messages":[{"role":"user","content":"Reply with the single word: ok"}]}`)
-	if code != 200 || !strings.Contains(body, "hello from gpt-4.1") {
-		t.Fatalf("copilot/auto: %d %s", code, body)
-	}
+	checkReply(t, code, body, 400, "requested model is not supported")
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(asked, "|") != "/responses gpt-5.3-codex|/chat/completions gpt-4.1" {
+	if strings.Join(asked, "|") != "/responses gpt-5.3-codex" {
 		t.Fatalf("Copilot was asked %q", asked)
 	}
 }
@@ -140,14 +133,6 @@ func TestCopilotAutoAsksAuto(t *testing.T) {
 	}
 }
 
-// #256 again (infinitr0us, v0.1.916, a Student account): the first tries
-// of copilot/auto were refused, then gpt-4.1 answered, and the route
-// logged each refused try as "auto": which model was refused, and whether
-// /auto or /models/session picked it, wasn't told. Each try now names the
-// models Auto picked for it, where from and Copilot's refusal; /auto is
-// asked at Copilot Chat's tier, and once it has answered with a model the
-// account was refused, the model it may pick by hand stands in, not
-// /models/session's, which names the same few for every plan.
 func TestCopilotAutoPicksInRoute(t *testing.T) {
 	var mu sync.Mutex
 	var asked, tiers []string
@@ -183,30 +168,22 @@ func TestCopilotAutoPicksInRoute(t *testing.T) {
 	})
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"copilot/auto","messages":[{"role":"user","content":"Reply with the single word: ok"}]}`)
-	if code != 200 || !strings.Contains(body, "hello from gpt-4.1") {
-		t.Fatalf("copilot/auto: %d %s", code, body)
-	}
+	checkReply(t, code, body, 400, "requested model is not supported")
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(asked, "|") != "/responses gpt-5.3-codex|/chat/completions gpt-4.1" {
+	if strings.Join(asked, "|") != "/responses gpt-5.3-codex" {
 		t.Errorf("Copilot was asked %q", asked)
 	}
-	if len(tiers) == 0 || tiers[0] != "balance" {
+	if len(tiers) != 1 || tiers[0] != "balance" {
 		t.Errorf("/auto was asked at the tiers %q", tiers)
 	}
-	var picks []string
-	for _, tr := range lastRoute(s).Tries {
-		for _, p := range tr.Auto {
-			picks = append(picks, p.Model+" "+p.Via+" "+map[bool]string{true: "refused", false: "ok"}[p.Refused != ""])
-		}
-	}
-	if strings.Join(picks, "|") != "gpt-5.3-codex /auto refused|gpt-4.1 fallback ok" {
-		t.Fatalf("the route told the picks %q", picks)
-	}
 	tries := lastRoute(s).Tries
-	last := tries[len(tries)-1].Auto
-	if !strings.Contains(tries[0].Auto[0].Refused, "requested model is not supported") || !strings.Contains(last[len(last)-1].Skipped, "picked gpt-5.3-codex, which the account was refused") {
-		t.Fatalf("the picks said %+v", tries)
+	if len(tries) != 1 || tries[0].Status != 400 || len(tries[0].Auto) != 1 {
+		t.Fatalf("tries: %+v", tries)
+	}
+	p := tries[0].Auto[0]
+	if p.Model != "gpt-5.3-codex" || p.Via != "/auto" || p.API != "/responses" || !strings.Contains(p.Refused, "requested model is not supported") || p.Skipped != "" {
+		t.Fatalf("pick: %+v", p)
 	}
 }
 
@@ -223,14 +200,7 @@ const copilotStudentList = `{"data":[
   {"id":"claude-haiku-4.5","model_picker_enabled":true,"policy":{"state":"enabled"},"supported_endpoints":["/chat/completions"],"capabilities":{"type":"chat"}},
   {"id":"gpt-4.1","model_picker_enabled":false,"model_picker_category":"versatile","policy":{"state":"enabled"},"capabilities":{"type":"chat"}}]}`
 
-// #256 (infinitr0us, 22:07, v0.1.921): /auto picked gpt-5.6-luna, which
-// Copilot refused "The requested model is not supported."; magpie then went
-// down the list in its order, gpt-4.1 last, five more refusals, and the
-// request failed with 400 before reaching gpt-4.1. The reply named
-// mai-code-1.1-flash, a refused pick. gpt-4.1 is now the first fallback,
-// the reply names it, and the route says each pick's API and whether Auto's
-// session token went with it.
-func TestCopilotAutoFallsBackToBase(t *testing.T) {
+func TestCopilotAutoRefusalDoesNotChangeModel(t *testing.T) {
 	var mu sync.Mutex
 	var asked []string
 	copilotFake(t, "gho_student256base", func(w http.ResponseWriter, r *http.Request) {
@@ -260,23 +230,21 @@ func TestCopilotAutoFallsBackToBase(t *testing.T) {
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 		strings.NewReader(`{"model":"copilot/auto","messages":[{"role":"user","content":"Reply with the single word: ok"}]}`)))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hello from gpt-4.1") {
-		t.Fatalf("copilot/auto: %d %s", rec.Code, rec.Body.String())
-	}
-	if got := rec.Header().Get("X-Magpie-Model"); got != "copilot/gpt-4.1" {
-		t.Errorf("X-Magpie-Model %q, want copilot/gpt-4.1", got)
+	checkReply(t, rec.Code, rec.Body.String(), 400, "requested model is not supported")
+	if got := rec.Header().Get("X-Magpie-Model"); got != "copilot/gpt-5.6-luna" {
+		t.Errorf("X-Magpie-Model %q, want copilot/gpt-5.6-luna", got)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(asked, "|") != "/responses gpt-5.6-luna|/chat/completions gpt-4.1" {
+	if strings.Join(asked, "|") != "/responses gpt-5.6-luna" {
 		t.Errorf("Copilot was asked %q", asked)
 	}
 	var picks []provider.AutoPick
 	for _, tr := range lastRoute(s).Tries {
 		picks = append(picks, tr.Auto...)
 	}
-	if len(picks) != 2 || picks[0].Model != "gpt-5.6-luna" || picks[0].Via != "/auto" || picks[0].API != "/responses" || !picks[0].Session ||
-		picks[1].Model != "gpt-4.1" || picks[1].API != "/chat/completions" || picks[1].Session {
+	if len(picks) != 1 || picks[0].Model != "gpt-5.6-luna" || picks[0].Via != "/auto" || picks[0].API != "/responses" || !picks[0].Session ||
+		!strings.Contains(picks[0].Refused, "requested model is not supported") {
 		t.Fatalf("the route told the picks %+v", picks)
 	}
 }

@@ -170,12 +170,6 @@ func socketOn(t *testing.T) {
 	t.Cleanup(func() {
 		codexSocketOff.Store(true)
 		codexKeepDrain()
-		codexShunMu.Lock()
-		clear(codexShun)
-		clear(codexTooBig)
-		clear(codexNoDelta)
-		clear(codexTwice)
-		codexShunMu.Unlock()
 	})
 }
 
@@ -264,9 +258,7 @@ func TestCodexTurnGoesOverWebSocket(t *testing.T) {
 	}
 }
 
-// A backend that won't take the socket is asked over HTTP, the same turn,
-// and isn't asked for a socket again for a while.
-func TestCodexSocketRefusedGoesOverHTTP(t *testing.T) {
+func TestCodexSocketRefusedReturnsItsStatus(t *testing.T) {
 	socketOn(t)
 	f := &fakeSocketBackend{refuse: http.StatusForbidden}
 	chatgpt(t, f.ServeHTTP)
@@ -281,18 +273,15 @@ func TestCodexSocketRefusedGoesOverHTTP(t *testing.T) {
 	provider.CodexBase = up.URL + "/backend-api/codex"
 	for i := range 2 {
 		code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-		if code != 200 || !strings.Contains(body, `"delta":"po"`) {
+		if code != 403 || strings.TrimSpace(body) != "no sockets here" {
 			t.Fatalf("turn %d: %d %s", i, code, body)
 		}
 	}
-	if posts, _ := f.counts(); posts != 2 || handshakes.Load() != 1 {
-		t.Fatalf("%d posts, %d handshakes; want 2 posts and one handshake", posts, handshakes.Load())
+	if posts, _ := f.counts(); posts != 0 || handshakes.Load() != 2 {
+		t.Fatalf("%d posts, %d handshakes", posts, handshakes.Load())
 	}
 }
 
-// An error the backend says on the socket before the reply is the status
-// it would have answered over HTTP: a used-up account (429) rests and the
-// turn goes on to the next account, whose turn goes over the socket too.
 func TestCodexSocketErrorIsItsStatus(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	socketOn(t)
@@ -314,14 +303,14 @@ func TestCodexSocketErrorIsItsStatus(t *testing.T) {
 	t.Cleanup(func() { provider.CodexBase = was })
 
 	code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-	if code != 200 || !strings.Contains(body, "pong") || !strings.Contains(body, "response.completed") {
+	if code != 429 || gjson.Get(body, "error.type").String() != "usage_limit_reached" {
 		t.Fatalf("%d %s", code, body)
 	}
 	posts, _ := f.counts()
 	f.mu.Lock()
 	got := strings.Join(tried, ",")
 	f.mu.Unlock()
-	if got != "acct-1,acct-2" || posts != 0 {
+	if got != "acct-1" || posts != 0 {
 		t.Fatalf("tried %v over the socket, %d posts", got, posts)
 	}
 	// the reply the backend's transport hands on is that status
@@ -340,8 +329,8 @@ func TestCodexSocketErrorIsItsStatus(t *testing.T) {
 	restingUntil.Lock()
 	n := len(restingUntil.m)
 	restingUntil.Unlock()
-	if n == 0 {
-		t.Error("the used-up account doesn't rest")
+	if n != 0 {
+		t.Errorf("direct request changed routing state for %d accounts", n)
 	}
 }
 
@@ -390,39 +379,31 @@ func (f *fakeSocketBackend) postsOpened() (posts, opened int) {
 	return f.posts, f.handshakes
 }
 
-// Lamrfu on Discord: on a long conversation chatgpt.com closed the socket
-// 1009 (message too big) on the turn's message, and Codex got a 502
-// ("codex websocket: failed to get reader: received close frame: status =
-// StatusMessageTooBig"), retried and got it again. The same turn now goes
-// over HTTP, and a message as big doesn't try the socket again.
-func TestCodexSocketTooBigGoesOverHTTP(t *testing.T) {
+func TestCodexSocketTooBigDoesNotResend(t *testing.T) {
 	socketOn(t)
 	f := &fakeSocketBackend{frames: wholeReply, limit: 200}
 	chatgpt(t, f.ServeHTTP)
 	big := `{"model":"gpt-5.5","stream":true,"input":"` + strings.Repeat("long conversation ", 40) + `"}`
 	for i := range 2 {
 		code, body := codexPost(t, big)
-		if code != 200 || !strings.Contains(body, `"delta":"po"`) {
-			t.Fatalf("turn %d: %d %s; want the HTTP reply", i, code, body)
+		if code != 502 || !strings.Contains(body, "StatusMessageTooBig") {
+			t.Fatalf("turn %d: %d %s", i, code, body)
 		}
 	}
-	if posts, opened := f.postsOpened(); posts != 2 || opened != 1 {
-		t.Fatalf("%d posts, %d sockets; want both turns over HTTP and one socket tried", posts, opened)
+	if posts, opened := f.postsOpened(); posts != 0 || opened != 2 {
+		t.Fatalf("%d posts, %d sockets", posts, opened)
 	}
 	// a small turn still goes over the socket
 	code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
 	if code != 200 || !strings.Contains(body, "pong") || !strings.Contains(body, "response.completed") {
 		t.Fatalf("small turn: %d %s", code, body)
 	}
-	if posts, sockets := f.counts(); posts != 2 || sockets != 1 {
+	if posts, sockets := f.counts(); posts != 0 || sockets != 1 {
 		t.Fatalf("%d posts, %d sockets; want the small turn on the socket", posts, sockets)
 	}
 }
 
-// Any end of the socket before a frame of the reply was handed on goes
-// over HTTP the same way: a close after the message with any status, a
-// normal close with no reply, a close after only the headers' frames.
-func TestCodexSocketEndedBeforeReplyGoesOverHTTP(t *testing.T) {
+func TestCodexSocketEndedBeforeReplyReturnsFailure(t *testing.T) {
 	limits := func(socketTurn) []string { return wholeReply(socketTurn{})[:2] }
 	none := func(socketTurn) []string { return nil }
 	for _, tc := range []struct {
@@ -444,10 +425,10 @@ func TestCodexSocketEndedBeforeReplyGoesOverHTTP(t *testing.T) {
 			f := &fakeSocketBackend{frames: tc.frames, closeWith: tc.status}
 			chatgpt(t, f.ServeHTTP)
 			code, body := codexPost(t, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-			if code != 200 || !strings.Contains(body, `"delta":"po"`) {
-				t.Fatalf("%d %s; want the HTTP reply", code, body)
+			if code != 502 || !gjson.Get(body, "error.message").Exists() {
+				t.Fatalf("%d %s", code, body)
 			}
-			if posts, sockets := f.counts(); posts != 1 || sockets != 1 {
+			if posts, sockets := f.counts(); posts != 0 || sockets != 1 {
 				t.Fatalf("%d posts, %d sockets", posts, sockets)
 			}
 		})

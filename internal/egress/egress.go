@@ -44,7 +44,7 @@ const (
 	Unknown     = "unknown"     // not looked up, or the lookup failed
 )
 
-// Result is what the last lookup through one proxy choice found.
+// Result is what the last lookup for the current network found.
 type Result struct {
 	State string `json:"state"`
 	Loc   string `json:"loc,omitempty"` // ISO 3166-1 code, as Cloudflare names it
@@ -55,7 +55,7 @@ type Result struct {
 	At    time.Time `json:"at,omitempty"`
 	Error string    `json:"error,omitempty"`
 	// Via is the proxy it went through, as magpie may show it
-	// (netproxy.Redact): "" for the global one, "direct" for none.
+	// (netproxy.Redact): "" when none was found, "direct" for direct mode.
 	Via string `json:"via,omitempty"`
 }
 
@@ -65,14 +65,14 @@ type Result struct {
 var TraceURL = "https://api.anthropic.com/cdn-cgi/trace"
 
 // Client sends the lookup. http.DefaultClient goes through netproxy
-// (netproxy.Install), so the choice With names is the proxy it takes.
+// (netproxy.Install), as Claude subscription requests do.
 var Client = http.DefaultClient
 
 // Timeout is how long one lookup may take.
 var Timeout = 10 * time.Second
 
 var (
-	// Every is how often each choice is looked up again with nothing
+	// Every is how often the exit is looked up again with nothing
 	// changed; Poll how often Keep looks for a change of network or
 	// proxy; Fresh how old a lookup may be before Hold looks again, and
 	// HoldTimeout how long that lookup, which a request waits on, may
@@ -84,37 +84,34 @@ var (
 )
 
 var (
-	mu      sync.Mutex
-	results = map[string]Result{}
-	kick    = make(chan struct{}, 1)
-	// checking is, by choice, the lookup Hold waits on, which every
-	// request held on it shares
-	checking = map[string]chan struct{}{}
+	mu       sync.Mutex
+	result   Result
+	kick     = make(chan struct{}, 1)
+	checking chan struct{}
 	// changed is called after a lookup changes a state (the tray's
 	// tooltip draws again)
 	changed []func()
 )
 
-// OnChange has f called after a lookup changes what a choice's state is.
+// OnChange has f called after a lookup changes the region or its status.
 func OnChange(f func()) {
 	mu.Lock()
 	changed = append(changed, f)
 	mu.Unlock()
 }
 
-// Of is the last lookup through choice, judged by the ways out allowed
+// Current is the last lookup, judged by the ways out allowed
 // now; Unknown when there was none.
-func Of(choice string) Result {
+func Current() Result {
 	mu.Lock()
-	defer mu.Unlock()
-	if r, ok := results[strings.TrimSpace(choice)]; ok {
-		return r.judged()
+	r := result
+	mu.Unlock()
+	if r.At.IsZero() {
+		return Result{State: Unknown}
 	}
-	return Result{State: Unknown, Via: shown(choice)}
+	return r.judged()
 }
 
-// judged is r judged again by the ways out allowed now, so a list the
-// user changed counts at once; a failed lookup stays as it was.
 func (r Result) judged() Result {
 	if r.Loc == "" && r.IP == "" {
 		return r
@@ -124,51 +121,25 @@ func (r Result) judged() Result {
 	return j
 }
 
-// Worst is the result of choices to show: the first Unsupported, else
-// the first Unknown, else an OK (one of each choice's being fine).
-func Worst(choices []string) Result {
-	var unknown, ok *Result
-	for _, c := range choices {
-		r := Of(c)
-		switch r.State {
-		case Unsupported:
-			return r
-		case Unknown:
-			if unknown == nil {
-				unknown = &r
-			}
-		default:
-			if ok == nil {
-				ok = &r
-			}
-		}
-	}
-	if unknown != nil {
-		return *unknown
-	}
-	if ok != nil {
-		return *ok
-	}
-	return Result{State: Unknown}
+// Check looks up the way out now, and keeps what it found.
+func Check(ctx context.Context) Result {
+	return check(ctx, Timeout)
 }
 
-// Check looks up the way out through choice now, and keeps what it found.
-func Check(ctx context.Context, choice string) Result {
-	return check(ctx, choice, Timeout)
-}
-
-func check(ctx context.Context, choice string, within time.Duration) Result {
-	choice = strings.TrimSpace(choice)
-	r := lookup(ctx, choice, within)
-	r.Via = shown(choice)
+func check(ctx context.Context, within time.Duration) Result {
+	r := lookup(ctx, within)
+	r.Via, _ = netproxy.Describe()
+	if settings.Ref().Proxy == "direct" {
+		r.Via = "direct"
+	}
 	mu.Lock()
-	was, had := results[choice]
-	results[choice] = r
+	was := result
+	result = r
 	fs := slices.Clone(changed)
 	mu.Unlock()
 	// was is as it was judged then: a list changed since (Again after a
 	// save) draws the tray again here
-	if !had || was.State != r.State || was.Loc != r.Loc || was.IP != r.IP {
+	if was.At.IsZero() || was.State != r.State || was.Loc != r.Loc || was.IP != r.IP {
 		for _, f := range fs {
 			f()
 		}
@@ -179,11 +150,11 @@ func check(ctx context.Context, choice string, within time.Duration) Result {
 // Forget drops every lookup kept (a test's cleanup).
 func Forget() {
 	mu.Lock()
-	results = map[string]Result{}
+	result = Result{}
 	mu.Unlock()
 }
 
-// Again has Keep look every choice up again now (the GUI's Check again).
+// Again has Keep check the exit again now (the GUI's Check again).
 func Again() {
 	select {
 	case kick <- struct{}{}:
@@ -191,19 +162,8 @@ func Again() {
 	}
 }
 
-func shown(choice string) string {
-	switch choice = strings.TrimSpace(choice); choice {
-	case "", "direct":
-		return choice
-	}
-	if settings.IsProxyRef(choice) {
-		return settings.ProxyLabel(settings.ProxyID(choice))
-	}
-	return netproxy.Redact(choice)
-}
-
-func lookup(ctx context.Context, choice string, within time.Duration) Result {
-	ctx, cancel := context.WithTimeout(netproxy.With(ctx, choice), within)
+func lookup(ctx context.Context, within time.Duration) Result {
+	ctx, cancel := context.WithTimeout(netproxy.WithoutProvider(ctx), within)
 	defer cancel()
 	now := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, TraceURL, nil)
@@ -212,7 +172,7 @@ func lookup(ctx context.Context, choice string, within time.Duration) Result {
 	}
 	resp, err := Client.Do(req)
 	if err != nil {
-		return Result{State: Unknown, At: now, Error: redactErr(err.Error(), choice)}
+		return Result{State: Unknown, At: now, Error: redactErr(err.Error())}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -281,10 +241,7 @@ func judge(loc, ip string, at time.Time) Result {
 }
 
 // redactErr takes a proxy's address, with its password, out of an error.
-func redactErr(s, choice string) string {
-	if a := netproxy.Resolve(choice); a != "" && a != "direct" {
-		s = strings.ReplaceAll(s, a, netproxy.Redact(a))
-	}
+func redactErr(s string) string {
 	if i := strings.Index(s, "://"); i >= 0 {
 		if j := strings.Index(s[i+3:], "@"); j >= 0 && !strings.ContainsAny(s[i+3:i+3+j], " /") {
 			s = s[:i+3] + s[i+3+j+1:]
@@ -293,18 +250,14 @@ func redactErr(s, choice string) string {
 	return s
 }
 
-// Keep looks up the way out through each of choices() when it starts,
-// when the network or a proxy changes, every Every, and when Again asks,
-// until ctx ends. choices is asked each Poll: the distinct proxy choices
-// the Claude accounts' requests take; none, nothing is looked up.
-//
+// Keep monitors the exit while there are Claude accounts.
 // One Keep looks up at a time in a process (keeping): the gateway starts
 // one, and so does the window, whose page shows the lookups of its own
 // process; a window that serves no gateway (another magpie does: the
 // service, magpie serve) had none, and its Claude editor read "Not looked
 // up yet" until Check (mamba on Discord). A second waits, and takes over
 // when the first ends.
-func Keep(ctx context.Context, choices func() []string) {
+func Keep(ctx context.Context, active func() bool) {
 	select {
 	case keeping <- struct{}{}:
 		defer func() { <-keeping }()
@@ -316,18 +269,13 @@ func Keep(ctx context.Context, choices func() []string) {
 	t := time.NewTicker(Poll)
 	defer t.Stop()
 	for {
-		// with no choice nothing is looked up, so the fingerprint isn't
+		// with no Claude accounts nothing is looked up, so the fingerprint isn't
 		// taken either: its system proxy ran scutil every Poll (an idle
 		// magpie with no Claude account's one process a poll)
-		if cs := choices(); len(cs) > 0 {
-			if fp := fingerprint(cs); fp != last || time.Since(at) >= Every {
+		if active() {
+			if fp := fingerprint(); fp != last || time.Since(at) >= Every {
 				last, at = fp, time.Now()
-				var wg sync.WaitGroup
-				for _, c := range cs {
-					wg.Add(1)
-					go func() { defer wg.Done(); Check(ctx, c) }()
-				}
-				wg.Wait()
+				Check(ctx)
 			}
 		}
 		select {
@@ -344,8 +292,8 @@ func Keep(ctx context.Context, choices func() []string) {
 var keeping = make(chan struct{}, 1)
 
 // fingerprint is what a change of network or proxy changes: this
-// computer's addresses, the global proxy in force and each choice's.
-var fingerprint = func(choices []string) string {
+// computer's addresses, and the global proxy in force.
+var fingerprint = func() string {
 	var b strings.Builder
 	if addrs, err := net.InterfaceAddrs(); err == nil {
 		for _, a := range addrs {
@@ -355,33 +303,28 @@ var fingerprint = func(choices []string) string {
 	}
 	p, src := netproxy.Describe()
 	fmt.Fprintf(&b, "|%s %s|", p, src)
-	for _, c := range choices {
-		fmt.Fprintf(&b, "%s=%s;", c, netproxy.Resolve(c))
-	}
 	return b.String()
 }
 
-// Hold is the error a Claude subscription's request through choice is
+// Hold is the error a Claude subscription's request is
 // held with: when the user turned the hold on (settings
-// ClaudeRegionHold) and the way out through choice is outside the
+// ClaudeRegionHold) and the way out is outside the
 // supported regions, or the ways out the user allowed. A lookup older
 // than Fresh is made again first, within HoldTimeout and shared by the
 // requests that come meanwhile: a proxy turned back on lets the next
 // request go, and a node switched to another country inside a proxy app
 // holds it. Unknown holds nothing.
-func Hold(ctx context.Context, choice string) error {
+func Hold(ctx context.Context) error {
 	if !settings.Shared().ClaudeRegionHold {
 		return nil
 	}
-	r := Of(choice)
+	r := Current()
 	if r.State == Unknown && r.At.IsZero() {
-		// a choice not looked up yet (an account given its own proxy a
-		// moment ago): looked up for the next request, this one goes
 		Again()
 		return nil
 	}
 	if time.Since(r.At) > Fresh {
-		r = recheck(ctx, choice)
+		r = recheck(ctx)
 	}
 	if r.State != Unsupported {
 		return nil
@@ -389,38 +332,35 @@ func Hold(ctx context.Context, choice string) error {
 	return &HeldError{Result: r}
 }
 
-// recheck looks choice up again for Hold, once for every request that
+// recheck looks up the current exit for Hold, once for every request that
 // asks meanwhile.
-func recheck(ctx context.Context, choice string) Result {
-	choice = strings.TrimSpace(choice)
+func recheck(ctx context.Context) Result {
 	mu.Lock()
-	// a lookup that ended since this request read a stale one is fresh
-	// now: its checking entry is gone, and looking again would be a
-	// second lookup for the same requests (#9031)
-	if r, ok := results[choice]; ok && time.Since(r.At) <= Fresh {
+	if !result.At.IsZero() && time.Since(result.At) <= Fresh {
+		r := result
 		mu.Unlock()
 		return r.judged()
 	}
-	wait, busy := checking[choice]
+	busy := checking != nil
 	if !busy {
-		wait = make(chan struct{})
-		checking[choice] = wait
+		checking = make(chan struct{})
 	}
+	wait := checking
 	mu.Unlock()
 	if busy {
 		select {
 		case <-wait:
 		case <-ctx.Done():
 		}
-		return Of(choice)
+		return Current()
 	}
 	defer func() {
 		mu.Lock()
-		delete(checking, choice)
+		checking = nil
 		mu.Unlock()
 		close(wait)
 	}()
-	return check(context.WithoutCancel(ctx), choice, HoldTimeout).judged()
+	return check(context.WithoutCancel(ctx), HoldTimeout).judged()
 }
 
 // HeldError is a request Hold kept from going out.

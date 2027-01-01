@@ -192,11 +192,7 @@ func (v *atOnceVendor) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, `{"id":"x","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"from %s"},"finish_reason":"stop"}]}`, k)
 }
 
-// A reserve takes the request once every key kept has failed, and keeps
-// no conversation: once the kept are back, the conversation's next turn
-// goes back to the first of them, even under Stays: Session, which keeps
-// a conversation on whoever answered it.
-func TestAtOnceReserveTakesOverAndGivesBack(t *testing.T) {
+func TestAtOnceReserveDoesNotReceiveARateLimitedTurn(t *testing.T) {
 	fresh(t)
 	v := &atOnceVendor{fail: map[string]bool{"k1": true, "k2": true}}
 	up := httptest.NewServer(v)
@@ -209,22 +205,18 @@ func TestAtOnceReserveTakesOverAndGivesBack(t *testing.T) {
 	s := New()
 	msgs := `{"role":"user","content":"hi"}`
 	code, body := postAs(t, s, "s1", `{"model":"zc/m","messages":[`+msgs+`]}`)
-	if code != 200 || !strings.Contains(body, "from k3") {
+	if code != 429 || body != `{"error":{"message":"rate limited","type":"rate_limit"}}` || strings.Join(v.asked, ",") != "k1" {
 		t.Fatalf("with k1 and k2 refusing: %d %s", code, body)
 	}
-	// the kept two are back, their rests over
 	v.mu.Lock()
 	v.fail = nil
 	v.mu.Unlock()
-	restingUntil.Lock()
-	restingUntil.m = map[string]time.Time{}
-	restingUntil.Unlock()
-	msgs += `,{"role":"assistant","content":"from k3"},{"role":"user","content":"more"}`
+	msgs += `,{"role":"user","content":"more"}`
 	code, body = postAs(t, s, "s1", `{"model":"zc/m","messages":[`+msgs+`]}`)
-	if code != 200 || !strings.Contains(body, "from k1") {
+	if strings.Join(v.asked, ",") != "k1,k1" || code != 200 || !strings.Contains(body, "from k1") {
 		t.Fatalf("next turn, the kept back: %d %s; want k1, not kept on the reserve k3", code, body)
 	}
-	if r := s.trace.routes[len(s.trace.routes)-1]; r.Affinity == nil || r.Affinity.Why != "reserve" {
-		t.Fatalf("affinity %+v, want reserve", r.Affinity)
+	if r := s.trace.routes[len(s.trace.routes)-1]; len(r.Tries) != 1 || r.Affinity != nil && r.Affinity.Why == "reserve" {
+		t.Fatalf("affinity %+v, unexpected reserve", r.Affinity)
 	}
 }

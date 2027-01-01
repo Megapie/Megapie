@@ -53,10 +53,12 @@ func readSearchReply(t *testing.T, w *httptest.ResponseRecorder) searchReply {
 // /v1/alpha/search and got 404, which ended the turn (anton on Discord).
 // It goes to the ChatGPT backend's search as Codex sends it there itself:
 // on the account's sign-in, the model as the backend knows it, the rest
-// of the request as it came; an account out of its allowance passes it
-// to the next, and the backend's answer goes back as it is.
+// of the request as it came. Only a group may use a second account.
 func TestCodexWebRunSearchesOnChatGPTAccount(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5")
+	const exhausted = `{"error":{"type":"usage_limit_reached","plan_type":"plus","message":"The usage limit has been reached"}}`
 	var mu sync.Mutex
 	var paths, tried []string
 	var heads []http.Header
@@ -73,7 +75,7 @@ func TestCodexWebRunSearchesOnChatGPTAccount(t *testing.T) {
 		mu.Unlock()
 		if r.Header.Get("chatgpt-account-id") == "acct-1" {
 			w.WriteHeader(429)
-			io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}`)
+			io.WriteString(w, exhausted)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -89,7 +91,14 @@ func TestCodexWebRunSearchesOnChatGPTAccount(t *testing.T) {
 		mu.Lock()
 		paths, tried, heads, bodies = nil, nil, nil, nil
 		mu.Unlock()
-		got := readSearchReply(t, codexSearchPost(h, path, codexSearchBody("codex/gpt-5.5")))
+		direct := codexSearchPost(h, path, codexSearchBody("codex/gpt-5.5"))
+		if direct.Code != 429 || direct.Body.String() != exhausted || strings.Join(tried, ",") != "acct-1" {
+			t.Fatalf("%s: direct %d %q accounts %v", path, direct.Code, direct.Body.String(), tried)
+		}
+		mu.Lock()
+		paths, tried, heads, bodies = nil, nil, nil, nil
+		mu.Unlock()
+		got := readSearchReply(t, codexSearchPost(h, path, codexSearchBody("auto/gpt-5.5")))
 		if got.Output != "OpenAI news from acct-2" || got.EncryptedOutput == nil || *got.EncryptedOutput != "ciphertext" || len(got.Results) != 1 {
 			t.Fatalf("%s: answered %+v", path, got)
 		}
@@ -125,7 +134,7 @@ func TestCodexWebRunReportsChatGPTFailure(t *testing.T) {
 	provider.CodexBase = up.URL + "/backend-api/codex"
 	t.Cleanup(func() { provider.CodexBase = was })
 	w := codexSearchPost(New().Handler(), "/v1/alpha/search", codexSearchBody("codex/gpt-5.5"))
-	if w.Code != 502 || !strings.Contains(w.Body.String(), "500") {
+	if w.Code != 500 || w.Body.String() != `{"error":"down"}`+"\n" {
 		t.Fatalf("failed vendor: %d %s", w.Code, w.Body)
 	}
 }
@@ -150,5 +159,36 @@ func TestCodexWebRunDoesNotSearchOnOtherModels(t *testing.T) {
 	}
 	if w := codexSearchPost(h, "/v1/alpha/search", `nope`); w.Code != 400 {
 		t.Fatalf("not JSON: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCodexWebRunUsesOnlyPinnedAccount(t *testing.T) {
+	codexSignedIn(t, "spare@example.com")
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5")
+	const refusal = `{"error":{"type":"usage_limit_reached","plan_type":"plus"}}`
+	var mu sync.Mutex
+	var tried []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tried = append(tried, r.Header.Get("chatgpt-account-id"))
+		mu.Unlock()
+		w.WriteHeader(429)
+		io.WriteString(w, refusal)
+	}))
+	t.Cleanup(up.Close)
+	was := provider.CodexBase
+	provider.CodexBase = up.URL
+	t.Cleanup(func() { provider.CodexBase = was })
+	h := New().Handler()
+	r := httptest.NewRequest("POST", "/v1/alpha/search", strings.NewReader(codexSearchBody("auto/gpt-5.5")))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set(AccountHeader, "spare@example.com")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	mu.Lock()
+	defer mu.Unlock()
+	if w.Code != 429 || w.Body.String() != refusal || strings.Join(tried, ",") != "acct-2" {
+		t.Fatalf("pinned search: %d %q, sent to %v", w.Code, w.Body.String(), tried)
 	}
 }

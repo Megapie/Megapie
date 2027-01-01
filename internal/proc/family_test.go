@@ -60,7 +60,8 @@ func TestFamilyHelper(t *testing.T) {
 
 // EndTrees ends the process its match picks, and what that process
 // started, whose own command line names nothing it picks: npx's server
-// under npx (#3885).
+// under npx (#3885). It is asked for by the program that started the one
+// picked, and left for any other.
 func TestEndTreesEndsWhatItStarted(t *testing.T) {
 	mark := fmt.Sprintf("family-%d-%d", os.Getpid(), time.Now().UnixNano())
 	cmd := Command(os.Args[0], "-test.run=^TestFamilyHelper$", mark)
@@ -99,7 +100,12 @@ func TestEndTreesEndsWhatItStarted(t *testing.T) {
 			t.Fatal("the helper's child never started")
 		}
 	}
-	n, err := EndTrees(context.Background(), func(args string) bool { return strings.HasSuffix(args, " "+mark) })
+	match := func(args string) bool { return strings.HasSuffix(args, " "+mark) }
+	n, err := EndTrees(context.Background(), match, func(program string) bool { return program != os.Args[0] })
+	if err != nil || n != 0 {
+		t.Fatalf("EndTrees of another program's = %d, %v; want 0", n, err)
+	}
+	n, err = EndTrees(context.Background(), match, func(program string) bool { return program == os.Args[0] })
 	if err != nil || n != 1 {
 		t.Fatalf("EndTrees = %d, %v; want 1", n, err)
 	}

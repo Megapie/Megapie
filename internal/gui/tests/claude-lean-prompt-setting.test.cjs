@@ -19,7 +19,7 @@ const words = {
 };
 
 function serve(lang, saved) {
-  const settings = { lang, theme: "light", keepAwake: true };
+  const settings = { lang, theme: "light", signInLinkOnly: true };
   const state = { agents: [], profiles: [], settings };
   return async (r) => {
     const url = new URL(r.request().url());
@@ -54,7 +54,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       page.setDefaultNavigationTimeout(60000);
       const errors = [];
       // Navigating to Settings can cut off the previous view's reads in
-      // WebKit: lanes, then privacy-model, passkeys and update (#5832, #1350)
+      // WebKit: lanes, then privacy-model, and update (#5832, #1350)
       recordNavigationErrors(page, engine, errors);
       const saved = [];
       await page.route("**/*", serve(lang, saved));
@@ -98,14 +98,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       for (let i = 0; i < 50 && !saved.length; i++) await page.waitForTimeout(50);
       assert.equal(saved.length, 1, "saved once");
       assert.equal(saved[0].claudeLeanPrompt, true);
-      assert.equal(saved[0].noLoopGuard, false, "the row beside it kept");
-      assert.equal(saved[0].keepAwake, true, "the rest kept");
+      assert.equal("noLoopGuard" in saved[0], false, "retired global settings stay out of the request");
+      assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
       assert.equal(saved[0].lang, lang);
       assert.deepEqual(await page.evaluate(() => [scrollX, scrollY, document.scrollingElement.scrollTop]), before, "the click moved nothing");
 
       // Settings has it no more, and its search leads to the editor
       await watchSettingsReads(page);
-      await page.goto("http://magpie.test/?view=settings&tab=models");
+      await page.goto("http://magpie.test/?view=settings&tab=general");
       await settingsDrawn(page);
       assert.equal(await page.locator("#view-settings #claudeLeanRow").count(), 0, "not in Settings");
       await page.locator("#setQ").fill(w.name);

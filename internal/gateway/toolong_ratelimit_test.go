@@ -44,7 +44,7 @@ func TestRateLimitReachesClaudeCodeAsRateLimit(t *testing.T) {
 		reply: `{"message":"Too many tokens, please wait before trying again."}`}
 	setup(t, provider.Anthropic, f)
 	code, body := post(t, "/v1/messages", `{"model":"fake/m1","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 429 || strings.Contains(strings.ToLower(body), "prompt is too long") || !strings.Contains(body, "rate_limit_error") {
+	if code != 429 || f.calls != 1 || body != f.reply || strings.Contains(strings.ToLower(body), "prompt is too long") {
 		t.Fatalf("status %d body %s", code, body)
 	}
 }

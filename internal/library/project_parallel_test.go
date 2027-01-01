@@ -364,7 +364,7 @@ func TestSyncProjectsAndWorktreesParallelParityAndOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := &Result{}
-	l.syncProjects(res)
+	l.syncProjects(newBackups(), res)
 
 	var gotOrder []string
 	for _, prob := range res.Problems {

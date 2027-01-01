@@ -44,8 +44,11 @@ func TestAnthropicThinkingTokensCounted(t *testing.T) {
 				t.Fatal(err)
 			}
 			body := `{"model":"fake/m1","stream":true,"messages":[{"role":"user","content":"hi"}],"max_tokens":300}`
-			if tc.path == "/v1/responses" {
+			switch tc.path {
+			case "/v1/responses":
 				body = `{"model":"fake/m1","stream":true,"input":"hi"}`
+			case "/v1/chat/completions":
+				body = `{"model":"fake/m1","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`
 			}
 			rec := httptest.NewRecorder()
 			New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(body)))

@@ -205,6 +205,11 @@ type Field struct {
 	// Disconnect puts back the value the field had before Connect. nil,
 	// it sets the one and then the other.
 	Back func(v string) error
+	// on, for a model field whose value doesn't say whose the model is
+	// (Claude Code's deepseek/deepseek-chat: Pi's is
+	// megapie/deepseek/deepseek-chat), says from what else is in the config
+	// that the agent is on magpie.
+	on func() bool
 }
 
 func gatewayProviderField(note string, wired func() bool, write func(on bool) error) Field {

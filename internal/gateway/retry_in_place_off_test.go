@@ -12,12 +12,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// #1421 (LoneFireBlossom): an agent that retries and fails over by itself
-// wants the last one left's 429, busy moment or dropped connection at
-// once. With RetryInPlaceOff the provider isn't asked again in place
-// (passing), nor in its patience's rounds; without it, as before, the
-// same failures are asked again and answered.
-func TestRetryInPlaceOffTellsTheAgentAtOnce(t *testing.T) {
+func TestDirectFailureIgnoresLegacyRetryPreference(t *testing.T) {
 	limited := reply{429, "", `{"error":{"message":"Rate limit exceeded, please try again later"}}`}
 	busy := reply{503, "", `{"error":{"message":"upstream connect error"}}`}
 	for _, x := range []struct {
@@ -28,7 +23,6 @@ func TestRetryInPlaceOffTellsTheAgentAtOnce(t *testing.T) {
 			fresh(t)
 			a := &scripted{replies: []reply{x.first, x.first, {200, "", chatOK}}}
 			if off {
-				// An upstream "true" cannot override the user's setting.
 				a.limited = http.Header{"X-Should-Retry": {"true"}}
 			}
 			up := httptest.NewServer(a)
@@ -37,11 +31,8 @@ func TestRetryInPlaceOffTellsTheAgentAtOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 			code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-			if off && (code != x.first.code || a.n != 1) {
-				t.Errorf("%s, off: %d after %d tries, want the vendor's %d at once: %s", x.name, code, a.n, x.first.code, body)
-			}
-			if !off && (code != 200 || a.n != 3) {
-				t.Errorf("%s, on: %d after %d tries, want it asked again and answered: %s", x.name, code, a.n, body)
+			if code != x.first.code || body != x.first.body || a.n != 1 {
+				t.Errorf("%s, off=%t: %d after %d tries: %s", x.name, off, code, a.n, body)
 			}
 		}
 	}
@@ -51,9 +42,6 @@ func TestRetryInPlaceOffTellsTheAgentAtOnce(t *testing.T) {
 		fresh(t)
 		var n atomic.Int32
 		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// the whole request read first: dropped before the body went
-			// out, the try is resent as never sent (replayable, #5519),
-			// whatever RetryInPlaceOff says, and counted twice (#9903)
 			io.Copy(io.Discard, r.Body)
 			if n.Add(1) == 1 {
 				c, _, _ := w.(http.Hijacker).Hijack()
@@ -69,19 +57,13 @@ func TestRetryInPlaceOffTellsTheAgentAtOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 		code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-		if off && (code == 200 || n.Load() != 1) {
-			t.Errorf("dropped, off: %d after %d tries, want the failure at once: %s", code, n.Load(), body)
-		}
-		if !off && (code != 200 || !strings.Contains(body, "hello") || n.Load() != 2) {
-			t.Errorf("dropped, on: %d after %d tries: %s", code, n.Load(), body)
+		if code != 502 || n.Load() != 1 || !strings.Contains(body, "error") {
+			t.Errorf("dropped, off=%t: %d after %d tries: %s", off, code, n.Load(), body)
 		}
 	}
 }
 
-// In a group the member set never to be asked again isn't, while the
-// other members' rounds go on: the one that answers on its second ask
-// still does.
-func TestRetryInPlaceOffInAGroup(t *testing.T) {
+func TestGroupDoesNotRotateOnTransientRateLimit(t *testing.T) {
 	fresh(t)
 	limited := reply{429, "", `{"error":{"message":"Rate limit exceeded, please try again later"}}`}
 	a := &scripted{replies: []reply{limited}}
@@ -93,17 +75,13 @@ func TestRetryInPlaceOffInAGroup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	code, body := postAs(t, New(), "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 1 || b.n != 2 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body := postAs(t, New(), "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 429 || body != limited.body || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d (a asked %d times, b %d): %s", code, a.n, b.n, body)
 	}
 }
 
-// A vendor can decline another try for this request. A later request
-// to the same provider still follows its usual retry and cooldown rules.
 func TestUpstreamNoRetry(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -120,8 +98,8 @@ func TestUpstreamNoRetry(t *testing.T) {
 		{"cloudflare timeout", 524, "false", 524},
 		{"overloaded", 529, "false", 529},
 		{"true on bad request", 400, "true", 400},
-		{"true", 429, "true", 200},
-		{"unknown", 429, "no", 200},
+		{"true", 429, "true", 429},
+		{"unknown", 429, "no", 429},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fresh(t)
@@ -142,19 +120,15 @@ func TestUpstreamNoRetry(t *testing.T) {
 			}))
 			s := New()
 			const req = `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`
-			if code, body := postAs(t, s, "", req); code != tc.want || (tc.want != 200 && calls.Load() != 1) {
+			if code, body := postAs(t, s, "", req); code != tc.want || calls.Load() != 1 || body != `{"error":{"message":"busy"}}` {
 				t.Fatalf("got %d after %d calls, want %d: %s", code, calls.Load(), tc.want, body)
 			}
-			if tc.status == 529 {
-				// Check the recorded rest; it may expire before a second request.
-				tries := s.trace.routes[len(s.trace.routes)-1].Tries
-				if len(tries) != 1 || tries[0].Rest == nil || tries[0].Rest.By != "overloaded" {
-					t.Fatalf("want one try with an overload rest: %+v", tries)
-				}
-			} else if tc.want != 200 {
-				if code, body := postAs(t, s, "", req); code != 200 || calls.Load() != 3 {
-					t.Fatalf("next request: %d after %d total calls: %s", code, calls.Load(), body)
-				}
+			tries := s.trace.routes[len(s.trace.routes)-1].Tries
+			if len(tries) != 1 || tries[0].Rest != nil {
+				t.Fatalf("ordinary error changed account availability: %+v", tries)
+			}
+			if code, body := postAs(t, s, "", req); code != 503 || calls.Load() != 2 || body != `{"error":{"message":"busy"}}` {
+				t.Fatalf("next request: %d after %d total calls: %s", code, calls.Load(), body)
 			}
 		})
 	}
@@ -166,12 +140,10 @@ func TestUpstreamNoRetryInAGroup(t *testing.T) {
 	b := &scripted{replies: []reply{{503, "", `{"error":{"message":"upstream connect error"}}`}, {200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	code, body := postAs(t, New(), "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || a.n != 1 || b.n != 2 {
-		t.Fatalf("got %d (A %d, B %d), want 200 after A B B: %s", code, a.n, b.n, body)
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	code, body := postAs(t, New(), "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 429 || body != a.replies[0].body || a.n != 1 || b.n != 0 {
+		t.Fatalf("got %d (A %d, B %d), want A's 429: %s", code, a.n, b.n, body)
 	}
 }
 
@@ -184,13 +156,12 @@ func TestUpstreamNoRetryWithRules(t *testing.T) {
 		want, a, b       int
 	}{
 		{"listed", "false", "", false, 503, 1, 0},
-		{"ordinary", "", "", false, 503, 3, 0},
-		{"fallback", "false", "", true, 200, 1, 1},
+		{"ordinary", "", "", false, 503, 1, 0},
+		{"fallback", "false", "", true, 503, 1, 0},
 		{"pass", "false", "503", true, 503, 1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fresh(t)
-			fastPauses(t)
 			retryRulesSet(t, 2, "500-504", tc.pass)
 			var calls atomic.Int32
 			serveOn(t, "a", "k", []string{"m"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -206,13 +177,11 @@ func TestUpstreamNoRetryWithRules(t *testing.T) {
 			b := &scripted{replies: []reply{{200, "", chatOK}}}
 			if tc.group {
 				scriptedOn(t, "b", provider.Chat, b)
-				if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-					t.Fatal(err)
-				}
-				req = `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`
+				orderedTestGroup(t, "m", "a/m", "b/m")
+				req = `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`
 			}
 			code, body := postAs(t, New(), "", req)
-			if a := int(calls.Load()); code != tc.want || a != tc.a || b.n != tc.b {
+			if a := int(calls.Load()); code != tc.want || body != busy502 || a != tc.a || b.n != tc.b {
 				t.Fatalf("got %d (A %d, B %d), want %d (A %d, B %d): %s", code, a, b.n, tc.want, tc.a, tc.b, body)
 			}
 		})

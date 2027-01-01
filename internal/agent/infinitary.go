@@ -287,7 +287,7 @@ func infinitaryModel(e map[string]any, api string) map[string]any {
 	// a limit must be a whole number over 0, or the connection is refused
 	// whole; one left out is asked of the user on approving
 	if n, ok := out["contextWindow"].(int); !ok || n <= 0 {
-		out["contextWindow"] = unknownWindow(128000)
+		out["contextWindow"] = 128000
 	}
 	if n, ok := out["maxTokens"].(int); !ok || n <= 0 {
 		out["maxTokens"] = min(16384, out["contextWindow"].(int))

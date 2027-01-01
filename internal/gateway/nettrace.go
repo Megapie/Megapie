@@ -174,15 +174,6 @@ func (n *netTrace) written() netWrites {
 	return n.writes
 }
 
-// An in-place retry keeps the upload watchdog running across both tries.
-func (n *netTrace) again() netWrites {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	prev := n.writes
-	n.writes = netWrites{}
-	return prev
-}
-
 // sentAt is when the try's request that answered went to the vendor, its
 // last write; began when none was timed (a plugin's fetch, which goes out
 // of the plugin host).

@@ -113,15 +113,7 @@ func bigCompaction() string {
 
 const cappedMost = 256 << 10
 
-// A summary request too large for the vendor — past DeepSeek's byte cap
-// (413), or past the model's window — went back to Codex as that
-// failure. Codex's remote compaction has no way to shrink it (it trims
-// only by its token estimate against the catalog's 1M window, and asks
-// nothing smaller on context_length_exceeded), so every compaction failed
-// the same way and the session could neither compact nor go on. magpie
-// asks again with the conversation as text, its images left out and its
-// long outputs cut, and Codex installs the model's summary.
-func TestCodexCompactTooLargeAsksSmaller(t *testing.T) {
+func TestCodexCompactTooLargePreservesOriginalRequest(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Chat, provider.Responses} {
 		for _, c := range []struct {
 			name, ctype, body string
@@ -136,25 +128,16 @@ func TestCodexCompactTooLargeAsksSmaller(t *testing.T) {
 				up := &capped{proto: proto, most: cappedMost, status: c.status, ctype: c.ctype, body: c.body}
 				cappedOn(t, up)
 				code, body := codexPost(t, bigCompaction())
-				if code != 200 {
-					t.Fatalf("Codex's compaction failed: %d %s", code, body)
-				}
-				if got := compactedText(t, body); got != "SUMMARY" {
-					t.Fatalf("summary %q", got)
+				if code != c.status || body != c.body {
+					t.Fatalf("compaction: %d %s", code, body)
 				}
 				calls := up.calls()
-				// the last ask is the smaller one (a Chat overflow is
-				// asked once more by serve itself before)
-				if len(calls) < 2 || len(calls[0]) <= cappedMost {
+				if len(calls) != 1 || len(calls[0]) <= cappedMost {
 					t.Fatalf("asked %d times", len(calls))
 				}
-				small := string(calls[len(calls)-1])
-				if len(small) > cappedMost || strings.Contains(small, "iVBORw0KGgo") {
-					t.Fatalf("asked again as large (%d bytes) or with the image", len(small))
-				}
 				for _, want := range []string{"fix the login bug", "now add a test", "I fixed main.go"} {
-					if !strings.Contains(small, want) {
-						t.Errorf("the smaller ask lacks %q", want)
+					if !strings.Contains(string(calls[0]), want) {
+						t.Errorf("request lacks %q", want)
 					}
 				}
 			})
@@ -162,29 +145,15 @@ func TestCodexCompactTooLargeAsksSmaller(t *testing.T) {
 	}
 }
 
-// When the conversation as text is refused too, magpie compacts without a
-// model, so Codex still goes on.
-func TestCodexCompactTooLargeCompactsLocally(t *testing.T) {
+func TestCodexCompactTooLargeDoesNotReturnLocalSummary(t *testing.T) {
 	up := &capped{proto: provider.Chat, most: 0, status: 413, ctype: "text/plain; charset=utf-8", body: deepseekBodyCap}
 	cappedOn(t, up)
 	code, body := codexPost(t, bigCompaction())
-	if code != 200 {
-		t.Fatalf("Codex's compaction failed: %d %s", code, body)
-	}
-	got := compactedText(t, body)
-	for _, want := range []string{"fix the login bug", "now add a test", "I fixed main.go", "413", "length limit exceeded"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("local summary lacks %q:\n%s", want, got)
-		}
-	}
-	if strings.Contains(got, "iVBORw0KGgo") {
-		t.Error("local summary holds the image")
+	if code != 413 || body != deepseekBodyCap || len(up.calls()) != 1 {
+		t.Errorf("%d after %d calls: %s", code, len(up.calls()), body)
 	}
 }
 
-// A refusal of the summary request that says nothing of its size goes
-// back to Codex as before, not asked again as text: only a request too large
-// (or a large request whose socket was reset) is asked again smaller.
 func TestCodexCompactOtherRefusalStays(t *testing.T) {
 	up := &capped{proto: provider.Chat, most: 0, status: 400, ctype: "application/json",
 		body: `{"error":{"message":"Invalid tool schema","type":"invalid_request_error"}}`}
@@ -200,24 +169,14 @@ func TestCodexCompactOtherRefusalStays(t *testing.T) {
 	}
 }
 
-// A large compaction whose socket is reset falls back to local compaction when
-// the smaller plain-text retry resets too; a small request's ECONNRESET or an
-// offline ECONNREFUSED stays 502 so transient/offline failures never degrade
-// unnecessarily.
-func TestCodexCompactConnResetGuards(t *testing.T) {
-	t.Run("large ECONNRESET compacts locally when plain retry also resets", func(t *testing.T) {
+func TestCodexCompactConnectionFailures(t *testing.T) {
+	t.Run("large ECONNRESET stays 502", func(t *testing.T) {
 		up := &capped{proto: provider.Responses, most: 0, status: 502, ctype: "application/json",
 			body: `{"error":{"message":"ECONNRESET: The socket connection was closed unexpectedly."}}`}
 		cappedOn(t, up)
 		code, body := codexPost(t, bigCompaction())
-		if code != 200 {
-			t.Fatalf("large ECONNRESET failed: %d %s", code, body)
-		}
-		got := compactedText(t, body)
-		for _, want := range []string{"fix the login bug", "now add a test", "ECONNRESET"} {
-			if !strings.Contains(got, want) {
-				t.Errorf("local summary lacks %q:\n%s", want, got)
-			}
+		if code != 502 || body != up.body || len(up.calls()) != 1 {
+			t.Errorf("%d after %d calls: %s", code, len(up.calls()), body)
 		}
 	})
 	t.Run("small ECONNRESET stays 502", func(t *testing.T) {
@@ -226,7 +185,7 @@ func TestCodexCompactConnResetGuards(t *testing.T) {
 		cappedOn(t, up)
 		small := `{"model":"fake/m1","stream":true,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"short"}]},{"type":"compaction_trigger"}]}`
 		code, body := codexPost(t, small)
-		if code != 502 || !strings.Contains(body, "ECONNRESET") {
+		if code != 502 || body != up.body || len(up.calls()) != 1 {
 			t.Fatalf("small ECONNRESET: %d %s", code, body)
 		}
 	})
@@ -235,27 +194,21 @@ func TestCodexCompactConnResetGuards(t *testing.T) {
 			body: `{"error":{"message":"dial tcp 127.0.0.1:1: connect: connection refused (ECONNREFUSED)"}}`}
 		cappedOn(t, up)
 		code, body := codexPost(t, bigCompaction())
-		if code != 502 || !strings.Contains(body, "ECONNREFUSED") {
+		if code != 502 || body != up.body || len(up.calls()) != 1 {
 			t.Fatalf("large ECONNREFUSED: %d %s", code, body)
 		}
 	})
 }
 
-func TestCodexCompactSessionTurnLimitCompactsLocally(t *testing.T) {
+func TestCodexCompactSessionTurnLimitIsReturned(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Chat, provider.Responses} {
 		t.Run(string(proto), func(t *testing.T) {
 			up := &capped{proto: proto, status: http.StatusBadRequest, ctype: "application/json",
 				body: `{"error":{"code":"session_turn_limit_exceeded","message":"This conversation has reached 105 model turns. Run /compact to continue with a summarized context, or /new to start a new session.","type":"invalid_request_error"}}`}
 			cappedOn(t, up)
 			code, body := codexPost(t, bigCompaction())
-			if code != http.StatusOK {
-				t.Fatalf("session turn limit prevented compaction: %d %s", code, body)
-			}
-			got := compactedText(t, body)
-			for _, want := range []string{"fix the login bug", "now add a test", "I fixed main.go", "105 model turns"} {
-				if !strings.Contains(got, want) {
-					t.Errorf("local summary lacks %q: %s", want, got)
-				}
+			if code != 400 || body != up.body {
+				t.Fatalf("session turn limit: %d %s", code, body)
 			}
 			if calls := len(up.calls()); calls != 1 {
 				t.Errorf("asked the capped upstream %d times, want 1", calls)
@@ -264,22 +217,21 @@ func TestCodexCompactSessionTurnLimitCompactsLocally(t *testing.T) {
 	}
 }
 
-// The turn itself, refused with DeepSeek's byte cap before Codex's stream
-// began, reaches Codex as response.failed context_length_exceeded, the
-// code it compacts on; another client keeps the 413.
 func TestDeepSeekByteCapTurn(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Chat, provider.Responses} {
 		t.Run(string(proto), func(t *testing.T) {
 			fresh(t)
 			up := &capped{proto: proto, most: 0, status: 413, ctype: "text/plain; charset=utf-8", body: deepseekBodyCap}
 			cappedOn(t, up)
-			code, ctype, body := askCodexStream(t, New(), "fake/m1", codexUA, nil)
-			if code != 200 || !strings.HasPrefix(ctype, "text/event-stream") || failedCode(body) != "context_length_exceeded" {
-				t.Fatalf("Codex wasn't told to compact: %d %s %s", code, ctype, body)
+			code, headers, body := askCodexStream(t, New(), "fake/m1", codexUA)
+			ctype := headers.Get("Content-Type")
+			if code != 413 || ctype != up.ctype || body != deepseekBodyCap || len(up.calls()) != 1 {
+				t.Fatalf("Codex: %d %s %s", code, ctype, body)
 			}
-			code, _, body = askCodexStream(t, New(), "fake/m1", "opencode/1.4.0 ai-sdk/openai", nil)
-			if code != 413 || !strings.Contains(body, "request_too_large") {
-				t.Fatalf("another client's 413: %d %s", code, body)
+			code, headers, body = askCodexStream(t, New(), "fake/m1", "opencode/1.4.0 ai-sdk/openai")
+			ctype = headers.Get("Content-Type")
+			if code != 413 || ctype != up.ctype || body != deepseekBodyCap || len(up.calls()) != 2 {
+				t.Fatalf("OpenCode: %d %s %s", code, ctype, body)
 			}
 		})
 	}

@@ -37,9 +37,6 @@ func SetLoginOn(agent, user string, on bool) error {
 }
 
 func setLoginOn(agent, user string, on bool) error {
-	if discoveryOff() {
-		return errAccountDiscoveryOff
-	}
 	if pp, ok := pluginOfAgent(agent); ok {
 		return setPluginLoginOn(pp, user, on)
 	}
@@ -295,7 +292,6 @@ func renewSaved(ctx context.Context, agent, user string, force bool, stale strin
 			return tok, accountID, nil
 		}
 	}
-	ctx = ViaLogin(ctx, agent, user) // refreshed through the account's own proxy
 	savedTokenMu.Lock()
 	defer savedTokenMu.Unlock()
 	var l *savedLogin

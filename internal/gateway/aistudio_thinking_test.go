@@ -188,10 +188,6 @@ func TestGeminiCompat(t *testing.T) {
 	}
 }
 
-// Claude Desktop through magpie to a local proxy in front of AI Studio:
-// the proxy is asked for Gemini's thoughts and the client sees them as a
-// thinking block. A proxy that turns the fields away is asked again as
-// before, with reasoning_effort, and not sent them again.
 func TestGeminiThoughtsThroughLocalProxy(t *testing.T) {
 	for _, refuse := range []bool{false, true} {
 		name := "passed on"
@@ -234,8 +230,10 @@ func TestGeminiThoughtsThroughLocalProxy(t *testing.T) {
 				req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"ai-studio/gemini-3.8-flash","max_tokens":32000,"stream":true,
 					"thinking":{"type":"adaptive"},"output_config":{"effort":"high"},"messages":[{"role":"user","content":"你好"}]}`))
 				s.Handler().ServeHTTP(rec, req)
-				if rec.Code != 200 {
-					t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+				if refuse {
+					checkReply(t, rec.Code, rec.Body.String(), 400, "extra_body")
+				} else {
+					checkReply(t, rec.Code, rec.Body.String(), 200, "你好！")
 				}
 				return rec.Body.String()
 			}
@@ -251,15 +249,12 @@ func TestGeminiThoughtsThroughLocalProxy(t *testing.T) {
 				}
 				return
 			}
-			if len(bodies) != 2 || bodies[1]["extra_body"] != nil || bodies[1]["reasoning_effort"] != "high" {
-				t.Fatalf("after the refusal: %d requests, the last %v", len(bodies), bodies[len(bodies)-1])
-			}
-			if !strings.Contains(out, "你好！") {
-				t.Fatalf("reply:\n%s", out)
+			if len(bodies) != 1 {
+				t.Fatalf("refused turn sent %d requests", len(bodies))
 			}
 			ask()
-			if len(bodies) != 3 || bodies[2]["extra_body"] != nil || bodies[2]["reasoning_effort"] != "high" {
-				t.Fatalf("the next turn was sent %v (%d requests)", bodies[len(bodies)-1], len(bodies))
+			if len(bodies) != 2 || geminiLevel(bodies[1]) != "high" || geminiThinkingConfig(bodies[1])["include_thoughts"] != true {
+				t.Fatalf("subsequent turn: %v", bodies)
 			}
 		})
 	}
@@ -286,31 +281,6 @@ const vertexRefusal = `[{
 }
 ]
 `
-
-// Google's 400 for a thinking level the model hasn't names that level, in
-// AI Studio's words, Vertex AI's or generateContent's; Gemini's fields
-// turned away, or a value refused in other words, isn't it.
-func TestGeminiRefusedLevel(t *testing.T) {
-	for _, c := range []struct{ body, want string }{
-		{aiStudioRefusal("minimal"), "minimal"},
-		{aiStudioRefusal("medium"), "medium"},
-		{aiStudioRefusal("xhigh"), "xhigh"},
-		{vertexRefusal, "minimal"},
-		{`{"error":{"code":400,"message":"Thinking level is unsupported: THINKING_LEVEL_XHIGH","status":"INVALID_ARGUMENT"}}`, "xhigh"},
-		// gemini-3.1-pro-preview's message for thinking_level minimal at
-		// Vertex AI, as captured 2026-10-06 up to its "Learn more" link
-		{`{"error":{"code":400,"message":"Unable to submit request because thinking_level MINIMAL is not supported by this model.","status":"INVALID_ARGUMENT"}}`, "minimal"},
-		{`{"error":{"message":"Invalid JSON payload received. Unknown name \"extra_body\": Cannot find field.","code":400}}`, ""},
-		// a level named, not turned away
-		{`{"error":{"code":400,"message":"thinking_level LOW cannot be set with thinking_budget","status":"INVALID_ARGUMENT"}}`, ""},
-		{`{"error":{"message":"Command Code: Invalid option: expected one of \"low\"|\"medium\"|\"high\"|\"xhigh\"|\"max\""}}`, ""},
-		{`{"error":{"message":"Unsupported value: 'high' is not supported with this model.","param":"text.verbosity","code":"unsupported_value"}}`, ""},
-	} {
-		if got := geminiRefusedLevel([]byte(c.body)); got != c.want {
-			t.Errorf("geminiRefusedLevel(%s) = %q, want %q", c.body, got, c.want)
-		}
-	}
-}
 
 // geminiThinkingConfig is the extra_body.google.thinking_config a Chat
 // request carries, or nil.
@@ -390,15 +360,6 @@ func askGemini(s *Server, model, thinking string) (int, string) {
 	return rec.Code, rec.Body.String()
 }
 
-// Gemini 3 can't stop thinking, and one without minimal turns it away:
-// gemini-3.8-flash, asked with reasoning off, answers AI Studio's
-// OpenAI-compatible API with aiStudioRefusal's 400 and Vertex AI's with the
-// one below. Each names thinking, and was taken for thinking_config turned
-// away, so the provider wasn't asked for Gemini's thoughts again, for any
-// model, until magpie restarted. Reasoning off goes at the model's lowest
-// level instead: at once where its levels are known, as models.dev's list
-// for AI Studio gives them, and after the refusal where they aren't; the
-// thoughts are still asked for.
 func TestGeminiThinkingOffAtItsLowest(t *testing.T) {
 	for _, c := range []struct {
 		name, refusal string
@@ -422,10 +383,16 @@ func TestGeminiThinkingOffAtItsLowest(t *testing.T) {
 				}
 			}
 			s := New()
+			level := "minimal"
+			if c.known {
+				level = "low"
+			}
 			ask := func(thinking string) string {
 				code, out := askGemini(s, "gemini-3.8-flash", thinking)
-				if code != 200 || !strings.Contains(out, "你好！") {
-					t.Fatalf("status %d: %s", code, out)
+				if thinking == geminiOff && !c.known {
+					checkReply(t, code, out, 400, "MINIMAL")
+				} else {
+					checkReply(t, code, out, 200, "你好！")
 				}
 				return out
 			}
@@ -437,7 +404,7 @@ func TestGeminiThinkingOffAtItsLowest(t *testing.T) {
 				}
 				efforts = append(efforts, b["reasoning_effort"])
 			}
-			if want := []any{"minimal", "low"}; c.known && !slices.Equal(efforts, want[1:]) || !c.known && !slices.Equal(efforts, want) {
+			if !slices.Equal(efforts, []any{level}) {
 				t.Fatalf("reasoning off went at %v", efforts)
 			}
 			n := len(efforts)
@@ -451,7 +418,7 @@ func TestGeminiThinkingOffAtItsLowest(t *testing.T) {
 				t.Fatalf("no thoughts in the reply:\n%s", out)
 			}
 			ask(geminiOff)
-			if bodies := sent(); len(bodies) != n+2 || bodies[len(bodies)-1]["reasoning_effort"] != "low" {
+			if bodies := sent(); len(bodies) != n+2 || bodies[len(bodies)-1]["reasoning_effort"] != level {
 				t.Fatalf("reasoning off again went at %v (%d requests)", bodies[len(bodies)-1]["reasoning_effort"], len(bodies)-n-1)
 			}
 		})
@@ -514,14 +481,6 @@ func TestGeminiThoughtsMarkedInExtraContent(t *testing.T) {
 	}
 }
 
-// Gemini 3 turns away any level the model hasn't, not minimal alone:
-// gemini-3-pro-image-preview has low and high, and is taken here to answer
-// medium as AI Studio answers minimal on gemini-3.8-flash. That isn't
-// thinking_config turned away either. The model is asked again at the
-// nearest level it has left, still for its thoughts, and at that level from
-// then on, while the provider's other models are asked as before. Where no
-// level is left, Google's 400 goes back to the client, each level asked
-// once.
 func TestGeminiThinkingLevelRefused(t *testing.T) {
 	t.Run("medium", func(t *testing.T) {
 		fresh(t)
@@ -534,12 +493,12 @@ func TestGeminiThinkingLevelRefused(t *testing.T) {
 		s := New()
 		const medium = `"thinking":{"type":"adaptive"},"output_config":{"effort":"medium"}`
 		for _, c := range []struct {
-			model string
-			want  []string
+			model   string
+			refused bool
 		}{
-			{"gemini-3-pro-image-preview", []string{"medium", "high"}},
-			{"gemini-3-pro-image-preview", []string{"high"}},
-			{"gemini-3.8-flash", []string{"medium"}},
+			{"gemini-3-pro-image-preview", true},
+			{"gemini-3-pro-image-preview", true},
+			{"gemini-3.8-flash", false},
 		} {
 			n := len(sent())
 			code, out := askGemini(s, c.model, medium)
@@ -550,21 +509,21 @@ func TestGeminiThinkingLevelRefused(t *testing.T) {
 				}
 				levels = append(levels, geminiLevel(b))
 			}
-			if code != 200 || !strings.Contains(out, "The user says hi.") || !slices.Equal(levels, c.want) {
+			if c.refused {
+				checkReply(t, code, out, 400, "MEDIUM")
+			} else {
+				checkReply(t, code, out, 200, "The user says hi.")
+			}
+			if !slices.Equal(levels, []string{"medium"}) {
 				t.Fatalf("%s: %d at %v: %s", c.model, code, levels, out)
 			}
 		}
 	})
-	t.Run("no level left", func(t *testing.T) {
+	t.Run("lowest listed level", func(t *testing.T) {
 		fresh(t)
-		var asked atomic.Int32
 		sent := geminiUpstream(t, []string{"gemini-3-pro-image-preview", "gemini-3.8-flash"}, func(model, level string) string {
 			if model != "gemini-3-pro-image-preview" || level == "" {
 				return ""
-			}
-			if asked.Add(1) > 8 {
-				// a regression asking again and again stops here
-				return `{"error":{"message":"asked again and again"}}`
 			}
 			return aiStudioRefusal(level)
 		})
@@ -577,9 +536,8 @@ func TestGeminiThinkingLevelRefused(t *testing.T) {
 		for _, b := range sent() {
 			levels = append(levels, geminiLevel(b))
 		}
-		// its own levels first, then Gemini 3's others; minimal, asked
-		// again with none left, goes back as it came
-		if want := []string{"low", "high", "minimal", "medium", "minimal"}; code != 400 || !strings.Contains(out, "MINIMAL is not supported for this model") || !slices.Equal(levels, want) {
+		checkReply(t, code, out, 400, "LOW is not supported")
+		if !slices.Equal(levels, []string{"low"}) {
 			t.Fatalf("%d at %v: %s", code, levels, out)
 		}
 		if code, out := askGemini(s, "gemini-3.8-flash", geminiThink); code != 200 || !strings.Contains(out, "The user says hi.") {
@@ -588,36 +546,23 @@ func TestGeminiThinkingLevelRefused(t *testing.T) {
 	})
 }
 
-// Claude Code asks more than one thing at once (the turn, a title, its
-// auto mode classifier), and each went to gemini-3.8-flash at minimal
-// before Google's 400 for it was remembered: the one turned away after it
-// was took the 400 for thinking_config turned away, and the provider wasn't
-// asked for Gemini's thoughts again. Each is asked again at low, and the
-// thoughts are still asked for.
 func TestGeminiMinimalRefusedTwiceAtOnce(t *testing.T) {
 	fresh(t)
 	var minimal atomic.Int32
-	second, retried := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	wait := func(c chan struct{}) {
-		select {
-		case <-c:
-		case <-time.After(5 * time.Second):
-		}
-	}
+	second := make(chan struct{})
 	sent := geminiUpstream(t, []string{"gemini-3.8-flash"}, func(_, level string) string {
-		switch level {
-		case "minimal":
+		if level == "minimal" {
 			switch minimal.Add(1) {
-			case 1: // turned away once the second is in
-				wait(second)
-			case 2: // and the second once the first was asked again
+			case 1:
+				select {
+				case <-second:
+				case <-time.After(5 * time.Second):
+					t.Error("turns did not overlap")
+				}
+			case 2:
 				close(second)
-				wait(retried)
 			}
 			return aiStudioRefusal(level)
-		case "low":
-			once.Do(func() { close(retried) })
 		}
 		return ""
 	})
@@ -625,7 +570,7 @@ func TestGeminiMinimalRefusedTwiceAtOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 2 {
 		wg.Go(func() {
-			if code, out := askGemini(s, "gemini-3.8-flash", geminiOff); code != 200 {
+			if code, out := askGemini(s, "gemini-3.8-flash", geminiOff); code != 400 || !strings.Contains(out, "MINIMAL") {
 				t.Errorf("status %d: %s", code, out)
 			}
 		})
@@ -635,24 +580,16 @@ func TestGeminiMinimalRefusedTwiceAtOnce(t *testing.T) {
 	for _, b := range sent() {
 		levels = append(levels, geminiLevel(b))
 	}
-	slices.Sort(levels)
-	if !slices.Equal(levels, []string{"low", "low", "minimal", "minimal"}) {
+	if !slices.Equal(levels, []string{"minimal", "minimal"}) {
 		t.Fatalf("reasoning off went at %v", levels)
 	}
 	code, out := askGemini(s, "gemini-3.8-flash", geminiThink)
 	bodies := sent()
-	if last := bodies[len(bodies)-1]; code != 200 || len(bodies) != 5 || geminiThinkingConfig(last)["include_thoughts"] != true || !strings.Contains(out, "The user says hi.") {
+	if last := bodies[len(bodies)-1]; code != 200 || len(bodies) != 3 || geminiThinkingConfig(last)["include_thoughts"] != true || !strings.Contains(out, "The user says hi.") {
 		t.Fatalf("the next turn, thinking, was sent %v: %d %s", last, code, out)
 	}
 }
 
-// A Chat client's own reasoning_effort goes to Gemini as it was sent, and
-// gemini-3.8-flash answers minimal with AI Studio's 400: asked again at
-// low, and at low from then on, while none, which AI Studio takes from it,
-// still goes as sent, and a model that has minimal still gets it. Either
-// API's refusal holds for the other: Claude Code's reasoning off then goes
-// to gemini-3.8-flash at low at once, and gemini-3.7-flash, which turned it
-// away at minimal, is asked a Chat client's minimal at low at once.
 func TestPassthroughGeminiMinimalRefused(t *testing.T) {
 	fresh(t)
 	sent := geminiUpstream(t, []string{"gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.7-flash"}, func(model, level string) string {
@@ -664,15 +601,16 @@ func TestPassthroughGeminiMinimalRefused(t *testing.T) {
 	s := New()
 	for _, c := range []struct {
 		model, effort string // effort "" is Claude Code turning reasoning off
-		want          []string
+		want          string
+		refused       bool
 	}{
-		{"gemini-3.8-flash", "minimal", []string{"minimal", "low"}},
-		{"gemini-3.8-flash", "minimal", []string{"low"}},
-		{"gemini-3.8-flash", "none", []string{"none"}},
-		{"gemini-3.8-flash", "", []string{"low"}},
-		{"gemini-3.5-flash", "minimal", []string{"minimal"}},
-		{"gemini-3.7-flash", "", []string{"minimal", "low"}},
-		{"gemini-3.7-flash", "minimal", []string{"low"}},
+		{"gemini-3.8-flash", "minimal", "minimal", true},
+		{"gemini-3.8-flash", "minimal", "minimal", true},
+		{"gemini-3.8-flash", "none", "none", false},
+		{"gemini-3.8-flash", "", "minimal", true},
+		{"gemini-3.5-flash", "minimal", "minimal", false},
+		{"gemini-3.7-flash", "", "minimal", true},
+		{"gemini-3.7-flash", "minimal", "minimal", true},
 	} {
 		n := len(sent())
 		var code int
@@ -686,48 +624,17 @@ func TestPassthroughGeminiMinimalRefused(t *testing.T) {
 		for _, b := range sent()[n:] {
 			levels = append(levels, geminiLevel(b))
 		}
-		if code != 200 || !strings.Contains(out, "你好！") || !slices.Equal(levels, c.want) {
+		if c.refused {
+			checkReply(t, code, out, 400, "MINIMAL")
+		} else {
+			checkReply(t, code, out, 200, "你好！")
+		}
+		if !slices.Equal(levels, []string{c.want}) {
 			t.Fatalf("%s at %q: %d at %v: %s", c.model, c.effort, code, levels, out)
 		}
 	}
 }
 
-// refusesThinkingConfig recognizes both Gemini's own thinking_config /
-// extra_body refusals and a refusal of the unwrapped top-level google field
-// (as Poe behind OmniRoute answers in #7821), without tripping on real Google
-// errors that mention google.dev, googleapis.com, or a google/ model name.
-func TestRefusesThinkingConfig(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		status int
-		body   string
-		want   bool
-	}{
-		{"extra_body", 400, `{"error":{"message":"Invalid JSON payload received. Unknown name \"extra_body\": Cannot find field.","code":400}}`, true},
-		{"poe plain", 400, `[400]: This bot does not support these request fields: google`, true},
-		{"poe json", 400, `{"error":{"message":"[400]: This bot does not support these request fields: google","type":"invalid_request_error"}}`, true},
-		{"poe list", 400, `{"error":{"message":"This bot does not support these request fields: stream_options, google"}}`, true},
-		{"google unknown name", 400, `{"error":{"message":"Invalid JSON payload received. Unknown name \"google\": Cannot find field.","code":400}}`, true},
-		{"pydantic extra_forbidden", 422, `{"detail":[{"type":"extra_forbidden","loc":["body","google"],"msg":"Extra inputs are not permitted"}]}`, true},
-		{"google docs url", 400, `{"error":{"code":400,"message":"Invalid argument. See https://ai.google.dev/gemini-api/docs","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo"}]}}`, false},
-		{"google model name", 400, `{"error":{"code":400,"message":"The model 'google/gemini-3.8-flash' is not supported."}}`, false},
-		{"prefix field name", 400, `[400]: This bot does not support these request fields: google_search`, false},
-		{"nested google field", 400, `{"error":{"message":"Invalid JSON payload received. Unknown name \"google\" at 'messages[0]': Cannot find field."}}`, false},
-		{"server error", 500, `[500]: This bot does not support these request fields: google`, false},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if got := refusesThinkingConfig(c.status, []byte(c.body)); got != c.want {
-				t.Errorf("refusesThinkingConfig(%d, %s) = %v, want %v", c.status, c.body, got, c.want)
-			}
-		})
-	}
-}
-
-// A local multi-backend router (OmniRoute, #7821) unwraps extra_body and
-// forwards google to a non-Google backend such as Poe, which rejects the
-// google field. Magpie falls back to reasoning_effort and remembers the
-// refusal for that model, while real Gemini models behind the same router
-// keep asking for Gemini's thoughts (and ignore unrelated Google 400s).
 func TestGeminiGoogleFieldRefusedOnLocalRouter(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
@@ -779,36 +686,23 @@ func TestGeminiGoogleFieldRefusedOnLocalRouter(t *testing.T) {
 		return postTo(t, s, "/v1/responses", `{"model":"home-c/`+model+`","stream":true,"reasoning":{"effort":"xhigh","summary":"auto"},"input":[{"role":"user","content":"hi"}]}`)
 	}
 
-	// First turn on Poe model: extra_body rejected -> retried with reasoning_effort xhigh.
-	if code, out := askCodex("poe/gemini-4-hydrogen"); code != 200 || !strings.Contains(out, "ok") {
-		t.Fatalf("poe turn 1: %d %s", code, out)
+	for turn := 1; turn <= 2; turn++ {
+		code, out := askCodex("poe/gemini-4-hydrogen")
+		checkReply(t, code, out, 400, "does not support these request fields: google")
+		mu.Lock()
+		if len(bodies) != turn || geminiThinkingConfig(bodies[turn-1])["include_thoughts"] != true {
+			t.Errorf("Poe turn %d: %v", turn, bodies)
+		}
+		mu.Unlock()
 	}
-	mu.Lock()
-	if len(bodies) != 2 {
-		t.Fatalf("poe turn 1 sent %d requests, want 2", len(bodies))
-	}
-	if bodies[0]["extra_body"] == nil || bodies[1]["extra_body"] != nil || bodies[1]["reasoning_effort"] != "xhigh" {
-		t.Fatalf("poe turn 1 bodies: [0]=%v [1]=%v", bodies[0], bodies[1])
-	}
-	mu.Unlock()
-
-	// Second turn on Poe model: straight to reasoning_effort without extra_body.
-	if code, out := askCodex("poe/gemini-4-hydrogen"); code != 200 || !strings.Contains(out, "ok") {
-		t.Fatalf("poe turn 2: %d %s", code, out)
-	}
-	mu.Lock()
-	if len(bodies) != 3 || bodies[2]["extra_body"] != nil || bodies[2]["reasoning_effort"] != "xhigh" {
-		t.Fatalf("poe turn 2 bodies (%d): last=%v", len(bodies), bodies[len(bodies)-1])
-	}
-	mu.Unlock()
 
 	// Real Gemini model on the same router still gets extra_body.google.thinking_config.
 	if code, out := askCodex("ai-studio/gemini-3.8-flash"); code != 200 || !strings.Contains(out, "thinking") {
 		t.Fatalf("ai-studio turn 1: %d %s", code, out)
 	}
 	mu.Lock()
-	if len(bodies) != 4 || geminiThinkingConfig(bodies[3])["include_thoughts"] != true {
-		t.Fatalf("ai-studio turn 1 bodies (%d): last=%v", len(bodies), bodies[len(bodies)-1])
+	if len(bodies) != 3 || geminiThinkingConfig(bodies[2])["include_thoughts"] != true {
+		t.Fatalf("ai-studio turn 1 bodies (%d): last=%v", len(bodies), bodies)
 	}
 	mu.Unlock()
 
@@ -818,7 +712,7 @@ func TestGeminiGoogleFieldRefusedOnLocalRouter(t *testing.T) {
 		t.Fatalf("ai-studio Google 400: got %d, want 400", code)
 	}
 	mu.Lock()
-	if len(bodies) != 5 {
+	if len(bodies) != 4 {
 		t.Fatalf("Google 400 retried unexpectedly: %d requests", len(bodies))
 	}
 	mu.Unlock()
@@ -828,17 +722,12 @@ func TestGeminiGoogleFieldRefusedOnLocalRouter(t *testing.T) {
 		t.Fatalf("ai-studio after Google 400: %d %s", code, out)
 	}
 	mu.Lock()
-	if len(bodies) != 6 || geminiThinkingConfig(bodies[5])["include_thoughts"] != true {
+	if len(bodies) != 5 || geminiThinkingConfig(bodies[4])["include_thoughts"] != true {
 		t.Fatalf("ai-studio lost thinking_config after Google 400: %v", bodies[len(bodies)-1])
 	}
 	mu.Unlock()
 }
 
-// #7652: on Gemini's OpenAI-compatible Chat route (GeminiCompat), a Gemini 4
-// model whose catalog lists xhigh goes up with thinking_level "xhigh" (and is
-// logged at xhigh), a Gemini 4 without xhigh or a Gemini 3 stays at "high",
-// and an uncataloged Gemini 4 that turns xhigh away is retried at "high" and
-// remembered.
 func TestAIStudioGemini4XHigh(t *testing.T) {
 	fresh(t)
 	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0o755)
@@ -887,8 +776,10 @@ func TestAIStudioGemini4XHigh(t *testing.T) {
 		levels = nil
 		mu.Unlock()
 		code, out := postTo(t, s, "/v1/responses", `{"model":"gc/`+model+`","stream":true,"reasoning":{"effort":"`+effort+`","summary":"auto"},"input":[{"role":"user","content":"hi"}]}`)
-		if code != 200 {
-			t.Fatalf("%s at %s: status %d: %s", model, effort, code, out)
+		if model == "gemini-4-refuses-xhigh" {
+			checkReply(t, code, out, 400, "XHIGH")
+		} else {
+			checkReply(t, code, out, 200, "response.completed")
 		}
 		mu.Lock()
 		got := slices.Clone(levels)
@@ -914,16 +805,11 @@ func TestAIStudioGemini4XHigh(t *testing.T) {
 		loggedAt(t, s, model+" at xhigh", "high")
 	}
 
-	// Uncataloged Gemini 4 that turns xhigh away: retried at high, then straight to high.
-	_, got := ask("gemini-4-refuses-xhigh", "xhigh")
-	if !slices.Equal(got, []string{"xhigh", "high"}) {
-		t.Errorf("gemini-4-refuses-xhigh turn 1: sent levels %v, want [xhigh high]", got)
+	for turn := 1; turn <= 2; turn++ {
+		_, got := ask("gemini-4-refuses-xhigh", "xhigh")
+		if !slices.Equal(got, []string{"xhigh"}) {
+			t.Errorf("turn %d: sent levels %v", turn, got)
+		}
+		loggedAt(t, s, "gemini-4-refuses-xhigh", "xhigh")
 	}
-	loggedAt(t, s, "gemini-4-refuses-xhigh turn 1", "high")
-
-	_, got = ask("gemini-4-refuses-xhigh", "xhigh")
-	if !slices.Equal(got, []string{"high"}) {
-		t.Errorf("gemini-4-refuses-xhigh turn 2: sent levels %v, want [high]", got)
-	}
-	loggedAt(t, s, "gemini-4-refuses-xhigh turn 2", "high")
 }

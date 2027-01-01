@@ -40,6 +40,7 @@ type rItem struct {
 	// the item itself, flat (a PDF the client drops straight into the
 	// input array, #5452)
 	FileData string `json:"file_data,omitempty"`
+	FileURL  string `json:"file_url,omitempty"`
 	FileID   string `json:"file_id,omitempty"`
 	Filename string `json:"filename,omitempty"`
 	// configuration_update's: an effort changed mid-thread
@@ -49,6 +50,8 @@ type rItem struct {
 	// reasoning
 	Summary          []rText `json:"summary,omitempty"`
 	EncryptedContent string  `json:"encrypted_content,omitempty"`
+	// image_generation_call: the picture, base64
+	Result string `json:"result,omitempty"`
 	// web_search_call
 	Action *struct {
 		Query   string `json:"query"`
@@ -73,8 +76,9 @@ func (a *rArgs) UnmarshalJSON(b []byte) error {
 }
 
 type rText struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Refusal string `json:"refusal,omitempty"` // a refusal part's words (refusalWords)
 }
 
 type rTool struct {
@@ -413,19 +417,15 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 		var sysModes []string
 		var rawItems []json.RawMessage // decoded only for native standalone outputs and sealed reasoning
 		for i, it := range items {
-			if it.Role == "assistant" || strings.HasPrefix(it.Type, "function_call") || strings.HasPrefix(it.Type, "custom_tool_call") || strings.HasPrefix(it.Type, "tool_search") || it.Type == "reasoning" {
+			if it.Role == "assistant" || strings.HasPrefix(it.Type, "function_call") || strings.HasPrefix(it.Type, "custom_tool_call") || strings.HasPrefix(it.Type, "tool_search") || it.Type == "reasoning" || it.Type == "image_generation_call" {
 				replied = true
 			}
 			switch {
 			case it.Type == "input_file":
 				// a file part as its own item: dropped whole before, it
 				// reached the model only when the request was relayed as
-				// sent (#5452). A video rides the video machinery (#6135)
-				if mt := videoFileType(it.FileData, it.Filename); mt != "" {
-					if v, ok := videoPart(it.FileData, mt, it.Filename); ok {
-						r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{v}})
-					}
-				} else if p, ok := chatFile(it.FileData, it.FileID, it.Filename); ok {
+				// sent (#5452)
+				if p, ok := filePart(cmp.Or(it.FileData, it.FileURL), it.FileID, it.Filename); ok {
 					r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{p}})
 				}
 			case it.Type == "message" || (it.Type == "" && it.Role != ""):
@@ -510,8 +510,8 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 			case (it.Type == "function_call_output" || it.Type == "custom_tool_call_output") && facts:
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{{Kind: ToolResult, CallID: it.CallID}}})
 			case it.Type == "function_call_output" || it.Type == "custom_tool_call_output":
-				out, images, audio := toolOutput(it.Output)
-				part := Part{Kind: ToolResult, CallID: it.CallID, Text: out, Images: images, Audio: audio}
+				out, images, files := toolOutput(it.Output)
+				part := Part{Kind: ToolResult, CallID: it.CallID, Text: out, Images: images, Files: files}
 				if it.CallID == "" {
 					// Native account requests may still need translation to
 					// collect a streamed response for a non-streaming client.
@@ -522,6 +522,8 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 					_ = decodeJSON(rawItems[i], &part.Standalone)
 				}
 				r.Messages = append(r.Messages, Message{Role: "user", Parts: []Part{part}})
+			case it.Type == "image_generation_call" && it.Result != "":
+				r.Messages = append(r.Messages, Message{Role: "assistant", Parts: []Part{it.picture()}})
 			case it.Type == "reasoning":
 				// the reasoning itself when the item carries it, else its
 				// summary (all magpie gives a client of a translated reply)
@@ -897,8 +899,8 @@ func orphanedToolOutputsIn(body []byte, t **toolItems) ([]byte, bool) {
 			out = append(out, raw)
 			continue
 		}
-		// a recording is told of in the text: a Chat upstream's user
-		// message takes no audio from magpie (chat.go's File)
+		// a recording or a document is told of in the text: a Chat
+		// upstream's user message takes neither from magpie (chat.go's File)
 		text, images, _ := toolOutput(item.Output)
 		content := []map[string]any{}
 		if text != "" {
@@ -1443,7 +1445,7 @@ func responsesFactParts(raw json.RawMessage) []Part {
 			return false
 		}
 		switch string(typ) {
-		case "input_audio":
+		case "input_audio", "refusal":
 			// read whole (audioPart), as few parts are
 			fallback = true
 			return false
@@ -1530,6 +1532,7 @@ func responsesParts(raw json.RawMessage) []Part {
 	var items []struct {
 		Type     string          `json:"type"`
 		Text     string          `json:"text"`
+		Refusal  string          `json:"refusal"`
 		ImageURL json.RawMessage `json:"image_url"`
 		Detail   string          `json:"detail"`
 		FileData string          `json:"file_data"`
@@ -1553,6 +1556,8 @@ func responsesParts(raw json.RawMessage) []Part {
 		switch it.Type {
 		case "input_text", "output_text", "text":
 			out = append(out, Part{Kind: Text, Text: it.Text})
+		case "refusal":
+			out = append(out, Part{Kind: Text, Text: it.Refusal})
 		case "input_image":
 			if u, detail := imageURL(it.ImageURL); u != "" {
 				im := imagePart(u)
@@ -1564,16 +1569,9 @@ func responsesParts(raw json.RawMessage) []Part {
 				out = append(out, a)
 			}
 		case "input_file":
-			// a video rides the video machinery (#6135); every other file,
-			// a PDF say, is a file part, which the encoders write in their
-			// own tongue (#5452) — dropped whole before, it reached the
-			// model only when the request was relayed as sent
-			src := cmp.Or(it.FileData, it.FileURL, it.File.FileData)
-			if mt := videoFileType(src, it.Filename); mt != "" {
-				if v, ok := videoPart(src, mt, it.Filename); ok {
-					out = append(out, v)
-				}
-			} else if p, ok := chatFile(src, cmp.Or(it.FileID, it.File.FileID), cmp.Or(it.Filename, it.File.Filename)); ok {
+			// dropped whole before, it reached the model only when the
+			// request was relayed as sent (#5452)
+			if p, ok := filePart(cmp.Or(it.FileData, it.FileURL, it.File.FileData), cmp.Or(it.FileID, it.File.FileID), cmp.Or(it.Filename, it.File.Filename)); ok {
 				out = append(out, p)
 			}
 		}
@@ -1967,11 +1965,10 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 					// a sound, to a Codex account's model that hears
 					// one, in the shape Codex sends it (codex_audio.go)
 					slab.parts.add(respPart{media: map[string]any{"type": "input_audio", "audio_url": dataText(p)}})
-				} else if m.Role != "assistant" && p.MediaType == "application/pdf" && p.Data != "" {
+				} else if m.Role != "assistant" && inlinePDF(p) {
 					// the file itself, in Responses' own tongue (#5452):
-					// file_data goes with a filename, and a PDF is the
-					// file every Responses model reads
-					slab.parts.add(respPart{media: map[string]any{"type": "input_file", "filename": "document.pdf", "file_data": dataText(p)}})
+					// a PDF is the file every Responses model reads
+					slab.parts.add(respPart{media: responsesPDF(p)})
 				} else {
 					// a file only referenced (a Gemini fileUri, another
 					// host's file id) is told of: Responses' file_id is
@@ -1983,7 +1980,11 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 					slab.parts.add(respPart{typ: t, text: attachmentText(p)})
 				}
 			case Image:
-				if m.Role != "assistant" {
+				if m.Role == "assistant" {
+					// a picture a model drew, told of: an assistant's
+					// message holds text alone
+					slab.parts.add(respPart{typ: "output_text", text: attachmentText(p)})
+				} else {
 					slab.parts.add(respPart{media: map[string]any{"type": "input_image", "detail": responsesDetail(p.Detail), "image_url": dataText(p)}})
 				}
 			case Thinking:
@@ -2015,13 +2016,18 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 					continue
 				}
 				out := respItem{kind: respOutput, callID: p.CallID, text: p.Text}
-				if len(p.Images) > 0 {
-					// an output can be a list of text and images
+				if len(p.Images) > 0 || slices.ContainsFunc(p.Files, inlinePDF) {
+					// an output can be a list of text, images and files
 					if strings.TrimSpace(p.Text) != "" {
 						slab.parts.add(respPart{typ: "input_text", text: p.Text})
 					}
 					for _, im := range p.Images {
 						slab.parts.add(respPart{media: map[string]any{"type": "input_image", "detail": responsesDetail(im.Detail), "image_url": dataText(im)}})
+					}
+					for _, f := range p.Files {
+						if inlinePDF(f) {
+							slab.parts.add(respPart{media: responsesPDF(f)})
+						}
 					}
 					out.parts = slab.parts.made()
 				}
@@ -2095,14 +2101,11 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 			out["top_p"] = *r.TopP
 		}
 	}
-	// Fast goes to OpenAI's own backends; another's may not know the tier
 	if r.Fast && (host == "chatgpt.com" || host == "api.openai.com") {
 		out["service_tier"] = "priority"
-	}
-	// Ultrafast the ChatGPT backend offers, and OpenAI's API on the models
-	// its Ultrafast mode names (OoopsHh on X); elsewhere it goes as Fast
-	if r.Ultrafast && (host == "chatgpt.com" || host == "api.openai.com" && provider.OpenAIUltra(model)) {
-		out["service_tier"] = "ultrafast"
+		if r.Ultrafast {
+			out["service_tier"] = "ultrafast"
+		}
 	}
 	if r.OwnTier && r.Tier != "" {
 		out["service_tier"] = r.Tier
@@ -2191,6 +2194,12 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	// the lone call, "No tool output found for function call <id>", on
 	// every turn after it too (#2222)
 	return mendToolItems(b, true, false)
+}
+
+// responsesPDF is an inline PDF as a Responses input_file: file_data goes
+// with a filename.
+func responsesPDF(p Part) map[string]any {
+	return map[string]any{"type": "input_file", "filename": "document.pdf", "file_data": dataText(p)}
 }
 
 // responsesTool is t as a Responses function tool. strict is said, as
@@ -2375,6 +2384,13 @@ func (d *responsesDecoder) waitingCall(itemID string, index *int) *rCall {
 	return nil
 }
 
+// awaits says whether a call the model made before c, by its output_index,
+// is still waiting: c waits with it, for the client to get the calls in the
+// model's order.
+func (d *responsesDecoder) awaits(c *rCall) bool {
+	return slices.ContainsFunc(d.waiting, func(w *rCall) bool { return w.index < c.index })
+}
+
 // give hands the client a waiting call: its lines as they came, read one
 // call at a time through the decoder as before. A call whose item hasn't
 // done is then the open one, the rest of its arguments going on as they
@@ -2392,13 +2408,13 @@ func (d *responsesDecoder) give(c *rCall, emit func(Event)) error {
 }
 
 // giveWaiting gives the calls still waiting, in their items' order: every
-// one when the reply ends, else those whose items did while another call
-// was open.
+// one when the reply ends, else those whose items did while a call before
+// them was open or waiting.
 func (d *responsesDecoder) giveWaiting(all bool, emit func(Event)) error {
 	calls := slices.Clone(d.waiting)
 	slices.SortStableFunc(calls, func(a, b *rCall) int { return cmp.Compare(a.index, b.index) })
 	for _, c := range calls {
-		if all || c.ended {
+		if all || c.ended && !d.awaits(c) {
 			if err := d.give(c, emit); err != nil {
 				return err
 			}
@@ -2585,13 +2601,16 @@ func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 		} `json:"error"`
 		Message string `json:"message"`
 	}
-	if err := decodeJSON([]byte(data), &ev); err != nil {
+	if err := decodeReply([]byte(data), &ev); err != nil {
 		// an error in a shape of its own is still the reply's end (#1933)
 		if e, ok := carriedError(data); ok {
 			d.endCall(emit)
 			emit(e)
+			return nil
 		}
-		return nil
+		if err != errLeftOut {
+			return nil
+		}
 	}
 	switch ev.Type {
 	case "response.created":
@@ -2639,7 +2658,7 @@ func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 			d.thought = false
 			emit(Event{Kind: KThink, Text: "\n\n"})
 		}
-	case "response.output_text.delta", "response.function_call_arguments.delta",
+	case "response.output_text.delta", "response.refusal.delta", "response.function_call_arguments.delta",
 		"response.reasoning_summary_text.delta", "response.reasoning_text.delta",
 		"response.reasoning.delta", "response.reasoning_summary.delta":
 		p := replyPiece{typ: ev.Type, delta: ev.Delta, itemID: ev.ItemID}
@@ -2667,10 +2686,13 @@ func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 					c.lines = append(c.lines, data)
 					c.name = cmp.Or(c.name, ev.Item.Name)
 					c.ended = true
-					if d.calling {
-						return nil // it goes when the open call is done with its own
+					if d.calling || d.awaits(c) {
+						return nil // it goes when the calls before it are done with theirs
 					}
-					return d.give(c, emit)
+					if err := d.give(c, emit); err != nil {
+						return err
+					}
+					return d.giveWaiting(false, emit)
 				}
 			}
 			if !d.calling && d.giving == nil && !d.wasGiven(ev.Item) {
@@ -2725,6 +2747,11 @@ func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 			}
 			d.gave = true
 			d.emitAfterCall(Event{Kind: KSearch, Text: a.Query, Hits: hits}, emit)
+		}
+		if ev.Item.Type == "image_generation_call" && ev.Item.Result != "" {
+			p := ev.Item.picture()
+			d.gave = true
+			d.emitAfterCall(Event{Kind: KImage, Name: p.MediaType, Text: p.Data}, emit)
 		}
 	case "response.completed", "response.incomplete", "response.failed":
 		d.endCall(emit)
@@ -2802,7 +2829,7 @@ func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 // caller's, copied where they are kept.
 func (d *responsesDecoder) decodePiece(p replyPiece, data string, emit func(Event)) error {
 	switch p.typ {
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
 		d.endCall(emit)
 		d.items = true
 		if p.delta != "" {
@@ -2826,7 +2853,7 @@ func (d *responsesDecoder) decodePiece(p replyPiece, data string, emit func(Even
 		if d.giving == nil {
 			if c := d.waitingCall(p.itemID, p.at()); c != nil {
 				c.lines = append(c.lines, strings.Clone(data))
-				if d.calling || c.name == "" {
+				if d.calling || c.name == "" || d.awaits(c) {
 					return nil // the open call keeps its own; this one waits its turn, or its name
 				}
 				return d.give(c, emit)
@@ -2859,15 +2886,15 @@ func requestRefused(data string) (int, json.RawMessage) {
 	return 0, nil
 }
 
-// saidError puts the type, code and param of the vendor's own error (an
-// Event's Said) on the error a stream encoder writes, so a request the
-// vendor refused reads as refused (invalid_request_error) to the agent and
-// to the hold that decides whether to ask again, not as magpie's api_error
-// (magpie-releases#18). Without Said it is left as it was.
 func saidError(failed map[string]any, said json.RawMessage) {
 	e := topGet(said, "error")
 	for _, k := range []string{"type", "code", "param"} {
-		if v := e.Get(k); v.Type == gjson.String && v.String() != "" {
+		v := e.Get(k)
+		if k != "type" && v.Type == gjson.Number {
+			failed[k] = json.Number(v.Raw)
+			continue
+		}
+		if v.Type == gjson.String && v.String() != "" {
 			// filterRefused maps invalid_prompt to content_filter when called
 			// without the message; keep invalid_prompt when the streamed message
 			// already carries the flagged-policy wording (#10412).
@@ -3281,6 +3308,21 @@ func (e *responsesEncoder) event(ev Event) {
 		e.send("response.web_search_call.completed", map[string]any{"output_index": e.item, "item_id": item["id"]})
 		e.send("response.output_item.done", map[string]any{"output_index": e.item, "item": item})
 		e.output = append(e.output, item)
+	case KImage:
+		p := ev.drawn()
+		if !isPicture(p) {
+			e.event(Event{Kind: KText, Text: attachmentText(p)})
+			return
+		}
+		e.closeItem()
+		e.release(phaseCommentary)
+		e.item++
+		item := responsesDrawn(p)
+		e.send("response.output_item.added", map[string]any{"output_index": e.item,
+			"item": map[string]any{"id": item["id"], "type": item["type"], "status": "in_progress", "result": nil}})
+		e.send("response.image_generation_call.completed", map[string]any{"output_index": e.item, "item_id": item["id"]})
+		e.send("response.output_item.done", map[string]any{"output_index": e.item, "item": item})
+		e.output = append(e.output, item)
 	case KToolStart:
 		if ev.ID == "" {
 			ev.ID = "call_" + newID()
@@ -3390,6 +3432,21 @@ func responsesSearchItem(query string, hits []Hit) map[string]any {
 	}
 }
 
+// responsesDrawn is a picture the model drew, as OpenAI gives one: a call
+// of its image tool, the picture its result.
+func responsesDrawn(p Part) map[string]any {
+	return map[string]any{"id": "ig_" + newID(), "type": "image_generation_call", "status": "completed",
+		"output_format": strings.TrimPrefix(p.MediaType, "image/"), "result": p.Data}
+}
+
+// picture is the picture an image_generation_call holds, whose type a
+// client that hands the item back (Codex) leaves out.
+func (it *rItem) picture() Part {
+	p := Part{Kind: Image, Data: it.Result}
+	p.MediaType = imageMediaType(p)
+	return p
+}
+
 // renderResponses is the non-streaming reply.
 func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 	output := []any{}
@@ -3403,6 +3460,9 @@ func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 		output = append(output, map[string]any{"id": "ws_" + newID(), "type": "web_search_call", "status": "completed"})
 	}
 	for _, p := range res.Parts {
+		if p.Kind == Image && !isPicture(p) {
+			p = Part{Kind: Text, Text: attachmentText(p)}
+		}
 		switch p.Kind {
 		case Text:
 			if p.Text == "" && p.Signature != "" {
@@ -3438,6 +3498,9 @@ func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 			}
 			output = append(output, item)
 		case ToolCall:
+			if (res.Stop == "length" || res.Stop == "filter") && !wholeObject(bytesStr(p.Args)) {
+				continue // as the stream leaves it out (dropIncompleteCall)
+			}
 			id := p.ID
 			if id == "" {
 				id = "call_" + newID()
@@ -3448,6 +3511,8 @@ func renderResponses(res Result, model string, named map[string]nsTool) []byte {
 			output = append(output, item)
 		case Search:
 			output = append(output, responsesSearchItem(p.Text, p.Hits))
+		case Image:
+			output = append(output, responsesDrawn(p))
 		}
 	}
 	id := translatedResponseID(res.ID)

@@ -36,7 +36,7 @@ func regionLookedUp(t *testing.T, loc string) {
 	url, client := egress.TraceURL, egress.Client
 	egress.TraceURL, egress.Client = srv.URL, srv.Client()
 	t.Cleanup(func() { egress.TraceURL, egress.Client = url, client; egress.Forget() })
-	if r := egress.Check(context.Background(), ""); r.Loc != loc {
+	if r := egress.Check(context.Background()); r.Loc != loc {
 		t.Fatalf("looked up %+v", r)
 	}
 }
@@ -64,8 +64,8 @@ func TestClaudeRegionHoldKeepsTheRequest(t *testing.T) {
 		t.Fatalf("Claude Code started for a held request: %q", b)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) < 2 {
-		t.Fatalf("the spare wasn't asked: %+v", r.Tries)
+	if len(r.Tries) != 1 {
+		t.Fatalf("expected one local refusal: %+v", r.Tries)
 	}
 	for _, try := range r.Tries {
 		if try.Fail != failProxy || try.Rest != nil {

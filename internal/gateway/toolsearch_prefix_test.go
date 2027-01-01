@@ -225,9 +225,6 @@ func TestToolSearchToDeepSeekScope(t *testing.T) {
 	}
 }
 
-// DeepSeek turning the search away (a model or a day it doesn't run it
-// for) is asked again with it as a function, and the provider is sent it
-// so from then on.
 func TestToolSearchRefusedByDeepSeek(t *testing.T) {
 	fresh(t)
 	up := &searchUpstream{refuse: func(b []byte) (int, string) {
@@ -243,21 +240,23 @@ func TestToolSearchRefusedByDeepSeek(t *testing.T) {
 	}
 	s := dialAll(srv)
 	turns := toolSearchTurns("deepseek/deepseek-flash")
-	postTurns(t, s, turns[2:])
-	postTurns(t, s, turns[2:])
-	sent := up.sent()
-	if len(sent) != 3 {
-		t.Fatalf("upstream asked %d times, want the refused one, its retry and the next", len(sent))
+	for range 2 {
+		rec := codexPostTo(s, turns[2])
+		if rec.Code != 400 || rec.Body.String() != `{"error":{"message":"Unsupported tool type: tool_search","type":"invalid_request_error"}}` {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
 	}
-	for _, b := range sent[1:] {
-		if strings.Contains(string(b), `"tool_search_call"`) || !strings.Contains(string(b), `"name":"tool_search"`) {
-			t.Fatalf("not asked again with the search as a function: %s", b)
+	sent := up.sent()
+	if len(sent) != 2 {
+		t.Fatalf("upstream asked %d times, want one per turn", len(sent))
+	}
+	for _, b := range sent {
+		if !strings.Contains(string(b), `"tool_search_call"`) || !strings.Contains(string(b), `"type":"tool_search"`) {
+			t.Fatalf("changed search: %s", b)
 		}
 	}
 }
 
-// A provider that turns additional_tools away is asked again with the
-// found tools in tools, as before, and not sent the item again.
 func TestToolSearchInPlaceRefused(t *testing.T) {
 	fresh(t)
 	up := &searchUpstream{refuse: func(b []byte) (int, string) {
@@ -273,19 +272,20 @@ func TestToolSearchInPlaceRefused(t *testing.T) {
 	}
 	s := dialAll(srv)
 	turns := toolSearchTurns("openai/gpt-5.5")
-	postTurns(t, s, turns[2:])
-	postTurns(t, s, turns[2:])
+	for range 2 {
+		rec := codexPostTo(s, turns[2])
+		if rec.Code != 400 || rec.Body.String() != `{"error":{"message":"Invalid value: 'additional_tools'. Supported values are: 'message', 'function_call'.","type":"invalid_request_error","param":"input[3].type"}}` {
+			t.Fatalf("status %d: %s", rec.Code, rec.Body)
+		}
+	}
 	sent := up.sent()
-	if len(sent) != 3 {
-		t.Fatalf("upstream asked %d times, want the refused one, its retry and the next", len(sent))
+	if len(sent) != 2 {
+		t.Fatalf("upstream asked %d times, want one per turn", len(sent))
 	}
-	if !strings.Contains(string(sent[0]), `"additional_tools"`) {
-		t.Fatalf("the first ask had no additional_tools: %s", sent[0])
-	}
-	for _, b := range sent[1:] {
+	for _, b := range sent {
 		got := gjson.ParseBytes(b)
-		if strings.Contains(got.Raw, `"additional_tools"`) || strings.Join(tsNames(got.Get("tools")), ",") != "exec_command,tool_search,mcp__cal" {
-			t.Fatalf("not asked again with the found tools in tools: %s", b)
+		if !strings.Contains(got.Raw, `"additional_tools"`) || strings.Join(tsNames(got.Get("tools")), ",") != "exec_command,tool_search" {
+			t.Fatalf("changed search prefix: %s", b)
 		}
 	}
 }

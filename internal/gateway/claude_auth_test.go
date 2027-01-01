@@ -61,31 +61,35 @@ func askClaudeModel(s *Server, text string) *httptest.ResponseRecorder {
 	return rec
 }
 
-// An account Anthropic refused goes to the next one at once, with no rest
-// to wait out and then fail again: its sign-in is not run again.
-func TestClaudeAuthFailureFallsBackWithoutRetryingTheLogin(t *testing.T) {
+func TestClaudeAuthFailureStopsAtSelectedLogin(t *testing.T) {
 	claudeMadeFirst(t, false)
 	s := New()
 	t.Cleanup(s.subscription.abortAll)
 	calls := filepath.Join(t.TempDir(), "calls")
 	claudeRefuses(t, calls, "tok-a")
-	for _, text := range []string{"first", "second"} {
-		if rec := askClaudeModel(s, text); rec.Code != 200 || !strings.Contains(rec.Body.String(), "healthy account") {
-			t.Fatalf("%s: %d %s", text, rec.Code, rec.Body.String())
-		}
+	first := askClaudeModel(s, "first")
+	if first.Code != 502 || !strings.Contains(first.Body.String(), "OAuth session expired") {
+		t.Fatalf("first: %d %s", first.Code, first.Body)
 	}
-	if b, _ := os.ReadFile(calls); strings.Count(string(b), "tok-a\n") != 1 {
+	if b, _ := os.ReadFile(calls); strings.TrimSpace(string(b)) != "tok-a" {
+		t.Fatalf("first: ran %q", b)
+	}
+	second := askClaudeModel(s, "second")
+	if second.Code != 502 || !strings.Contains(second.Body.String(), "sign in again") {
+		t.Fatalf("second: %d %s", second.Code, second.Body)
+	}
+	if b, _ := os.ReadFile(calls); strings.TrimSpace(string(b)) != "tok-a" {
 		t.Fatalf("refused login run again: %s", b)
 	}
 	routes := s.Trace(context.Background(), 0, 0).Routes
 	slices.SortFunc(routes, func(a, b Route) int { return int(a.Seq - b.Seq) })
 	for i, route := range routes {
-		if len(route.Tries) != 2 || route.Tries[0].Fail != failAuth || route.Tries[0].Rest != nil {
+		if len(route.Tries) != 1 || route.Tries[0].Rest != nil {
 			t.Fatalf("request %d: the refusal not told as one, or rested: %+v", i, route.Tries)
 		}
 	}
-	if !strings.Contains(routes[0].Tries[0].Error, "OAuth session expired") || !strings.Contains(routes[1].Tries[0].Error, "sign in again") {
-		t.Fatalf("errors told: %q, %q", routes[0].Tries[0].Error, routes[1].Tries[0].Error)
+	if len(routes) != 2 || routes[0].Tries[0].Fail != failAuth || !strings.Contains(routes[0].Tries[0].Error, "OAuth session expired") || routes[1].Tries[0].Status != 502 || !strings.Contains(routes[1].Tries[0].Error, "sign in again") {
+		t.Fatalf("routes: %+v", routes)
 	}
 }
 
@@ -193,14 +197,7 @@ func TestClaudeCodeNotLoggedInIsNotAskedAgain(t *testing.T) {
 	}
 }
 
-// Claude Code's own word for a moment's failure of its sign-in check,
-// told as authentication_failed too, is a moment's: the account is asked
-// again after a pause, as before, and kept. So it is with a 5-hour window
-// kept for the account, as Claude Code tells one on every answer: its
-// reply says the window's reset (limitHeaders), which is when the window
-// renews, not when to try again (#8824: red in every full run, after an
-// earlier test's answer on a@example.com had kept one).
-func TestClaudeCodeTemporaryAuthErrorIsAskedAgain(t *testing.T) {
+func TestClaudeCodeTemporaryAuthErrorIsReturnedOnce(t *testing.T) {
 	for _, kept := range []string{"none", "allowed", "allowed_warning", "no status"} {
 		t.Run(kept, func(t *testing.T) {
 			claudeMadeFirst(t, false)
@@ -221,8 +218,8 @@ func TestClaudeCodeTemporaryAuthErrorIsAskedAgain(t *testing.T) {
 			if rec := askClaudeModel(s, "first"); rec.Code != http.StatusBadGateway || strings.Contains(rec.Body.String(), "sign in") {
 				t.Fatalf("%d %s", rec.Code, rec.Body.String())
 			}
-			if b, _ := os.ReadFile(calls); strings.Count(string(b), "turn\n") < 2 {
-				t.Fatalf("a moment's failure not asked again: %s; tries %+v", b, lastRoute(s).Tries)
+			if b, _ := os.ReadFile(calls); strings.Count(string(b), "turn\n") != 1 {
+				t.Fatalf("one failed turn expected: %s; tries %+v", b, lastRoute(s).Tries)
 			}
 			if r := lastRoute(s); r.Tries[0].Fail == failAuth {
 				t.Fatalf("told as the sign-in: %+v", r.Tries)

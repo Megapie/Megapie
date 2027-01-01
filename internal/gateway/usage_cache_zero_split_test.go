@@ -41,19 +41,23 @@ func checkCacheContinuation(t *testing.T, delta string, hour int) {
 		whole: []string{cacheSplitRoundStart(zeroSplitStart), anthText("lo"), delta, `{"type":"message_stop"}`},
 	}
 	body := continuationChatServer(t, "m", f)
-	if f.calls() != 2 || chatTextOf(body) != "hello" {
-		t.Fatalf("continuation failed: calls%d body%s", f.calls(), body)
+	checkCutChat(t, f.calls(), body, "hel", "")
+	if rows := usageRows(t, "", 1); len(rows) != 1 || rows[0].CacheWrite != 30 {
+		t.Fatalf("first request: %+v", rows)
 	}
-	if prefill, ok := f.lastAssistantText(t, 1); !ok || prefill != "hel" {
-		t.Fatalf("retry did not continue cut reply: %q %t", prefill, ok)
+	body = chatClientRequest(t, "m")
+	if f.calls() != 2 || chatTextOf(body) != "lo" {
+		t.Fatalf("client follow-up: %d requests: %s", f.calls(), body)
 	}
+
 	u := chatUsageOf(body)
 	details, _ := u["prompt_tokens_details"].(map[string]any)
-	// the client is told the last try's writes, the ledger every try's
 	if details["cache_write_tokens"] != 20.0 {
-		t.Errorf("client cache writes=%v, want the last try's 20", details["cache_write_tokens"])
+		t.Errorf("client cache writes=%v, want 20", details["cache_write_tokens"])
 	}
-	wantCacheLedger(t, hour)
+	if r := usageRows(t, "", 2); len(r) != 2 || r[0].CacheWrite != 30 || r[1].CacheWrite != 20 || r[0].CacheWrite1h+r[1].CacheWrite1h != hour {
+		t.Fatalf("ledger %+v, want separate requests with 50 writes, %d for an hour", r, hour)
+	}
 }
 
 func TestProbe1717BridgeTotalZeroSplit(t *testing.T) {

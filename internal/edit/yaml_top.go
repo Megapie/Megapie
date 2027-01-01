@@ -1,6 +1,8 @@
 package edit
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"sort"
 	"strconv"
@@ -57,6 +59,17 @@ func parseYAMLTopScalars(b []byte) (map[string]string, error) {
 // documents allowed; invalid input or output leaves the file untouched.
 // Missing files are created.
 func SetYAMLTop(path string, kvs ...KV) error {
+	return setYAMLTop(path, false, kvs...)
+}
+
+// SetYAMLTopPreserving is SetYAMLTop with an existing key's spacing, its
+// value's quotes and its trailing comment kept, where that value is a scalar
+// on the key's line. New keys use the same spelling as SetYAMLTop.
+func SetYAMLTopPreserving(path string, kvs ...KV) error {
+	return setYAMLTop(path, true, kvs...)
+}
+
+func setYAMLTop(path string, preserve bool, kvs ...KV) error {
 	raw, err := Read(path)
 	if err != nil {
 		return err
@@ -68,13 +81,16 @@ func SetYAMLTop(path string, kvs ...KV) error {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		from, to := at, at
+		line := indent + yamlTopLiteral(kv.Path) + ": " + yamlTopLiteral(kv.Value)
 		for _, entry := range entries {
 			if entry.key == kv.Path {
 				from, to = entry.from, entry.to
+				if preserve {
+					line = cmp.Or(entry.with(lines[from], kv.Value), line)
+				}
 				break
 			}
 		}
-		line := indent + yamlTopLiteral(kv.Path) + ": " + yamlTopLiteral(kv.Value)
 		out := append(lines[:from:from], line)
 		lines = append(out, lines[to:]...)
 	}
@@ -142,7 +158,32 @@ func parseYAMLTop(raw []byte) (root *yaml.Node, nextLine int, err error) {
 
 type yamlTopEntry struct {
 	key      string
+	value    *yaml.Node
 	from, to int
+}
+
+// with is line, the entry's, with value in place of its own and in the same
+// quotes, or "" where the entry isn't a key and a plain or quoted scalar on
+// one line.
+func (e yamlTopEntry) with(line string, value any) string {
+	was, runes := e.value, []rune(line)
+	if e.to != e.from+1 || was.Kind != yaml.ScalarNode || was.Anchor != "" || was.Column > len(runes) ||
+		was.Style&^(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle) != 0 || was.Style == 0 && was.Value == "" {
+		return ""
+	}
+	before, text := string(runes[:was.Column-1]), string(runes[was.Column-1:])
+	if i := strings.LastIndex(text, was.LineComment); i >= 0 {
+		text = text[:i]
+	}
+	after := line[len(before)+len(strings.TrimRight(text, " \t\r")):]
+	literal := yamlTopLiteral(value)
+	if s, ok := value.(string); ok {
+		b, err := yaml.Marshal(&yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Style: was.Style, Value: s})
+		if err == nil && bytes.Count(b, []byte("\n")) == 1 {
+			literal = strings.TrimSuffix(string(b), "\n")
+		}
+	}
+	return before + literal + after
 }
 
 // The next parsed key bounds an entry, even when its value contains key-like
@@ -194,7 +235,7 @@ func yamlTopEntries(lines []string) ([]yamlTopEntry, int, string, error) {
 			return nil, 0, "", fmt.Errorf("line %d: expected a scalar YAML key on its own line", key.Line)
 		}
 		at = yamlEntryEnd(lines, key, value, limit)
-		entries = append(entries, yamlTopEntry{key.Value, from, at})
+		entries = append(entries, yamlTopEntry{key.Value, value, from, at})
 	}
 	return entries, at, indent, nil
 }

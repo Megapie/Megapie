@@ -89,29 +89,24 @@ func imageTurns(model string) []struct{ path, body string } {
 	}
 }
 
-func TestRefusedImageGoesToOneThatSees(t *testing.T) {
-	for _, asked := range []string{"pa/DeepSeek-V4.1-Flash", "group/g", "group/auto-deepseek-v4-1-flash"} {
+func TestRefusedImageReturnsTheErrorOnEachTurn(t *testing.T) {
+	for _, asked := range []string{"pa/DeepSeek-V4.1-Flash", "auto/DeepSeek-V4.1-Flash"} {
 		for _, tc := range imageTurns(asked) {
 			t.Run(asked+tc.path, func(t *testing.T) {
 				s, pa, pb, eye := sameModelTwice(t)
-				if asked == "group/g" {
-					if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"pa/DeepSeek-V4.1-Flash", "pb/DeepSeek-V4.1-Flash"}, Routing: provider.Ordered}); err != nil {
-						t.Fatal(err)
-					}
+				if strings.HasPrefix(asked, "auto/") {
+					orderedTestGroup(t, "DeepSeek-V4.1-Flash", "pa/DeepSeek-V4.1-Flash", "pb/DeepSeek-V4.1-Flash")
 				}
 				for turn := range 2 {
 					rec := httptest.NewRecorder()
 					s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
-					if rec.Code != 200 {
+					if rec.Code != 400 || !strings.Contains(rec.Body.String(), "unknown variant") {
 						t.Fatalf("turn %d: %d %s", turn, rec.Code, rec.Body.String())
 					}
 				}
-				if got := pa.sent(); len(got) == 0 || !strings.Contains(got[0], "aGVsbG8=") {
-					t.Fatalf("first provider got %q", got)
-				}
-				got := pb.sent()
-				if len(got) != 2 {
-					t.Fatalf("provider that sees got %d requests, want 2: %q", len(got), got)
+				got := pa.sent()
+				if len(got) != 2 || len(pb.sent()) != 0 {
+					t.Fatalf("a=%d b=%d", len(got), len(pb.sent()))
 				}
 				for _, b := range got {
 					if !strings.Contains(b, "aGVsbG8=") || strings.Contains(b, "HELLO") {
@@ -123,39 +118,5 @@ func TestRefusedImageGoesToOneThatSees(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestImageRefused(t *testing.T) {
-	yes := []string{
-		deepseekImageRefusal,
-		`{"error":{"message":"Failed to deserialize the JSON body into the target type: input[0].content[1]: unknown variant ` + "`input_image`" + `"}}`,
-		`{"error":{"message":"Invalid content type. image_url is only supported by certain models.","type":"invalid_request_error"}}`,
-		`{"error":{"message":"No endpoints found that support image input","code":404}}`,
-		`{"object":"error","message":"Qwen3-32B is not a multimodal model","type":"BadRequestError"}`,
-		`{"error":{"message":"This model does not support image input"}}`,
-		`{"error":{"message":"Image input is not supported for this model"}}`,
-		`{"error":{"message":"当前模型不支持图片输入"}}`,
-		// SiliconFlow's 20041, as TeleAgent passed it on (Masiluna on Discord)
-		`{"code":20041,"message":"The model is not a VLM (Vision Language Model). Please use text-only prompts.","data":null}`,
-	}
-	for _, b := range yes {
-		if !imageRefused(400, wordsOf([]byte(b))) {
-			t.Errorf("not read as an image refused: %s", b)
-		}
-	}
-	no := []string{
-		`{"error":{"message":"Failed to deserialize the JSON body into the target type: tools[0]: unknown variant ` + "`custom`" + `"}}`,
-		`{"error":{"message":"You exceeded your current quota"}}`,
-		`{"error":{"message":"prompt is too long"}}`,
-		`{"error":{"message":"Insufficient balance"}}`,
-	}
-	for _, b := range no {
-		if imageRefused(400, wordsOf([]byte(b))) {
-			t.Errorf("read as an image refused: %s", b)
-		}
-	}
-	if imageRefused(429, wordsOf([]byte(deepseekImageRefusal))) || imageRefused(500, wordsOf([]byte(deepseekImageRefusal))) {
-		t.Error("a 429 or 500 read as an image refused")
 	}
 }

@@ -21,9 +21,14 @@ func TestMain(m *testing.M) {
 	}
 	// started as magpie's own image, image recognition, web search,
 	// settings, memory or artifacts server (Args mcp image, mcp vision,
-	// mcp search, ...): the fake server, for the hub to take it for that one
+	// mcp search, ...): the fake server, for the hub to take it for that one,
+	// or the one the run tests start (TestFakeRunServer)
 	if len(os.Args) >= 3 && os.Args[1] == "mcp" && (os.Args[2] == "image" || os.Args[2] == "vision" || os.Args[2] == "search" || os.Args[2] == "settings" || os.Args[2] == "memory" || os.Args[2] == "artifacts") {
-		os.Args = []string{os.Args[0], "-test.run=^TestFakeMCPServer$"}
+		fake := "TestFakeMCPServer"
+		if os.Getenv("MAGPIE_FAKE_RUN") != "" {
+			fake = "TestFakeRunServer"
+		}
+		os.Args = []string{os.Args[0], "-test.run=^" + fake + "$"}
 	}
 	testenv.NoTestLog() // #8401
 	if os.Getenv(testenv.Marker) != "" {

@@ -34,9 +34,9 @@ import (
 	"unsafe"
 )
 
-// napOff begins the activity; the release it returns ends it, once.
-func napOff(reason string) func() {
-	r := C.CString(reason)
+// NoNap keeps a background gateway responsive without preventing idle sleep (#6261).
+func NoNap() func() {
+	r := C.CString("MegaPie serves the gateway agents send their requests to")
 	defer C.free(unsafe.Pointer(r))
 	a := C.magpie_nap_off(r)
 	var once sync.Once

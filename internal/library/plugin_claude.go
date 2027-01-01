@@ -273,31 +273,39 @@ func partFiles(p string, exts []string, deep int) []string {
 	return out
 }
 
-// claudeView puts what Claude Code alone runs of the installed plugin on its
-// row. Read from its files, not from what the install kept: a plugin
-// installed by a magpie that dropped these says them too, and what that
-// one said of them (Left) is no longer so.
-func (v *PluginView) claudeView() {
-	r, ok := partsOfPlugin(v.Plugin)
-	if !ok || len(r.claude) == 0 {
-		return
-	}
-	v.Left = slices.DeleteFunc(slices.Clone(v.Left), func(x PluginLeft) bool {
-		return !slices.Contains(r.left, x) && (x.Why == noAgentReads ||
-			strings.HasPrefix(x.Why, "a hook of type ") && strings.HasSuffix(x.Why, commandsOnly) ||
-			strings.HasPrefix(x.Why, noClaudeEvent))
-	})
-	if v.whole || v.ClaudeNative != "" {
-		v.ClaudeOnly = r.claude
-		return
-	}
-	for _, p := range r.claude {
-		v.Left = append(v.Left, PluginLeft{What: p.Kind + " " + p.Name, Why: "Claude Code runs it only with the plugin whole, and a part of it was taken out"})
-	}
+// wholeIn is whether agent a has the plugin itself, whole: installed there
+// from the library, or loaded by Claude Code from elsewhere.
+func (v *PluginView) wholeIn(a string) bool {
+	return slices.Contains(v.Native, a) || a == "claude" && v.ClaudeNative != ""
 }
 
+// partsView puts on the installed plugin's row what Claude Code alone runs
+// of it, and what of it its agents aren't given. Read from its files, not
+// from what the install kept: a plugin installed by a magpie that dropped
+// these says them too, and what that one said of them (Left) is no longer so.
+func (v *PluginView) partsView() {
+	r, ok := partsOfPlugin(v.Plugin)
+	if !ok {
+		return
+	}
+	claude, left := r.given(v.whole || v.wholeIn("claude"))
+	// what the install alone knew stays: a name the library had already, what
+	// a marketplace said itself
+	_, said := r.given(false)
+	kept := slices.DeleteFunc(slices.Clone(v.Left), func(x PluginLeft) bool {
+		return leftNamed(said, x.What) || strings.HasSuffix(x.What, " hook") ||
+			strings.HasPrefix(x.Why, "no agent ") && strings.HasSuffix(x.Why, " writes to reads it")
+	})
+	if len(v.Agents) > 0 && !slices.ContainsFunc(v.Agents, func(a string) bool { return !v.wholeIn(a) }) {
+		// each has them, in the whole Magpie installed (nativeStays)
+		left = slices.DeleteFunc(left, func(x PluginLeft) bool { return x.Why == partsGiven })
+	}
+	v.ClaudeOnly, v.Left = claude, append(left, kept...)
+}
+
+// Why a part of a plugin isn't carried.
 const (
-	noAgentReads  = "no agent MegaPie writes to reads it"
-	commandsOnly  = "isn't a command: agents take commands only"
-	noClaudeEvent = "Claude Code has no event called "
+	partsGiven   = "MegaPie gives agents only a plugin's skills and MCP servers"
+	wholeOnly    = "Claude Code runs it only with the plugin whole"
+	noAgentReads = "no agent MegaPie writes to reads it"
 )

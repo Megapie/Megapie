@@ -56,7 +56,7 @@ const W = {
 };
 
 function serve(lang, run, switchOnly, reads) {
-  const settings = { lang, theme: "light", keepAwake: true, claudePrintMode: run.why === "off" };
+  const settings = { lang, theme: "light", signInLinkOnly: true, claudePrintMode: run.why === "off" };
   return async (route) => {
     const url = new URL(route.request().url());
     const json = (data) => route.fulfill({ json: data });
@@ -172,7 +172,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.waitForFunction(() => document.querySelector("#modal .cc-pick .opt")?.getAttribute("aria-pressed") === "true");
       assert.equal(reads.saved.length, 1, "saved once");
       assert.equal(reads.saved[0].claudePrintMode, false);
-      assert.equal(reads.saved[0].keepAwake, true, "the rest of the settings kept");
+      assert.equal(reads.saved[0].signInLinkOnly, true, "the rest of the settings kept");
       assert(!("claudeTUIOnly" in reads.saved[0]), "the retired setting isn't sent");
       assert.equal(reads.n, 2, "the mode is read again after the switch");
       assert.equal(await row.locator(".cc-said").count(), 0, "nothing to say before a request has run");

@@ -187,6 +187,7 @@ func (s *Server) sessionRoute(w http.ResponseWriter, r *http.Request) {
 func toldRoute(r Route, held, redact bool) SessionRoute {
 	out := sessionRouteOf(r)
 	if held {
+		out.Error = ""
 		for i := range out.Tries {
 			t := &out.Tries[i]
 			t.Who, t.Account, t.Error, t.Rest = "", "", "", nil

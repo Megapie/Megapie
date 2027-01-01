@@ -15,7 +15,7 @@ import (
 	"maps"
 	"math"
 	"net/netip"
-	"net/url"
+
 	"os"
 	"reflect"
 	"runtime"
@@ -29,6 +29,7 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/fonts"
 	"github.com/yetone/magpie/internal/lastgood"
@@ -143,44 +144,8 @@ type Settings struct {
 	// default, so the window comes up as it always has. Set by
 	// /api/settings/open-window only; this computer's own (KeepOwn).
 	OpenInTray bool `json:"openInTray,omitempty"`
-	// Proxy for magpie's own requests to vendors: "" follows the
-	// environment and then the system, "direct" uses none, anything else
-	// is the proxy (http://, https:// or socks5://; host:port means http).
+	// Proxy follows the system unless set to "direct".
 	Proxy string `json:"proxy,omitempty"`
-	// ProxyCustom is the last proxy of the user's own Proxy held, kept
-	// while Proxy is "" or "direct" so that choosing Custom again in
-	// Settings brings back the address and login typed (Zane on Discord).
-	// Save sets it from Proxy, and it is stored as Proxy is. This
-	// computer's own (KeepOwn), as Proxy is.
-	ProxyCustom string `json:"proxyCustom,omitempty"`
-	// PluginProxy is the proxy magpie downloads plugins through: the
-	// plugins list, npm's registry, GitHub, the plugins repo's dist
-	// branch, Bun's own download, and bun add, update and git clone
-	// (JonahFu on X: GitHub needs a proxy where the vendors don't). ""
-	// follows Proxy, as every download did before; "direct" uses none;
-	// anything else is the proxy, as Proxy takes it. A plugin's requests
-	// to its vendor are API requests and follow Proxy (and the
-	// provider's or account's own), never this. This computer's own
-	// (KeepOwn), as Proxy is.
-	PluginProxy string `json:"pluginProxy,omitempty"`
-	// PluginProxyCustom is PluginProxy's ProxyCustom.
-	PluginProxyCustom string `json:"pluginProxyCustom,omitempty"`
-	// SyncProxy is the proxy Sync and backup reaches its server through:
-	// WebDAV, S3, Azure, Google Drive and GitHub, the sign-in's token
-	// exchange too (yue_chen_0218 on X: the sync server needs a route of
-	// its own). "" follows Proxy, as sync always did; "direct" uses none;
-	// anything else is the proxy, as Proxy takes it. This computer's own
-	// (KeepOwn), as Proxy is.
-	SyncProxy string `json:"-"`
-	// SyncProxyCustom is SyncProxy's ProxyCustom.
-	SyncProxyCustom string `json:"-"`
-	// Proxies are the proxies kept by name (NamedProxy); a proxy choice
-	// "@"+id anywhere (Proxy, PluginProxy, SyncProxy, a provider's, a key's, an
-	// account's) uses one. This computer's own (KeepOwn).
-	Proxies []NamedProxy `json:"proxies,omitempty"`
-	// ProxyNames remembers each saved proxy's name by id, so a choice that
-	// outlives its proxy can still say which one it was. This computer's own.
-	ProxyNames map[string]string `json:"proxyNames,omitempty"`
 	// GitHubToken is a GitHub token the library's requests to GitHub's
 	// API carry, raising its rate limit from 60 requests an hour to 5,000.
 	// It is a secret: the Settings page is told only a masked one, and a
@@ -336,31 +301,6 @@ type Settings struct {
 	// for their providers (auth.options, #2038): provider id → the
 	// option's key → on. A key not here takes the plugin's default.
 	PluginOptions map[string]map[string]bool `json:"pluginOptions,omitempty"`
-	// ReplyModel is what a reply's model name says when the request went
-	// out under another name than the one asked for (a group's member, a
-	// model's own id, a provider/model id): "" the model the agent asked
-	// for (issennknight on Discord: an agent warned that
-	// deepseek-v4.1-flash came back as deepseek-v4.1-flash-1017), "member"
-	// magpie's provider/model id of the member that answered
-	// (workbuddy/glm-5.3-flash), for agents that count usage by it (#822),
-	// "vendor" the vendor's own text, as every reply said before the
-	// asked-for name (ZoeCats on Discord). One the vendor named as asked
-	// keeps the vendor's name, a dated one too. Each is for every agent,
-	// Claude Code, Claude Desktop and Codex included (gateway's
-	// replyNamingOf). A request's X-Magpie-Response-Model says it for
-	// that request alone. "asked" is read as "".
-	ReplyModel string `json:"replyModel,omitempty"`
-	// ConciseOutput asks every model to compress only its final answer:
-	// the fixed rule says to lead with the result and omit greetings,
-	// restatement, process narration and repeated summaries while keeping
-	// code, commands, paths, URLs, numbers, caveats, assumptions and
-	// necessary steps complete. It does not change the model, route,
-	// reasoning or provider parameters.
-	ConciseOutput bool `json:"conciseOutput,omitempty"`
-	// NoLoopGuard lets a streamed reply run on when its reasoning or text
-	// is stuck in a loop of the same few lines (#1359). Off, as by
-	// default, the gateway ends such a reply with an error.
-	NoLoopGuard bool `json:"noLoopGuard,omitempty"`
 	// ClaudeLeanPrompt starts a Claude subscription's Claude Code run with
 	// the caller's own instructions as its system prompt
 	// (--system-prompt-file), in place of Claude Code's (about 1.1K tokens
@@ -410,49 +350,6 @@ type Settings struct {
 	// download happens as before. It is this machine's (a container
 	// downloads, a desktop needn't), not taken from another's settings.
 	ClaudeCodeNoDownload bool `json:"claudeCodeNoDownload,omitempty"`
-	// RefusalRetries is how many more times a request the vendor's safety
-	// filter refused, with nothing said, is asked of another account or
-	// routing group member (#248), unset for every one left. 0 hands the
-	// refusal straight back: to an agent on Anthropic's Messages API as
-	// the vendor's own reply, stop_reason "refusal", which Claude Code
-	// answers by switching to its fallback model itself (DD on Discord).
-	RefusalRetries *int `json:"refusalRetries,omitempty"`
-	// RetryAfterCap is the longest Retry-After, in seconds, an agent is
-	// told (#5371, tlerbao): a plan's quota running out rests its account
-	// until the plan's reset, hours away, and an agent with a fallback
-	// chain of its own waited that long before it moved on. The account
-	// rests as long either way. Unset, the wait goes out as it is.
-	RetryAfterCap *int `json:"retryAfterCap,omitempty"`
-	// KeepHeldAfter is how many seconds a streamed request magpie holds
-	// back (a try that may still fail over, a wait for a slot or the
-	// minute) waits before its agent is sent the stream's 200 and kept
-	// alive with comments (#1421, LoneFireBlossom). Unset or 0 is
-	// magpie's 3s; -1 never sends them early, so a failure always
-	// reaches the agent as a status. Past it a failure reaches the agent
-	// as the stream's error.
-	KeepHeldAfter *int `json:"keepHeldAfter,omitempty"`
-	// RetryCount is how many more times a request that failed is asked
-	// again in place, of the last account or member left, before its
-	// error goes to the agent (#10287, HeavenZhi on X). Unset is magpie's
-	// own: twice for a busy vendor, three times for a 429. A provider's
-	// own (provider.RetryCount) wins over it. However many, a 429 waits
-	// at least magpie's own pause and its Retry-After, and a refusal for
-	// what the request says is never asked again.
-	RetryCount *int `json:"retryCount,omitempty"`
-	// RetryCodes are the statuses asked again, in place and of the next
-	// account or member, as ParseCodes reads them ("429, 500-599"); any
-	// other goes to the agent. "" leaves it to magpie (retryable).
-	RetryCodes string `json:"retryCodes,omitempty"`
-	// PassCodes are statuses that go to the agent at once, never asked
-	// again, of this one or another: over RetryCodes and magpie's own.
-	PassCodes string `json:"passCodes,omitempty"`
-	// NoAccountDiscovery leaves every agent's sign-in unread (#1535,
-	// MaxHaiCom): no credential file, Keychain item or agent CLI is asked
-	// who is signed in, and no subscription is offered; API-key providers
-	// work as before (see AccountDiscoveryOff, provider/discovery.go). Off,
-	// as by default, subscriptions are found as ever. This computer's own
-	// (KeepOwn), set only by its own switch or `magpie accounts discovery`.
-	NoAccountDiscovery bool `json:"noAccountDiscovery,omitempty"`
 	// SignInLinkOnly keeps an account's sign-in page out of the default
 	// browser: the window (and the command line) shows its link to copy
 	// into a browser the user picks, a separate or fingerprint browser
@@ -506,12 +403,6 @@ type Settings struct {
 	// than 5): from 1 to ImageTimeoutMost, 0 for ImageTimeoutDefault.
 	// ImageWait reads it.
 	ImageTimeout int `json:"-"`
-	// BusyLoad puts a model whose plugin reports it busier than this
-	// percent behind the others it could go to (plugin.ModelLoad,
-	// axelburks on Discord): from 1 to BusyLoadMost-1, past 100 for a
-	// vendor that queues, 0 for off. A model with no
-	// load reported, or one older than plugin.LoadFresh, keeps its place.
-	BusyLoad int `json:"busyLoad,omitempty"`
 	// TrayUsages are the subscriptions and plans whose windows are shown
 	// beside the tray icon, in the order shown, each by its provider and
 	// account ("claude|a@b.c"), or a key's fingerprint on the card of one
@@ -554,14 +445,6 @@ type Settings struct {
 	// again" sets it, and Settings › General › Ask before quitting turns
 	// it back off (zhujiu on Discord).
 	QuitNoAsk bool `json:"quitNoAsk,omitempty"`
-	// KeepAwake keeps this computer from going to sleep by itself while
-	// agents work through the gateway and for a while after (xiao_wang24004
-	// on X; internal/awake). This computer's own (KeepOwn).
-	KeepAwake bool `json:"keepAwake,omitempty"`
-	// KeepAwakeDisplay keeps the display on too while KeepAwake holds the
-	// computer awake (#975, Hu9956: an agent recording the screen to check
-	// its work found it locked). This computer's own (KeepOwn).
-	KeepAwakeDisplay bool `json:"keepAwakeDisplay,omitempty"`
 	// GatewayMode is whether `magpie web` shows only what a gateway serving
 	// other machines needs (Player on Discord): "on", "off", or "" to
 	// decide by itself — on for `magpie web --gateway`, or with no agents
@@ -711,16 +594,6 @@ type Settings struct {
 	// none of them (Brian and cxzlw on Discord: 272K picked, a Remote
 	// magpie's GPT-6.1 Sol still compacted at 500K).
 	CompactAt int `json:"compactAt,omitempty"`
-	// ContextCap is the longest context window any model is told, in
-	// tokens, for every model that has no window of its own set by the user
-	// (a model's, or its provider's "*"): the one cap that replaces setting
-	// each model's (WJaunita45604 on X). 0 is no cap. It only lowers: a
-	// model whose window is shorter, or not known, is told what it was.
-	ContextCap int `json:"contextCap,omitempty"`
-	// ContextCapAll makes ContextCap hold a window the user set themselves
-	// too (a model's, or its provider's "*"): the shorter of the two is
-	// told. Off, the user's own window wins even when it is longer.
-	ContextCapAll bool `json:"contextCapAll,omitempty"`
 	// AgentCompacts is Long conversations of an agent's own, by its kind
 	// (CompactAgents), over CompactAt and FullContext for that agent alone
 	// (molianyin4227 on Discord: models differ, so one size for every
@@ -1047,13 +920,6 @@ type Settings struct {
 	// (weir2009 on X). Absent is OpenRouter's own choice
 	// (provider.SetModelUpstream).
 	ModelUpstreams map[string]string `json:"modelUpstreams,omitempty"`
-	// ModelProxies is the way out the user picked for one model, by
-	// "<provider id>/<model id>": "direct", "global" (the proxy above), a
-	// saved proxy ("@id") or an address, over the provider's own for that
-	// model's requests alone (rigentei on X: a vendor serving some models
-	// only in some regions). Absent is the provider's
-	// (provider.SetModelProxy).
-	ModelProxies map[string]string `json:"modelProxies,omitempty"`
 }
 
 // ModelPrice is the price of one model as the user states it. Each part is a
@@ -1160,16 +1026,6 @@ const (
 	SkillsAsWritten      = "no"
 	SkillsWereTranslated = "was"
 )
-
-// What a reply's model name says (ReplyModel): the model asked for is "".
-const (
-	ReplyAsked  = "asked" // read as ""
-	ReplyMember = "member"
-	ReplyVendor = "vendor"
-)
-
-// ReplyModels are ReplyModel's values besides its default "".
-var ReplyModels = []string{ReplyMember, ReplyVendor}
 
 // anArticle is the article a word takes where a message names it, so that an
 // input price is not "a input price".
@@ -1298,10 +1154,6 @@ func (s Settings) ResetInDays(until *time.Time, now time.Time) bool {
 	return left >= least && (most == 0 || left <= most)
 }
 
-// BusyLoadMost is past the highest BusyLoad: plugin.LoadMost, the most a
-// plugin's reported load is kept at, so a threshold at it moves nothing.
-const BusyLoadMost = 10000
-
 // Themes and Langs are the accepted values, in the order the UI offers them.
 var (
 	Themes     = []string{"system", "light", "dark"}
@@ -1400,24 +1252,6 @@ func CarryPerModel(in, cur *Settings) {
 // model with a larger one, unless FullContext: Codex's own for OpenAI's
 // models that can take more.
 const WorkingWindow = 272000
-
-// Capped is a model's window n under ContextCap: no longer than it, and
-// as it was when the cap is off, is longer than n, or n is not known (0).
-func (s Settings) Capped(n int) int {
-	if s.ContextCap > 0 && n > s.ContextCap {
-		return s.ContextCap
-	}
-	return n
-}
-
-// CappedOwn is a window n the user set themselves under ContextCap: as it
-// was unless ContextCapAll, then no longer than the cap.
-func (s Settings) CappedOwn(n int) int {
-	if s.ContextCapAll {
-		return s.Capped(n)
-	}
-	return n
-}
 
 // Working is the context window an agent is told for a model with one of
 // n tokens (see FullContext).
@@ -1575,16 +1409,11 @@ func (s *Settings) KeepOwn(cur Settings) {
 	s.UIFont, s.CodeFont = cur.UIFont, cur.CodeFont
 	s.Proxy, s.Port = cur.Proxy, cur.Port
 	s.OpenInTray = cur.OpenInTray
-	s.ProxyCustom, s.Proxies, s.ProxyNames = cur.ProxyCustom, cur.Proxies, cur.ProxyNames
-	s.PluginProxy, s.PluginProxyCustom = cur.PluginProxy, cur.PluginProxyCustom
-	s.SyncProxy, s.SyncProxyCustom = cur.SyncProxy, cur.SyncProxyCustom
-	s.KeepAwake, s.KeepAwakeDisplay = cur.KeepAwake, cur.KeepAwakeDisplay
 	s.TrayUsages, s.TrayUsage, s.TrayNoLogos, s.TrayNoBird, s.TrayNoCost = cur.TrayUsages, cur.TrayUsage, cur.TrayNoLogos, cur.TrayNoBird, cur.TrayNoCost
 	s.TrayWindows, s.TrayNoNumber = cur.TrayWindows, cur.TrayNoNumber
 	s.TrayNoActivity = cur.TrayNoActivity
 	s.GatewayMode = cur.GatewayMode
 	s.QuotaReads, s.ClaudeReads = cur.QuotaReads, cur.ClaudeReads
-	s.NoAccountDiscovery = cur.NoAccountDiscovery
 	s.LAN, s.AllowIPs = cur.LAN, cur.AllowIPs
 	s.HTTPS = cur.HTTPS
 	s.Tunnels, s.LocalKey = cur.Tunnels, cur.LocalKey
@@ -1685,13 +1514,21 @@ var fileMu sync.RWMutex
 // held second would be written over. Only set or read under fileMu.
 var writing bool
 
-// lockFile takes fileMu for a write, and returns what lets it go.
+// writeMu is held for a whole change of the file, from the read to the
+// write, by one magpie on the computer at a time. It is taken before
+// fileMu: a read here never waits for another magpie.
+var writeMu = filelock.Mutex{Path: func() string { return Path() + ".lock" }}
+
+// lockFile takes writeMu and fileMu for a write, and returns what lets
+// them go.
 func lockFile() (unlock func()) {
+	writeMu.Lock()
 	fileMu.Lock()
 	writing = true
 	return func() {
 		writing = false
 		fileMu.Unlock()
+		writeMu.Unlock()
 	}
 }
 
@@ -2015,6 +1852,9 @@ func DecodeStored(b []byte, s *Settings) error {
 	if err := json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &disk); err != nil {
 		return err
 	}
+	if s.Proxy != "direct" {
+		s.Proxy = ""
+	}
 	if disk.Hidden {
 		s.RequestArchiveLocal = false
 	}
@@ -2080,34 +1920,6 @@ func Parses() int64 { return parses.Load() }
 func validSettings(b []byte) bool {
 	var s Settings
 	return json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &s) == nil
-}
-
-// CheckProxy says whether p is a proxy setting magpie takes: "" (follow),
-// "direct", or an http://, https:// or socks5:// address (host:port
-// meaning http). The global Proxy and a provider's own are both checked
-// with it.
-func CheckProxy(p string) error {
-	p = strings.TrimSpace(p)
-	if p == "" || p == "direct" {
-		return nil
-	}
-	if IsProxyRef(p) {
-		// a saved proxy: one that is there now
-		return CheckProxyIn(p, Load().Proxies)
-	}
-	raw := p
-	if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
-	}
-	if IsSSHAddress(raw) {
-		// a login goes with it, which an address alone can't hold
-		return fmt.Errorf("an SSH server is added as a saved proxy: Settings › Network and sharing › Add proxy › SSH")
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || !slices.Contains([]string{"http", "https", "socks5", "socks5h"}, u.Scheme) {
-		return fmt.Errorf("proxy must look like http://127.0.0.1:7890 or socks5://127.0.0.1:1080")
-	}
-	return nil
 }
 
 // DefaultPort is the gateway's port unless Settings or MAGPIE_ADDR say
@@ -2405,9 +2217,6 @@ func (s *Settings) validate() error {
 	if !slices.Contains(Trays, s.Tray) {
 		return fmt.Errorf("tray must be one of %v, not %q", Trays, s.Tray)
 	}
-	if err := RetryRulesOK(s.RetryCount, s.RetryCodes, s.PassCodes); err != nil {
-		return err
-	}
 	for _, choice := range []*fonts.Face{s.UIFont, s.CodeFont} {
 		if err := fonts.Validate(choice); err != nil {
 			return err
@@ -2429,14 +2238,8 @@ func (s *Settings) validate() error {
 			return fmt.Errorf("%s's warm-up time of day must look like 06:00 or be off, not %q", user, at)
 		}
 	}
-	if s.BusyLoad < 0 || s.BusyLoad >= BusyLoadMost {
-		return fmt.Errorf("busy models go last over a load from 1 to %d%%, or 0 for off, not %d", BusyLoadMost-1, s.BusyLoad)
-	}
 	if s.CardColumns < 0 || s.CardColumns > MaxCardColumns {
 		return fmt.Errorf("the allowance cards stand in 1 to %d columns, or 0 for as many as fit, not %d", MaxCardColumns, s.CardColumns)
-	}
-	if s.ReplyModel != "" && !slices.Contains(ReplyModels, s.ReplyModel) {
-		return fmt.Errorf("a reply's model names %q (the model asked for), %q or %q, not %q", ReplyAsked, ReplyMember, ReplyVendor, s.ReplyModel)
 	}
 	if s.QuotaReads != "" && s.QuotaReads != "asked" {
 		return fmt.Errorf(`allowances are read "" (whenever MegaPie needs them) or "asked" (only when asked), not %q`, s.QuotaReads)
@@ -2450,30 +2253,8 @@ func (s *Settings) validate() error {
 	if !slices.Contains(TextSizes, s.TextSize) {
 		return fmt.Errorf("text size must be one of %v percent, not %d", TextSizes, s.TextSize)
 	}
-	if err := checkProxies(s.Proxies); err != nil {
-		return err
-	}
-	s.ProxyNames = rememberProxyNames(s.ProxyNames, s.Proxies)
-	s.Proxy = strings.TrimSpace(s.Proxy)
-	if err := CheckProxyIn(s.Proxy, s.Proxies); err != nil {
-		return err
-	}
-	if s.Proxy != "" && s.Proxy != "direct" && !IsProxyRef(s.Proxy) {
-		s.ProxyCustom = s.Proxy
-	}
-	s.PluginProxy = strings.TrimSpace(s.PluginProxy)
-	if err := CheckProxyIn(s.PluginProxy, s.Proxies); err != nil {
-		return fmt.Errorf("plugin downloads: %w", err)
-	}
-	if s.PluginProxy != "" && s.PluginProxy != "direct" && !IsProxyRef(s.PluginProxy) {
-		s.PluginProxyCustom = s.PluginProxy
-	}
-	s.SyncProxy = strings.TrimSpace(s.SyncProxy)
-	if err := CheckProxyIn(s.SyncProxy, s.Proxies); err != nil {
-		return fmt.Errorf("sync and backup: %w", err)
-	}
-	if s.SyncProxy != "" && s.SyncProxy != "direct" && !IsProxyRef(s.SyncProxy) {
-		s.SyncProxyCustom = s.SyncProxy
+	if s.Proxy != "" && s.Proxy != "direct" {
+		return errors.New("proxy must be empty (follow system) or direct")
 	}
 	s.CodexServiceTier = strings.TrimSpace(s.CodexServiceTier)
 	if !slices.Contains(CodexServiceTiers, s.CodexServiceTier) {
@@ -2656,9 +2437,6 @@ func (s Settings) normal() Settings {
 	s.ClaudeWarmAt = ""
 	if len(s.ClaudeWarmAts) > 0 {
 		s.ClaudeWarmAt = s.ClaudeWarmAts[0]
-	}
-	if s.ReplyModel == ReplyAsked {
-		s.ReplyModel = ""
 	}
 	s.ClaudeWarmAtOf = normalWarmAtOf(s.ClaudeWarmAtOf)
 	// the zones the times were typed in, of the times still set

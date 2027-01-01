@@ -18,8 +18,7 @@ const claudeFastBeta = "fast-mode-2026-02-01"
 // cursorModelID). A client's own ask for Ultrafast, faster than priority,
 // is kept: sent fast, it isn't sent slower than it asked (#1784,
 // zhenghaowen0967: OMP with fastPicks asked Ultrafast and went as
-// priority). An account that doesn't offer it is asked for priority in
-// its place, as any is (tierMate).
+// priority).
 func withFast(proto provider.Protocol, body []byte) []byte {
 	switch proto {
 	case provider.Chat, provider.Responses:
@@ -72,14 +71,6 @@ func isOwnFast(ctx context.Context) bool {
 func extraUltra(p provider.Provider) bool {
 	tier, _ := p.ExtraTier()
 	return tier == "ultrafast"
-}
-
-// chatNoUltra reports whether a Chat Completions request goes to p on
-// OpenAI's own API, which answers service_tier "ultrafast" there with 400
-// "Invalid service_tier argument" (11-18), on every model; its Responses
-// take it (provider.OpenAIUltra).
-func chatNoUltra(p provider.Provider) bool {
-	return p.Chat != "" && provider.HostOf(p.Chat) == "api.openai.com"
 }
 
 // ultraKey marks a try of a pick sent Ultrafast (#1954) from an agent on

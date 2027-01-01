@@ -32,9 +32,9 @@ const names = { en: "English", zh: "简体中文" };
 const appearance = { en: "Appearance", zh: "外观" };
 const system = { en: "System", zh: "跟随系统" };
 // the rows whose name says enough, found by the control they hold
-const bare = ["#themeSegs", "#colorblindSegs", "#reduceMotionSegs", "#birdSegs", "#savingsSegs", "#langPick", "#textSizeSegs", "#traySegs", "#plainNamesSegs", "#loginSegs"];
+const bare = ["#themeSegs", "#colorblindSegs", "#reduceMotionSegs", "#birdSegs", "#contrastSegs", "#langPick", "#textSizeSegs", "#traySegs", "#plainNamesSegs", "#loginSegs"];
 // the rows that keep a line, one each
-const kept = ["#keepAwakeSegs", "#gatewayPauseSegs", "#quitAskSegs"];
+const kept = ["#gatewayPauseSegs", "#quitAskSegs"];
 
 function serve(lang, posted, st) {
   const settings = () => ({ lang, theme: "light", searchVendors: [], searchAPIs: [], ...st });
@@ -73,11 +73,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.addInitScript(() => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }));
-      const posted = [], st = { gatewayPaused: true };
+      const posted = [], st = { gatewayPaused: true, keepAwake: true, keepAwakeDisplay: true };
       await page.route("**/*", serve(lang, posted, st));
       await watchSettingsReads(page);
       await page.goto("http://magpie.test/?view=settings&tab=general");
       await settingsDrawn(page);
+      assert.equal(await page.locator("#keepAwakeRow, #keepAwakeSegs").count(), 0);
       await page.locator("#langPick span").waitFor();
 
       const rows = await page.evaluate(([bare, kept]) => {
@@ -157,6 +158,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const ib = await item.boundingBox();
       await page.mouse.click(ib.x + ib.width / 2, ib.y + ib.height / 2);
       for (let i = 0; i < 50 && posted.at(-1)?.lang !== to; i++) await page.waitForTimeout(50);
+      for (const key of ["keepAwake", "keepAwakeDisplay"]) assert.equal(Object.hasOwn(posted.at(-1), key), false, key);
       assert.equal(posted.at(-1)?.lang, to, `posted ${JSON.stringify(posted)}`);
       await page.waitForFunction(([n]) => document.querySelector("#langPick")?.textContent === n, [names[to]]);
       const head = page.locator("#setPage-general .row .name").first();

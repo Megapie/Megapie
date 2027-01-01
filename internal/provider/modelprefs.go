@@ -659,9 +659,6 @@ type ModelPref struct {
 	// Upstream is the provider at OpenRouter the model is sent to, as
 	// SetModelUpstream takes it: "" for OpenRouter's own choice
 	Upstream *string `json:"upstream,omitempty"`
-	// Proxy is the model's own way out, as SetModelProxy takes it: "" for
-	// the provider's
-	Proxy *string `json:"proxy,omitempty"`
 }
 
 // SetModelPrefs makes the changes to a provider's models, by model id, as
@@ -768,11 +765,6 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 				}
 			}
 			// nor is its proxy, read for each request (modelproxy.go)
-			if m.Proxy != nil {
-				if _, err := setModelProxy(ref, *m.Proxy); err != nil {
-					return err
-				}
-			}
 			// nor is what a model makes: its chat list stays as it was,
 			// and the gateway reads it for each request (#1399)
 			if m.Kind != nil {

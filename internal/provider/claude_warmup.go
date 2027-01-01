@@ -36,7 +36,6 @@ func warmClaudeLogin(send func(ctx context.Context, configDir string) error) fun
 			return fmt.Errorf("Claude warm-up requires an available 5-hour allowance")
 		}
 		// the account's own proxy, which send's Claude Code runs with too
-		ctx = ViaLogin(ctx, "claude", user)
 		ctx, heard := withWarmHeard(ctx)
 		ls := Logins("claude")
 		i := slices.IndexFunc(ls, func(l Login) bool { return strings.EqualFold(l.User, user) })

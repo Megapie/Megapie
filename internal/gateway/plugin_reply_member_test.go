@@ -13,14 +13,9 @@ import (
 
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
-// Settings' replyModel member names the routing group's member that
-// answered when a plugin serves it, to Claude Code too, on Chat and on
-// Messages, streamed or whole (ZoeCats on Discord, after v0.1.2760: with
-// member picked their Claude Code still read the group's name).
 func TestPluginReplyNamesMember(t *testing.T) {
 	bun := testenv.Bun(t)
 	fresh(t)
@@ -67,36 +62,31 @@ func TestPluginReplyNamesMember(t *testing.T) {
 	if _, err := plugin.Providers(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, g := range []provider.Group{
-		{Name: "chat", Routing: provider.Ordered, Members: []string{"fakeco/fake-1"}},
-		{Name: "claude", Routing: provider.Ordered, Members: []string{"fakeco/fake-claude"}},
-	} {
-		if err := provider.SaveGroup(g); err != nil {
-			t.Fatal(err)
-		}
+	if err := provider.Save(provider.Provider{ID: "second", Name: "Second", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"fake-1", "fake-claude"}}); err != nil {
+		t.Fatal(err)
 	}
+	orderedTestGroup(t, "fake-1", "fakeco/fake-1", "second/fake-1")
+	orderedTestGroup(t, "fake-claude", "fakeco/fake-claude", "second/fake-claude")
 
 	s := New()
 	for _, c := range []struct {
 		name, reply, path, body, want string
 	}{
-		{"chat, member", "member", "/v1/chat/completions", `{"model":"group/chat","messages":[{"role":"user","content":"hello"}]`, "fakeco/fake-1"},
-		{"messages, member", "member", "/v1/messages", `{"model":"group/claude","max_tokens":100,"messages":[{"role":"user","content":"hello"}]`, "fakeco/fake-claude"},
-		{"chat, asked", "", "/v1/chat/completions", `{"model":"group/chat","messages":[{"role":"user","content":"hello"}]`, "group/chat"},
-		{"messages, asked", "", "/v1/messages", `{"model":"group/claude","max_tokens":100,"messages":[{"role":"user","content":"hello"}]`, "group/claude"},
+		{"chat, member", "member", "/v1/chat/completions", `{"model":"auto/fake-1","messages":[{"role":"user","content":"hello"}]`, "fakeco/fake-1"},
+		{"messages, member", "member", "/v1/messages", `{"model":"auto/fake-claude","max_tokens":100,"messages":[{"role":"user","content":"hello"}]`, "fakeco/fake-claude"},
+		{"chat, asked", "", "/v1/chat/completions", `{"model":"auto/fake-1","messages":[{"role":"user","content":"hello"}]`, "auto/fake-1"},
+		{"messages, asked", "", "/v1/messages", `{"model":"auto/fake-claude","max_tokens":100,"messages":[{"role":"user","content":"hello"}]`, "auto/fake-claude"},
 	} {
 		for _, stream := range []bool{false, true} {
 			for _, token := range []string{"", TokenFor("claude")} {
 				name := fmt.Sprintf("%s/stream %v/token %q", c.name, stream, token)
 				t.Run(name, func(t *testing.T) {
-					if err := settings.Save(settings.Settings{ReplyModel: c.reply}); err != nil {
-						t.Fatal(err)
-					}
 					body := c.body
 					if stream {
 						body += `,"stream":true`
 					}
 					req := httptest.NewRequest("POST", c.path, strings.NewReader(body+"}"))
+					req.Header.Set(responseModelHeader, c.reply)
 					if token != "" {
 						req.Header.Set("Authorization", "Bearer "+token)
 					}

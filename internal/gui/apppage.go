@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -315,11 +314,6 @@ func (p *appPage) change(in appPageChange) error {
 		return errors.Join(err, p.serve(old, false))
 	}
 	p.problem = nil
-	if old.Key != c.Key && old.Key != "" {
-		if err := dropPasskeysUnder(old.Key); err != nil {
-			log.Printf("browser access: the old key's passkeys can't be removed: %v", err)
-		}
-	}
 	return nil
 }
 

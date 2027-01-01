@@ -46,7 +46,11 @@ func TestSideMaxReachesCodex(t *testing.T) {
 	if err := catalog.SaveLive("codex", provider.CodexBase, []catalog.Model{{ID: "gpt-6-luna", Efforts: []string{"low", "medium", "high", "xhigh", "max"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if lv := ModelEfforts("codex/gpt-6-luna"); !slices.Contains(lv, "max") {
+	p, model, ok := provider.Resolve("codex/gpt-6-luna")
+	if !ok {
+		t.Fatal("missing codex model")
+	}
+	if lv := p.Efforts(model); !slices.Contains(lv, "max") {
 		t.Fatalf("gpt-6-luna's levels %q, which the row offers", lv)
 	}
 	s := New()
@@ -71,7 +75,7 @@ func TestSideMaxReachesCodex(t *testing.T) {
 	}
 	const plain = `{"model":"codex/gpt-6-luna","max_tokens":4096,"system":"s","messages":[{"role":"user","content":"u"}]}`
 	for _, want := range []string{"low", "medium", "high", "xhigh", "max"} {
-		q := ask(WithSideEffort([]byte(plain), "codex/gpt-6-luna", want))
+		q := ask(withFixedEffort(provider.Anthropic, []byte(plain), want))
 		if got := q.Get("reasoning.effort").String(); got != want {
 			t.Errorf("picked %s, the backend was sent %q: %s", want, got, q.Raw)
 		}

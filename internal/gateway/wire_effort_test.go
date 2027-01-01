@@ -97,10 +97,6 @@ func TestTranslatedEffortLoggedAsSent(t *testing.T) {
 	}
 }
 
-// A vendor's model on its Anthropic API that won't stop thinking (Z.ai's
-// GLM-5.3, #699) refuses the thinking off a Codex asking none is now sent
-// (#1636): asked again thinking at its least, as before, and from then on
-// asked so at once.
 func TestTranslatedThinkingOffRefused(t *testing.T) {
 	for i, refusal := range []string{
 		`GLM-5.3 always engages in thinking and cannot be disabled`,
@@ -137,27 +133,30 @@ func translatedThinkingOffRefused(t *testing.T, refusal string) {
 	}
 	setup(t, provider.Anthropic, f)
 	s := New()
-	for turn, want := range []string{"disabled,enabled", "enabled"} {
+	containsRefusal := func(b []byte, want string) bool {
+		var v struct{ Error struct{ Message string } }
+		return json.Unmarshal(b, &v) == nil && v.Error.Message == want
+	}
+	var wantMsg string
+	if err := json.Unmarshal([]byte(`"`+refusal+`"`), &wantMsg); err != nil {
+		t.Fatal(err)
+	}
+	for turn := range 2 {
 		sent = nil
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"m1","stream":true,"input":"hi","reasoning":{"effort":"none"}}`)))
-		if rec.Code != 200 {
+		if rec.Code != 400 || !containsRefusal(rec.Body.Bytes(), wantMsg) {
 			t.Fatalf("turn %d: %d %s", turn+1, rec.Code, rec.Body)
 		}
-		if strings.Join(sent, ",") != want {
-			t.Errorf("turn %d: thinking sent %v, want %s", turn+1, sent, want)
+		if strings.Join(sent, ",") != "disabled" {
+			t.Errorf("turn %d: thinking sent %v, want %s", turn+1, sent, "disabled")
 		}
-		if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Effort != "low" {
-			t.Errorf("turn %d: tries %+v, want it logged at low", turn+1, r.Tries)
+		if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Effort != "none" || r.Tries[0].Status != 400 {
+			t.Errorf("turn %d: tries %+v, want it logged at none", turn+1, r.Tries)
 		}
 	}
 }
 
-// Kimi Code's K3.1 Pro refuses reasoning off on its Chat endpoint too, in
-// the words its Messages endpoint uses (#3739), with no levels named. A
-// Chat client's reasoning_effort none, relayed, and a Responses client's
-// effort none, translated to Chat, are asked again at the model's lowest,
-// and at it from the start after that; another 400 goes back as it came.
 func TestKimiChatThinkingOffRefused(t *testing.T) {
 	const refusal = `{"error":{"message":"Kimi Code (China): K3.1 Pro does not support disabled thinking mode. Please enable thinking and try again, or choose another model.","type":"invalid_request_error"}}`
 	for _, c := range []struct{ name, path, body string }{
@@ -185,15 +184,15 @@ func TestKimiChatThinkingOffRefused(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := New()
-			for turn, want := range []string{"none,low", "low"} {
+			for turn := range 2 {
 				sent = nil
 				rec := httptest.NewRecorder()
 				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", c.path, strings.NewReader(c.body)))
-				if rec.Code != 200 {
+				if rec.Code != 400 || !strings.Contains(rec.Body.String(), "K3.1 Pro does not support disabled thinking") {
 					t.Fatalf("turn %d: %d %s", turn+1, rec.Code, rec.Body)
 				}
-				if strings.Join(sent, ",") != want {
-					t.Errorf("turn %d: reasoning_effort sent %v, want %s", turn+1, sent, want)
+				if strings.Join(sent, ",") != "none" {
+					t.Errorf("turn %d: reasoning_effort sent %v, want %s", turn+1, sent, "none")
 				}
 			}
 			f.refuse = func([]byte) (int, string) {
@@ -202,7 +201,7 @@ func TestKimiChatThinkingOffRefused(t *testing.T) {
 			f.calls = 0
 			rec := httptest.NewRecorder()
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", c.path, strings.NewReader(c.body)))
-			if rec.Code != 400 || f.calls != 1 {
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "max_tokens is too large") || f.calls != 1 {
 				t.Errorf("another 400: %d after %d calls", rec.Code, f.calls)
 			}
 		})

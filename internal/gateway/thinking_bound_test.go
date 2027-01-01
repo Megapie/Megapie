@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -110,39 +111,27 @@ func signatures(body string) []string {
 	return out
 }
 
-func TestBoundRefusalRead(t *testing.T) {
-	if !boundRefusal.MatchString(boundRefusalText) {
-		t.Error("ferock's refusal isn't read as a bound thinking block")
+func checkRefusedConversation(t *testing.T, s *Server, up *boundClaude, body, detail string) {
+	t.Helper()
+	before := len(up.sent())
+	code, out := postTo(t, s, "/v1/messages", body)
+	checkReply(t, code, out, 400, detail)
+	sent := up.sent()
+	if len(sent) != before+1 {
+		t.Fatalf("got %d sends, want 1", len(sent)-before)
 	}
-	for _, s := range []string{
-		"messages.1.content.0: Invalid `signature` in `thinking` block",
-		"messages.1.content.0: thinking block was not created in this conversation",
-		"messages.1.content.0: Invalid data in redacted_thinking block",
-	} {
-		if !boundRefusal.MatchString(s) {
-			t.Errorf("%q not read as a bound thinking block", s)
-		}
+	got, want := gjson.Get(sent[before], "messages").Value(), gjson.Get(body, "messages").Value()
+	if up.stream {
+		msgs := want.([]any)
+		last := msgs[len(msgs)-1].(map[string]any)["content"].([]any)
+		last[0].(map[string]any)["cache_control"] = map[string]any{"type": "ephemeral"}
 	}
-	for _, s := range []string{
-		// DeepSeek's (#1611) and a plain bad request: nothing to leave out
-		"The `content[].thinking` in the thinking mode must be passed back to the API",
-		"messages.1.content.0: Expected `thinking` or `redacted_thinking`, but found `tool_use`",
-		"prompt is too long",
-	} {
-		if boundRefusal.MatchString(s) {
-			t.Errorf("%q read as a bound thinking block", s)
-		}
-	}
-	if m := boundAt.FindStringSubmatch(boundRefusalText); m == nil || m[1] != "3" || m[2] != "20" {
-		t.Errorf("boundAt = %v, want message 3 block 20", m)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("changed messages: got %v, want %v", got, want)
 	}
 }
 
-// ferock on Discord: Claude refused message 3's block 20 as bound to
-// another conversation. magpie asks again without it and without the
-// thinking after it, keeps the blocks before it, and sends the next turn
-// so the first time.
-func TestBoundThinkingLeftOut(t *testing.T) {
+func TestBoundThinkingPreserved(t *testing.T) {
 	fresh(t)
 	up := &boundClaude{foreign: []string{"other-20"}, said: "messages.%d.content.%d: Invalid signature in thinking block. The block is bound to a different conversation. Remove the block, or set thinking.block_binding.prefix_mismatch_behavior to \"drop_block\"."}
 	srv := httptest.NewServer(up)
@@ -159,39 +148,12 @@ func TestBoundThinkingLeftOut(t *testing.T) {
 		}
 	}
 	s := New()
-	postProto(t, s, "/v1/messages", boundConversation("relay/claude-opus-5-5"))
-	sent := up.sent()
-	if len(sent) != 2 {
-		t.Fatalf("asked %d times, want once more after the refusal", len(sent))
+	for range 2 {
+		checkRefusedConversation(t, s, up, boundConversation("relay/claude-opus-5-5"), "messages.3.content.20: Invalid signature")
 	}
-	before := []string{"ok-a", "ok-0", "ok-2", "ok-4", "ok-6", "ok-8", "ok-10", "ok-12", "ok-14", "ok-16", "ok-18"}
-	if got := signatures(sent[1]); !slices.Equal(got, before) {
-		t.Errorf("asked again with %v, want the blocks before the refused one: %v", got, before)
-	}
-	// the rest of the conversation is as the agent wrote it
-	if n := len(gjson.Get(sent[1], "messages").Array()); n != 7 {
-		t.Errorf("%d messages, want 7", n)
-	}
-	if c := gjson.Get(sent[1], "messages.3.content"); len(c.Array()) != 21 || c.Get("20.type").String() != "tool_use" {
-		t.Errorf("message 3 = %s, want its blocks but the refused one", c.Raw)
-	}
-	if c := gjson.Get(sent[1], "messages.5.content"); len(c.Array()) != 1 || c.Get("0.id").String() != "t2" {
-		t.Errorf("message 5 = %s, want its tool call alone", c.Raw)
-	}
-
-	// the next turn: the provider gets it without them, at once
-	postProto(t, s, "/v1/messages", boundConversation("relay/claude-opus-5-5"))
-	if sent = up.sent(); len(sent) != 3 {
-		t.Fatalf("asked %d times more, want once", len(sent)-2)
-	}
-	if got := signatures(sent[2]); !slices.Equal(got, before) {
-		t.Errorf("next turn sent %v, want %v", got, before)
-	}
-
-	// another provider never refused them: it gets every block
 	postProto(t, s, "/v1/messages", boundConversation("relay2/claude-opus-5-5"))
 	if got := other.sent(); len(got) != 1 || len(signatures(got[0])) != 13 {
-		t.Errorf("another provider sent %d requests, signatures %v, want all 13 once", len(got), signatures(got[len(got)-1]))
+		t.Errorf("another provider sent %d requests, signatures %v, want all 13 once", len(got), got)
 	}
 }
 
@@ -230,27 +192,13 @@ func TestWithoutThinkingBlocks(t *testing.T) {
 	}
 }
 
-// The same through a plugin's fetch, as Command Code's plugin serves
-// Claude: the refusal it passes on is read, and the plugin is asked again
-// without the block.
-func TestPluginBoundThinkingLeftOut(t *testing.T) {
+func TestPluginBoundThinkingPreserved(t *testing.T) {
 	up := &boundClaude{foreign: []string{"other-20"}, stream: true, said: "messages.%d.content.%d: Invalid signature in thinking block. The block is bound to a different conversation."}
 	pid := besideFake(t, "commandcode", up)
-	postProto(t, New(), "/v1/messages", boundConversation(pid+"/fake-claude"))
-	sent := up.sent()
-	if len(sent) != 2 {
-		t.Fatalf("plugin asked %d times, want once more after the refusal", len(sent))
-	}
-	if got := signatures(sent[1]); len(got) != 11 || slices.Contains(got, "other-20") || slices.Contains(got, "later-5") {
-		t.Errorf("asked again with %v, want the 11 blocks before the refused one", got)
-	}
+	checkRefusedConversation(t, New(), up, boundConversation(pid+"/fake-claude"), "messages.3.content.20: Invalid signature")
 }
 
-// A Gemini-backed Anthropic-compatible relay returns 400 "Invalid thought
-// signature." (without a messages.<m>.content.<b> path) when history holds a
-// foreign thinking block from another model family (#10564). forward leaves
-// out the refused thinking blocks, retries, and remembers them on later turns.
-func TestThoughtSignatureRefusalLeavesOutThinking(t *testing.T) {
+func TestThoughtSignatureRefusalPreservesThinking(t *testing.T) {
 	fresh(t)
 	up := &boundClaude{
 		foreign: []string{"0123456789abcdef0123456789abcdef"},
@@ -290,31 +238,12 @@ func TestThoughtSignatureRefusalLeavesOutThinking(t *testing.T) {
 	}
 	body := string(raw)
 
-	postProto(t, s, "/v1/messages", body)
-	sent := up.sent()
-	if len(sent) != 2 {
-		t.Fatalf("upstream asked %d times, want 2 (refusal then retry without foreign thinking)", len(sent))
-	}
-	if got := signatures(sent[1]); len(got) != 0 {
-		t.Errorf("retry still carried thinking signatures %v, want none", got)
-	}
-	if got := gjson.Get(sent[1], "messages.1.content.0.text").String(); got != "6" {
-		t.Errorf("retry assistant text = %q, want %q", got, "6")
-	}
-
-	// Next turn remembers the refused signature and succeeds on the first try.
-	postProto(t, s, "/v1/messages", body)
-	if sent = up.sent(); len(sent) != 3 {
-		t.Fatalf("second turn asked %d total times, want 3 (no repeat 400)", len(sent))
+	for range 2 {
+		checkRefusedConversation(t, s, up, body, "Invalid thought signature.")
 	}
 }
 
-// On a single Anthropic-compatible relay serving both Gemini and DeepSeek
-// (#10564), a thought-signature refusal from relay/gemini-model is remembered
-// for gemini-model alone: switching back to relay/deepseek-model still sends
-// DeepSeek's own thinking block. JSON-escaped refusal text (\uXXXX) is
-// matched the same way.
-func TestThoughtSignatureRefusalScopedPerModelOnSharedRelay(t *testing.T) {
+func TestThoughtSignatureRefusalPreservesMessagesOnSharedRelay(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	var seen []struct {
@@ -374,28 +303,22 @@ func TestThoughtSignatureRefusalScopedPerModelOnSharedRelay(t *testing.T) {
 		return string(raw)
 	}
 
-	// Gemini refuses DeepSeek's thinking block, then succeeds on retry without it.
-	postProto(t, s, "/v1/messages", reqFor("relay/gemini-model"))
-	// Next Gemini turn leaves it out on the first try.
-	postProto(t, s, "/v1/messages", reqFor("relay/gemini-model"))
-	// Switching back to DeepSeek on the SAME relay keeps DeepSeek's own thinking block.
+	for range 2 {
+		code, out := postTo(t, s, "/v1/messages", reqFor("relay/gemini-model"))
+		if code != 400 || gjson.Get(out, "error.message").String() != "Invalid thought signature." {
+			t.Fatalf("got %d %s", code, out)
+		}
+	}
 	postProto(t, s, "/v1/messages", reqFor("relay/deepseek-model"))
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != 4 {
-		t.Fatalf("upstream saw %d requests, want 4: %+v", len(seen), seen)
+	if len(seen) != 3 {
+		t.Fatalf("got %d sends, want 3: %+v", len(seen), seen)
 	}
-	if seen[0].model != "gemini-model" || !slices.Equal(seen[0].sigs, []string{"ds-sig-1"}) {
-		t.Errorf("req 0 = %+v, want gemini-model with ds-sig-1", seen[0])
-	}
-	if seen[1].model != "gemini-model" || len(seen[1].sigs) != 0 {
-		t.Errorf("req 1 = %+v, want gemini-model retry without thinking", seen[1])
-	}
-	if seen[2].model != "gemini-model" || len(seen[2].sigs) != 0 {
-		t.Errorf("req 2 = %+v, want second gemini-model turn without thinking on first try", seen[2])
-	}
-	if seen[3].model != "deepseek-model" || !slices.Equal(seen[3].sigs, []string{"ds-sig-1"}) {
-		t.Errorf("req 3 = %+v, want deepseek-model on same relay to keep ds-sig-1", seen[3])
+	for i, model := range []string{"gemini-model", "gemini-model", "deepseek-model"} {
+		if seen[i].model != model || !slices.Equal(seen[i].sigs, []string{"ds-sig-1"}) {
+			t.Errorf("request %d=%+v, want %s with ds-sig-1", i, seen[i], model)
+		}
 	}
 }

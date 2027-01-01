@@ -38,10 +38,7 @@ func TestChatThoughtOnlyStopPassthroughStreamFails(t *testing.T) {
 	}
 }
 
-// Passthrough Chat non-streaming: a whole JSON reply with only
-// message.reasoning_content, usage and finish_reason "stop" returns 502 empty
-// reply and fails over to the next group member (#7446).
-func TestChatThoughtOnlyStopPassthroughWholeFailsOver(t *testing.T) {
+func TestChatThoughtOnlyStopPassthroughWholeReportsEmpty(t *testing.T) {
 	fresh(t)
 	wholeThought := `{"id":"r1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"plan to call tool"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":280,"total_tokens":780}}`
 	wholeB := `{"id":"r2","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"from b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":500,"completion_tokens":4,"total_tokens":504}}`
@@ -51,15 +48,12 @@ func TestChatThoughtOnlyStopPassthroughWholeFailsOver(t *testing.T) {
 	threeGroup(t, a, b, c)
 
 	code, body := postAs(t, New(), "", `{"model":"auto/m","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || a.n != 1 || b.n != 1 {
+	if code != 502 || a.n != 1 || b.n != 0 || c.n != 0 || !strings.Contains(body, emptyReply) || strings.Contains(body, "from b") {
 		t.Fatalf("code=%d a=%d b=%d body=%s", code, a.n, b.n, body)
 	}
 }
 
-// Translated streaming (/v1/messages -> Chat upstream): reasoning + usage +
-// finish_reason "stop" retries in place once; if the retry answers, the client
-// receives the answer seamlessly (#7446).
-func TestChatThoughtOnlyStopTranslatedStreamRetriesInPlace(t *testing.T) {
+func TestChatThoughtOnlyStopTranslatedStreamEndsWithError(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{
 		{200, "text/event-stream", chatThoughtStop},
@@ -72,15 +66,12 @@ func TestChatThoughtOnlyStopTranslatedStreamRetriesInPlace(t *testing.T) {
 	w := httptest.NewRecorder()
 	New().Handler().ServeHTTP(w, req)
 	body := w.Body.String()
-	if w.Code != 200 || a.n != 2 || !strings.Contains(body, "from b") {
+	if w.Code != 200 || a.n != 1 || !strings.Contains(body, emptyReply) || strings.Contains(body, "from b") || strings.Count(body, "event: error") != 1 || strings.Contains(body, "event: message_stop") {
 		t.Fatalf("code=%d a.n=%d body=%s", w.Code, a.n, body)
 	}
 }
 
-// Translated streaming (/v1/messages -> Chat upstream) inside a routing group:
-// when member a keeps returning reasoning-only stops, the try fails as an
-// empty reply and the next member answers (#7446).
-func TestChatThoughtOnlyStopTranslatedStreamFailsOver(t *testing.T) {
+func TestChatThoughtOnlyStopTranslatedStreamKeepsFirstAccount(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{
 		{200, "text/event-stream", chatThoughtStop},
@@ -96,15 +87,12 @@ func TestChatThoughtOnlyStopTranslatedStreamFailsOver(t *testing.T) {
 	w := httptest.NewRecorder()
 	New().Handler().ServeHTTP(w, req)
 	body := w.Body.String()
-	if w.Code != 200 || b.n != 1 || !strings.Contains(body, "from b") {
+	if w.Code != 200 || a.n != 1 || !strings.Contains(body, emptyReply) || strings.Contains(body, "from b") || strings.Count(body, "event: error") != 1 || strings.Contains(body, "event: message_stop") || b.n != 0 || c.n != 0 {
 		t.Fatalf("code=%d a.n=%d b.n=%d body=%s", w.Code, a.n, b.n, body)
 	}
 }
 
-// Translated non-streaming (/v1/messages stream:false -> Chat upstream):
-// reasoning + usage + finish_reason "stop" returns 502 empty reply and fails
-// over to the next group member (#7446).
-func TestChatThoughtOnlyStopTranslatedWholeFailsOver(t *testing.T) {
+func TestChatThoughtOnlyStopTranslatedWholeReportsEmpty(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", chatThoughtStop}}}
 	b := &scripted{replies: []reply{{200, "text/event-stream", chatFromB}}}
@@ -116,7 +104,7 @@ func TestChatThoughtOnlyStopTranslatedWholeFailsOver(t *testing.T) {
 	w := httptest.NewRecorder()
 	New().Handler().ServeHTTP(w, req)
 	body := w.Body.String()
-	if w.Code != 200 || a.n != 1 || b.n != 1 || !strings.Contains(body, "from b") {
+	if w.Code != 502 || a.n != 1 || b.n != 0 || c.n != 0 || !strings.Contains(body, emptyReply) || strings.Contains(body, "from b") {
 		t.Fatalf("code=%d a.n=%d b.n=%d body=%s", w.Code, a.n, b.n, body)
 	}
 }

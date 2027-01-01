@@ -222,7 +222,6 @@ func pluginLoginQuota(ctx context.Context, l Login) SubscriptionQuota {
 	// sets it for its own reads, and a refresh of agy-tui's or agy-cli's
 	// card (agyTUICardFetches, agyAskedCard) and Switch automatically's
 	// read come here with the provider's alone (#10413)
-	ctx = ViaLogin(ctx, PluginID(pp.ID), l.User)
 	asked := readWhenAsked(pp.ID) && isAgyAsked(ctx)
 	autoOnly := pp.ID == agyCLIID && isAgyAutoReadCtx(ctx)
 	if usageWithheld[pp.ID] && !isAgySwitchReading(ctx) && !autoOnly && !asked {
@@ -517,7 +516,7 @@ func bareID(id string) (string, bool) {
 // pluginUsageFetches are a card's fetch for each plugin account that
 // tells its allowance, but those placed already where their built-in's
 // cards were.
-func pluginUsageFetches(via func(string) context.Context, hidden, placed map[string]bool) []cardFetch {
+func pluginUsageFetches(ctx context.Context, hidden, placed map[string]bool) []cardFetch {
 	var out []cardFetch
 	for _, pp := range plugin.Cached() {
 		id := PluginID(pp.ID)
@@ -528,16 +527,16 @@ func pluginUsageFetches(via func(string) context.Context, hidden, placed map[str
 		if len(ls) == 0 {
 			continue
 		}
-		out = append(out, perLogin(via(id), ls, pluginCardFace(pp))...)
+		out = append(out, perLogin(ctx, ls, pluginCardFace(pp))...)
 	}
 	return out
 }
 
 // pluginUsageFetchesOf are the cards of the plugin provider id.
-func pluginUsageFetchesOf(via func(string) context.Context, id string) []cardFetch {
+func pluginUsageFetchesOf(ctx context.Context, id string) []cardFetch {
 	for _, pp := range plugin.Cached() {
 		if pp.ID == id {
-			return perLogin(via(id), pluginUsageLogins(pp), pluginCardFace(pp))
+			return perLogin(ctx, pluginUsageLogins(pp), pluginCardFace(pp))
 		}
 	}
 	return nil

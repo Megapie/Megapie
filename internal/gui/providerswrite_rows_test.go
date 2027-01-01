@@ -14,7 +14,7 @@ const rowsWriteAllocEnv = "MAGPIE_TEST_ROWS_WRITE_ALLOC"
 // Writing the Providers page's answer took what is kept of it
 // (keptProviders) with every row still in it, a copy of each
 // providerJSON, and threw the copy away at once: rows are encoded one by
-// one below it. Each row kept without its proxy or headers was copied
+// one below it. Each row kept without its headers was copied
 // again, to the heap, for the kept copy's encoder. The rows are taken out
 // first now, and one copy serves every such row.
 func TestProvidersWriteCopiesNoRow(t *testing.T) {
@@ -39,7 +39,7 @@ func rowsWriteAllocChild() int {
 	for i := range n {
 		p := providerJSON{ID: fmt.Sprintf("p%d", i), Name: "R", Chat: "https://a.example/v1"}
 		if i%2 == 0 {
-			p.Proxy = "socks5://127.0.0.1:1080" // kept without it: a row of its own for the kept copy
+			p.Headers = map[string]string{"X-Key": "k"} // kept without it: a row of its own for the kept copy
 		}
 		s.Providers = append(s.Providers, p)
 	}

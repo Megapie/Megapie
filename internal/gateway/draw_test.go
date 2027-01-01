@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,12 +190,14 @@ func TestDrawCappedSaysWhenItIsBack(t *testing.T) {
 }
 
 func TestVendorFailureIsSaid(t *testing.T) {
-	s, _ := easeled(t)
+	s, e := easeled(t)
 	p, _ := provider.Find("art")
 	p.Key = "wrong"
-	provider.Save(*p)
+	if err := provider.Save(*p); err != nil {
+		t.Fatal(err)
+	}
 	code, _, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"art/gpt-image-1","prompt":"a MegaPie"}`)
-	if code != 401 || !strings.Contains(raw, "401") {
+	if code != 401 || raw != "" || len(e.got("/v1/images/generations")) != 1 {
 		t.Fatalf("%d %s", code, raw)
 	}
 }
@@ -251,8 +254,9 @@ func TestMarkedImageModelDrawsAtTheImagesAPI(t *testing.T) {
 		t.Fatalf("asked on chat first: %v", got)
 	}
 
-	// a relay with chat completions alone: the 404 sends it there
+	var calls atomic.Int32
 	chat := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		if r.URL.Path != "/v1/chat/completions" {
 			w.WriteHeader(404)
 			io.WriteString(w, `{"error":{"message":"not found"}}`)
@@ -269,7 +273,7 @@ func TestMarkedImageModelDrawsAtTheImagesAPI(t *testing.T) {
 	if err := providertest.SetModelKind("talk/painter-x", provider.KindImage); err != nil {
 		t.Fatal(err)
 	}
-	if code, a, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"talk/painter-x","prompt":"a MegaPie"}`); code != 200 || len(a.Data) != 1 {
+	if code, a, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"talk/painter-x","prompt":"a MegaPie"}`); code != 404 || raw != `{"error":{"message":"not found"}}` || len(a.Data) != 0 || calls.Load() != 1 {
 		t.Fatalf("chat-only relay: %d %s", code, raw)
 	}
 }
@@ -514,7 +518,6 @@ func TestCodexAccountDraws(t *testing.T) {
 	}
 }
 
-// Explain the account's 403 for the image model Codex requested (#545).
 func TestCodexDrawRefused(t *testing.T) {
 	codexSignedIn(t)
 	var models []string
@@ -531,7 +534,7 @@ func TestCodexDrawRefused(t *testing.T) {
 	provider.CodexBase = up.URL + "/backend-api/codex"
 	defer func() { provider.CodexBase = was }()
 	code, _, raw := postImages(t, New(), "/v1/images/generations", "application/json", `{"model":"codex/gpt-image-2","prompt":"a MegaPie"}`)
-	if code != 403 || !strings.Contains(raw, "Forbidden") || !strings.Contains(raw, "plan or workspace may not draw") {
+	if code != 403 || raw != `{"detail":"Forbidden"}` {
 		t.Fatalf("%d %s", code, raw)
 	}
 	if len(models) != 1 || models[0] != "gpt-image-2" {
@@ -539,11 +542,7 @@ func TestCodexDrawRefused(t *testing.T) {
 	}
 }
 
-// A ChatGPT account whose plan won't draw (chatgpt.com: 403
-// {"detail":"Forbidden"}) hands the drawing to the next account on, as a
-// Plus account further down draws it (#545); the one refused doesn't rest
-// for text over it, and the next drawing asks it first again.
-func TestCodexDrawMovesToNextAccount(t *testing.T) {
+func TestCodexDrawForbiddenDoesNotSwitchAccount(t *testing.T) {
 	codexSignedIn(t, "plus@example.com")
 	var mu sync.Mutex
 	var tried []string
@@ -566,11 +565,11 @@ func TestCodexDrawMovesToNextAccount(t *testing.T) {
 	defer func() { provider.CodexBase = was }()
 	s := New()
 	code, a, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"codex/gpt-image-2","prompt":"a MegaPie"}`)
-	if code != 200 || len(a.Data) != 1 {
+	if code != 403 || raw != `{"detail":"Forbidden"}` || len(a.Data) != 0 {
 		t.Fatalf("%d %s", code, raw)
 	}
 	mu.Lock()
-	if strings.Join(tried, ",") != "acct-1,acct-2" {
+	if strings.Join(tried, ",") != "acct-1" {
 		t.Fatalf("tried %v", tried)
 	}
 	tried = nil
@@ -582,12 +581,12 @@ func TestCodexDrawMovesToNextAccount(t *testing.T) {
 		t.Fatalf("%d accounts rest after a drawing was refused", rests)
 	}
 	code, a, raw = postImages(t, s, "/v1/images/generations", "application/json", `{"model":"codex/gpt-image-2","prompt":"a MegaPie"}`)
-	if code != 200 || len(a.Data) != 1 {
+	if code != 403 || raw != `{"detail":"Forbidden"}` || len(a.Data) != 0 {
 		t.Fatalf("second drawing: %d %s", code, raw)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if strings.Join(tried, ",") != "acct-1,acct-2" {
+	if strings.Join(tried, ",") != "acct-1" {
 		t.Fatalf("second drawing tried %v", tried)
 	}
 }
@@ -752,15 +751,7 @@ func TestCodexDrawsANewerModelByItsBareName(t *testing.T) {
 	}
 }
 
-// #1837: Agnes answers its image model on chat completions with 400 "is an
-// image model. Use /v1/images/generations" (the reporter's words, as omp
-// showed them). Its name reads like gemini's -flash image models, which
-// chat, so magpie asks chat first; the vendor's refusal sends it to the
-// images API, where it draws. The other way round, a refusal on the images
-// API naming chat completions sends it to chat. #8958's relay says it with
-// a 403 ("仅开放图片接口，请使用 /v1/images/generations"), and is followed
-// the same way.
-func TestDrawGoesWhereTheVendorPointsIt(t *testing.T) {
+func TestDrawReturnsTheVendorEndpointError(t *testing.T) {
 	fresh(t)
 	b64 := base64.StdEncoding.EncodeToString(pngBytes)
 	var mu sync.Mutex
@@ -804,25 +795,27 @@ func TestDrawGoesWhereTheVendorPointsIt(t *testing.T) {
 	}
 	s := New()
 	for _, tc := range []struct {
-		model string
-		want  []string
+		model   string
+		path    string
+		status  int
+		message string
 	}{
-		{"agnes/agnes-image-2.5-flash", []string{"/v1/chat/completions", "/v1/images/generations"}},
-		{"agnes/seedream-chat-drawer", []string{"/v1/images/generations", "/v1/chat/completions"}},
-		{"agnes/image-2.6", []string{"/v1/chat/completions", "/v1/images/generations"}},
+		{"agnes/agnes-image-2.5-flash", "/v1/chat/completions", 400, "Use /v1/images/generations"},
+		{"agnes/seedream-chat-drawer", "/v1/images/generations", 400, "draws on /v1/chat/completions"},
+		{"agnes/image-2.6", "/v1/chat/completions", 403, "仅开放图片接口"},
 	} {
 		mu.Lock()
 		paths = nil
 		mu.Unlock()
 		code, a, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"`+tc.model+`","prompt":"a MegaPie"}`)
-		if code != 200 || len(a.Data) != 1 {
+		if code != tc.status || len(a.Data) != 0 || !strings.Contains(raw, tc.message) {
 			t.Fatalf("%s: %d %s", tc.model, code, raw)
 		}
 		mu.Lock()
 		got := slices.Clone(paths)
 		mu.Unlock()
-		if !slices.Equal(got, tc.want) {
-			t.Fatalf("%s asked %v, want %v", tc.model, got, tc.want)
+		if !slices.Equal(got, []string{tc.path}) {
+			t.Fatalf("%s asked %v, want %v", tc.model, got, tc.path)
 		}
 	}
 }
@@ -894,5 +887,74 @@ func TestCodexDrawsPastAccountModelLists(t *testing.T) {
 	defer mu.Unlock()
 	if len(tried) != 2 {
 		t.Fatalf("asked %v", tried)
+	}
+}
+
+func TestImageGroupOnlyAccountQuotaMoves(t *testing.T) {
+	const exhausted = `{"error":{"type":"usage_limit_reached","plan_type":"plus","message":"quota exhausted"}}`
+	const rate = `{"error":{"type":"rate_limit_exceeded","message":"too fast"}}`
+	for _, tc := range []struct {
+		name, model, body, second string
+		status                    int
+		asked                     string
+	}{
+		{"direct", "codex/gpt-image-2", exhausted, "", 429, "acct-1"},
+		{"unrelated limit", "group/auto-gpt-image-2", rate, "", 429, "acct-1"},
+		{"account quota", "group/auto-gpt-image-2", exhausted, "", 200, "acct-1,acct-2"},
+		{"stop at second", "group/auto-gpt-image-2", exhausted, exhausted, 429, "acct-1,acct-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codexSignedIn(t, "second@example.com", "third@example.com")
+			var mu sync.Mutex
+			var tried []string
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				id := r.Header.Get("chatgpt-account-id")
+				mu.Lock()
+				tried = append(tried, id)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				denial := tc.body
+				if id != "acct-1" {
+					denial = tc.second
+				}
+				if denial != "" {
+					w.Header().Set("Retry-After", "12")
+					w.Header().Set("X-Request-ID", "draw-"+id)
+					w.WriteHeader(429)
+					io.WriteString(w, denial)
+					return
+				}
+				io.WriteString(w, `{"created":1,"data":[{"b64_json":"`+base64.StdEncoding.EncodeToString(pngBytes)+`"}],"usage":{"input_tokens":5,"output_tokens":196}}`)
+			}))
+			t.Cleanup(up.Close)
+			was := provider.CodexBase
+			provider.CodexBase = up.URL + "/backend-api/codex"
+			t.Cleanup(func() { provider.CodexBase = was })
+			if err := provider.Save(provider.Provider{ID: "codex", Models: []string{"gpt-image-2"}}); err != nil {
+				t.Fatal(err)
+			}
+			orderedTestGroup(t, "gpt-image-2", "codex/gpt-image-2")
+			s := New()
+			req := httptest.NewRequest("POST", "/v1/images/generations", strings.NewReader(`{"model":"`+tc.model+`","prompt":"a MegaPie"}`))
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, req)
+			mu.Lock()
+			defer mu.Unlock()
+			if w.Code != tc.status || strings.Join(tried, ",") != tc.asked {
+				t.Fatalf("%d %.230s, asked %v", w.Code, w.Body.String(), tried)
+			}
+			if w.Code == 429 {
+				if w.Body.String() != tc.body || w.Header().Get("Retry-After") != "12" || w.Header().Get("X-Request-ID") != "draw-"+tried[len(tried)-1] {
+					t.Fatalf("refusal %s headers %v", w.Body, w.Header())
+				}
+			} else if !strings.Contains(w.Body.String(), "b64_json") || w.Header().Get("Retry-After") != "" {
+				t.Fatalf("answer: %.200s %v", w.Body.String(), w.Header())
+			}
+			if r := lastRoute(s); len(r.Tries) != len(tried) || r.Status != tc.status {
+				t.Fatalf("route: %+v", r.Tries)
+			}
+		})
 	}
 }

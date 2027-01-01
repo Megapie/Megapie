@@ -20,14 +20,8 @@ package gateway
 // counted it as a model of its own (#4667), so such a request keeps the
 // vendor's text, as every reply did before the asked-name rule. A request
 // that went out under the name it asked for keeps the vendor's text, a
-// dated name included. Settings' ReplyModel says what the body's model
-// is for every request and every agent: the model asked for (""),
-// magpie's id ("member"), or the vendor's text ("vendor", as before the
-// asked-for name). Both were asked for by ZoeCats on Discord, whose
-// Claude Code was given the name asked for under "member" until it named
-// the member to Claude Code, Claude Desktop and Codex too: the user's
-// pick wins, and the id is a provider/model as a name asked for is. A request's X-Magpie-Response-Model (asked,
-// member or vendor) says it for that request alone. The vendor's
+// dated name included. X-Magpie-Response-Model can request
+// the member id or the vendor's text for one request. The vendor's
 // own name is still in the usage log (Record.Served) and on the Routing
 // page: the request's capture is inside this writer.
 
@@ -44,7 +38,6 @@ import (
 
 	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 const (
@@ -61,7 +54,6 @@ type memberKey struct{}
 func noteMember(w http.ResponseWriter, r *http.Request, p provider.Provider, model string) {
 	id := p.ID + "/" + model
 	if hw, ok := w.(*holdWriter); ok {
-		// watch's keepAlive may send them meanwhile
 		hw.note(providerHeader, p.ID)
 		hw.note(modelHeader, id)
 	} else {
@@ -77,8 +69,6 @@ func noteMember(w http.ResponseWriter, r *http.Request, p provider.Provider, mod
 // replyNaming is what the reply to r has its body's model say: the
 // member's id, the vendor's own text, or else the model
 // the agent asked for, when the request went out under another name.
-// The request's X-Magpie-Response-Model says which, else Settings'
-// ReplyModel.
 type replyNaming int
 
 const (
@@ -88,22 +78,10 @@ const (
 )
 
 func replyNamingOf(r *http.Request) replyNaming {
-	// a request's own ask is as it says, for every agent
 	switch strings.ToLower(strings.TrimSpace(r.Header.Get(responseModelHeader))) {
-	case settings.ReplyAsked:
-		return nameAsked
-	case settings.ReplyMember:
-		return nameMember
-	case settings.ReplyVendor:
+	case "vendor":
 		return nameVendor
-	}
-	// the user's pick, for every agent: Claude Code, Claude Desktop and
-	// Codex take a provider/model id back as they take the group or
-	// provider/model they asked for (ZoeCats on Discord)
-	switch settings.Ref().ReplyModel {
-	case settings.ReplyVendor:
-		return nameVendor
-	case settings.ReplyMember:
+	case "member":
 		return nameMember
 	}
 	return nameAsked
@@ -193,8 +171,6 @@ func (m *memberWriter) decide(code int, first []byte) {
 		m.mode = memberAsIs
 	case strings.Contains(ct, "event-stream"),
 		ct == "" && (bytes.HasPrefix(first, []byte("data:")) || bytes.HasPrefix(first, []byte("event:"))):
-		// a stream's lines are read whatever the name is now: a held
-		// stream's keepalive decides before the try that answers is known
 		m.mode = memberStream
 	case target != "" && strings.Contains(ct, "json"):
 		m.mode = memberWhole

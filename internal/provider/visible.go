@@ -127,7 +127,7 @@ func ServedFor(agent, ref string) (Entry, bool) {
 // an id with no mark on it.
 func servedEntry(agent, id string) (Entry, bool) {
 	e, ok := answeredEntry(agent, id)
-	if !ok || barsEntry(agent, e) && !fallsBackFor(agent, e) {
+	if !ok || barsEntry(agent, e) {
 		return Entry{}, false
 	}
 	return e, true
@@ -137,13 +137,6 @@ func servedEntry(agent, id string) (Entry, bool) {
 func barsEntry(agent string, e Entry) bool {
 	bars := KeptFrom(agent)
 	return bars != nil && bars(e)
-}
-
-// fallsBackFor reports whether a request of agent's for e, a model of a
-// provider kept to other agents, goes on to a fallback agent may use. A
-// routing group's doesn't: its members' fallbacks are not followed.
-func fallsBackFor(agent string, e Entry) bool {
-	return e.Group == "" && slices.ContainsFunc(FallbackModels(*e.Provider), func(m Member) bool { return m.Provider.ServesAgent(agent) })
 }
 
 // answeredEntry is servedEntry for an agent no provider is kept from.

@@ -20,22 +20,12 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/claudetui"
 	"github.com/yetone/magpie/internal/lazyre"
-	"github.com/yetone/magpie/internal/netproxy"
+
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/redact"
 	"golang.org/x/text/unicode/norm"
 )
-
-// claudeProxy is the proxy a Claude Code run on an account's behalf goes
-// through: the one ctx names (the account's own, or its subscription's),
-// else the subscription's.
-func claudeProxy(ctx context.Context) string {
-	if c := netproxy.Choice(ctx); c != "" {
-		return c
-	}
-	return provider.ProxyOf("claude")
-}
 
 // warmClaude sends a Claude account one "hi" through Claude Code, as the
 // bridge runs it (claudeCLIArgs): none of its tools, settings or MCP

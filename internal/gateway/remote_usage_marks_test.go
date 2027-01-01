@@ -105,9 +105,10 @@ func chainMagpies(t *testing.T) *magpies {
 			`data: {"id":"c","object":"chat.completion.chunk","model":"fake-1","choices":[{"index":0,"delta":{},"finish_reason":"`+end+`"}],"usage":{`+s.usage+`}}`,
 			`data: [DONE]`))
 	}))
-	if err := provider.SaveGroup(provider.Group{ID: "pool", Name: "Pool", Members: []string{m.pid + "/fake-1"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "second", Name: "Second", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"fake-1"}}); err != nil {
 		t.Fatal(err)
 	}
+	orderedTestGroup(t, "fake-1", m.pid+"/fake-1", "second/fake-1")
 	m.h = New().Handler()
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// one process plays every magpie: the one a request came from first is
@@ -130,7 +131,7 @@ func chainMagpies(t *testing.T) *magpies {
 		io.WriteString(w, body)
 	}))
 	t.Cleanup(other.Close)
-	for id, model := range map[string]string{"office": "group/pool", "far": "office/group/pool"} {
+	for id, model := range map[string]string{"office": "group/auto-fake-1", "far": "office/group/auto-fake-1"} {
 		if err := provider.Save(provider.Provider{ID: id, Name: id, Preset: provider.RemoteMagpiePreset, Key: "rk", Models: []string{model},
 			Chat: other.URL + "/v1", Responses: other.URL + "/v1", Anthropic: other.URL}); err != nil {
 			t.Fatal(err)
@@ -183,8 +184,8 @@ func TestRemoteMagpieBooksWhatTheOtherBooks(t *testing.T) {
 		model string
 		by    []string // who books each call
 	}{
-		{"office/group/pool", []string{"office", m.pid}},
-		{"far/office/group/pool", []string{"far", "office", m.pid}},
+		{"office/group/auto-fake-1", []string{"office", m.pid}},
+		{"far/office/group/auto-fake-1", []string{"far", "office", m.pid}},
 	} {
 		for _, turn := range cursorTurns() {
 			for _, ask := range marksAsks {
@@ -228,11 +229,11 @@ func TestNoEstimateBetweenMagpies(t *testing.T) {
 		told bool
 	}{{"Grok Build", asGrokBuild, true}, {"Claude Code", ccAsSentHeaders, false}} {
 		m.head = c.head
-		told, _ := m.ask(t, messages.path, fmt.Sprintf(messages.body, "office/group/pool", true), 2)
+		told, _ := m.ask(t, messages.path, fmt.Sprintf(messages.body, "office/group/auto-fake-1", true), 2)
 		between, _ := startAndEnd(t, *m.hop.Load())
 		wantCounts(t, "message_start between them", between, 0, 0, 0, 0)
 		// asked with no other magpie between, the second decides the same
-		direct, _ := m.ask(t, messages.path, fmt.Sprintf(messages.body, "group/pool", true), 1)
+		direct, _ := m.ask(t, messages.path, fmt.Sprintf(messages.body, "group/auto-fake-1", true), 1)
 		for way, body := range map[string]string{"through both": told, "from the second": direct} {
 			start, _ := startAndEnd(t, body)
 			if n := start["input_tokens"].(float64); n >= 400 != c.told || n > 0 != c.told {
@@ -242,7 +243,7 @@ func TestNoEstimateBetweenMagpies(t *testing.T) {
 	}
 	m.cut.Store(true)
 	rec := httptest.NewRecorder()
-	m.h.ServeHTTP(rec, httptest.NewRequest("POST", messages.path, strings.NewReader(fmt.Sprintf(messages.body, "office/group/pool", true))))
+	m.h.ServeHTTP(rec, httptest.NewRequest("POST", messages.path, strings.NewReader(fmt.Sprintf(messages.body, "office/group/auto-fake-1", true))))
 	for _, r := range usage.Load(time.Time{})[m.seen:] {
 		if r.Input+r.CacheRead+r.CacheWrite+r.Output != 0 {
 			t.Errorf("a cut reply booked %+v", r)
@@ -250,16 +251,15 @@ func TestNoEstimateBetweenMagpies(t *testing.T) {
 	}
 }
 
-// The tool loop's notice is written here, no upstream asked: only a client
-// that reads message_start alone is told an estimate with it either.
-func TestToolLoopNoticeTellsNoEstimate(t *testing.T) {
+func TestRepeatedToolResultPromptEstimates(t *testing.T) {
 	knowsGrok(t)
-	gw := toolLoopOn(t, &countingVendor{})
+	v := &countingVendor{}
+	gw := repeatedToolGateway(t, v)
 	for _, c := range []struct {
 		agent string
 		told  bool
 	}{{"xai-grok-build/2.0.14", true}, {"claude-cli/2.1", false}, {"magpie/v0.1.1", false}} {
-		r, err := http.NewRequest("POST", gw+"/v1/messages", strings.NewReader(toolTurns(provider.Anthropic, toolLoopStops, codexRead, true)))
+		r, err := http.NewRequest("POST", gw+"/v1/messages", strings.NewReader(toolTurns(provider.Anthropic, 9, true)))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,6 +275,9 @@ func TestToolLoopNoticeTellsNoEstimate(t *testing.T) {
 			t.Errorf("%s was told a prompt of %v, want one: %t", c.agent, n, c.told)
 		}
 	}
+	if calls := v.asked.Load(); calls != 3 {
+		t.Errorf("sent %d of 3 upstream requests", calls)
+	}
 }
 
 // A translated reply's marks go to another magpie alone: any other client
@@ -289,10 +292,10 @@ func TestMarksToldToMagpiesOnly(t *testing.T) {
 		m.step.Store(cursorStep{c.usage, true})
 		for _, ask := range marksAsks[1:] {
 			for _, stream := range []bool{true, false} {
-				if told, _ := m.ask(t, ask.path, fmt.Sprintf(ask.body, "group/pool", stream), 1); strings.Contains(told, c.mark) {
+				if told, _ := m.ask(t, ask.path, fmt.Sprintf(ask.body, "group/auto-fake-1", stream), 1); strings.Contains(told, c.mark) {
 					t.Errorf("%s, stream=%t: a plain client was told %s: %s", ask.name, stream, c.mark, told)
 				}
-				m.ask(t, ask.path, fmt.Sprintf(ask.body, "office/group/pool", stream), 2)
+				m.ask(t, ask.path, fmt.Sprintf(ask.body, "office/group/auto-fake-1", stream), 2)
 				if hop := *m.hop.Load(); !strings.Contains(hop, c.mark) {
 					t.Errorf("%s, stream=%t: the other MegaPie wasn't told %s: %s", ask.name, stream, c.mark, hop)
 				}

@@ -79,9 +79,7 @@ func TestBridgeEchoedHistoryIsNoCredit(t *testing.T) {
 			if f := text.failureOf(&c, 500); f != failOther {
 				t.Errorf("%s %q: failureOf = %q", name, msg, f)
 			}
-			if text.busy(500) {
-				t.Errorf("%s %q: busy", name, msg)
-			}
+			checkErrorOutput(t, 500, body)
 		}
 	}
 }
@@ -154,78 +152,11 @@ func TestUnechoedCutsOnlyTheEcho(t *testing.T) {
 	}
 }
 
-// A passing reply is never scanned for an echo, however large; a failed
-// one is scanned once, however many classifiers read it.
-func TestErrBodyScansFailedRepliesOnce(t *testing.T) {
-	big := bytes.Repeat([]byte("request payload: {\"q\":1} "), 1<<20) // ~26MB, a q every few bytes
-	h := &holdWriter{status: 200}
-	h.held.WriteString("upstream error; ")
-	h.held.Write(big)
-	if got := h.errText().body; &got[0] != &h.held.Bytes()[0] || len(got) != h.held.Len() {
-		t.Fatal("a passing reply was cut")
-	}
-	h.status = 500
-	first := h.errText().body
-	if string(first) != "upstream error; " {
-		t.Fatalf("a failed reply kept its echo: %d bytes", len(first))
-	}
-	if again := h.errText().body; &again[0] != &first[0] {
-		t.Fatal("scanned the same body again")
-	}
-	if raw := h.errRaw(); len(raw) != len(big)+len("upstream error; ") {
-		t.Fatalf("the body kept for the call is %d bytes, want it whole", len(raw))
-	}
-}
-
-func TestRetryUsesTheCurrentStreamError(t *testing.T) {
-	c := candidate{p: provider.Provider{ID: "relay"}, model: "m"}
-	rules := retryRules{count: -1}
-	h := holdWriter{status: http.StatusOK, failure: http.StatusTooManyRequests, p: c.p}
-	h.failMsg = "Too many requests..."
-	first := rules.classify(&h, &c)
-	h.failMsg = "daily quota exceeded"
-	last := rules.classify(&h, &c)
-	if _, retry := first.retryInPlace(&c, 0); !retry || first.reason != failRate {
-		t.Fatalf("first refusal: retry %t, cause %q", retry, first.reason)
-	}
-	if _, retry := last.retryInPlace(&c, 0); retry || last.reason != failQuota {
-		t.Fatalf("last refusal: retry %t, cause %q", retry, last.reason)
-	}
-}
-
-func TestRetryReadsEscapedDetailsOnce(t *testing.T) {
-	const violation = `{"subject":"requests/minute","description":"\u9891\u7387\u8fc7\u9ad8"}`
-	body := []byte(`{"error":{"message":"Too many requests","details":[` + strings.Repeat(violation+",", 95) + violation + `]}}`)
-	c := candidate{p: provider.Provider{ID: "relay"}, model: "m"}
-	rules := retryRules{count: -1}
-	allocs := testing.AllocsPerRun(5, func() {
-		h := holdWriter{status: http.StatusTooManyRequests, p: c.p}
-		h.held.Write(body)
-		r := rules.classify(&h, &c)
-		_, again := r.retryInPlace(&c, 0)
-		if !r.busy || !again || r.reason != failRate || r.outOfQuota() {
-			t.Fatalf("429: busy %v, retry %v, failure %q (spent %v)", r.busy, again, r.reason, r.outOfQuota())
-		}
-	})
-	decode := testing.AllocsPerRun(5, func() {
-		var v any
-		if err := json.Unmarshal(body, &v); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if !raceOn && allocs > 2*decode {
-		t.Fatalf("retry decision cost %.0f allocations, one JSON decode costs %.0f", allocs, decode)
-	}
-}
-
 // The bridge's echoed 500 through the gateway: one try, its Routing row
 // "other", no account rested, the agent shown the bridge's whole body,
 // and the next request served.
 func TestBridgeEchoedRefusalRestsNobody(t *testing.T) {
 	fresh(t)
-	was := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = was })
 	body := string(bridgeEchoed("Signed GenAI history contains content outside its Part layout", echoedRequest(590<<10)))
 	up := &scripted{replies: []reply{
 		{500, "application/json", body},
@@ -282,13 +213,9 @@ func TestEchoedSessionIsNotTheVendors(t *testing.T) {
 		if note, ok := policyRefusal(body); ok {
 			t.Errorf("%s: read as the safety filter: %q", name, note)
 		}
-		h := http.Header{}
-		readError(body).keepRetry(h, http.Header{})
-		if len(h) != 0 {
-			t.Errorf("%s: noted %v", name, h)
-		}
-		if !readError(body).userMayRetry(500) {
-			t.Errorf("%s: not the user's to retry", name)
+		h := checkErrorOutput(t, 500, body)
+		if h.Get("Retry-After") != "" || h.Get("Retry-After-Ms") != "" || h.Get(resetsHeader) != "" || h.Get(refusedHeader) != "" {
+			t.Errorf("%s: derived headers from the echoed request: %v", name, h)
 		}
 	}
 	// the vendor's own words still say so
@@ -327,12 +254,9 @@ func TestBridgeEchoedSystemWordsLearnNothing(t *testing.T) {
 	if n := asked.Load(); n != 1 {
 		t.Errorf("the bridge was asked %d times, want 1", n)
 	}
-	if !s.fits(p.ID, shapeDeferred, provider.Anthropic) || !s.fits(p.ID, shapeTurnSystem, provider.Anthropic) {
-		t.Error("a shape learned from the echoed session")
-	}
 }
 
-func BenchmarkWriteVendorErrorFrom(b *testing.B) {
+func BenchmarkPassVendorError(b *testing.B) {
 	p := provider.Provider{ID: "bridge", Name: "Bridge"}
 	res := &http.Response{StatusCode: 500, Status: "500 Internal Server Error", Header: http.Header{"Content-Type": {"application/json"}}}
 	for _, tc := range []struct {
@@ -342,18 +266,12 @@ func BenchmarkWriteVendorErrorFrom(b *testing.B) {
 		{"Small", []byte(`{"error":{"message":"server busy","type":"bad_response_status_code"}}`)},
 		{"Echo590K", bridgeEchoed("Signed GenAI history contains content outside its Part layout", echoedRequest(590<<10))},
 	} {
-		msg := readError(tc.body).explained(p, "gemini-3-pro", res)
-		for _, m := range []struct {
-			name string
-			text string
-		}{{"Explained", msg}, {"Default", ""}} {
-			b.Run(tc.name+"/"+m.name, func(b *testing.B) {
-				b.ReportAllocs()
-				for b.Loop() {
-					readError(tc.body).writeVendorErrorFrom(httptest.NewRecorder(), provider.Anthropic, provider.Anthropic, p, res, m.text)
-				}
-			})
-		}
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				upstreamRefusal{res: res, body: tc.body}.pass(httptest.NewRecorder(), p, provider.Anthropic, provider.Anthropic, &Usage{})
+			}
+		})
 	}
 }
 

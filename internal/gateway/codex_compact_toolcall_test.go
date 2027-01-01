@@ -122,8 +122,6 @@ func deepseekUpstream(t *testing.T, proto provider.Protocol, stubborn bool) (*ht
 	}
 }
 
-// saveDeepSeek saves a provider "ds" serving deepseek-flash over proto at
-// up, and the group auto-ds of it.
 func saveDeepSeek(t *testing.T, proto provider.Protocol, up string) {
 	t.Helper()
 	noRests()
@@ -142,39 +140,33 @@ func saveDeepSeek(t *testing.T, proto provider.Protocol, up string) {
 	if err := provider.Save(p); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "auto-ds", Name: "auto-ds", Members: []string{"ds/deepseek-flash"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	serveOn(t, "spare", "spare-key", []string{"deepseek-flash"}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("tried second provider"); w.WriteHeader(500) }))
+	orderedTestGroup(t, "deepseek-flash", "ds/deepseek-flash", "spare/deepseek-flash")
 }
 
 var compactProtos = []provider.Protocol{provider.Chat, provider.Responses, provider.Anthropic}
 
-func TestCodexCompactToolCallAsksAgainAsText(t *testing.T) {
+func TestCodexCompactToolCallWithoutSummaryIsAnError(t *testing.T) {
 	for _, proto := range compactProtos {
-		for _, model := range []string{"group/auto-ds", "ds/deepseek-flash"} {
+		for _, model := range []string{"auto/deepseek-flash", "ds/deepseek-flash"} {
 			t.Run(string(proto)+"/"+model, func(t *testing.T) {
 				up, got := deepseekUpstream(t, proto, false)
 				saveDeepSeek(t, proto, up.URL)
 				code, body := codexPost(t, strings.Replace(compactExecRequest, "MODEL", model, 1))
-				if code != 200 {
+				if code != 502 || !strings.Contains(body, "error") || strings.Contains(body, "encrypted_content") {
 					t.Fatalf("%d %s", code, body)
 				}
-				if s := compactedText(t, body); s != "SUMMARY: Add adds 1 too many" {
-					t.Errorf("summary %q", s)
-				}
 				asked := got()
-				if len(asked) != 2 {
-					t.Fatalf("asked %d times, not twice", len(asked))
+				if len(asked) != 1 {
+					t.Fatalf("asked %d times", len(asked))
 				}
-				// the first as Codex's conversation, the second as its text,
-				// with every call and output in it and Codex's prompt after
 				if !historyCalls(proto, asked[0]) {
 					t.Errorf("the first summary request lost the calls: %s", asked[0])
 				}
-				again := string(asked[1])
+				sent := string(asked[0])
 				for _, want := range []string{"fix the failing test in pkg/calc", "exec_command", "go test ./pkg/calc/...", "Add(2,2) = 5, want 4", "a + b + 1", "CONTEXT CHECKPOINT COMPACTION"} {
-					if !strings.Contains(again, want) {
-						t.Errorf("the request asked again lacks %q: %s", want, again)
+					if !strings.Contains(sent, want) {
+						t.Errorf("the request lacks %q: %s", want, sent)
 					}
 				}
 			})
@@ -182,25 +174,14 @@ func TestCodexCompactToolCallAsksAgainAsText(t *testing.T) {
 	}
 }
 
-// A model that calls a tool however it is asked: compacted without a
-// model, with why, so Codex goes on instead of being held for minutes.
-func TestCodexCompactToolCallEveryTimeCompactsLocally(t *testing.T) {
+func TestCodexCompactToolCallDoesNotProduceLocalSummary(t *testing.T) {
 	for _, proto := range compactProtos {
 		t.Run(string(proto), func(t *testing.T) {
 			up, got := deepseekUpstream(t, proto, true)
 			saveDeepSeek(t, proto, up.URL)
-			code, body := codexPost(t, strings.Replace(compactExecRequest, "MODEL", "group/auto-ds", 1))
-			if code != 200 {
-				t.Fatalf("%d %s", code, body)
-			}
-			s := compactedText(t, body)
-			for _, want := range []string{"without a model", "fix the failing test in pkg/calc", "function_call exec_command"} {
-				if !strings.Contains(s, want) {
-					t.Errorf("local summary lacks %q:\n%s", want, s)
-				}
-			}
-			if n := len(got()); n != 2 {
-				t.Errorf("asked %d times, not twice", n)
+			code, body := codexPost(t, strings.Replace(compactExecRequest, "MODEL", "auto/deepseek-flash", 1))
+			if code != 502 || len(got()) != 1 || !strings.Contains(body, "error") || strings.Contains(body, "encrypted_content") {
+				t.Errorf("%d after %d calls: %s", code, len(got()), body)
 			}
 		})
 	}

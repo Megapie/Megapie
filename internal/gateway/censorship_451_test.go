@@ -8,19 +8,16 @@ import (
 )
 
 // StepFun's safety filter refuses with HTTP 451 and the type
-// "censorship_blocked" (#5089): the vendor names the refusal in its error
-// object, machine-readable, as the ones policyRefusal reads — the group's
-// next member is asked, and nobody rests, as for any refusal of the same
-// family. Before, the 451 went to the agent as it came, the next member
-// unasked, and the try stood as a plain failure.
-func TestCensorshipBlocked451FailsOver(t *testing.T) {
+// censorship_blocked. The refusal goes to the client, the next member is
+// not asked, and nobody rests.
+func TestCensorshipBlocked451GoesToTheClient(t *testing.T) {
 	const blocked = `{"error":{"type":"censorship_blocked","message":"The content you provided or machine outputted is blocked."}}`
 	for _, ask := range []struct {
 		name string
 		body string
 	}{
-		{"whole", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`},
-		{"stream", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
+		{"whole", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`},
+		{"stream", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		t.Run(ask.name, func(t *testing.T) {
 			fresh(t)
@@ -28,16 +25,14 @@ func TestCensorshipBlocked451FailsOver(t *testing.T) {
 			b := &scripted{replies: []reply{{200, "", chatOK}}}
 			scriptedOn(t, "a", provider.Chat, a)
 			scriptedOn(t, "b", provider.Chat, b)
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
 			code, body := sendTo(s, "/v1/chat/completions", ask.body)
-			if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "censorship") || a.n != 1 || b.n != 1 {
+			if code != 451 || !strings.Contains(body, "censorship_blocked") || strings.Contains(body, "hello") || a.n != 1 || b.n != 0 {
 				t.Fatalf("%s: %d %s (a %d, b %d)", ask.name, code, body, a.n, b.n)
 			}
 			r := s.trace.routes[len(s.trace.routes)-1]
-			if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 200 {
+			if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil || r.Status != 451 {
 				t.Fatalf("%s: tries: %+v", ask.name, r.Tries)
 			}
 			if s.resting("a") {

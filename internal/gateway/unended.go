@@ -33,15 +33,24 @@ import (
 // its kind in the stream, is given there as a real reply streams it
 // (listedOnly).
 type unendedTidy struct {
-	buf  stageBuf
-	open []*openItem // in the order they were added
-	gave int64       // the events put in: later sequence_numbers move on by it
+	empty func() []byte
+	buf   stageBuf
+	open  []*openItem // in the order they were added
+	gave  int64       // the events put in: later sequence_numbers move on by it
 	// the stream had a message, a call: an item, or a delta of one
 	message, call bool
 	used          []int64 // the output_index of each item it had
 	// listed and cut: the items given that only the last event had, and
 	// the calls there that weren't, as they aren't whole
 	listed, cut int
+}
+
+func emptyResponse(res gjson.Result) bool {
+	if res.Get("status").Str != "completed" || !outputEmpty([]byte(res.Get("output").Raw)) {
+		return false
+	}
+	u := res.Get("usage")
+	return u.Get("input_tokens").Raw == "0" && u.Get("output_tokens").Raw == "0" && u.Get("total_tokens").Int() == 0
 }
 
 // openItem is an output item whose output_item.done hasn't come.
@@ -106,7 +115,19 @@ func (t *unendedTidy) event(ev []byte) []byte {
 	}
 	// read up to its type, which comes first: a response.completed holds the
 	// whole reply again
-	switch typ := gjson.Get(bytesStr(data), "type").Str; typ {
+	typ := gjson.Get(bytesStr(data), "type").Str
+	if t.empty != nil {
+		switch typ {
+		case "response.created", "response.in_progress", "response.queued":
+		case "response.completed":
+			if !t.message && emptyResponse(topView(data, "response")) {
+				return t.empty()
+			}
+		default:
+			t.empty = nil
+		}
+	}
+	switch typ {
 	case "response.output_item.added":
 		t.had(data)
 		t.add(data)

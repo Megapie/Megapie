@@ -115,20 +115,15 @@ func codexLapsed(t *testing.T, user string) string {
 	return ""
 }
 
-// A ChatGPT account whose sign-in OpenAI revoked (#1793, ysicing: 401
-// token_revoked, asked again on every request) is passed over for the next
-// account at once, without a rest, and isn't asked again while it has that
-// sign-in: its row says to sign in again. Signed in anew, it is asked, and
-// served, the mark is gone.
-func TestRevokedSignInPassedOverTillSignedInAgain(t *testing.T) {
+func TestRevokedSignInStopsCurrentRequest(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	tried := revokedUpstream(t, codexAccessToken(t))
-	turn := func(name, input string, want string) {
+	turn := func(name, input string, want string, status int) {
 		t.Helper()
 		tried(true)
 		s := New()
 		rec := codexPostTo(s, `{"model":"gpt-5.5","stream":true,"input":"`+input+`"}`)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+		if rec.Code != status || status == 200 && !strings.Contains(rec.Body.String(), "pong") || status == 401 && !strings.Contains(rec.Body.String(), "token_revoked") {
 			t.Fatalf("%s: status %d: %s", name, rec.Code, rec.Body.String())
 		}
 		if got := strings.Join(tried(false), ","); got != want {
@@ -144,16 +139,16 @@ func TestRevokedSignInPassedOverTillSignedInAgain(t *testing.T) {
 		}
 	}
 
-	turn("first turn", "ping", "acct-1,acct-2")
+	turn("first turn", "ping", "acct-1", 401)
 	if got := codexLapsed(t, "me@example.com"); !strings.Contains(got, "sign in again") {
 		t.Fatalf("the revoked account isn't said signed out: %q", got)
 	}
 	for _, in := range []string{"ping", "another", "a third"} {
-		turn("turn "+in, in, "acct-2")
+		turn("turn "+in, in, "acct-2", 200)
 	}
 	// kept across a restart: read from logins.json again
 	provider.ForgetAccounts()
-	turn("after a restart", "ping", "acct-2")
+	turn("after a restart", "ping", "acct-2", 200)
 	if got := codexLapsed(t, "me@example.com"); got == "" {
 		t.Fatal("the mark is gone after a restart")
 	}
@@ -168,7 +163,7 @@ func TestRevokedSignInPassedOverTillSignedInAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	provider.ForgetAccounts()
-	turn("signed in again", "a new conversation", "acct-1")
+	turn("signed in again", "a new conversation", "acct-1", 200)
 	if got := codexLapsed(t, "me@example.com"); got != "" {
 		t.Fatalf("still said signed out after serving: %q", got)
 	}
@@ -252,21 +247,18 @@ func TestRevokedSignInNotCompactedOnAgain(t *testing.T) {
 	}
 }
 
-// A ChatGPT account whose allowance is used up (AGI_on_the_way on X: the
-// Codex sign-in showed as signed out on a 429) stays signed in: ChatGPT's
-// 429 usage_limit_reached rests it till its reset and passes the turn on,
-// and nothing marks its sign-in. A 401 token_revoked on the same account
-// still does.
 func TestUsedUpAccountStaysSignedIn(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	mine := codexAccessToken(t)
 	refreshRefused(t)
+	var attempts []string
 	var mu sync.Mutex
 	status, body := http.StatusTooManyRequests,
 		`{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","plan_type":"plus","resets_in_seconds":7200}}`
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		io.Copy(io.Discard, r.Body)
 		mu.Lock()
+		attempts = append(attempts, r.Header.Get("chatgpt-account-id"))
 		st, b := status, body
 		mu.Unlock()
 		if r.Header.Get("Authorization") == "Bearer "+mine {
@@ -290,14 +282,20 @@ func TestUsedUpAccountStaysSignedIn(t *testing.T) {
 		return len(restingUntil.m)
 	}
 
-	if rec := codexPostTo(New(), `{"model":"gpt-5.5","stream":true,"input":"ping"}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+	if rec := codexPostTo(New(), `{"model":"gpt-5.5","stream":true,"input":"ping"}`); rec.Code != 429 || rec.Body.String() != body {
 		t.Fatalf("used up: status %d: %s", rec.Code, rec.Body.String())
 	}
 	if got := codexLapsed(t, "me@example.com"); got != "" {
 		t.Fatalf("a used-up account is said signed out: %q", got)
 	}
-	if rests() == 0 {
-		t.Fatal("the used-up account doesn't rest")
+	if rests() != 0 {
+		t.Fatal("direct quota refusal changed routing")
+	}
+	mu.Lock()
+	got := strings.Join(attempts, ",")
+	mu.Unlock()
+	if got != "acct-1" {
+		t.Fatalf("quota: called %q", got)
 	}
 	provider.ForgetAccounts()
 	if got := codexLapsed(t, "me@example.com"); got != "" {
@@ -308,11 +306,14 @@ func TestUsedUpAccountStaysSignedIn(t *testing.T) {
 	mu.Lock()
 	status, body = http.StatusUnauthorized, `{"error":{"message":"Encountered invalidated oauth token for user, failing request","code":"token_revoked"},"status":401}`
 	mu.Unlock()
-	restingUntil.Lock()
-	clear(restingUntil.m)
-	restingUntil.Unlock()
-	if rec := codexPostTo(New(), `{"model":"gpt-5.5","stream":true,"input":"another"}`); rec.Code != 200 {
+	if rec := codexPostTo(New(), `{"model":"gpt-5.5","stream":true,"input":"another"}`); rec.Code != 401 || rec.Body.String() != body {
 		t.Fatalf("revoked: status %d: %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	got = strings.Join(attempts, ",")
+	mu.Unlock()
+	if got != "acct-1,acct-1" {
+		t.Fatalf("revocation: called %q", got)
 	}
 	if got := codexLapsed(t, "me@example.com"); !strings.Contains(got, "sign in again") {
 		t.Fatalf("a revoked account isn't said signed out: %q", got)

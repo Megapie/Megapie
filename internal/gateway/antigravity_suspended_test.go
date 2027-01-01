@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -20,13 +19,7 @@ import (
 // continue using this product., Status: PERMISSION_DENIED".
 const antigravitySuspended = `{"error":{"code":403,"message":"This service has been disabled in this account for violation of Terms of Service. Please submit an appeal to continue using this product.","status":"PERMISSION_DENIED"}}`
 
-// An account Google suspended is out until an appeal lifts it: the request
-// goes on to the next account, and the suspended one rests as disabled by
-// Google (until the user checks it again or removes it; canlee886 on X,
-// 12-05: two hours as restricted had it asked, and refused, again), not
-// the minute of an unknown failure that doubled to ten and had it asked
-// every ten minutes for good.
-func TestAntigravitySuspendedRestsAsDisabled(t *testing.T) {
+func TestAntigravitySuspensionIsReturnedToCaller(t *testing.T) {
 	var asked []string
 	s, askedUsage := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
 		who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -46,36 +39,22 @@ func TestAntigravitySuspendedRestsAsDisabled(t *testing.T) {
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
 		return rec.Code, rec.Body.String()
 	}
-	if code, out := turn(1); code != 200 || !strings.Contains(out, "from u2") || !slices.Equal(asked, []string{"u1@example.com", "u2@example.com"}) {
-		t.Fatalf("the turn: %d %s, asked %v", code, out, asked)
-	}
-	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Status != 403 || r.Tries[0].Fail != failRestricted || r.Tries[0].Rest == nil {
-		t.Fatalf("the suspended try: %+v", r.Tries)
-	}
-	rest := r.Tries[0].Rest
-	if d := time.Until(rest.Until); rest.By != "disabled" || rest.Vendor != "Google" || rest.Key != "gemini@u1@example.com" || d < disabledRest-time.Minute || d > disabledRest {
-		t.Fatalf("u1 rests %v by %q (%q) under %q, not %v as disabled by Google", d, rest.By, rest.Vendor, rest.Key, disabledRest)
-	}
-	if *askedUsage != 0 {
-		t.Fatalf("the suspended account's usage was asked again %d times", *askedUsage)
-	}
-	for n := 2; n <= 4; n++ {
+	for n := 1; n <= 4; n++ {
 		asked = nil
-		if code, _ := turn(n); code != 200 || !slices.Equal(asked, []string{"u2@example.com"}) {
-			t.Fatalf("turn %d: %d, asked %v", n, code, asked)
+		code, out := turn(n)
+		checkReply(t, code, out, 403, "violation of Terms of Service")
+		if !slices.Equal(asked, []string{"u1@example.com"}) || *askedUsage != 0 {
+			t.Fatalf("turn %d sent to %v, usage probes %d", n, asked, *askedUsage)
 		}
-	}
-	// past the ten minutes an unknown failure rests at most
-	if got, ok := restOf("gemini@u1@example.com"); !ok || got.Why != failRestricted || time.Until(got.Until) <= longestRetry {
-		t.Fatalf("u1's rest %+v %v", got, ok)
+		r := lastRoute(s)
+		if len(r.Tries) != 1 || r.Tries[0].Status != 403 || r.Tries[0].Fail != failRestricted || r.Tries[0].Rest != nil {
+			t.Fatalf("tries: %+v", r.Tries)
+		}
+		checkNoAccountPenalty(t, "gemini@u1@example.com", "gemini@u2@example.com")
 	}
 }
 
-// The last account left, suspended, rests too, and the agent is told
-// Google's own words; lifted on the Routing page (an appeal went through),
-// it is asked again.
-func TestAntigravitySuspendedAloneRests(t *testing.T) {
+func TestAntigravitySuspensionDoesNotBlockLaterClientTurn(t *testing.T) {
 	n, back := 0, false
 	s, _ := googleGroupFor(t, []string{"u1@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
 		n++
@@ -96,14 +75,9 @@ func TestAntigravitySuspendedAloneRests(t *testing.T) {
 	if code, out := turn(); code != 403 || !strings.Contains(out, "violation of Terms of Service") || n != 1 {
 		t.Fatalf("%d after %d: %s", code, n, out)
 	}
-	if got, has := restOf("gemini@u1@example.com"); !has || got.Why != failRestricted || got.By != "disabled" || got.Vendor != "Google" {
-		t.Fatalf("the last one's rest %+v %v", got, has)
-	}
-	if !s.Unrest("gemini@u1@example.com") {
-		t.Fatal("rest not lifted")
-	}
+	checkNoAccountPenalty(t, "gemini@u1@example.com")
 	back = true
-	if code, out := turn(); code != 200 || !strings.Contains(out, "back") {
+	if code, out := turn(); n != 2 || code != 200 || !strings.Contains(out, "back") {
 		t.Fatalf("after the appeal: %d %s", code, out)
 	}
 }
@@ -151,13 +125,7 @@ func TestAntigravitySuspendedIsGooglesAlone(t *testing.T) {
 	}
 }
 
-// An account Google disabled stays out over a restart of magpie, its row
-// still saying who disabled it (canlee886 on X, 12-05: nothing marked the
-// banned account, and a two-hour rest that a restart forgot had it asked
-// again and again). Checked again (Unrest), it is asked at once, and a
-// restart doesn't bring the rest back. Another vendor's restriction is
-// not kept: it ends with its two hours, and a restart forgets it.
-func TestAntigravityDisabledOutlivesRestart(t *testing.T) {
+func TestAntigravityDisabledReturns403EveryTime(t *testing.T) {
 	var asked []string
 	s, _ := googleGroupFor(t, []string{"u1@example.com", "u2@example.com"}, "gemini-3.8-flash", func(w http.ResponseWriter, r *http.Request) {
 		who := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -177,46 +145,13 @@ func TestAntigravityDisabledOutlivesRestart(t *testing.T) {
 		return rec.Code
 	}
 	const key = "gemini@u1@example.com"
-	if code := turn(); code != 200 {
+	if code := turn(); code != 403 || !slices.Equal(asked, []string{"u1@example.com"}) {
 		t.Fatalf("the turn: %d, asked %v", code, asked)
 	}
-	first, ok := restOf(key)
-	if !ok || first.By != "disabled" {
-		t.Fatalf("u1's rest %+v %v", first, ok)
-	}
-	// another vendor's restriction beside it, not kept
-	restingUntil.Lock()
-	other := Rest{Why: failRestricted, By: "restricted", Key: "workbuddy-ai@w@example.com", Until: time.Now().Add(restrictedRest)}
-	restingUntil.m[other.Key], restingUntil.note[other.Key] = other.Until, other
-	restingUntil.Unlock()
-	saveRests()
-
-	restartRests()
-	got, ok := restOf(key)
-	if !ok || got.Why != failRestricted || got.By != "disabled" || got.Vendor != "Google" || !got.Until.Equal(first.Until) {
-		t.Fatalf("after a restart u1 rests %+v %v, want %+v", got, ok, first)
-	}
-	if rs := RestsUnder("gemini@"); len(rs) != 1 || rs[0].Key != key || rs[0].Vendor != "Google" {
-		t.Fatalf("the providers page reads %+v", rs)
-	}
-	if _, ok := restOf(other.Key); ok {
-		t.Fatal("another vendor's restriction was kept over a restart")
-	}
+	checkNoAccountPenalty(t, key)
 	asked = nil
-	if code := turn(); code != 200 || !slices.Equal(asked, []string{"u2@example.com"}) {
-		t.Fatalf("after a restart: %d, asked %v", code, asked)
+	if code := turn(); code != 403 || !slices.Equal(asked, []string{"u1@example.com"}) {
+		t.Fatalf("next request: %d, asked %v", code, asked)
 	}
-
-	// Check again: asked at once, and a restart doesn't put it back
-	if !s.Unrest(key) {
-		t.Fatal("u1's rest not lifted")
-	}
-	restartRests()
-	if _, ok := restOf(key); ok {
-		t.Fatal("Check again's lift came back after a restart")
-	}
-	asked = nil
-	if code := turn(); code != 200 || !slices.Equal(asked, []string{"u1@example.com", "u2@example.com"}) {
-		t.Fatalf("after Check again: %d, asked %v", code, asked)
-	}
+	checkNoAccountPenalty(t, key)
 }

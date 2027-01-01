@@ -3,7 +3,6 @@ package gateway
 import (
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -22,12 +21,7 @@ var bufferedStart = []string{
 
 const bioFailed = `event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"id":"r0","status":"failed","error":{"code":"bio_policy","message":"This content was flagged for possible biological risk."}}}`
 
-// A refusal after the backend's response.metadata — safety buffering, or
-// its moderation metadata — goes on to the next account: before, the
-// metadata was taken for the reply's content, the stream let through, and
-// Codex was handed the bio_policy failure ("This content can't be shown")
-// with a 200 and the next account never asked.
-func TestRefusalAfterResponseMetadataMovesToNextAccount(t *testing.T) {
+func TestRefusalAfterResponseMetadataGoesToClient(t *testing.T) {
 	for _, x := range []struct {
 		name string
 		lead []string
@@ -48,64 +42,30 @@ func TestRefusalAfterResponseMetadataMovesToNextAccount(t *testing.T) {
 			})
 			s := New()
 			code, body := codexAskOn(s, `{"model":"gpt-5.5","stream":true,"input":"ping"}`)
-			if code != 200 || !strings.Contains(body, "pong") || strings.Contains(body, "bio_policy") || strings.Join(tried, ",") != "acct-1,acct-2" {
+			if code != 200 || !strings.Contains(body, "response.failed") || !strings.Contains(body, "bio_policy") || strings.Contains(body, "pong") || strings.Join(tried, ",") != "acct-1" {
 				t.Fatalf("status %d: %s (tried %v)", code, body, tried)
 			}
-			if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[1].Status != 200 {
+			if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 				t.Fatalf("tries: %+v", r.Tries)
 			}
 		})
 	}
 }
 
-// A stream the backend said it holds back for safety checks is held past
-// the 15s a stream of empty frames is otherwise held for: gpt-6.1-sol at
-// xhigh said nothing for 35s before its bio_policy (#248). One that said
-// nothing of it is let through as before.
-func TestSafetyBufferedStreamHeldLonger(t *testing.T) {
-	held := func(lead []string) (*holdWriter, *httptest.ResponseRecorder) {
-		rec := httptest.NewRecorder()
-		h := newHoldWriter(rec, true)
-		h.Header().Set("Content-Type", "text/event-stream")
-		h.WriteHeader(200)
-		io.WriteString(h, sse(lead[:len(lead)-1]...))
-		h.since = time.Now().Add(-(holdLongest + 5*time.Second))
-		io.WriteString(h, sse(lead[len(lead)-1]))
-		return h, rec
-	}
-	h, rec := held(bufferedStart)
-	if h.passing || rec.Body.Len() != 0 {
-		t.Fatalf("let through after %s: %q", holdLongest, rec.Body.String())
-	}
-	io.WriteString(h, sse(bioFailed))
-	retryable := rulesOf(h.p).classify(h, &candidate{p: h.p}).retryable
-	if !retryable || !h.refused || !strings.Contains(h.failMsg, "bio_policy") || rec.Body.Len() != 0 {
-		t.Fatalf("retryable %v refused %v %q; sent %q", retryable, h.refused, h.failMsg, rec.Body.String())
-	}
-
-	h, rec = held([]string{bufferedStart[0], bufferedStart[2]})
-	if !h.passing || !strings.Contains(rec.Body.String(), "response.in_progress") {
-		t.Fatalf("a stream without safety buffering held past %s", holdLongest)
-	}
-}
-
-// Koohoko's group (#248): Sonnet first, then Codex's gpt-6.1-sol on two
-// accounts, the turn kept on the first Codex account that answered it. Its
-// refusal goes to the model's second account before the group's first
-// member: before, the kept account alone went first, and the refusal moved
-// on to Sonnet with the other Codex account never asked.
-func TestRefusalTriesTheModelsOtherAccountFirst(t *testing.T) {
+func TestBoundRefusalNeverSwitchesAccounts(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
 	sticks.Lock()
 	sticks.m = map[string]stick{}
 	sticks.Unlock()
 	var tried []string
 	chatgptRefusing(t, &tried, refusing400)
+	typeCodexModels(t, "gpt-5.5")
 	b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 	scriptedOn(t, "b", provider.Anthropic, b)
-	refusalGroup(t, "b/m", "codex/gpt-5.5")
+	change(t, "b", func(p *provider.Provider) { p.Models = []string{"gpt-5.5"} })
+	orderedTestGroup(t, "gpt-5.5", "b/gpt-5.5", "codex/gpt-5.5")
 	s := New()
-	g, ms, _ := provider.FindGroup(provider.GroupPrefix + "g")
+	g, ms, _ := provider.FindGroup("auto/gpt-5.5")
 	cands, _ := s.planGroup(g, ms, provider.Responses)
 	var own candidate
 	for _, c := range cands {
@@ -118,17 +78,17 @@ func TestRefusalTriesTheModelsOtherAccountFirst(t *testing.T) {
 		t.Fatalf("no Codex account in %+v", cands)
 	}
 	// within a turn: a tool's result sent back
-	body := `{"model":"group/g","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"run it"}]},` +
+	body := `{"model":"auto/gpt-5.5","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"run it"}]},` +
 		`{"type":"function_call","call_id":"c1","name":"shell","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`
 	sticks.Lock()
 	sticks.m[provider.GroupPrefix+g.ID+"|"+conversationID(http.Header{}, []byte(body))] = stick{rest: own.rest, who: own.who(), model: own.model, turn: 1, at: time.Now()}
 	sticks.Unlock()
 	code, out := codexAskOn(s, body)
-	if code != 200 || !strings.Contains(out, "pong") || strings.Join(tried, ",") != "acct-1,acct-2" || b.n != 0 {
+	if code != 400 || out != bioPolicy || strings.Join(tried, ",") != "acct-1" || b.n != 0 {
 		t.Fatalf("status %d: %s (codex %v, b %d)", code, out, tried, b.n)
 	}
 	r := lastRoute(s)
-	if r.Affinity == nil || !r.Affinity.Kept || len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || r.Tries[1].Status != 200 {
+	if r.Affinity == nil || !r.Affinity.Kept || len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Status != 400 || r.Tries[0].Rest != nil {
 		t.Fatalf("affinity %+v, tries: %+v", r.Affinity, r.Tries)
 	}
 }

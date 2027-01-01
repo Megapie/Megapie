@@ -11,19 +11,16 @@ import (
 )
 
 // 小八 on Discord: "路由组的外显模型名可以选择去掉 group/ 这个前缀吗". With
-// Model ids without the provider on, a routing group the user made is
-// listed by its own id too (fast beside group/fast), and with Only in
-// place of group/fast; GET /v1/models/fast answers for it, and a request
-// for fast reaches the group. Not listed so: a group whose id a provider
-// serves a model by (that bare id is the model row's, which reaches the
-// group as the gateway routes it, listed once), a group magpie found
-// (auto/glm-5.3, listed as glm-5.3 already), and a group a key may not
-// use. Off, the list is as it was.
+// Model ids without the provider on, a restored routing group is listed by
+// its own id too (fast beside group/fast), and with Only in place of
+// group/fast. GET /v1/models/fast answers for it, and a request for fast
+// reaches the group. A found group stays listed by its model. A key that
+// may not use the group is not shown it. Off, the list is as it was.
 func TestBareIDsListUserGroups(t *testing.T) {
 	fresh(t)
 	for _, p := range []provider.Provider{
-		{ID: "a", Name: "A", Key: "k", Models: []string{"glm-5.3", "only-a"}},
-		{ID: "b", Name: "B", Key: "k", Models: []string{"glm-5.3", "only-b"}},
+		{ID: "a", Name: "A", Key: "k", Models: []string{"glm-5.3", "only-a", "pair"}},
+		{ID: "b", Name: "B", Key: "k", Models: []string{"glm-5.3", "only-b", "pair"}},
 	} {
 		f := &fake{t: t, ctype: "application/json", reply: `{"id":"from-` + p.ID + `","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`}
 		up := httptest.NewServer(f)
@@ -33,15 +30,13 @@ func TestBareIDsListUserGroups(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, g := range []provider.Group{
-		{ID: "fast", Name: "Fast", Members: []string{"b/only-b", "a/only-a"}, Routing: provider.Ordered},
-		{ID: "only-a", Name: "Only A", Members: []string{"a/only-a"}, Routing: provider.Ordered},
-	} {
-		if err := provider.SaveGroup(g); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if err := selectTestGroups(true); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.RestoreGroups([]provider.Group{
+		{ID: "fast", Name: "Fast", Members: []string{"b/pair", "a/pair"}, Routing: provider.Ordered},
+		{ID: "only-a", Name: "Only A", Members: []string{"a/only-a"}, Routing: provider.Ordered},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	keys, secrets := newCaller(t, "Held")
@@ -85,6 +80,9 @@ func TestBareIDsListUserGroups(t *testing.T) {
 	if count(on, "only-a") != 1 || slices.Contains(on, "auto-glm-5-3") || count(on, "glm-5.3") != 1 {
 		t.Fatalf("on: only-a and glm-5.3 once each, no auto-glm-5-3: %v", on)
 	}
+	if !slices.Contains(on, "group/only-a") || !slices.Contains(on, "group/fast") || count(on, "fast") != 1 {
+		t.Fatalf("on: restored group/fast and group/only-a: %v", on)
+	}
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models/fast", nil))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"id":"fast"`) {
@@ -97,9 +95,21 @@ func TestBareIDsListUserGroups(t *testing.T) {
 			t.Fatalf("%s fast: %d by %q, want the group's first member, b", c.path, code, by)
 		}
 	}
-	// a key held to a/* isn't shown the group, by either id
-	if held := get(secrets[0]); slices.Contains(held, "fast") || slices.Contains(held, "group/fast") {
+	// a key held to a/* isn't shown fast, by either id, and isn't shown
+	// the restored group it does not name
+	held := get(secrets[0])
+	if slices.Contains(held, "fast") || slices.Contains(held, "group/fast") || slices.Contains(held, "group/only-a") {
 		t.Fatalf("held key: %v", held)
+	}
+	if !slices.Contains(held, "a/only-a") {
+		t.Fatalf("held key lost a/only-a: %v", held)
+	}
+	rec = httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"fast","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+secrets[0])
+	New().Handler().ServeHTTP(rec, req)
+	if rec.Code != 403 {
+		t.Fatalf("held key asking fast: %d %s", rec.Code, rec.Body.String())
 	}
 
 	if err := provider.SetBareIDs(true, true); err != nil {

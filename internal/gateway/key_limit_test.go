@@ -236,13 +236,13 @@ func TestKeyLimitWindowResets(t *testing.T) {
 		t.Fatal("spent key let in")
 	}
 	who := access.Identity{KeyID: keys[0].ID, KeyName: "Daily", Limit: lim}
-	if _, _, refused := budget.Reserve(who, 10, "", now); refused == nil {
+	if _, _, refused := budget.Reserve(who, 10, 0, "", now); refused == nil {
 		t.Fatal("spent today")
 	}
 	// the calls were recorded at the real time, so the next window that has
 	// none of them is the one after the real now
 	_, reset := access.Window("day", time.Now())
-	release, _, refused := budget.Reserve(who, 10, "", reset.Add(time.Minute))
+	release, _, refused := budget.Reserve(who, 10, 0, "", reset.Add(time.Minute))
 	if refused != nil {
 		t.Fatal("tomorrow's window still spent", refused)
 	}
@@ -296,7 +296,7 @@ func TestKeyLimitReservationsStayInTheirWindow(t *testing.T) {
 				before := after.Add(-time.Second)
 				reserve := func(at time.Time) func() {
 					t.Helper()
-					release, _, refused := budget.Reserve(who, 400, "test/m", at)
+					release, _, refused := budget.Reserve(who, 400, 20, "test/m", at)
 					if refused != nil {
 						t.Fatal(refused)
 					}
@@ -306,13 +306,14 @@ func TestKeyLimitReservationsStayInTheirWindow(t *testing.T) {
 				checkHeld := func(at time.Time, n int) {
 					t.Helper()
 					st := budget.Of(access.Key{ID: who.KeyID, Limit: lim}, at)
-					if st.InFlight != n || st.Reserved != int64(n)*100 || st.ReservedCost != float64(n)*cap.cost || st.Tokens != 0 || st.Cost != 0 {
+					// 400 bytes are 100 tokens, and it asks for a reply of 20
+					if st.InFlight != n || st.Reserved != int64(n)*120 || st.ReservedCost != float64(n)*cap.cost || st.Tokens != 0 || st.Cost != 0 {
 						t.Errorf("at %s: want %d reservations and no settled usage, got %+v", at, n, st)
 					}
 				}
 				checkRefused := func(at time.Time) {
 					t.Helper()
-					if release, _, refused := budget.Reserve(who, 4, "test/m", at); refused == nil {
+					if release, _, refused := budget.Reserve(who, 4, 0, "test/m", at); refused == nil {
 						release()
 						t.Fatalf("at %s: let another call in while the window's budget was reserved", at)
 					}
@@ -403,10 +404,10 @@ func TestKeyLimitDaysCycleAndReset(t *testing.T) {
 	}
 	// the next cycle, a day after it was set
 	who := access.Identity{KeyID: keys[0].ID, KeyName: "Cycle", Limit: stored().Limit}
-	if _, _, refused := budget.Reserve(who, 10, "", set.Add(24*time.Hour-time.Second)); refused == nil {
+	if _, _, refused := budget.Reserve(who, 10, 0, "", set.Add(24*time.Hour-time.Second)); refused == nil {
 		t.Fatal("let in before the cycle ended")
 	}
-	release, _, refused := budget.Reserve(who, 10, "", set.Add(24*time.Hour))
+	release, _, refused := budget.Reserve(who, 10, 0, "", set.Add(24*time.Hour))
 	if refused != nil {
 		t.Fatal("the next cycle still spent", refused)
 	}
@@ -513,10 +514,10 @@ func TestKeyLimitHoursCycle(t *testing.T) {
 	}
 	ks, _ := access.List()
 	who := access.Identity{KeyID: keys[0].ID, KeyName: "Family", Limit: ks[0].Limit}
-	if _, _, refused := budget.Reserve(who, 10, "", set.Add(5*time.Hour-time.Second)); refused == nil {
+	if _, _, refused := budget.Reserve(who, 10, 0, "", set.Add(5*time.Hour-time.Second)); refused == nil {
 		t.Fatal("let in before the cycle ended")
 	}
-	release, _, refused := budget.Reserve(who, 10, "", set.Add(5*time.Hour))
+	release, _, refused := budget.Reserve(who, 10, 0, "", set.Add(5*time.Hour))
 	if refused != nil {
 		t.Fatal("the next 5 hours still spent", refused)
 	}
@@ -564,7 +565,7 @@ func TestKeyLimitSeveralLimits(t *testing.T) {
 	ks, _ := access.List()
 	who := access.Identity{KeyID: keys[0].ID, KeyName: "Shared", Limit: ks[0].Limit, More: ks[0].More}
 	// one in flight is held in the day's window and the week's
-	release, _, refused := budget.Reserve(who, 400, "", now)
+	release, _, refused := budget.Reserve(who, 400, 0, "", now)
 	if refused != nil {
 		t.Fatal(refused)
 	}
@@ -673,7 +674,7 @@ func TestKeyLimitWindowsThatStartTogetherCountACallOnce(t *testing.T) {
 					return float64(r.Tokens)
 				}
 				call := func() *budget.Refusal {
-					release, _, refused := budget.Reserve(who, 0, "plan/m1", c.at)
+					release, _, refused := budget.Reserve(who, 0, 0, "plan/m1", c.at)
 					if refused != nil {
 						return refused
 					}
@@ -726,7 +727,7 @@ func TestKeyModelLimitHoldsGeminiCallsAtOnce(t *testing.T) {
 		reached.Add(1)
 		<-gate
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":50}}`)
+		io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":20}}`)
 	}))
 	t.Cleanup(up.Close)
 	var once sync.Once
@@ -738,8 +739,9 @@ func TestKeyModelLimitHoldsGeminiCallsAtOnce(t *testing.T) {
 	keys, secrets := newCaller(t, "Capped")
 	setLimit(t, keys[0].ID, &access.Limit{Period: "day", Tokens: 700, Models: []string{"plan/*"}})
 	h := New().Handler()
-	// ~290 tokens a call: three are let in under 700, the rest refused
-	body := `{"contents":[{"role":"user","parts":[{"text":"` + strings.Repeat("x", 1130) + `"}]}]}`
+	// ~305 tokens a call, and the 20 it asks its reply to hold: three are
+	// let in under 700, the rest refused
+	body := `{"generationConfig":{"maxOutputTokens":20},"contents":[{"role":"user","parts":[{"text":"` + strings.Repeat("x", 1130) + `"}]}]}`
 	var wg sync.WaitGroup
 	for range n {
 		wg.Go(func() {

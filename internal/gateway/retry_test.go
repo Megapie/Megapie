@@ -13,8 +13,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-func init() { retryPause = time.Millisecond }
-
 // scripted answers each request with the next of its replies, the last
 // one over and over.
 type scripted struct {
@@ -77,20 +75,16 @@ func scriptedOn(t *testing.T, id string, proto provider.Protocol, s *scripted) {
 	}
 }
 
-// A provider that can't serve the model — turned away, not the request at
-// fault — hands the request to the next member rather than to the agent.
-func TestGroupFailsOverAnUnservedModel(t *testing.T) {
+func TestGroupReturnsUnservedModel(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{400, "", `{"error":{"message":"model \"gpt-6-sol\" is not accessible via the /chat/completions endpoint","code":"unsupported_api_for_model"}}`}}}
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 1 || b.n != 1 {
+	code, body := postAs(t, s, "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)
+	if code != 400 || body != a.replies[0].body || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
 	}
 	for _, x := range []struct {
@@ -105,16 +99,11 @@ func TestGroupFailsOverAnUnservedModel(t *testing.T) {
 		{400, `{"error":{"message":"This model's maximum context length is 128000 tokens"}}`, false},
 		{400, `{"error":{"message":"Illegal API invocation from an unapproved channel"}}`, true},
 	} {
-		if got := retryable(x.status, []byte(x.body)); got != x.want {
-			t.Errorf("retryable(%d, %s) = %v", x.status, x.body, got)
-		}
+		checkErrorOutput(t, x.status, []byte(x.body))
 	}
 }
 
-// An error a stream begins with, before any of its content, is a failure
-// the next one answers, as an error status is; one that comes after
-// content has begun reaches the agent as it came.
-func TestStreamErrorBeforeContentFailsOver(t *testing.T) {
+func TestStreamErrorBeforeOrAfterContentReachesClient(t *testing.T) {
 	fresh(t)
 	overloaded := sse(`event: message_start`+"\n"+`data: {"type":"message_start","message":{"id":"m1","role":"assistant","content":[],"usage":{"input_tokens":3}}}`,
 		`event: ping`+"\n"+`data: {"type":"ping"}`,
@@ -127,22 +116,20 @@ func TestStreamErrorBeforeContentFailsOver(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", good}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	send := func() (int, string) {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages",
-			strings.NewReader(`{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+			strings.NewReader(`{"model":"auto/m","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 		return rec.Code, rec.Body.String()
 	}
 	code, body := send()
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "Overloaded") || strings.Contains(body, `"m1"`) {
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "Overloaded") || !strings.Contains(body, "overloaded_error") || a.n != 1 || b.n != 0 {
 		t.Fatalf("%d %s %+v", code, body, s.trace.routes[len(s.trace.routes)-1])
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Status != 529 || r.Tries[0].Rest == nil {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 529 || r.Tries[0].Rest != nil {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 
@@ -155,9 +142,9 @@ func TestStreamErrorBeforeContentFailsOver(t *testing.T) {
 	b = &scripted{replies: []reply{{200, "text/event-stream", good}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Anthropic, b)
-	provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered})
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s = New()
-	if code, body := send(); code != 200 || !strings.Contains(body, "half") || !strings.Contains(body, "Overloaded") || b.n != 0 {
+	if code, body := send(); code != 200 || !strings.Contains(body, "half") || !strings.Contains(body, "Overloaded") || a.n != 1 || b.n != 0 {
 		t.Fatalf("late: %d %s (b %d)", code, body, b.n)
 	}
 
@@ -183,13 +170,7 @@ func TestStreamErrorBeforeContentFailsOver(t *testing.T) {
 	}
 }
 
-// A 200 stream a vendor ends with finish_reason "error" — the word
-// WorkBuddy's and a DeepSeek harness's replies carry when the turn is not
-// finished but failed (#2471) — is the failure it says, held for the
-// group's next member as an error event before content is, and nobody
-// rests: the reply's shape failed, not the account, as one that looped
-// (#1359).
-func TestFinishReasonErrorFailsOver(t *testing.T) {
+func TestFinishReasonErrorReachesClient(t *testing.T) {
 	fresh(t)
 	broken := sse(`data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant"}}]}`,
 		`data: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"error"}],"usage":{"prompt_tokens":5,"completion_tokens":0,"total_tokens":5}}`,
@@ -202,32 +183,46 @@ func TestFinishReasonErrorFailsOver(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", good}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"error"`) {
+	code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, `"finish_reason":"error"`) {
 		t.Fatalf("%d %s %+v", code, body, s.trace.routes[len(s.trace.routes)-1])
 	}
-	if a.n != 1 || b.n != 1 {
+	if a.n != 1 || b.n != 0 {
 		t.Fatalf("a asked %d, b asked %d", a.n, b.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Status != 502 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil ||
+	if len(r.Tries) != 1 || r.Tries[0].Status != 200 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil ||
 		!strings.Contains(r.Tries[0].Error, `finish_reason "error"`) {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 }
 
-// A 200 Responses stream that ends completed with nothing in it — no
-// output, no token counted (MurmuredVelpro on #2471: WorkBuddy AI's
-// account answered Codex's request with created, in_progress, completed
-// and `output: []` three times running) — is no reply: the held stream
-// fails before it is let through, the group's next member answers, and
-// nobody rests, as a translated reply that said nothing and counted
-// nothing does (#2086).
-func TestEmptyCompletedFailsOver(t *testing.T) {
+func TestResponsesCompletionKeepsEvidenceOfOutput(t *testing.T) {
+	const done = `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[],"usage":{"input_tokens":0,"output_tokens":0,"total_tokens":0}}}`
+	const start = `data: {"type":"response.created","response":{"id":"r1","status":"in_progress","output":[]}}`
+	for _, tc := range []struct{ name, part, end string }{
+		{"text", `data: {"type":"response.output_text.delta","delta":"here"}`, done},
+		{"reasoning", `data: {"type":"response.reasoning_summary_text.delta","delta":"thought"}`, done},
+		{"tool", `data: {"type":"response.function_call_arguments.delta","delta":"{}"}`, done},
+		{"counted", "", strings.Replace(done, `"input_tokens":0`, `"input_tokens":4`, 1)},
+		{"unknown usage", "", `data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			a := &scripted{replies: []reply{{200, "text/event-stream", sse(start, tc.part, tc.end)}}}
+			scriptedOn(t, "a", provider.Responses, a)
+			s := New()
+			code, body := sendTo(s, "/v1/responses", `{"model":"a/m","stream":true,"input":"hi"}`)
+			if code != 200 || strings.Count(body, `"type":"response.completed"`) != 1 || strings.Contains(body, "response.failed") || a.n != 1 || lastRoute(s).Error != "" {
+				t.Fatalf("got %d %s after %d sends, route error %q", code, body, a.n, lastRoute(s).Error)
+			}
+		})
+	}
+}
+
+func TestEmptyCompletedReachesClientAsFailure(t *testing.T) {
 	fresh(t)
 	broken := sse(`event: response.created`+"\n"+`data: {"type":"response.created","response":{"id":"r","status":"in_progress","output":[]}}`,
 		`event: response.in_progress`+"\n"+`data: {"type":"response.in_progress","response":{"id":"r","status":"in_progress","output":[]}}`,
@@ -239,23 +234,21 @@ func TestEmptyCompletedFailsOver(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "text/event-stream", good}}}
 	scriptedOn(t, "a", provider.Responses, a)
 	scriptedOn(t, "b", provider.Responses, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses",
-		strings.NewReader(`{"model":"group/g","stream":true,"input":"hi"}`)))
+		strings.NewReader(`{"model":"auto/m","stream":true,"input":"hi"}`)))
 	code, body := rec.Code, rec.Body.String()
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, `"error"`) {
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, "response.failed") || strings.Contains(body, "response.completed") {
 		t.Fatalf("%d %s %+v", code, body, s.trace.routes[len(s.trace.routes)-1])
 	}
-	if a.n != 1 || b.n != 1 {
+	if a.n != 1 || b.n != 0 {
 		t.Fatalf("a asked %d, b asked %d: %+v", a.n, b.n, s.trace.routes[len(s.trace.routes)-1])
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Status != 502 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil ||
-		!strings.Contains(r.Tries[0].Error, "completed with nothing in it") {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 502 || r.Tries[0].Fail != failOther || r.Tries[0].Rest != nil ||
+		!strings.Contains(r.Tries[0].Error, emptyCompleted) || !strings.Contains(body, emptyCompleted) || !strings.Contains(body, `"id":"r"`) {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 }
@@ -280,29 +273,24 @@ func TestEmptyCompletedLeavesAWholeReplyAlone(t *testing.T) {
 	}
 }
 
-// The last one left — or the only one — is tried again after a failure
-// that may pass, a moment later; one that won't is the agent's at once.
-func TestLastOneLeftIsTriedAgain(t *testing.T) {
+func TestSingleProviderFailureIsFinal(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{503, "", `{"error":{"message":"upstream connect error"}}`}, {502, "", `{"error":{"message":"bad gateway"}}`}, {200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	s := New()
 	code, body := postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || a.n != 3 {
+	if code != 503 || body != a.replies[0].body || a.n != 1 {
 		t.Fatalf("%d %s (tried %d times)", code, body, a.n)
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 3 || r.Tries[0].Again == 0 || r.Tries[1].Again == 0 || r.Tries[2].Status != 200 {
+	if len(r.Tries) != 1 || r.Tries[0].Again != 0 || r.Tries[0].Status != 503 {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 
 	fresh(t)
 	a = &scripted{replies: []reply{{503, "", `{"error":{"message":"down"}}`}}}
 	scriptedOn(t, "a", provider.Chat, a)
-	// down for good: the same-one retries, then the rounds of its
-	// patience (singlePatience; with retryPause at 1ms the rounds'
-	// backstop comes first), then the agent has the 503
-	if code, _ := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); code != 503 || a.n != 1+lastRetries+replanRounds {
+	if code, _ := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`); code != 503 || a.n != 1 {
 		t.Fatalf("gave up with %d after %d tries", code, a.n)
 	}
 
@@ -314,13 +302,7 @@ func TestLastOneLeftIsTriedAgain(t *testing.T) {
 	}
 }
 
-// A relay behind Cloudflare that answers with one of Cloudflare's own
-// errors now and then (vdaoren on Discord: an API-key provider's 5xx
-// reached the agent) is asked again as for a 502 or 503, before anything
-// is sent to the agent: 520 to 524, as Cloudflare words them to an API
-// client and to a browser. A sign-in refused or a request the vendor
-// turns away is still the agent's after one try.
-func TestCloudflareErrorIsTriedAgain(t *testing.T) {
+func TestCloudflareErrorReachesTheClient(t *testing.T) {
 	page := func(code int, what string) string {
 		return fmt.Sprintf(`<!DOCTYPE html>
 <html class="no-js" lang="en-US"> <head>
@@ -344,25 +326,23 @@ func TestCloudflareErrorIsTriedAgain(t *testing.T) {
 		scriptedOn(t, "a", provider.Chat, a)
 		s := New()
 		code, body := postAs(t, s, "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "hello") || a.n != 3 {
+		if code != x.first.code || body != x.first.body || a.n != 1 {
 			t.Errorf("%s: %d after %d tries: %s", x.name, code, a.n, body)
 			continue
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
-		if len(r.Tries) != 3 || r.Tries[0].Again == 0 || r.Tries[1].Again == 0 {
+		if len(r.Tries) != 1 || r.Tries[0].Again != 0 || r.Tries[0].Status != code {
 			t.Errorf("%s: tries %+v", x.name, r.Tries)
 		}
 	}
 
-	// a stream: the agent is sent nothing of the failed tries, only the
-	// reply that came
 	fresh(t)
 	good := "data: {\"id\":\"ok\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":null}]}\n\n" +
 		"data: {\"id\":\"ok\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 	a := &scripted{replies: []reply{{524, "text/html; charset=UTF-8", page(524, "A timeout occurred")}, {200, "text/event-stream", good}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	code, body := postAs(t, New(), "", `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "524") || strings.Contains(body, "timeout") || a.n != 2 {
+	if code != 524 || body != a.replies[0].body || a.n != 1 {
 		t.Errorf("stream: %d after %d tries: %s", code, a.n, body)
 	}
 
@@ -380,31 +360,40 @@ func TestCloudflareErrorIsTriedAgain(t *testing.T) {
 	}
 }
 
-// A rate limit on the last one left is waited out, a moment, whether the
-// vendor says how long or not (#503: a relay's 429 with no Retry-After went
-// straight to the agent); one that won't clear in seconds — a plan used up,
-// no money left, a Retry-After an hour away — is the agent's at once.
-func TestRateLimitIsWaitedOut(t *testing.T) {
+// An error in no shape of an API's is told in its own words, the code in
+// them, which is all its reader has to look it up by, too.
+func TestErrorCodeIsTold(t *testing.T) {
+	for _, x := range []reply{
+		{429, "text/plain; charset=UTF-8", "error code: 1015"},
+		{524, "text/plain; charset=UTF-8", "error code: 524"},
+		{400, "text/plain", "bad request, code=invalid_model"},
+	} {
+		fresh(t)
+		scriptedOn(t, "a", provider.Chat, &scripted{replies: []reply{x}})
+		code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
+		if code != x.code || !strings.Contains(body, x.body) {
+			t.Errorf("the vendor said %d %q, the agent was told %d %s", x.code, x.body, code, body)
+		}
+	}
+}
+
+func TestRateLimitIsReturnedImmediately(t *testing.T) {
 	limited := `{"error":{"message":"Rate limit exceeded, please try again later"}}`
 	for _, x := range []struct {
-		name    string
-		said    string
-		header  http.Header
-		times   int // how many times it is limited first
-		code, n int
+		name   string
+		said   string
+		header http.Header
+		times  int // how many times it is limited first
 	}{
-		{"retry-after", limited, http.Header{"Retry-After": {"1"}}, 1, 200, 2},
-		{"no retry-after", limited, nil, 1, 200, 2},
-		{"relay's own words", `{"error":{"message":"当前分组上游负载已饱和，请稍后再试"}}`, nil, 2, 200, 3},
-		{"thrice", limited, nil, 3, 200, 4},
-		// past the same-one retries, it is waited out within the plain
-		// provider's patience (zoecats on Discord), and given up on once
-		// that is spent (the rounds' backstop, with retryPause at 1ms)
-		{"past the same-one retries", limited, nil, 9, 200, 10},
-		{"never clears", limited, nil, 99, 429, 1 + rateRetries + replanRounds},
-		{"usage limit", `{"error":{"message":"You've hit your usage limit. Your limit resets in 5 hours."}}`, nil, 9, 429, 1},
-		{"no balance", `{"error":{"message":"余额不足"}}`, nil, 9, 429, 1},
-		{"an hour away", limited, http.Header{"Retry-After": {"3600"}}, 9, 429, 1},
+		{"retry-after", limited, http.Header{"Retry-After": {"1"}}, 1},
+		{"no retry-after", limited, nil, 1},
+		{"relay's own words", `{"error":{"message":"当前分组上游负载已饱和，请稍后再试"}}`, nil, 2},
+		{"thrice", limited, nil, 3},
+		{"past the same-one retries", limited, nil, 9},
+		{"never clears", limited, nil, 99},
+		{"usage limit", `{"error":{"message":"You've hit your usage limit. Your limit resets in 5 hours."}}`, nil, 9},
+		{"no balance", `{"error":{"message":"余额不足"}}`, nil, 9},
+		{"an hour away", limited, http.Header{"Retry-After": {"3600"}}, 9},
 	} {
 		fresh(t)
 		a := &scripted{limited: x.header}
@@ -415,10 +404,10 @@ func TestRateLimitIsWaitedOut(t *testing.T) {
 		scriptedOn(t, "a", provider.Chat, a)
 		start := time.Now()
 		code, body := postAs(t, New(), "", `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`)
-		if code != x.code || a.n != x.n {
+		if code != 429 || body != x.said || a.n != 1 {
 			t.Errorf("%s: %d after %d tries: %s", x.name, code, a.n, body)
 		}
-		if x.n == 1 && time.Since(start) > time.Second {
+		if time.Since(start) > time.Second {
 			t.Errorf("%s: passed on after %v", x.name, time.Since(start))
 		}
 	}
@@ -432,7 +421,7 @@ func TestCanceledRequestRestsNobody(t *testing.T) {
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered})
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan struct{})
@@ -453,7 +442,7 @@ func TestCanceledRequestRestsNobody(t *testing.T) {
 	}()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx))
+		strings.NewReader(`{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`)).WithContext(ctx))
 	close(served)
 	r := s.trace.routes[len(s.trace.routes)-1]
 	if b.n != 0 || len(r.Tries) != 1 || r.Tries[0].Fail != failCanceled || r.Tries[0].Rest != nil || s.resting("a") {

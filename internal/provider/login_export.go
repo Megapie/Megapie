@@ -61,9 +61,6 @@ type exportAccount struct {
 // ExportLogins writes the accounts of agent (codex, claude) named in users
 // (every one when empty) in format (ExportSub2API or ExportCLIProxy).
 func ExportLogins(agent, format string, users []string) (ExportResult, error) {
-	if discoveryOff() {
-		return ExportResult{}, errAccountDiscoveryOff
-	}
 	if agent != "codex" && agent != "claude" {
 		return ExportResult{}, fmt.Errorf("accounts can't be exported for %s", agent)
 	}

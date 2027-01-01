@@ -14,8 +14,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 var loginUsageCache struct {
@@ -203,11 +201,11 @@ func loginUsageShown(ctx context.Context, agent string) map[string]SubscriptionQ
 	// agy's usage is read only when the user refreshes it: its rows show
 	// what was kept, and an account agy isn't on with none says only the
 	// one agy is on is read (agy_asked.go)
-	if pp, ok := pluginOfAgent(agent); ok && pp.ID == agyTUIID && !settings.AccountDiscoveryOff() {
+	if pp, ok := pluginOfAgent(agent); ok && pp.ID == agyTUIID {
 		// agy-tui's: each account's kept reading, or that a refresh reads it
 		return keptAgyTUIUsage(pluginAskableLogins(pp))
 	}
-	if pp, ok := pluginOfAgent(agent); ok && pp.ID == agyCLIID && !settings.AccountDiscoveryOff() {
+	if pp, ok := pluginOfAgent(agent); ok && pp.ID == agyCLIID {
 		ls := pluginAskableLogins(pp)
 		out := keptAgyUsage(pp, ls)
 		for _, l := range ls {
@@ -217,7 +215,7 @@ func loginUsageShown(ctx context.Context, agent string) map[string]SubscriptionQ
 		}
 		return out
 	}
-	if !settings.AccountDiscoveryOff() && leftAlone(agent) {
+	if leftAlone(agent) {
 		if logins, ok := usageLogins(agent); ok {
 			return keptLoginUsage(logins)
 		}
@@ -361,7 +359,7 @@ func loginUsageOf(ctx context.Context, agent string, only func(user string) bool
 // when none is.
 func loginUsageParts(ctx context.Context, agent string, only func(user string) bool, pass *usagePass, early func(map[string]SubscriptionQuota, map[string]readState)) (map[string]SubscriptionQuota, time.Time, map[string]readState) {
 	// nor of a provider switched off or removed (leftAlone)
-	if settings.AccountDiscoveryOff() || leftAlone(agent) {
+	if leftAlone(agent) {
 		return nil, time.Time{}, nil
 	}
 	asked := time.Now()
@@ -690,7 +688,6 @@ func savedLoginPlan(agent, user string) string {
 }
 
 func loginQuota(ctx context.Context, l Login) SubscriptionQuota {
-	ctx = ViaLogin(ctx, loginProvider(l), l.User) // asked through the account's own proxy
 	if strings.HasPrefix(l.Agent, "plugin:") {
 		return pluginLoginQuota(ctx, l)
 	}
@@ -877,7 +874,7 @@ var CodexHoldMatters func() bool
 // nothing read, magpie never became its provider, and one that was
 // stopped being it (sherlock_23333 on X).
 func codexHoldReading(ctx context.Context) map[string]SubscriptionQuota {
-	if settings.AccountDiscoveryOff() || CodexHoldMatters == nil || !CodexHoldMatters() {
+	if CodexHoldMatters == nil || !CodexHoldMatters() {
 		return nil
 	}
 	for _, l := range Logins("codex") {

@@ -11,20 +11,17 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// A Remote magpie whose computer came back at another address
-// (luckymanjc on Discord: A's router gives it a new IP each boot): the
-// request that finds no one at the old one is answered from the address
-// that lists for the provider's key, and the provider is saved there.
-func TestRemoteMagpieMovedIsFound(t *testing.T) {
+func TestRemoteMagpieFailureDoesNotChangeAddress(t *testing.T) {
 	fresh(t)
+	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"sol","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}`)
 	}))
@@ -56,14 +53,16 @@ func TestRemoteMagpieMovedIsFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(provider.SeekHere([]string{"127.0.0.1:1", at}))
+	before := calls.Load()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"office/fake/sol","messages":[{"role":"user","content":"hi"}]}`)))
-	if rec.Code != 200 {
-		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	checkReply(t, rec.Code, rec.Body.String(), 502, "127.0.0.1:1")
+	if calls.Load() != before {
+		t.Fatal("request went to a discovered address")
 	}
 	office, _ = provider.Find(id)
-	if office.Chat != remote.URL+"/v1" {
-		t.Errorf("saved at %q, want %s/v1", office.Chat, remote.URL)
+	if office.Chat != "http://127.0.0.1:1/v1" {
+		t.Errorf("saved address changed to %q", office.Chat)
 	}
 }
 
@@ -135,10 +134,7 @@ func TestRemoteProveAnswersOnlyTheKeysHolder(t *testing.T) {
 	}
 }
 
-// A Remote magpie's new address, saved while a request to it is being
-// retried (le13ure on X: "实时的请求却不会立刻改变而是反复重试"), is where
-// the retry goes: the old one is asked no more.
-func TestRemoteMagpieRetryGoesToTheSavedAddress(t *testing.T) {
+func TestRemoteMagpieNextRequestGoesToTheSavedAddress(t *testing.T) {
 	fresh(t)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -184,66 +180,15 @@ func TestRemoteMagpieRetryGoesToTheSavedAddress(t *testing.T) {
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"office/fake/sol","messages":[{"role":"user","content":"hi"}]}`)))
+	if rec.Code != 503 || !strings.Contains(rec.Body.String(), "overloaded") || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("first: %d %v %s", rec.Code, rec.Header(), rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"office/fake/sol","messages":[{"role":"user","content":"hi"}]}`)))
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "from the new address") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
 	if n := oldHits.Load(); n != 1 {
 		t.Errorf("the old address was asked %d times, want once", n)
-	}
-}
-
-// A pause before a Remote magpie is asked again ends when its new address
-// is saved, or at once when it was saved before the pause began; a pause
-// for nobody that moved runs its course.
-func TestPauseEndsWhenReaddressed(t *testing.T) {
-	fresh(t)
-	id, err := provider.Add(provider.Provider{ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset, Key: "k", Chat: "127.0.0.1:1"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	held, _ := provider.Find(id)
-	cs := []candidate{{p: *held, model: "m", rest: held.ID}}
-	if readdressedOf([]candidate{{p: provider.Provider{ID: "x", Chat: "http://h/v1"}}}) != nil {
-		t.Error("a pause for no Remote MegaPie wakes for edits")
-	}
-	done := make(chan bool, 1)
-	go func() { done <- pauseUntilReaddressed(context.Background(), time.Hour, readdressedOf(cs)) }()
-	// an edit that moves nothing doesn't end it
-	other, _ := provider.Find(id)
-	other.Name = "Office 2"
-	if err := provider.Save(*other); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-done:
-		t.Fatal("ended by an edit that kept the address")
-	case <-time.After(50 * time.Millisecond):
-	}
-	moved, _ := provider.Find(id)
-	moved.Chat, moved.Responses, moved.Anthropic, moved.Decide = "127.0.0.1:2", "", "", ""
-	if err := provider.Save(*moved); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case ok := <-done:
-		if !ok {
-			t.Fatal("ended as if the agent went away")
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("the pause went on after the address was saved")
-	}
-	// saved before the pause began
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
-		done <- pauseAlive(ctx, httptest.NewRecorder(), nil, false, time.Now(), time.Hour, readdressedOf(cs))
-	}()
-	select {
-	case ok := <-done:
-		if !ok {
-			t.Fatal("ended as if the agent went away")
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("a pause for one saved elsewhere already waited")
 	}
 }

@@ -184,11 +184,6 @@ func TestArkFlexNowhereElse(t *testing.T) {
 	}
 }
 
-// A model Ark doesn't serve at Flex (a fine-tuned one) is turned away
-// over the parameter: the request is asked again at the default tier and
-// answered, and the model's next request goes at the default tier at
-// once. Another 400 is not asked again, and Flex's own 429 is never
-// asked again at the default tier.
 func TestArkFlexRefused(t *testing.T) {
 	ftRefusal := `{"error":{"code":"InvalidParameter.UnsupportedParameter","message":"The parameter ` + "`service_tier`" + ` specified in the request is not valid: flex is not supported by this model.","param":"service_tier","type":"BadRequest"}}`
 	ark := arkPayg("ark", true)
@@ -222,17 +217,13 @@ func TestArkFlexRefused(t *testing.T) {
 		}
 		return
 	}
-	if code, reply := chat("ft"); code != 200 {
-		t.Fatalf("ft: %d %s", code, reply)
-	}
-	if f, p := byModel("ft"); f != 1 || p != 1 {
-		t.Fatalf("ft: %d at flex, %d at default; want one of each", f, p)
-	}
-	if code, reply := chat("ft"); code != 200 {
-		t.Fatalf("ft again: %d %s", code, reply)
-	}
-	if f, p := byModel("ft"); f != 1 || p != 2 {
-		t.Errorf("ft again: %d at flex, %d at default; want it at the default tier at once", f, p)
+	for i := range 2 {
+		if code, reply := chat("ft"); code != 400 || reply != ftRefusal {
+			t.Fatalf("ft: %d %s", code, reply)
+		}
+		if f, p := byModel("ft"); f != i+1 || p != 0 {
+			t.Fatalf("turn %d: %d flex, %d default", i, f, p)
+		}
 	}
 	if code, _ := chat(arkModel); code != 200 {
 		t.Fatalf("%s: %d", arkModel, code)
@@ -246,8 +237,10 @@ func TestArkFlexRefused(t *testing.T) {
 	if _, p := byModel("long"); p != 0 {
 		t.Errorf("long asked again at the default tier %d times over a refusal of something else", p)
 	}
-	chat("busy")
-	if _, p := byModel("busy"); p != 0 {
+	if code, body := chat("busy"); code != 429 || !strings.Contains(body, "FlexTpmRateLimitExceeded") {
+		t.Fatalf("busy: %d %s", code, body)
+	}
+	if f, p := byModel("busy"); f != 1 || p != 0 {
 		t.Errorf("Flex's 429 asked again at the default tier %d times", p)
 	}
 }

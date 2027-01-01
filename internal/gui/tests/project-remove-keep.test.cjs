@@ -8,7 +8,7 @@ const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/emo";
-const APP = HOME + "/code/app", BARE = HOME + "/code/bare";
+const APP = HOME + "/code/app", BARE = HOME + "/code/bare", OLD = HOME + "/code/old";
 const agent = (id, name, more = {}) => ({ id, name, icon: "", skills: `${HOME}/.${id}/skills`, mcp: `${HOME}/.${id}/mcp.json`, ...more });
 const lib = (projects) => ({
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
@@ -21,8 +21,10 @@ const lib = (projects) => ({
   projects,
 });
 const projects = () => [
-  { dir: APP, name: "app", copy: false, skills: {pdf:["claude"]}, placed: [".claude/skills/pdf"] },
+  { dir: APP, name: "app", copy: false, skills: {pdf:["claude"]}, placed: [".claude/skills/pdf"], holds: true },
   { dir: BARE, name: "bare", copy: false, skills: {}, placed: [] },
+  // Magpie's MCP servers are in its files, which no tab lists
+  { dir: OLD, name: "old", copy: false, skills: {}, placed: [], holds: true },
 ];
 
 function server(lang, posts) {
@@ -115,7 +117,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await press(page, dialog.locator("button.primary"));
         await page.waitForFunction((s) => document.querySelector("#status").textContent.trim() === s, w.kept);
         assert.deepEqual(posts, [{ dir: APP, keep: true }]);
-        await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-project").length === 1);
+        await page.waitForFunction(() => document.querySelectorAll("#view-library .lib-project").length === 2);
 
         // one magpie put nothing in: no box, removed as before
         await page.waitForFunction(() => document.querySelector("#modal").hidden);
@@ -128,6 +130,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await press(page, dialog.locator("button.primary"));
         await page.waitForFunction((s) => document.querySelector("#status").textContent.trim() === s, w.removed);
         assert.deepEqual(posts, [{ dir: APP, keep: true }, { dir: BARE }]);
+
+        // one whose files hold what the page doesn't list: the box is there
+        await page.waitForFunction(() => document.querySelector("#modal").hidden);
+        await press(page, cards.first().locator(".lib-icon.danger"));
+        await page.waitForFunction(() => document.querySelector("#modal .editor b")?.textContent.includes("old"));
+        assert.equal((await dialog.locator(".lib-keep .name").textContent()).trim(), w.keep);
         assert.deepEqual(errors, []);
         await ctx.close();
       });

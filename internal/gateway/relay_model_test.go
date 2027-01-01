@@ -48,8 +48,8 @@ func TestRelayLongModelWithoutCopyingPrompt(t *testing.T) {
 			relay := func() {
 				req := httptest.NewRequestWithContext(t.Context(), "POST", tc.path, bytes.NewReader(body))
 				rec := httptest.NewRecorder()
-				status, msg, done := s.passthrough(rec, req, p, tc.proto, "m1", body, &Usage{})
-				if !done || status != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
+				status, msg := s.passthrough(rec, req, p, tc.proto, "m1", body, &Usage{})
+				if rec.Code != http.StatusOK || status != http.StatusOK || !strings.Contains(rec.Body.String(), `"ok"`) {
 					t.Fatalf("relay returned %d %q %s", status, msg, rec.Body)
 				}
 			}

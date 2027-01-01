@@ -85,8 +85,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const list = page.locator("#githubList");
       const row = list.locator(".row.github-token");
       await row.waitFor();
-      // in the card with the proxies, its name said once: no heading over it alone
-      assert.ok(await list.evaluate((l) => l.parentElement.matches(".list") && !!l.parentElement.querySelector("#proxySegs, #proxyVal, [id^=proxy]")));
+      // in the network card, its name said once: no heading over it alone
+      assert.ok(await list.evaluate((l) => l.parentElement.matches(".list") && !!l.parentElement.querySelector("#proxySegs")));
       assert.equal(await row.locator(".name").innerText(), w.name);
       const field = row.locator("input.github-token-input");
       assert.equal(await field.getAttribute("type"), "password", "the token is typed masked");

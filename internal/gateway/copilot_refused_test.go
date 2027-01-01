@@ -15,11 +15,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// #256: on a Copilot Student account, copilot/auto answered 400 "Copilot:
-// The requested model is not supported." — Auto's session picked a model
-// Copilot then refused the account (#371: claude-haiku-4.5, policy enabled
-// and all). The gateway sends the request again with another model Auto
-// offers, and the agent is answered.
 func TestCopilotAutoRefusedThroughGateway(t *testing.T) {
 	fresh(t)
 	cfg := os.Getenv("XDG_CONFIG_HOME")
@@ -71,14 +66,11 @@ func TestCopilotAutoRefusedThroughGateway(t *testing.T) {
 	s := New()
 	for range 2 {
 		code, body := postAs(t, s, "", `{"model":"copilot/auto","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "hello from gpt-4.1") {
-			t.Fatalf("copilot/auto: %d %s", code, body)
-		}
+		checkReply(t, code, body, 400, "requested model is not supported")
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	// the refused model is asked once, then passed over
-	if strings.Join(asked, "|") != "claude-haiku-4.5 auto-tok|gpt-4.1 auto-tok|gpt-4.1 auto-tok" {
+	if strings.Join(asked, "|") != "claude-haiku-4.5 auto-tok|claude-haiku-4.5 auto-tok" {
 		t.Fatalf("Copilot was asked %q", asked)
 	}
 }

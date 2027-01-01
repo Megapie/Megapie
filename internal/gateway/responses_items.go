@@ -18,7 +18,8 @@ import (
 type itemFate int
 
 const (
-	// itemGiven: the client is given it (text, reasoning, a call, a search)
+	// itemGiven: the client is given it (text, reasoning, a call, a
+	// search, a picture)
 	itemGiven itemFate = iota + 1
 	// itemServer: a tool the upstream ran itself; what it found is in
 	// what the model says after it
@@ -42,7 +43,7 @@ var responsesItemFate = map[string]itemFate{
 	"tool_search_output":    itemServer,
 	"file_search_call":      itemServer,
 	"code_interpreter_call": itemServer,
-	"image_generation_call": itemServer,
+	"image_generation_call": itemGiven, // as the picture it drew (KImage)
 	"mcp_call":              itemServer,
 	"mcp_list_tools":        itemServer,
 	"x_search_call":         itemServer, // xAI's
@@ -114,7 +115,7 @@ func (d *responsesDecoder) asFunctionCall(data string) (lines []string, ok bool)
 			Status    string          `json:"status"`
 		} `json:"item"`
 	}
-	if decodeJSON([]byte(data), &ev) != nil {
+	if err := decodeReply([]byte(data), &ev); err != nil && err != errLeftOut {
 		return nil, false
 	}
 	line := func(typ string, fields map[string]any) string {

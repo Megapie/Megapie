@@ -49,7 +49,7 @@ func TestTotalLimitNeverResetsByThePeriod(t *testing.T) {
 	refused := func(k access.Key) *Refusal {
 		t.Helper()
 		who := access.Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More}
-		_, _, r := Reserve(who, -1, "", now)
+		_, _, r := Reserve(who, -1, 0, "", now)
 		return r
 	}
 	for _, name := range []string{"Total", "Month"} {

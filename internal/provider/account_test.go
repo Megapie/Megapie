@@ -735,3 +735,59 @@ func TestClaudeCredentialsMarshalLeavesTheBlob(t *testing.T) {
 		t.Fatalf("the blob was written into: %v", o)
 	}
 }
+
+func TestSeparateAllowance(t *testing.T) {
+	first := Account{Agent: "codex", User: "one@example.com", codexWorkspace: "w1"}
+	other := Account{Agent: "codex", User: "two@example.com", codexWorkspace: "w2"}
+	if !first.SeparateAllowance(&other) {
+		t.Error("distinct accounts with separate workspaces")
+	}
+	for _, c := range []Account{
+		{Agent: "codex", User: "two@example.com", codexWorkspace: "w1"},
+		{Agent: "codex", User: "ONE@example.com", codexWorkspace: "w2"},
+		{Agent: "codex", User: "ONE@example.com · Team · w2", codexWorkspace: "w2"},
+		{Agent: "codex", User: "ChatGPT", codexWorkspace: "w2"},
+		{Agent: "codex", User: "two@example.com"},
+		{Agent: "other", User: "two@example.com"},
+	} {
+		if first.SeparateAllowance(&c) {
+			t.Errorf("unconfirmed separate allowance for %s", c.User)
+		}
+	}
+	if first.SeparateAllowance(nil) {
+		t.Error("a key is not a signed-in account")
+	}
+}
+
+func TestExhaustedAccountQuota(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	const codex = `{"error":{"type":"usage_limit_reached","plan_type":"pro","resets_at":1800000900}}`
+	const own = `{"error":{"code":"account_quota_exhausted","scope":"account"}}`
+	const relative = `{"error":{"type":"usage_limit_reached","scope":"account","resets_in_seconds":37}}`
+	for _, tc := range []struct {
+		name, agent, body string
+		status            int
+		want              bool
+		reset             time.Time
+	}{
+		{"personal", "codex", codex, 429, true, now.Add(15 * time.Minute)},
+		{"foreign plan", "other", codex, 429, false, time.Time{}},
+		{"account", "other", own, 429, true, time.Time{}},
+		{"relative", "other", relative, 429, true, now.Add(37 * time.Second)},
+		{"server error", "codex", codex, 503, false, time.Time{}},
+		{"payment", "other", own, 402, false, time.Time{}},
+		{"unsigned", "", own, 429, false, time.Time{}},
+		{"remote", "codex", codex, 429, false, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := Provider{Account: &Account{Agent: tc.agent, User: "test"}}
+			if tc.name == "remote" {
+				p.Preset = RemoteMagpiePreset
+			}
+			got := p.ExhaustedAccountQuota(tc.status, nil, []byte(tc.body), now)
+			if (got != nil) != tc.want || got != nil && !got.ResetsAt.Equal(tc.reset) {
+				t.Errorf("got %+v, want exhausted=%t reset=%s", got, tc.want, tc.reset)
+			}
+		})
+	}
+}

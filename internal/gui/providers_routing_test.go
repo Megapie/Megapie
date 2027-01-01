@@ -82,14 +82,15 @@ func TestDecidePresetSaveKeepsRouting(t *testing.T) {
 		t.Fatalf("not a decision-only provider of two keys: %+v", p)
 	}
 	second := p.KeyList()[1].ID
-	form := `"id":"typesafe","from":"typesafe","name":"TypeSafe Jev","preset":"typesafe","key":"","decide":"http://127.0.0.1:1/v1","models":[],"headers":{},"fallback":[],"noModels":false,"searches":false,"pinUpstream":false,"unredacted":false,"passUserAgent":true,"contexts":{},"proxy":"","maxConcurrency":0`
-	post("save", `{`+form+`,"unlisted":true,"accountProxies":{"`+second+`":"http://127.0.0.1:7890"},"routing":"order","affinity":"session","sink":true}`)
+	post("accountconcurrency", `{"id":"typesafe","account":"`+second+`","limit":4}`)
+	form := `"id":"typesafe","from":"typesafe","name":"TypeSafe Jev","preset":"typesafe","key":"","decide":"http://127.0.0.1:1/v1","models":[],"headers":{},"fallback":[],"noModels":false,"searches":false,"pinUpstream":false,"unredacted":false,"passUserAgent":true,"contexts":{},"maxConcurrency":0`
+	post("save", `{`+form+`,"unlisted":true,"routing":"order","affinity":"session","sink":true}`)
 	p, err = provider.Find("typesafe")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Routing != provider.Ordered || p.Affinity != "" || p.Sink || !p.Unlisted || p.AccountProxies[second] != "http://127.0.0.1:7890" {
-		t.Fatalf("after Save: routing %q, affinity %q, sink %v, unlisted %v, proxies %v", p.Routing, p.Affinity, p.Sink, p.Unlisted, p.AccountProxies)
+	if p.Routing != provider.Ordered || p.Affinity != "" || p.Sink || !p.Unlisted || p.AccountConcurrency[second] != 4 {
+		t.Fatalf("after Save: routing %q, affinity %q, sink %v, unlisted %v, concurrency %v", p.Routing, p.Affinity, p.Sink, p.Unlisted, p.AccountConcurrency)
 	}
 	if got := providerInfo(*p, nil).Routing; got != provider.Ordered {
 		t.Fatalf("the editor reopens on %q, want order", got)

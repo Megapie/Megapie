@@ -191,10 +191,7 @@ func TestClaudeMadeFirstKeepsTheOtherAccountItsOwn(t *testing.T) {
 	}
 }
 
-// nil_1024, through the gateway, routing Smart: B made first and spent,
-// A's conversation goes on on A, answered, where it was turned away as B
-// (and the agent, retrying, gave up: 499).
-func TestClaudeMadeFirstSpentGoesToTheOther(t *testing.T) {
+func TestClaudeMadeFirstSpentReturnsLimitOnDirectCall(t *testing.T) {
 	claudeMadeFirst(t, true)
 	restingUntil.Lock()
 	restingUntil.m = map[string]time.Time{}
@@ -238,7 +235,7 @@ func TestClaudeMadeFirstSpentGoesToTheOther(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, second := send(`[` + msg("user", "hi") + `,` + msg("assistant", first) + `,` + msg("user", "and?") + `]`)
-	if code != 200 || !strings.HasPrefix(second, "tok-a turn ") {
+	if code != 429 || !strings.Contains(second, "hit your limit") || len(lastRoute(s).Tries) != 1 {
 		t.Fatalf("A's conversation with B made first and spent: %d %q", code, second)
 	}
 	q := provider.LoginUsage(context.Background(), "claude")["a@example.com"]

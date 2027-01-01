@@ -3,13 +3,11 @@ package gateway
 import (
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
-	"github.com/coder/websocket"
 	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -111,54 +109,6 @@ func TestResponsesProviderWithoutSocketNeverDials(t *testing.T) {
 	relayPost(t, relayPing)
 	if posts, _ := f.counts(); posts != 2 || asked.Load() != 1 {
 		t.Fatalf("after the other's socket: %d posts, %d handshakes; want HTTP alone", posts, asked.Load())
-	}
-}
-
-// auto: a refused handshake has the turn go over HTTP, and the host's
-// next turns too for a while, unasked.
-func TestResponsesProviderSocketRefusedAutoShuns(t *testing.T) {
-	socketOn(t)
-	f := &fakeSocketBackend{whole: true, refuse: http.StatusForbidden}
-	up, asked := relaySocket(t, f, provider.SocketAuto)
-	relayPost(t, relayPing)
-	relayPost(t, relayPing)
-	if posts, _ := f.counts(); posts != 2 || asked.Load() != 1 {
-		t.Fatalf("%d posts, %d handshakes; want both over HTTP after one refusal", posts, asked.Load())
-	}
-	if u, _ := url.Parse(up.URL); !codexShunned(u.Host) {
-		t.Error("the host isn't left to HTTP")
-	}
-}
-
-// on: a refused handshake has the turn go over HTTP, and the next turn
-// asks for the socket again.
-func TestResponsesProviderSocketRefusedOnTriesAgain(t *testing.T) {
-	socketOn(t)
-	f := &fakeSocketBackend{whole: true, refuse: http.StatusForbidden}
-	up, asked := relaySocket(t, f, provider.SocketOn)
-	relayPost(t, relayPing)
-	relayPost(t, relayPing)
-	if posts, _ := f.counts(); posts != 2 || asked.Load() != 2 {
-		t.Fatalf("%d posts, %d handshakes; want both over HTTP, each asking first", posts, asked.Load())
-	}
-	if u, _ := url.Parse(up.URL); codexShunned(u.Host) {
-		t.Error("on left the host to HTTP")
-	}
-}
-
-// A socket that closes before the reply's first event has the turn go
-// over HTTP, nothing of it lost.
-func TestResponsesProviderSocketClosedEarlyGoesOverHTTP(t *testing.T) {
-	socketOn(t)
-	f := &fakeSocketBackend{whole: true, closeWith: websocket.StatusTryAgainLater}
-	f.frames = func(socketTurn) []string { return nil }
-	relaySocket(t, f, provider.SocketAuto)
-	rec := relayPost(t, relayPing)
-	if posts, sockets := f.counts(); posts != 1 || sockets != 1 {
-		t.Fatalf("%d posts, %d socket turns; want the socket tried, then HTTP", posts, sockets)
-	}
-	if n := strings.Count(rec.Body.String(), "event: response.created\n"); n != 1 {
-		t.Errorf("%d response.created; want the HTTP reply alone: %s", n, rec.Body.String())
 	}
 }
 
@@ -366,53 +316,15 @@ func TestRelayTurnsGoOverWebSocketWhenTicked(t *testing.T) {
 	}
 }
 
-// Most relays refuse the handshake (DeepSeek 405, OpenRouter 404, tried
-// 11-21), a 401 too: one that does is spoken HTTP for codexRelayShun, not
-// asked again in ten minutes. OpenAI's own API keeps the short shun.
-func TestRelayRefusedSocketIsLeftToHTTPForHours(t *testing.T) {
-	for _, code := range []int{http.StatusMethodNotAllowed, http.StatusNotFound, http.StatusUnauthorized} {
-		t.Run(http.StatusText(code), func(t *testing.T) {
-			socketOn(t)
-			f := &fakeSocketBackend{whole: true, refuse: code}
-			asked := httpsAt(t, f, "relay", "relay.example", provider.SocketAuto)
-			relayPost(t, relayPing)
-			relayPost(t, relayPing)
-			if posts, _ := f.counts(); posts != 2 || asked.Load() != 1 {
-				t.Fatalf("%d posts, %d handshakes; want both over HTTP after one refusal", posts, asked.Load())
-			}
-			until, why, ok := SocketFallback("relay.example")
-			if !ok {
-				t.Fatalf("SocketFallback(relay.example) = false, want active fallback")
-			}
-			if !strings.Contains(why, http.StatusText(code)) {
-				t.Errorf("SocketFallback reason = %q, want %q", why, http.StatusText(code))
-			}
-			if left := time.Until(until); left < codexRelayShun-time.Minute {
-				t.Errorf("left to HTTP for %s, want %s", left, codexRelayShun)
-			}
-		})
+func ignoredDelta(t *testing.T, conversation string) {
+	t.Helper()
+	r := keysCall(New().Handler(), "POST", "/v1/responses", fromHere, "", keptTurn(conversation, "relay/m1", userPing, asstPong, userAgain))
+	if r.Code != 502 || !strings.Contains(r.Body.String(), "did not resume the previous response") || strings.Contains(r.Body.String(), "response.created") {
+		t.Fatalf("%d %s", r.Code, r.Body)
 	}
-	t.Run("openai", func(t *testing.T) {
-		socketOn(t)
-		f := &fakeSocketBackend{whole: true, refuse: http.StatusNotFound}
-		openAIAt(t, f, "")
-		relayPost(t, strings.Replace(relayPing, "relay/m1", "oai/m1", 1))
-		until, why, ok := SocketFallback("api.openai.com")
-		if !ok || !strings.Contains(why, "404") {
-			t.Fatalf("SocketFallback(api.openai.com) = (%v, %q, %v)", until, why, ok)
-		}
-		if left := time.Until(until); left <= 0 || left > codexSocketShun {
-			t.Errorf("OpenAI left to HTTP for %s, want %s", left, codexSocketShun)
-		}
-	})
 }
 
-// A relay that takes the socket but drops previous_response_id answers
-// the new input alone as the whole conversation (DeepSeek's HTTP does,
-// with a 200). Its delta's response.created names no previous response:
-// nothing of that reply is handed on, the turn goes whole on a new
-// socket, and the relay's next turns go whole too.
-func TestRelayDeltaNotAnsweredAsOneGoesWhole(t *testing.T) {
+func TestRelayDeltaMissingEchoFailsWithoutResubmission(t *testing.T) {
 	socketOn(t)
 	f := &fakeSocketBackend{keep: true, whole: true}
 	reply := keptReply(f)
@@ -423,34 +335,22 @@ func TestRelayDeltaNotAnsweredAsOneGoesWhole(t *testing.T) {
 	httpsAt(t, f, "relay", "relay.example", provider.SocketAuto)
 
 	relayPost(t, keptTurn("conv-1", "relay/m1", userPing))
-	rec := relayPost(t, keptTurn("conv-1", "relay/m1", userPing, asstPong, userAgain))
-	if posts, sockets := f.counts(); posts != 0 || sockets != 3 || f.opened() != 2 {
-		t.Fatalf("%d posts, %d turns on %d sockets; want the delta tried, then whole on a new socket", posts, sockets, f.opened())
+	ignoredDelta(t, "conv-1")
+	if posts, sockets := f.counts(); posts != 0 || sockets != 2 || f.opened() != 1 {
+		t.Fatalf("%d posts, %d turns on %d sockets", posts, sockets, f.opened())
 	}
 	if !gjson.GetBytes(f.turn(1).msg, "previous_response_id").Exists() {
 		t.Fatalf("the second turn wasn't tried as a delta: %s", f.turn(1).msg)
 	}
-	whole := f.turn(2)
-	if whole.socket != 2 || gjson.GetBytes(whole.msg, "previous_response_id").Exists() ||
-		len(gjson.GetBytes(whole.msg, "input").Array()) != 3 {
-		t.Errorf("the retry on socket %d: %s; want the whole turn on a new socket", whole.socket, whole.msg)
-	}
-	if n := strings.Count(rec.Body.String(), "event: response.created\n"); n != 1 || !strings.Contains(rec.Body.String(), `"id":"resp-3"`) {
-		t.Errorf("%d response.created; want the whole turn's reply alone: %s", n, rec.Body.String())
-	}
 	relayPost(t, keptTurn("conv-1", "relay/m1", userPing, asstPong, userAgain, asstPong, userPing))
-	third := f.turn(3)
+	third := f.turn(2)
 	if third.socket != 2 || gjson.GetBytes(third.msg, "previous_response_id").Exists() ||
 		len(gjson.GetBytes(third.msg, "input").Array()) != 5 {
-		t.Errorf("the next turn on socket %d: %s; want it whole on the kept socket", third.socket, third.msg)
+		t.Errorf("the next turn on socket %d: %s; want it whole on a new socket", third.socket, third.msg)
 	}
 }
 
-// #10292 (TXWDDHX): one Claude CLI turn on a relay that answered a
-// delta without echoing previous_response_id sent an OMP session's turns
-// to the same host whole for 24 hours. The fallback is the conversation's
-// alone: another conversation to the host still goes as a delta.
-func TestRelayDeltaIgnoredIsOneConversations(t *testing.T) {
+func TestRelayDeltaFailureDoesNotAffectOtherConversations(t *testing.T) {
 	socketOn(t)
 	f := &fakeSocketBackend{keep: true, whole: true}
 	reply := keptReply(f)
@@ -463,33 +363,23 @@ func TestRelayDeltaIgnoredIsOneConversations(t *testing.T) {
 	httpsAt(t, f, "relay", "relay.example", provider.SocketAuto)
 
 	relayPost(t, keptTurn("conv-a", "relay/m1", userPing))
-	relayPost(t, keptTurn("conv-a", "relay/m1", userPing, asstPong, userAgain))
-	if posts, sockets := f.counts(); posts != 0 || sockets != 3 {
-		t.Fatalf("%d posts, %d socket turns; want conv-a's delta tried, then whole", posts, sockets)
+	ignoredDelta(t, "conv-a")
+	if posts, sockets := f.counts(); posts != 0 || sockets != 2 {
+		t.Fatalf("%d posts, %d socket turns", posts, sockets)
 	}
 	relayPost(t, keptTurn("conv-b", "relay/m1", userPing))
 	rec := relayPost(t, keptTurn("conv-b", "relay/m1", userPing, asstPong, userAgain))
-	b := f.turn(4)
-	if got := gjson.GetBytes(b.msg, "previous_response_id").String(); got != "resp-4" || len(gjson.GetBytes(b.msg, "input").Array()) != 1 {
-		t.Fatalf("conv-b's second turn: %s; want a delta after resp-4, as conv-a's missing echo is conv-a's", b.msg)
+	b := f.turn(3)
+	if got := gjson.GetBytes(b.msg, "previous_response_id").String(); got != "resp-3" || len(gjson.GetBytes(b.msg, "input").Array()) != 1 {
+		t.Fatalf("conv-b's second turn: %s; want a delta after resp-3, as conv-a's missing echo is conv-a's", b.msg)
 	}
 	if n := strings.Count(rec.Body.String(), "event: response.created\n"); n != 1 {
 		t.Errorf("%d response.created: %s", n, rec.Body.String())
 	}
-	relayPost(t, keptTurn("conv-a", "relay/m1", userPing, asstPong, userAgain, asstPong, userPing))
-	if a := f.turn(5); gjson.GetBytes(a.msg, "previous_response_id").Exists() || len(gjson.GetBytes(a.msg, "input").Array()) != 5 {
-		t.Errorf("conv-a's next turn: %s; want it whole while it cools", a.msg)
-	}
 }
 
-// Ten minutes after (codexDeltaCool) the conversation whose delta was
-// answered without its echo tries a delta again (#10292), on its next
-// turn: no turn that was answered is sent again. It was 24 hours.
-func TestRelayDeltaTriedAgainAfterCooling(t *testing.T) {
+func TestRelayDeltaFailureDoesNotDisableSubsequentDeltas(t *testing.T) {
 	socketOn(t)
-	now := time.Date(2026, 12, 15, 9, 24, 19, 0, time.UTC)
-	codexDeltaNow = func() time.Time { return now }
-	t.Cleanup(func() { codexDeltaNow = time.Now })
 	f := &fakeSocketBackend{keep: true, whole: true}
 	reply := keptReply(f)
 	var dropped atomic.Bool
@@ -502,50 +392,82 @@ func TestRelayDeltaTriedAgainAfterCooling(t *testing.T) {
 	httpsAt(t, f, "relay", "relay.example", provider.SocketAuto)
 
 	relayPost(t, keptTurn("conv-a", "relay/m1", userPing))
-	relayPost(t, keptTurn("conv-a", "relay/m1", userPing, asstPong, userAgain))
+	ignoredDelta(t, "conv-a")
 	turn3 := keptTurn("conv-a", "relay/m1", userPing, asstPong, userAgain, asstPong, userPing)
-	now = now.Add(10*time.Minute - time.Second)
 	relayPost(t, turn3)
-	if m := f.turn(3).msg; gjson.GetBytes(m, "previous_response_id").Exists() {
-		t.Fatalf("a turn inside the cooling: %s; want it whole", m)
+	if m := f.turn(2).msg; gjson.GetBytes(m, "previous_response_id").Exists() {
+		t.Fatalf("new socket must carry the next client's full input: %s", m)
 	}
-	now = now.Add(2 * time.Second)
 	rec := relayPost(t, keptTurn("conv-a", "relay/m1", userPing, asstPong, userAgain, asstPong, userPing, asstPong, userAgain))
-	if posts, sockets := f.counts(); posts != 0 || sockets != 5 {
+	if posts, sockets := f.counts(); posts != 0 || sockets != 4 {
 		t.Fatalf("%d posts, %d socket turns; want each turn once after the dropped delta", posts, sockets)
 	}
-	probe := f.turn(4)
-	if got := gjson.GetBytes(probe.msg, "previous_response_id").String(); got != "resp-4" || len(gjson.GetBytes(probe.msg, "input").Array()) != 1 {
-		t.Fatalf("the turn after the cooling: %s; want a delta after resp-4", probe.msg)
+	probe := f.turn(3)
+	if got := gjson.GetBytes(probe.msg, "previous_response_id").String(); got != "resp-3" || len(gjson.GetBytes(probe.msg, "input").Array()) != 1 {
+		t.Fatalf("the next delta: %s; want a delta after resp-3", probe.msg)
 	}
-	if n := strings.Count(rec.Body.String(), "event: response.created\n"); n != 1 || !strings.Contains(rec.Body.String(), `"id":"resp-5"`) {
+	if n := strings.Count(rec.Body.String(), "event: response.created\n"); n != 1 || !strings.Contains(rec.Body.String(), `"id":"resp-4"`) {
 		t.Errorf("%d response.created; want the delta's reply: %s", n, rec.Body.String())
 	}
 }
 
-// A relay's socket that answers a new turn with an error frame has the
-// turn go over HTTP; when HTTP takes it, the socket isn't asked again
-// for codexRelayShun.
-func TestRelaySocketErrorGoesOverHTTP(t *testing.T) {
-	socketOn(t)
-	f := &fakeSocketBackend{whole: true}
-	f.frames = func(socketTurn) []string {
-		return []string{`{"type":"error","status":400,"error":{"type":"invalid_request_error","message":"Unsupported"}}`}
+func TestSocketHandshakeReturnsItsOwnError(t *testing.T) {
+	raw := `{"error":{"code":"spend_limit_reached","type":"rate_limit_error","message":"budget spent ` + strings.Repeat("x", 2048) + `"}}`
+	for _, mode := range []string{provider.SocketAuto, provider.SocketOn} {
+		t.Run(mode, func(t *testing.T) {
+			fresh(t)
+			socketOn(t)
+			var gets, posts atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == "GET" {
+					gets.Add(1)
+				} else {
+					posts.Add(1)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Retry-After", "91")
+				w.Header().Set("X-Request-Id", "handshake")
+				w.WriteHeader(429)
+				w.Write([]byte(raw))
+			}))
+			t.Cleanup(up.Close)
+			addRelay(t, "relay", up.URL, mode)
+			h := New().Handler()
+			for i := int32(1); i <= 2; i++ {
+				r := keysCall(h, "POST", "/v1/responses", fromHere, "", relayPing)
+				if r.Code != 429 || r.Body.String() != raw || r.Header().Get("Retry-After") != "91" || r.Header().Get("X-Request-Id") != "handshake" || gets.Load() != i || posts.Load() != 0 {
+					t.Fatalf("GET/POST %d/%d, got %d %.300s", gets.Load(), posts.Load(), r.Code, r.Body)
+				}
+			}
+		})
 	}
-	asked := httpsAt(t, f, "relay", "relay.example", provider.SocketAuto)
-	rec := relayPost(t, relayPing)
-	if n := strings.Count(rec.Body.String(), "event: response.created\n"); n != 1 || strings.Contains(rec.Body.String(), "Unsupported") {
-		t.Errorf("want the HTTP reply alone: %s", rec.Body.String())
-	}
-	relayPost(t, relayPing)
-	if posts, sockets := f.counts(); posts != 2 || sockets != 1 || asked.Load() != 1 {
-		t.Fatalf("%d posts, %d socket turns, %d handshakes; want the socket tried once", posts, sockets, asked.Load())
-	}
-	until, why, ok := SocketFallback("relay.example")
-	if !ok || why == "" {
-		t.Fatalf("SocketFallback(relay.example) = (%v, %q, %v)", until, why, ok)
-	}
-	if left := time.Until(until); left < codexRelayShun-time.Minute {
-		t.Errorf("left to HTTP for %s, want %s", left, codexRelayShun)
+}
+
+func TestSocketTurnNeverChangesTransport(t *testing.T) {
+	for name, frame := range map[string]string{
+		"error":  `{"type":"error","status":503,"error":{"code":"server_is_overloaded","message":"try later","headers":{"set-cookie":"private-data","x-should-retry":"true"}},"headers":{"retry-after":"3","authorization":"private-data","x-request-id":"req-socket"},"meta":"other"}`,
+		"closed": "",
+		"limit":  `{"type":"error","status":429,"error":{"code":"websocket_connection_limit_reached","message":"too many turns"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			socketOn(t)
+			f := &fakeSocketBackend{whole: true, frames: func(socketTurn) []string {
+				if frame == "" {
+					return nil
+				}
+				return []string{frame}
+			}}
+			_, asked := relaySocket(t, f, provider.SocketAuto)
+			r := keysCall(New().Handler(), "POST", "/v1/responses", fromHere, "", relayPing)
+			if posts, sockets := f.counts(); posts != 0 || sockets != 1 || asked.Load() != 1 || r.Code < 400 || strings.Contains(r.Body.String(), "pong") {
+				t.Fatalf("POST/turns/upgrades %d/%d/%d, got %d %.240s", posts, sockets, asked.Load(), r.Code, r.Body)
+			}
+			if name == "error" && (strings.Contains(r.Body.String(), "private-data") || r.Header().Get("Set-Cookie") != "" || r.Header().Get("X-Should-Retry") != "true" || r.Header().Get("X-Request-ID") != "req-socket" || r.Code != 503 || r.Header().Get("Retry-After") != "3" || !strings.Contains(r.Body.String(), "server_is_overloaded")) {
+				t.Errorf("error: %d %v %s", r.Code, r.Header(), r.Body)
+			}
+			if name == "limit" && (r.Code != 429 || !strings.Contains(r.Body.String(), "websocket_connection_limit_reached")) {
+				t.Errorf("error: %d %s", r.Code, r.Body)
+			}
+		})
 	}
 }

@@ -14,16 +14,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A user on X: SenseNova, through its plugin, answers 429 for a moment
-// that isn't a real limit, and the account rested for it held the next
-// requests back, where asking again would have been answered. The
-// editor's choice of what it rests for (Rests) was offered for a
-// provider of the user's alone. "Never" on a plugin's provider, saved as
-// the editor saves it, a 429 from the plugin goes to the agent
-// as it came, none of its accounts is set aside, and the next request
-// asks each again; on both (the default), the same 429 rests the account
-// another one stands behind, as ever.
-func TestPluginLimitRestOffKeepsAsking(t *testing.T) {
+func TestPluginLegacyRestSettingCannotRetry(t *testing.T) {
 	var failing atomic.Int32
 	var mu sync.Mutex
 	asked := map[string]int{} // the key the plugin sent → times asked
@@ -44,8 +35,6 @@ func TestPluginLimitRestOffKeepsAsking(t *testing.T) {
 		io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","model":"fake-1","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}`+"\n\n")
 		io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","model":"fake-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 	}))
-	// a second account: the first one's 429 has another behind it, where
-	// a rest is set by default
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	if _, err := plugin.APIKey(ctx, "fakeco", 0, nil, "k2", plugin.NewAccount); err != nil {
@@ -84,40 +73,27 @@ func TestPluginLimitRestOffKeepsAsking(t *testing.T) {
 	s := New()
 	req := `{"model":"` + pid + `/fake-1","messages":[{"role":"user","content":"hi"}]}`
 
-	set(true)
-	code, body := sendTo(s, "/v1/chat/completions", req)
-	if code != http.StatusTooManyRequests || !strings.Contains(body, "Too many requests") {
-		t.Fatalf("first, switch off: %d %s", code, body)
-	}
-	if n := rests(); n != 0 {
-		t.Fatalf("switch off: %d rests set after the 429, want none", n)
-	}
-	if n := took(); n["k1"] == 0 || n["k2"] == 0 {
-		t.Fatalf("switch off: both accounts asked first time round, got %v", n)
-	}
-	code, body = sendTo(s, "/v1/chat/completions", req)
-	if code != http.StatusTooManyRequests || strings.Contains(body, "not asked again") {
-		t.Fatalf("second, still 429: %d %s", code, body)
-	}
-	if n := took(); n["k1"] == 0 || n["k2"] == 0 {
-		t.Fatalf("switch off: an account was held back after a 429: asked %v", n)
-	}
-	failing.Store(0)
-	code, body = sendTo(s, "/v1/chat/completions", req)
-	if code != http.StatusOK || !strings.Contains(body, `"hi"`) {
-		t.Fatalf("third, the vendor back: %d %s", code, body)
-	}
-
-	// the default: the same 429 rests the account another stands behind
-	set(false)
-	noRests()
-	took()
-	failing.Store(1)
-	code, body = sendTo(s, "/v1/chat/completions", req)
-	if code != http.StatusTooManyRequests {
-		t.Fatalf("switch on: %d %s", code, body)
-	}
-	if n := rests(); n == 0 {
-		t.Fatal("switch on (the default): the 429 rested nothing")
+	for _, off := range []bool{true, false} {
+		set(off)
+		failing.Store(1)
+		for i := range 3 {
+			if i == 2 {
+				failing.Store(0)
+			}
+			code, body := sendTo(s, "/v1/chat/completions", req)
+			if i < 2 {
+				if code != http.StatusTooManyRequests || body != `{"error":{"message":"Too many requests, please try again later","type":"rate_limit_error"}}` {
+					t.Fatalf("off=%v request %d: %d %s", off, i, code, body)
+				}
+			} else {
+				checkReply(t, code, body, http.StatusOK, `"hi"`)
+			}
+			if n := rests(); n != 0 {
+				t.Fatalf("off=%v request %d: %d rests", off, i, n)
+			}
+			if n := took(); len(n) != 1 || n["k1"] != 1 {
+				t.Fatalf("off=%v request %d: %v", off, i, n)
+			}
+		}
 	}
 }

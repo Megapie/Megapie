@@ -73,8 +73,7 @@ func (v *kindVendor) log() []string {
 
 // #5339 (XYenon on Discord): a model of an API other than chat that two
 // providers serve under one id is a group, found as a chat model's is,
-// asked for by its id on its API's route or by the group's own id: the
-// first provider out of quota passes the request to the next. The models
+// asked for by its id on its API or by the group id. The models
 // come from the providers' fetched lists, which kept them apart from the
 // chat models (an embedding model was dropped from the list before, so
 // "embed-1" was a 404). Routing suggests same-model groups, disabled until
@@ -86,26 +85,45 @@ func TestKindGroupsServeEachAPIByRoute(t *testing.T) {
 	saveFetched(t, provider.Provider{ID: "busy", Name: "Busy", Chat: busy.URL + "/v1", Key: "k", Models: []string{"chat-model"}})
 	saveFetched(t, provider.Provider{ID: "free", Name: "Free", Chat: free.URL + "/v1", Key: "k", Models: []string{"chat-model"}})
 	s := New()
-
-	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"embed-1","input":"hi"}`); code != 200 || !strings.Contains(raw, `[0.5,0.25]`) {
+	const exceeded = `{"error":{"message":"quota exceeded"}}`
+	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"embed-1","input":"hi"}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"free/embed-1","input":"hi"}`); code != 200 || !strings.Contains(raw, `[0.5,0.25]`) {
 		t.Fatalf("embeddings by the model's id: %d %s", code, raw)
 	}
-	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embedding:embed-1","input":"hi"}`); code != 200 || !strings.Contains(raw, `[0.5,0.25]`) {
+	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"group/auto-embedding:embed-1","input":"hi"}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if code, raw := postRetrieval(t, s, "/v1/embeddings", `{"model":"free/embed-1","input":"hi"}`); code != 200 || !strings.Contains(raw, `[0.5,0.25]`) {
 		t.Fatalf("embeddings by the group's id: %d %s", code, raw)
 	}
-	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"bge-reranker-1","query":"q","documents":["a","b"]}`); code != 200 || !strings.Contains(raw, `"relevance_score":0.75`) {
+	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"bge-reranker-1","query":"q","documents":["a","b"]}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if code, raw := postRetrieval(t, s, "/v1/rerank", `{"model":"free/bge-reranker-1","query":"q","documents":["a","b"]}`); code != 200 || !strings.Contains(raw, `"relevance_score":0.75`) {
 		t.Fatalf("rerank: %d %s", code, raw)
 	}
-	if code, _, raw := postSpeech(t, s, "/v1/audio/speech", `{"model":"tts-1","input":"hello","voice":"alloy"}`); code != 200 || string(raw) != "ID3 kind speech" {
+	if code, _, raw := postSpeech(t, s, "/v1/audio/speech", `{"model":"tts-1","input":"hello","voice":"alloy"}`); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	if code, _, raw := postSpeech(t, s, "/v1/audio/speech", `{"model":"free/tts-1","input":"hello","voice":"alloy"}`); code != 200 || string(raw) != "ID3 kind speech" {
 		t.Fatalf("speech: %d %.200s", code, raw)
 	}
 	body, ctype := audioFormBody(t, "model", "whisper-1")
+	if code, _, raw := postAudio(t, s, "/v1/audio/transcriptions", ctype, body); code != 429 || string(raw) != exceeded {
+		t.Fatalf("media limit: %d %s", code, raw)
+	}
+	body, ctype = audioFormBody(t, "model", "free/whisper-1")
 	if code, _, raw := postAudio(t, s, "/v1/audio/transcriptions", ctype, body); code != 200 || !strings.Contains(raw, "heard by kind") {
 		t.Fatalf("transcription: %d %s", code, raw)
 	}
 	want := "GET /v1/models,POST /v1/embeddings,POST /v1/embeddings,POST /v1/rerank,POST /v1/audio/speech,POST /v1/audio/transcriptions"
 	if got := strings.Join(busy.log(), ","); got != want {
 		t.Fatalf("the busy provider was asked %s, want %s", got, want)
+	}
+	if got := strings.Join(free.log(), ","); got != want {
+		t.Fatalf("free should only see explicit requests, got %s want %s", got, want)
 	}
 
 	// a group is of its own API's route alone
@@ -150,9 +168,6 @@ func TestKindGroupsServeEachAPIByRoute(t *testing.T) {
 	}
 }
 
-// A video model two providers list under one id is a group by that id on
-// /v1/videos: the first that can't make it passes it to the next. Before,
-// the bare id went to the first provider listing it and ended there.
 func TestVideoKindGroupByTheModelsID(t *testing.T) {
 	fresh(t)
 	a, b := newOpenAIVideos(t), newOpenAIVideos(t)
@@ -160,6 +175,10 @@ func TestVideoKindGroupByTheModelsID(t *testing.T) {
 	saveFetched(t, provider.Provider{ID: "a", Name: "A", Chat: a.URL + "/v1", Key: "sk-a", Models: []string{"gpt-5.5"}})
 	saveFetched(t, provider.Provider{ID: "b", Name: "B", Chat: b.URL + "/v1", Key: "sk-b", Models: []string{"gpt-5.5"}})
 	code, obj, raw := asKey(t, New().Handler(), "", "POST", "/v1/videos", `{"model":"vid-1","prompt":"a cat on a fence"}`)
+	if code != 404 || string(raw) != `{"error":{"message":"Model \"vid-1\" is not supported by any configured account in this group","type":"invalid_request_error"}}` || len(b.videos()) != 0 || strings.Join(a.videos(), ",") != "POST /v1/videos sk-a" {
+		t.Fatalf("video: %d %s first %v other %v", code, raw, a.videos(), b.videos())
+	}
+	code, obj, raw = asKey(t, New().Handler(), "", "POST", "/v1/videos", `{"model":"b/vid-1","prompt":"a cat on a fence"}`)
 	if code != 200 || obj["model"] != "b/vid-1" {
 		t.Fatalf("video: %d %s", code, raw)
 	}

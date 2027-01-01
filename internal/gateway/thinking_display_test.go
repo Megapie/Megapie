@@ -102,9 +102,7 @@ func TestTranslatedClaudeReasoningIsShown(t *testing.T) {
 	}
 }
 
-// A relay that knows no thinking.display still answers a Chat client: it
-// is asked again without it, as an Anthropic client's display is.
-func TestTranslatedDisplayLeftOutWhereRefused(t *testing.T) {
+func TestTranslatedDisplayRefusalReachesChat(t *testing.T) {
 	fresh(t)
 	var mu sync.Mutex
 	var thinking []string
@@ -135,19 +133,18 @@ func TestTranslatedDisplayLeftOutWhereRefused(t *testing.T) {
 		Models: []string{"claude-opus-5-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
+	h := New().Handler()
 	for i := range 2 {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
 			strings.NewReader(`{"model":"strict/claude-opus-5-5","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`)))
-		if out := rec.Body.String(); rec.Code != 200 || !strings.Contains(out, `"ok"`) {
+		if out := rec.Body.String(); rec.Code != 400 || !strings.Contains(out, "thinking.adaptive.display: Extra inputs are not permitted") {
 			t.Fatalf("request %d: status %d: %s", i, rec.Code, out)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	// the first asks with display and again without; the second, learned, without
-	if want := []string{`{"display":"summarized","type":"adaptive"}`, `{"type":"adaptive"}`, `{"type":"adaptive"}`}; !slices.Equal(thinking, want) {
+	if want := []string{`{"display":"summarized","type":"adaptive"}`, `{"display":"summarized","type":"adaptive"}`}; !slices.Equal(thinking, want) {
 		t.Errorf("thinking sent = %v, want %v", thinking, want)
 	}
 }
@@ -155,8 +152,7 @@ func TestTranslatedDisplayLeftOutWhereRefused(t *testing.T) {
 // A budget turned into adaptive thinking for Opus 4.7 and later (an
 // Anthropic client's own, or one magpie built for a model it knows by
 // another name) still shows the thinking, as enabled thinking does by
-// default; a provider that refuses display is asked again without it and
-// from then on sent none (#1485).
+// default.
 func TestBudgetTurnedAdaptiveIsShown(t *testing.T) {
 	fresh(t)
 	up := &displayVendor{}
@@ -211,18 +207,18 @@ func TestBudgetTurnedAdaptiveIsShown(t *testing.T) {
 		Models: []string{"claude-opus-5-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
+	h := New().Handler()
 	for i := range 2 {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(
 			`{"model":"strict/claude-opus-5-5","max_tokens":32000,"thinking":{"type":"enabled","budget_tokens":10000},"messages":[{"role":"user","content":"hi"}]}`)))
-		if out := rec.Body.String(); rec.Code != 200 || !strings.Contains(out, `"ok"`) {
+		if out := rec.Body.String(); rec.Code != 400 || !strings.Contains(out, "thinking.adaptive.display: Extra inputs are not permitted") {
 			t.Fatalf("request %d: status %d: %s", i, rec.Code, out)
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if want := []string{`{"display":"summarized","type":"adaptive"}`, `{"type":"adaptive"}`, `{"type":"adaptive"}`}; !slices.Equal(thinking, want) {
+	if want := []string{`{"display":"summarized","type":"adaptive"}`, `{"display":"summarized","type":"adaptive"}`}; !slices.Equal(thinking, want) {
 		t.Errorf("thinking sent = %v, want %v", thinking, want)
 	}
 }

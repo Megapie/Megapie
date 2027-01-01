@@ -3,8 +3,6 @@ package gateway
 import (
 	"net/http"
 	"testing"
-
-	"github.com/yetone/magpie/internal/provider"
 )
 
 // A TLS record that doesn't decrypt is the stream under it mangled, by the
@@ -44,17 +42,10 @@ func TestTLSRecordErrorDoesNotRest(t *testing.T) {
 // ECONNRESET) it went to Codex as "prompt is too long" and had it compact
 // a conversation Devin never refused.
 func TestBrokenReplyIsNoOverflow(t *testing.T) {
-	devin := provider.PluginForTest("devin", "devin")
-	devin.Name, devin.Contexts = "Devin", map[string]int{"m": 2000}
 	for _, body := range []string{
 		`{"error":{"message":"the reply broke off: EPROTO: The TLS handshake failed. Does the server speak TLS on this port?","type":"devin_error","code":502}}`,
 		`{"error":{"message":"the reply broke off: ECONNRESET: The socket connection was closed unexpectedly. For more information, pass ` + "`verbose: true`" + ` in the second argument to fetch()","type":"devin_error","code":502}}`,
 	} {
-		if said, ok := tooLongUnsaid(devin, "m", 3000, 0, http.StatusBadGateway, []byte(body)); ok {
-			t.Errorf("%s: told as too long: %s", body, said)
-		}
-		if !transportFailed([]byte(body)) {
-			t.Errorf("%s: not read as the transport's", body)
-		}
+		checkErrorOutput(t, 502, []byte(body))
 	}
 }

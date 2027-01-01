@@ -188,9 +188,10 @@ func nameWords(name string) []string {
 }
 
 var (
-	apiKey     = lazyre.Gated(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|gh[opsur]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})`)
-	token      = lazyre.Gated(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
-	credential = lazyre.Gated(`(?i)(\b(?:bearer|basic)\s+|(?:^|[?&"'\s])(?:api[_-]?key|key|access[_-]?token|refresh[_-]?token|id_token|token|auth|password|passwd|client[_-]?secret|sig|signature|code)["']?\s*[:=]\s*["']?)[^"'\s&,}]+`)
+	apiKey = lazyre.Gated(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|gh[opsur]_[A-Za-z0-9]{20,}|AKIA[A-Z0-9]{16})`)
+	token  = lazyre.Gated(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	// OAuth's code is a parameter of a URL or a form; any other is an error's
+	credential = lazyre.Gated(`(?i)(\b(?:bearer|basic)\s+|(?:(?:^|[?&"'\s])(?:api[_-]?key|key|access[_-]?token|refresh[_-]?token|id_token|token|auth|password|passwd|client[_-]?secret|sig|signature)|[?&]code)["']?\s*[:=]\s*["']?)[^"'\s&,}]+`)
 )
 
 // ReplaceAllString copies the entire text even on a miss. A word the

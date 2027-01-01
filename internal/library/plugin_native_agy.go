@@ -127,7 +127,7 @@ func agyLane(a *agent.Agent, bin string) *nativeLane {
 
 // agyStaged is how agyStage makes a copy. It changes when agyStage does,
 // so that the copies made before are replaced (laneToken).
-const agyStaged = "3"
+const agyStaged = "4"
 
 // agyManifest is the manifest the plugin at dir has for Antigravity itself,
 // and where: .antigravity-plugin/plugin.json, or a plugin.json at its root
@@ -160,9 +160,22 @@ func agySidecars(dir string) bool {
 	})
 }
 
+// agyStage puts at dst the copy of plugin b's folder `agy plugin install`
+// is given: only what the library read of the plugin and shows (readPlugin).
+// agy 1.6.4 leaves ${CLAUDE_PLUGIN_ROOT} in a skill as it is and tells the
+// agent no such folder, so each names the library's, as the skill MegaPie
+// gives by itself does.
 func agyStage(b *Plugin, dst string) error {
 	from := pluginDir(b.Name)
 	if err := coworkCopy(from, dst, laneToken("agy", b)); err != nil {
+		return err
+	}
+	if err := filepath.WalkDir(dst, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Name() != "SKILL.md" {
+			return err
+		}
+		return pluginSkillText(filepath.Dir(p), b.Name)
+	}); err != nil {
 		return err
 	}
 	in := func(p string) string { return filepath.Join(dst, filepath.FromSlash(p)) }

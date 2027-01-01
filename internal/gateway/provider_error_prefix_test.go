@@ -52,7 +52,7 @@ func TestSameAPIErrorDoesNotDuplicateProviderPrefix(t *testing.T) {
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
 		t.Fatal(err)
 	}
-	if code != http.StatusForbidden || got.Error.Message != "Trae CN: the model is not available to this account's plan (HTTP 403, 1005, request id req-77)" {
+	if code != http.StatusForbidden || body != duplicateProviderPrefixBody || got.Error.Message != "Trae CN: the model is not available to this account's plan" {
 		t.Fatalf("same-api error message: %d %s", code, body)
 	}
 	if got.Error.Type != "permission_error" || got.Error.Code != 1005 || got.Error.Extra["trace"] != "t-9" || got.RequestID != "req-77" {
@@ -71,15 +71,16 @@ func TestTranslatedErrorDoesNotDuplicateProviderPrefix(t *testing.T) {
 		Error struct {
 			Message string `json:"message"`
 			Type    string `json:"type"`
+			Code    int    `json:"code"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
 		t.Fatal(err)
 	}
-	if code != http.StatusForbidden || got.Error.Message != "Trae CN: the model is not available to this account's plan (HTTP 403, 1005, request id req-77)" {
+	if code != http.StatusForbidden || got.Error.Message != "Trae CN: the model is not available to this account's plan" {
 		t.Fatalf("translated error message: %d %s", code, body)
 	}
-	if got.Error.Type != "permission_error" {
+	if got.Error.Type != "permission_error" || got.Error.Code != 1005 {
 		t.Fatalf("translated fields changed: %s", body)
 	}
 	if strings.Count(got.Error.Message, "Trae CN:") != 1 {
@@ -87,7 +88,7 @@ func TestTranslatedErrorDoesNotDuplicateProviderPrefix(t *testing.T) {
 	}
 }
 
-func TestWriteVendorErrorFromDefaultDoesNotDuplicateProviderPrefix(t *testing.T) {
+func TestPassErrorDoesNotDuplicateProviderPrefix(t *testing.T) {
 	p := provider.Provider{Name: "Trae CN"}
 	res := &http.Response{
 		StatusCode: http.StatusForbidden,
@@ -95,7 +96,8 @@ func TestWriteVendorErrorFromDefaultDoesNotDuplicateProviderPrefix(t *testing.T)
 		Header:     http.Header{"Content-Type": {"application/json"}},
 	}
 	rec := httptest.NewRecorder()
-	status := readError([]byte(duplicateProviderPrefixBody)).writeVendorErrorFrom(rec, provider.Chat, provider.Chat, p, res, "")
+	res.Body = io.NopCloser(strings.NewReader(duplicateProviderPrefixBody))
+	status, _ := passError(rec, p, provider.Chat, provider.Chat, res, &Usage{})
 	var got struct {
 		Error struct {
 			Message string         `json:"message"`
@@ -108,7 +110,7 @@ func TestWriteVendorErrorFromDefaultDoesNotDuplicateProviderPrefix(t *testing.T)
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if status != http.StatusForbidden || rec.Code != http.StatusForbidden || got.Error.Message != "Trae CN: the model is not available to this account's plan (HTTP 403, 1005, request id req-77)" {
+	if status != http.StatusForbidden || rec.Code != http.StatusForbidden || rec.Body.String() != duplicateProviderPrefixBody {
 		t.Fatalf("default vendor error: %d/%d %s", status, rec.Code, rec.Body)
 	}
 	if got.Error.Type != "permission_error" || got.Error.Code != 1005 || got.Error.Extra["trace"] != "t-9" || got.RequestID != "req-77" {
@@ -118,12 +120,6 @@ func TestWriteVendorErrorFromDefaultDoesNotDuplicateProviderPrefix(t *testing.T)
 		t.Fatalf("default vendor prefix duplicated: %q", got.Error.Message)
 	}
 
-	rec = httptest.NewRecorder()
-	custom := "Trae CN: custom explanation"
-	readError([]byte(`{"error":{"message":"the model is unavailable","type":"permission_error"}}`)).writeVendorErrorFrom(rec, provider.Chat, provider.Chat, p, res, custom)
-	if !strings.Contains(rec.Body.String(), "custom explanation") {
-		t.Fatalf("custom message was replaced: %s", rec.Body)
-	}
 }
 
 func TestProviderErrorPrefixIsExact(t *testing.T) {
@@ -141,7 +137,7 @@ func TestProviderErrorPrefixIsExact(t *testing.T) {
 		{name: "space", body: `{"error":{"message":"Trae CN : the model is unavailable"}}`, want: "Trae CN: Trae CN : the model is unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := readError([]byte(tc.body)).explained(p, "m", res); got != tc.want {
+			if got := providerError(p, res.Status, []byte(tc.body)); got != tc.want {
 				t.Fatalf("providerError = %q, want %q", got, tc.want)
 			}
 		})
@@ -248,28 +244,16 @@ func TestStreamErrorWithItsOwnNameSaysItOnce(t *testing.T) {
 	}
 }
 
-// plugins#2122 (AlanOpsLab, v0.1.5791): through a routing group the call
-// was logged "OpenCode Go: OpenCode Go: Free usage limit reached. …", 906
-// group lines against 4 direct. The refusal asked of the vendor named the
-// provider once; the doubled name was the held answer's — the refusal
-// given again without asking (holdsFor) — which put the
-// provider's name before words that already began with it. A group's
-// member is held far more often than a model asked by name, as every
-// request to the group lands on it. Each route, by name and through a
-// group, out of its allowance (holdsFor) and rate limited for the time
-// the vendor named (holdsFor), names the provider once in the call's
-// record, held or not.
-func TestHeldErrorWithItsOwnNameSaysItOnce(t *testing.T) {
+func TestRepeatedErrorsNameTheProviderOnce(t *testing.T) {
 	cases := []struct {
 		name   string
 		header map[string]string
 		words  string // after "<Name>: "
 		typ    string
-		held   string // what the held answer says it is
 	}{
 		// the reporter's words, as OpenCode's free tier says them
-		{"allowance", nil, "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go", "FreeUsageLimitError", "out of its allowance: not asked again"},
-		{"timed", map[string]string{"Retry-After": "300"}, "Rate limit exceeded, please slow down", "rate_limit_error", "rate limited: not asked again"},
+		{"allowance", nil, "Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go", "FreeUsageLimitError"},
+		{"timed", map[string]string{"Retry-After": "300"}, "Rate limit exceeded, please slow down", "rate_limit_error"},
 	}
 	for _, tc := range cases {
 		for _, kind := range []string{"own", "plugin"} {
@@ -305,14 +289,18 @@ func TestHeldErrorWithItsOwnNameSaysItOnce(t *testing.T) {
 						t.Fatal(err)
 					}
 					nameVal.Store(p.Name)
+					var other atomic.Int32
 					if route == "group" {
-						if err := provider.SaveGroup(provider.Group{ID: "auto-free", Name: "auto-free", Members: []string{model}}); err != nil {
-							t.Fatal(err)
-						}
-						model = "group/auto-free"
+						_, id, _ := strings.Cut(model, "/")
+						serveOn(t, "alternate", "alt", []string{id}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							other.Add(1)
+							w.WriteHeader(500)
+						}))
+						orderedTestGroup(t, id, model, "alternate/"+id)
+						model = "auto/" + id
 					}
 					srv := New()
-					for range 3 {
+					for i := 1; i <= 3; i++ {
 						rec := httptest.NewRecorder()
 						req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`))
 						req.Header.Set("Content-Type", "application/json")
@@ -320,17 +308,22 @@ func TestHeldErrorWithItsOwnNameSaysItOnce(t *testing.T) {
 						if rec.Code != http.StatusTooManyRequests {
 							t.Fatalf("answered %d %s", rec.Code, rec.Body)
 						}
-						if n := strings.Count(rec.Body.String(), p.Name+": "+p.Name); n != 0 {
-							t.Fatalf("the agent is told the name twice: %s", rec.Body)
+						if n := strings.Count(rec.Body.String(), p.Name+":"); n != 1 || !strings.Contains(rec.Body.String(), tc.words) {
+							t.Fatalf("provider name or reason: %s", rec.Body)
+						}
+						if asked.Load() != int32(i) || rec.Header().Get("Retry-After") != tc.header["Retry-After"] {
+							t.Fatalf("request %d, asked %d times, headers %v", i, asked.Load(), rec.Header())
 						}
 					}
-					heldSeen := false
+					if other.Load() != 0 {
+						t.Fatalf("alternate got %d requests", other.Load())
+					}
+					if calls := srv.Recent(); len(calls) != 3 {
+						t.Fatalf("calls: %+v", calls)
+					}
 					for _, c := range srv.Recent() {
-						if c.Error == "" {
-							continue
-						}
-						if strings.Contains(c.Error, tc.held) {
-							heldSeen = true
+						if c.Status != 429 || !strings.Contains(c.Error, tc.words) {
+							t.Fatalf("status %d, error %q", c.Status, c.Error)
 						}
 						if n := strings.Count(c.Error, p.Name+":"); n != 1 {
 							t.Fatalf("the call's record names %s %d times: %q", p.Name, n, c.Error)
@@ -338,12 +331,6 @@ func TestHeldErrorWithItsOwnNameSaysItOnce(t *testing.T) {
 						if line, ok := failedCallLine(c, time.Now()); ok && strings.Count(line, p.Name+":") != 1 {
 							t.Fatalf("the log names %s twice: %s", p.Name, line)
 						}
-					}
-					// a plugin's provider is signed in, an account: one out of its
-					// allowance for a time magpie guessed is asked again (holdsFor
-					// holds keys), so only its fresh refusals are here to count
-					if !heldSeen && !(kind == "plugin" && tc.name == "allowance") {
-						t.Fatalf("no answer was held (%d asked): %+v", asked.Load(), srv.Recent())
 					}
 				})
 			}

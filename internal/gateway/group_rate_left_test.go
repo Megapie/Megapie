@@ -74,9 +74,6 @@ func (h *lateFirst) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // reaches the agent once its own retries are spent, as before.
 func TestSingleProviderRateLimitStillReachesTheAgent(t *testing.T) {
 	fresh(t)
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 	a := &rateUp{status: http.StatusTooManyRequests, body: tooMany}
 	serveOn(t, "a", "ka", []string{"x"}, a)
 	b := &rateUp{}

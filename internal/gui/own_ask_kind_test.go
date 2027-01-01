@@ -52,8 +52,10 @@ func TestOwnAsksSayWhatTheyAreFor(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("translate: %d %s", rec.Code, rec.Body)
 	}
-	if _, err := completeAs(gw, gateway.OwnAgent, gateway.TranslateAgent, context.Background(), "deepseek/deepseek-flash", "", "translate", "Hello"); err != nil {
-		t.Fatal(err)
+
+	got := ownRequest(t.Context(), gw, "/v1/chat/completions", `{"model":"deepseek/deepseek-flash","messages":[{"role":"user","content":"Hello"}]}`)
+	if got.Code != 200 {
+		t.Fatalf("own ask: %d %s", got.Code, got.Body)
 	}
 
 	rs := gw.Trace(context.Background(), 0, 0).Routes

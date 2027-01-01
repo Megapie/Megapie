@@ -108,9 +108,6 @@ func TestMistralReasoningAsThinking(t *testing.T) {
 	sameJSON(t, ms[2], `{"role":"tool","tool_call_id":"call_1","content":"secret: MegaPie"}`)
 }
 
-// Another vendor that turns an earlier turn's thinking away the way
-// Mistral does is asked again without it, and not sent it again; one that
-// takes it (DeepSeek, Kimi) is sent it as it came.
 func TestMessageReasoningRefused(t *testing.T) {
 	f := &fake{t: t, reply: chatWholeOK, ctype: "application/json"}
 	setup(t, provider.Chat, f)
@@ -124,14 +121,15 @@ func TestMessageReasoningRefused(t *testing.T) {
 		t.Fatalf("%d after %d calls, sent %s: %s", code, f.calls, f.got, body)
 	}
 	f.refuse = mistralRefuseMessages
-	for _, want := range []int{2, 1} {
+	for range 2 {
 		f.calls = 0
 		code, body := postTo(t, srv, "/v1/chat/completions", req)
-		if code != 200 || f.calls != want {
-			t.Fatalf("%d after %d calls (want %d): %s", code, f.calls, want, body)
+		wantCode, wantBody := mistralRefuseMessages(f.got)
+		if code != 422 || code != wantCode || body != wantBody || !strings.Contains(body, "reasoning_content") || f.calls != 1 {
+			t.Fatalf("%d after %d calls: %s", code, f.calls, body)
 		}
 		ms := sentMessages(t, f.got)
-		sameJSON(t, ms[1], `{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}]}`)
+		sameJSON(t, ms[1], `{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"read","arguments":"{}"}}],"reasoning_content":"Let me read it."}`)
 	}
 }
 

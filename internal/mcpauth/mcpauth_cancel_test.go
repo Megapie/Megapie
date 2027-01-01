@@ -17,6 +17,7 @@ import (
 
 type heldTokenResponse struct {
 	base    http.RoundTripper
+	host    string // the server held, every one when empty
 	entered chan struct{}
 	release chan struct{}
 	once    sync.Once
@@ -24,7 +25,7 @@ type heldTokenResponse struct {
 
 func (h *heldTokenResponse) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := h.base.RoundTrip(r)
-	if err == nil && r.URL.Path == "/oauth/token" {
+	if err == nil && r.URL.Path == "/oauth/token" && (h.host == "" || h.host == r.URL.Host) {
 		h.once.Do(func() { close(h.entered) })
 		<-h.release
 	}

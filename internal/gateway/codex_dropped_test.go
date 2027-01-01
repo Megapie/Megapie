@@ -64,84 +64,53 @@ func screenshotTurn(t *testing.T, n int) string {
 	return string(b)
 }
 
-// ScarfQian (#1628): with two ChatGPT accounts on, a 1.2 MiB turn the
-// backend closes on twice, then answers, is answered: asked of acct-1,
-// then acct-2, then acct-2 again, and nobody rests, since no account is at
-// fault for it. On a2b96139c's code the agent got a 413 after one try,
-// which Codex never asks again.
-func TestCodexResetBigBodyAskedAgain(t *testing.T) {
-	codexSignedIn(t, "spare@example.com")
-	var tried []string
-	drops := 2
-	dropsBig(t, &tried, &drops)
-
-	code, body := codexPost(t, screenshotTurn(t, 1200<<10))
-	if code != 200 || !strings.Contains(body, "pong") {
-		t.Fatalf("status %d, want 200 pong: %s", code, body)
-	}
-	if strings.Join(tried, ",") != "acct-1,acct-2,acct-2" {
-		t.Errorf("asked %v, want acct-1,acct-2,acct-2", tried)
-	}
-	if r := restingNow(t); len(r) != 0 {
-		t.Errorf("rest over a reset of a large request: %v", r)
-	}
-}
-
-// Closed on every time, the turn is asked of each account and the last
-// again, as for a 503, and the agent is told the 503 — which Codex asks
-// again for — with what may help should it keep happening. Nobody rests,
-// and nothing is remembered of it: the next turn, as large, goes to acct-1
-// and is answered once the backend takes it.
-func TestCodexResetBigBodyStays503(t *testing.T) {
-	codexSignedIn(t, "spare@example.com")
-	var tried []string
-	drops := -1
-	dropsBig(t, &tried, &drops)
-
-	code, body := codexPost(t, screenshotTurn(t, 1200<<10))
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("status %d, want 503: %s", code, body)
-	}
-	for _, want := range []string{"MiB", "compact", "image", "reset reason"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("the agent isn't told %q: %s", want, body)
+func TestCodexLargeRequestsDoNotReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status, size int
+		message      string
+	}{
+		{"reset", 503, 1200 << 10, edgeDropped},
+		{"unbuffered", 507, 600 << 10, edgeUnbufferedSaid},
+	} {
+		for _, route := range []struct {
+			name   string
+			spares []string
+			drops  int
+		}{
+			{"transient", []string{"spare@example.com"}, 2},
+			{"persistent", []string{"spare@example.com"}, -1},
+			{"relayed", nil, 1},
+		} {
+			t.Run(tc.name+"/"+route.name, func(t *testing.T) {
+				codexSignedIn(t, route.spares...)
+				var tried []string
+				drops := route.drops
+				if tc.status == 503 {
+					dropsBig(t, &tried, &drops)
+				} else {
+					unbuffers(t, &tried, &drops, tc.message)
+				}
+				input := screenshotTurn(t, tc.size)
+				for i := range 2 {
+					if i == 1 {
+						drops = -1
+					}
+					code, body := codexPost(t, input)
+					if code != tc.status || body != tc.message || len(tried) != i+1 || tried[i] != "acct-1" {
+						t.Fatalf("turn %d: %d %s tried %v", i, code, body, tried)
+					}
+					if r := restingNow(t); len(r) != 0 {
+						t.Fatalf("unexpected rest: %v", r)
+					}
+				}
+				drops = 0
+				code, body := codexPost(t, input)
+				if code != 200 || !strings.Contains(body, "pong") || strings.Join(tried, ",") != "acct-1,acct-1,acct-1" {
+					t.Fatalf("new request: %d %s tried %v", code, body, tried)
+				}
+			})
 		}
-	}
-	if strings.Join(tried, ",") != "acct-1,acct-2,acct-2,acct-2" {
-		t.Errorf("asked %v, want acct-1 then acct-2 three times", tried)
-	}
-	if r := restingNow(t); len(r) != 0 {
-		t.Errorf("rest over a reset of a large request: %v", r)
-	}
-
-	tried, drops = nil, 0
-	code, body = codexPost(t, screenshotTurn(t, 1200<<10))
-	if code != 200 || !strings.Contains(body, "pong") || strings.Join(tried, ",") != "acct-1" {
-		t.Fatalf("large turn after: %d %s tried %v", code, body, tried)
-	}
-}
-
-// With Codex's own sign-in alone, relayed as it came: a large request
-// closed on once is asked again and answered; closed on every time, Codex
-// is answered the 503 after three tries, with what may help.
-func TestCodexResetBigBodyRelayed(t *testing.T) {
-	codexSignedIn(t)
-	var tried []string
-	drops := 1
-	dropsBig(t, &tried, &drops)
-
-	code, body := codexPost(t, screenshotTurn(t, 1200<<10))
-	if code != 200 || !strings.Contains(body, "pong") || len(tried) != 2 {
-		t.Fatalf("closed on once: %d %s tried %v", code, body, tried)
-	}
-
-	tried, drops = nil, -1
-	code, body = codexPost(t, screenshotTurn(t, 1200<<10))
-	if code != http.StatusServiceUnavailable || !strings.Contains(body, "compact") || !strings.Contains(body, "reset reason") {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	if len(tried) != 3 {
-		t.Errorf("asked %d times, want 3", len(tried))
 	}
 }
 
@@ -198,80 +167,6 @@ func unbuffers(t *testing.T, tried *[]string, drops *int, said string) {
 	was := provider.CodexBase
 	provider.CodexBase = up.URL + "/backend-api/codex"
 	t.Cleanup(func() { provider.CodexBase = was })
-}
-
-// sparrowu93 (#2034): the 507 is the backend's failure Envoy couldn't
-// retry for the body's size, as the 503 above is. With two accounts, a
-// turn answered it twice, then served, is answered, and nobody rests. The
-// 507 itself says the body was large, so no size is asked of it: this
-// one is under codexDropBody. On the old code the agent was told the 507
-// after one try.
-func TestCodexUnbufferedAskedAgain(t *testing.T) {
-	codexSignedIn(t, "spare@example.com")
-	var tried []string
-	drops := 2
-	unbuffers(t, &tried, &drops, edgeUnbufferedSaid)
-
-	code, body := codexPost(t, screenshotTurn(t, 600<<10))
-	if code != 200 || !strings.Contains(body, "pong") {
-		t.Fatalf("status %d, want 200 pong: %s", code, body)
-	}
-	if strings.Join(tried, ",") != "acct-1,acct-2,acct-2" {
-		t.Errorf("asked %v, want acct-1,acct-2,acct-2", tried)
-	}
-	if r := restingNow(t); len(r) != 0 {
-		t.Errorf("rest over Envoy's 507: %v", r)
-	}
-}
-
-// Answered the 507 every time, the agent is told a 503, which pi, Codex
-// and magpie ask again for (pi's _isRetryableError matches 503, not 507),
-// with Envoy's words and what may help. Nobody rests.
-func TestCodexUnbufferedTold503(t *testing.T) {
-	codexSignedIn(t, "spare@example.com")
-	var tried []string
-	drops := -1
-	unbuffers(t, &tried, &drops, edgeUnbufferedSaid)
-
-	code, body := codexPost(t, screenshotTurn(t, 600<<10))
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("status %d, want 503: %s", code, body)
-	}
-	for _, want := range []string{"507", edgeUnbufferedSaid, "MiB", "compact", "image"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("the agent isn't told %q: %s", want, body)
-		}
-	}
-	if strings.Join(tried, ",") != "acct-1,acct-2,acct-2,acct-2" {
-		t.Errorf("asked %v, want acct-1 then acct-2 three times", tried)
-	}
-	if r := restingNow(t); len(r) != 0 {
-		t.Errorf("rest over Envoy's 507: %v", r)
-	}
-}
-
-// With Codex's own sign-in alone, relayed as it came (codexUpstreamOn):
-// the 507 once is asked again and answered; every time, Codex is told the
-// 503 after three tries.
-func TestCodexUnbufferedRelayed(t *testing.T) {
-	codexSignedIn(t)
-	var tried []string
-	drops := 1
-	unbuffers(t, &tried, &drops, edgeUnbufferedSaid)
-
-	code, body := codexPost(t, screenshotTurn(t, 600<<10))
-	if code != 200 || !strings.Contains(body, "pong") || len(tried) != 2 {
-		t.Fatalf("507 once: %d %s tried %v", code, body, tried)
-	}
-
-	tried, drops = nil, -1
-	code, body = codexPost(t, screenshotTurn(t, 600<<10))
-	if code != http.StatusServiceUnavailable || !strings.Contains(body, edgeUnbufferedSaid) || !strings.Contains(body, "compact") {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	if len(tried) != 3 {
-		t.Errorf("asked %d times, want 3", len(tried))
-	}
 }
 
 // A 507 that doesn't say Envoy's words is the vendor's own, and is

@@ -36,9 +36,6 @@ func effortAccounts(t *testing.T, freeLevels []string, plusOut *bool) func() []s
 	restingUntil.Lock()
 	restingUntil.m = map[string]time.Time{}
 	restingUntil.Unlock()
-	effortRefusals.Lock()
-	effortRefusals.m = map[string]effortRefusal{}
-	effortRefusals.Unlock()
 	claims := func(m map[string]any) string {
 		b, _ := json.Marshal(m)
 		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
@@ -127,28 +124,23 @@ func effortAccounts(t *testing.T, freeLevels []string, plusOut *bool) func() []s
 	}
 }
 
-// #520: the Free account first, gpt-6-luna at high goes on to the Plus one
-// when the Free one turns the level away, and after that straight to the
-// Plus one; at medium the Free one answers. A request at fault otherwise
-// isn't sent on.
-func TestEffortRefusedGoesToAnotherAccount(t *testing.T) {
+func TestEffortRefusalIsReturnedToTheCaller(t *testing.T) {
 	all := []string{"none", "low", "medium", "high", "xhigh", "max"}
 	tried := effortAccounts(t, all, nil)
 
 	code, body := post(t, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","reasoning":{"effort":"high"}}`)
-	if got := strings.Join(tried(), ","); code != 200 || !strings.Contains(body, "pong") || got != "acct-free:high,acct-plus:high" {
+	if got := strings.Join(tried(), ","); code != 400 || body != freeRefusesHigh || got != "acct-free:high" {
 		t.Fatalf("high: status %d, tried %s: %s", code, got, body)
 	}
 	if !takesEffort(&candidate{p: provider.Provider{ID: "codex", Account: &provider.Account{Agent: "codex", User: "free@example.com"}}, model: "gpt-6-luna"}, "medium") {
 		t.Fatal("the Free account's refusal of high took medium off it too")
 	}
-	// the Free one isn't asked again for high, nor set aside for the others
 	code, body = post(t, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","reasoning":{"effort":"high"}}`)
-	if got := strings.Join(tried(), ","); code != 200 || got != "acct-plus:high" {
+	if got := strings.Join(tried(), ","); code != 400 || body != freeRefusesHigh || got != "acct-free:high" {
 		t.Fatalf("high again: status %d, tried %s: %s", code, got, body)
 	}
 	code, body = post(t, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","reasoning":{"effort":"xhigh"}}`)
-	if got := strings.Join(tried(), ","); code != 200 || got != "acct-plus:xhigh" {
+	if got := strings.Join(tried(), ","); code != 400 || body != strings.ReplaceAll(freeRefusesHigh, "'high'", "'xhigh'") || got != "acct-free:xhigh" {
 		t.Fatalf("xhigh: status %d, tried %s: %s", code, got, body)
 	}
 	code, body = post(t, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","reasoning":{"effort":"medium"}}`)
@@ -162,10 +154,6 @@ func TestEffortRefusedGoesToAnotherAccount(t *testing.T) {
 	}
 }
 
-// The Free account's own model list gives gpt-6-luna no high: a request at
-// high goes to the Plus one without the Free one being asked; with the
-// Plus one out, the Free one is asked last, and its refusal is told as
-// what it is, not lowered to medium behind the agent's back.
 func TestEffortTheAccountListsLacks(t *testing.T) {
 	plusOut := false
 	tried := effortAccounts(t, []string{"none", "low", "medium"}, &plusOut)
@@ -180,47 +168,7 @@ func TestEffortTheAccountListsLacks(t *testing.T) {
 	}
 	plusOut = true
 	code, body = post(t, "/v1/responses", `{"model":"codex/gpt-6-luna","input":"ping","reasoning":{"effort":"high"}}`)
-	if got := strings.Join(tried(), ","); code != 400 || got != "acct-plus:high,acct-free:high" ||
-		!strings.Contains(body, `doesn't take reasoning effort \"high\" on gpt-6-luna`) || !strings.Contains(body, "none, low, medium") {
+	if got := strings.Join(tried(), ","); code != 429 || got != "acct-plus:high" || body != `{"error":{"message":"You've hit your usage limit"}}` {
 		t.Fatalf("plus out: status %d, tried %s: %s", code, got, body)
-	}
-}
-
-// Only a refusal of the reasoning level sent is one: another field's
-// value, or another level, isn't.
-func TestEffortRefusedWords(t *testing.T) {
-	if takes, ok := effortRefused([]byte(freeRefusesHigh), "high"); !ok || strings.Join(takes, ",") != "none,low,medium" {
-		t.Fatalf("not read: %v %v", takes, ok)
-	}
-	for _, c := range []struct{ body, sent string }{
-		{freeRefusesHigh, "medium"},
-		{`{"error":{"message":"Unsupported value: 'high' is not supported with this model.","param":"text.verbosity","code":"unsupported_value"}}`, "high"},
-		{`{"error":{"message":"Unsupported value: 'priority' is not supported with this model.","param":"service_tier","code":"unsupported_value"}}`, "high"},
-		{`{"error":{"message":"Invalid 'input[0].content': string too long."}}`, "high"},
-		{freeRefusesHigh, ""},
-	} {
-		if _, ok := effortRefused([]byte(c.body), c.sent); ok {
-			t.Errorf("read as a refusal of %q: %s", c.sent, c.body)
-		}
-	}
-	// as a stream's error says it, the message alone
-	if takes, ok := effortRefused([]byte("Codex: Unsupported value: 'xhigh' is not supported with the 'gpt-6-luna' model. Supported values are: 'low' and 'medium'."), "xhigh"); !ok || strings.Join(takes, ",") != "low,medium" {
-		t.Errorf("message alone not read: %v %v", takes, ok)
-	}
-	if _, ok := effortRefused([]byte(`{"detail":"reasoning.effort 'high' is not available on your plan"}`), "high"); !ok {
-		t.Error("a refusal naming reasoning.effort not read")
-	}
-	// a relay's, in Chinese, its levels unquoted (@EmotionAurora on X);
-	// magpie may have sent max where it names the xhigh it read it as
-	for _, sent := range []string{"xhigh", "max"} {
-		if takes, ok := effortRefused([]byte(minicodeRefusal), sent); !ok || strings.Join(takes, ",") != "high,low,medium,minimal" {
-			t.Errorf("minicode's refusal of %s not read: %v %v", sent, takes, ok)
-		}
-	}
-	if _, ok := effortRefused([]byte(minicodeRefusal), "high"); ok {
-		t.Error("read as a refusal of a level it lists")
-	}
-	if takes, ok := effortRefused([]byte(`{"error":{"message":"invalid reasoning_effort \"max\": expected one of \"low\"|\"medium\"|\"high\""}}`), "max"); !ok || strings.Join(takes, ",") != "low,medium,high" {
-		t.Errorf("expected one of not read: %v %v", takes, ok)
 	}
 }

@@ -16,10 +16,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A Free ChatGPT account behind a Plus one: when the Plus one is out of
-// quota, a model the Free plan lacks is not sent there to fail with a 400;
-// one it has is.
-func TestSubscriptionAccountSkippedForModelItLacks(t *testing.T) {
+func TestSubscriptionQuotaUsesEligibleAccountOnlyInGroup(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -60,7 +57,7 @@ func TestSubscriptionAccountSkippedForModelItLacks(t *testing.T) {
 		tried = append(tried, acct)
 		if acct == "acct-plus" {
 			w.WriteHeader(429)
-			io.WriteString(w, `{"error":{"message":"You've hit your usage limit"}}`)
+			io.WriteString(w, `{"error":{"type":"usage_limit_reached","plan_type":"plus","message":"No remaining allowance"}}`)
 			return
 		}
 		io.WriteString(w, sse(
@@ -85,12 +82,15 @@ func TestSubscriptionAccountSkippedForModelItLacks(t *testing.T) {
 	if code != 429 || strings.Join(tried, ",") != "acct-plus" {
 		t.Fatalf("gpt-5.5: status %d, tried %v", code, tried)
 	}
-	restingUntil.Lock()
-	restingUntil.m = map[string]time.Time{}
-	restingUntil.Unlock()
 	tried = nil
 	code, body := post(t, "/v1/responses", `{"model":"codex/gpt-5.6-luna","input":"ping"}`)
+	if code != 429 || !strings.Contains(body, "No remaining allowance") || strings.Join(tried, ",") != "acct-plus" {
+		t.Fatalf("direct call: %d, %v, %s", code, tried, body)
+	}
+	tried = nil
+	orderedTestGroup(t, "gpt-5.6-luna", "codex/gpt-5.6-luna")
+	code, body = post(t, "/v1/responses", `{"model":"auto/gpt-5.6-luna","input":"ping"}`)
 	if code != 200 || !strings.Contains(body, "pong") || strings.Join(tried, ",") != "acct-plus,acct-free" {
-		t.Fatalf("gpt-5.6-luna: status %d, tried %v: %s", code, tried, body)
+		t.Fatalf("group: %d, %v, %s", code, tried, body)
 	}
 }

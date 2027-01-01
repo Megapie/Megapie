@@ -253,6 +253,11 @@ func UpdatePlugins(names []string) (*Result, error) {
 		}
 		all.Problems = append(all.Problems, res.Problems...)
 		all.Skipped = append(all.Skipped, res.Skipped...)
+		for name, ids := range res.Replaced {
+			for _, id := range ids {
+				all.tookPlace(name, id)
+			}
+		}
 		if res.Backup != "" {
 			all.Backup = res.Backup
 		}

@@ -389,6 +389,68 @@ func TestGooseModelInEitherLayout(t *testing.T) {
 	}
 }
 
+// Goose's config.yaml, disconnected, is the user's byte for byte, but for
+// what else changed in it while connected: the keys of the model and the
+// thinking level went to the end of it, without what was written after them.
+func TestGooseDisconnectLeavesTheConfigAsItWas(t *testing.T) {
+	for _, c := range []struct{ name, config string }{
+		{"a note after the model", "# goose\nGOOSE_PROVIDER: openai\nGOOSE_MODEL: gpt-5  # pinned until Q2, see ticket\nGOOSE_MODE: auto\nextensions:\n  dev:\n    enabled: true\n"},
+		{"quotes and columns", "GOOSE_MODE: auto\nGOOSE_PROVIDER:   'openai'\nGOOSE_MODEL:      \"gpt-5\"\t# pinned\n\n# how long it thinks\nGOOSE_THINKING_EFFORT: high # for now\n"},
+		{"a colon in the model", "GOOSE_MODEL: z-ai/glm-5.2:free\nGOOSE_PROVIDER: openrouter\nGOOSE_MODE: auto\n"},
+		{"a model and no provider", "GOOSE_MODEL: gpt-5 # GOOSE_PROVIDER is in my .zshrc\nGOOSE_MODE: auto\n"},
+		{"the new layout", "active_provider: openai # mine\nproviders:\n  openai:\n    enabled: true\n    model: gpt-5 # pinned\n    configured: true\nGOOSE_THINKING_EFFORT: high # for now\nGOOSE_MODE: auto\n"},
+		{"a dot in the provider", "active_provider: custom_llama.cpp\nproviders:\n  custom_llama.cpp:\n    enabled: true\n    model: qwen3\n    configured: true\nGOOSE_MODE: auto\n"},
+	} {
+		for _, mode := range []string{"auto", "approve"} {
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				codexHome(t, "", "")
+				a := mustFind(t, "goose")
+				writeFile(t, a.Path, c.config)
+				if err := a.Connect(); err != nil {
+					t.Fatal(err)
+				}
+				if err := a.Apply("effort", "low"); err != nil {
+					t.Fatal(err)
+				}
+				if on := gooseUses(t, a.Path); !usesMagpie(on) {
+					t.Fatalf("goose uses %q:\n%s", on, readFile(a.Path))
+				}
+				meanwhile := func(s string) string { return strings.Replace(s, "GOOSE_MODE: auto", "GOOSE_MODE: "+mode, 1) }
+				writeFile(t, a.Path, meanwhile(readFile(a.Path)))
+				if err := a.Disconnect(); err != nil {
+					t.Fatal(err)
+				}
+				if got, want := readFile(a.Path), meanwhile(c.config); got != want {
+					t.Errorf("config.yaml is\n%s\nwant\n%s", got, want)
+				}
+			})
+		}
+	}
+}
+
+// A Goose from 1.53 on moves a config connected in the old layout to the new
+// one: disconnected, what the user was on is put back in the one it is in.
+func TestGooseDisconnectInTheLayoutGooseMovedTo(t *testing.T) {
+	for _, own := range []string{"openai/gpt-5", "custom_llama.cpp/qwen3"} {
+		t.Run(own, func(t *testing.T) {
+			codexHome(t, "", "")
+			a := mustFind(t, "goose")
+			p, m, _ := strings.Cut(own, "/")
+			writeFile(t, a.Path, "GOOSE_PROVIDER: "+p+"\nGOOSE_MODEL: "+m+"\n")
+			if err := a.Connect(); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, a.Path, "active_provider: megapie\nproviders:\n  megapie:\n    enabled: true\n    model: fake/m1\n    configured: true\n")
+			if err := a.Disconnect(); err != nil {
+				t.Fatal(err)
+			}
+			if on, b := gooseUses(t, a.Path), readFile(a.Path); on != own || strings.Contains(b, "megapie") {
+				t.Errorf("goose uses %q, want %q:\n%s", on, own, b)
+			}
+		})
+	}
+}
+
 // What the user set on magpie's custom provider in Goose stays through every
 // sync and pick (#2030's siblings): a name, a timeout, the tool shim, a
 // header beside magpie's key. The engine, address, key and model list stay

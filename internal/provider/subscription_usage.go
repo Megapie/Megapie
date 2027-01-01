@@ -22,9 +22,8 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
-	"github.com/yetone/magpie/internal/netproxy"
+
 	"github.com/yetone/magpie/internal/plugin"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // QuotaWindow is one rolling allowance reported by a subscription provider.
@@ -527,9 +526,6 @@ var subscriptionTimeout = 20 * time.Second
 // cached it comes back at once, and a stale copy is refreshed in the
 // background; only the very first call waits, for as long as ctx allows.
 func SubscriptionUsage(ctx context.Context) []SubscriptionQuota {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	c := &subscriptionUsageCache
 	c.Lock()
 	have, fresh := c.data != nil, time.Since(c.at) < time.Minute
@@ -705,9 +701,6 @@ const errStillReading = "still being read: this is the reading kept from before"
 // nothing kept has no card.
 func keptCards() []SubscriptionQuota {
 	out := withAccountReadings(nil)
-	if settings.AccountDiscoveryOff() {
-		return out
-	}
 	add := func(pp plugin.Provider, kept map[string]SubscriptionQuota) {
 		face := pluginCardFace(pp)
 		for _, user := range slices.Sorted(maps.Keys(kept)) {
@@ -911,9 +904,6 @@ func fetchSubscriptionUsage(ctx context.Context) []SubscriptionQuota {
 // set, is handed the cards before those are read, theirs still empty; it
 // isn't called when there are none.
 func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []SubscriptionQuota, late []Login)) (out []SubscriptionQuota, late []Login) {
-	if settings.AccountDiscoveryOff() {
-		return nil, nil
-	}
 	ctx, _ = quotaReading(inPass(ctx, pass))
 	// read for every card's caller alike, or for the one card ctx reads
 	// again (RefreshUsage), as long as a refresh of them all would be:
@@ -922,15 +912,6 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 	// their full time
 	ctx0, cancel := withQueueDeadline(ctx, subscriptionTimeout, usageQueueLongest)
 	defer cancel()
-	// each account asked through its own proxy, if it has one (#237)
-	proxies := map[string]string{}
-	for _, p := range storedProviders() {
-		proxies[p.ID] = p.Proxy
-	}
-	via := func(id string) context.Context { return netproxy.With(ctx0, proxies[id]) }
-	// and one account of several through its own, if it has one (perLogin
-	// and loginQuota ask each so)
-	viaLogin := func(id, user string) context.Context { return ViaLogin(ctx0, id, user) }
 	hidden := map[string]bool{}
 	for _, p := range storedProviders() {
 		hidden[p.ID] = p.Hidden || p.Off // switched off: not asked either
@@ -960,7 +941,7 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 		}
 		placed[id] = true
 		if !hidden[id] {
-			fetches = append(fetches, pluginUsageFetchesOf(via, id)...)
+			fetches = append(fetches, pluginUsageFetchesOf(ctx0, id)...)
 		}
 		return true
 	}
@@ -971,10 +952,10 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 			// signed out, Claude Code's own allowance is none: the account
 			// in its place is a saved one, read as the others are
 			if ls := accountsOf("claude"); len(ls) > 1 || p.Account.standIn {
-				fetches = append(fetches, perLogin(via("claude"), ls, accountCard("claude"))...)
+				fetches = append(fetches, perLogin(ctx0, ls, accountCard("claude"))...)
 			} else {
 				fetches = append(fetches, withUser(ctx, p.Account.User, func() SubscriptionQuota {
-					return claudeSubscriptionUsage(viaLogin("claude", p.Account.User), p.Account.User)
+					return claudeSubscriptionUsage(ctx0, p.Account.User)
 				}))
 			}
 		}
@@ -986,11 +967,11 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 	if home, err := os.UserHomeDir(); err == nil {
 		if p, ok := codexAccount(home); ok && !hidden["codex"] {
 			if ls := accountsOf("codex"); len(ls) > 1 || p.Account.standIn {
-				fetches = append(fetches, perLogin(via("codex"), ls, accountCard("codex"))...)
+				fetches = append(fetches, perLogin(ctx0, ls, accountCard("codex"))...)
 			} else {
 				dir := appdir.CodexHomeIn(home)
 				fetches = append(fetches, withUser(ctx, p.Account.User, func() SubscriptionQuota {
-					return codexSubscriptionUsage(viaLogin("codex", p.Account.User), dir, p.Account.User)
+					return codexSubscriptionUsage(ctx0, dir, p.Account.User)
 				}))
 			}
 		}
@@ -1002,7 +983,7 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 		// gateway's GET /v1/magpie/quotas, however fresh its reading was
 		// (subscription_usage_test.go, TestCopilotQuotaWithoutEditorsSignIn).
 		if ls := copilotLoginList(); len(ls) > 0 && !hidden["copilot"] {
-			fetches = append(fetches, perLogin(via("copilot"), ls, accountCard("copilot"))...)
+			fetches = append(fetches, perLogin(ctx0, ls, accountCard("copilot"))...)
 		}
 	}
 	for _, id := range []string{"kiro", "zcode", wbCN.id, wbAI.id, CommandCodePlanID, "qoder", QoderCNID, "zed", "devin", "factory", MiMoID} {
@@ -1018,7 +999,7 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 				forgetLoginReading(l.Login)
 			}
 			fetches = append(fetches, cardFetch{l.Login, func() SubscriptionQuota {
-				q := loginReading(viaLogin("gemini", l.User), l.Login).read
+				q := loginReading(ctx0, l.Login).read
 				if q.User == "" {
 					q.User = l.User // as perLogin names it
 				}
@@ -1026,10 +1007,10 @@ func fetchUsage(ctx context.Context, pass *usagePass, soon func(out []Subscripti
 			}})
 		}
 	}
-	fetches = append(fetches, pluginUsageFetches(via, hidden, placed)...)
+	fetches = append(fetches, pluginUsageFetches(ctx0, hidden, placed)...)
 	// agy's usage, read only when the user refreshes it (agy_asked.go)
-	fetches = append(fetches, agyCardFetches(ctx, via, hidden)...)
-	fetches = append(fetches, agyTUICardFetches(ctx, via, hidden)...)
+	fetches = append(fetches, agyCardFetches(ctx0, hidden)...)
+	fetches = append(fetches, agyTUICardFetches(ctx0, hidden)...)
 	var ls []Login
 	for _, f := range fetches {
 		if f.login.User != "" {

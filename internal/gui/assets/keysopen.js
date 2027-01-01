@@ -3,8 +3,7 @@
 // pressed, so it weighs nothing on the core: over the Accounts list a
 // filter and removing many at once, and the rows in a box of their own that
 // scrolls, a page drawn at a time (keyFoldRows); and the same over a line
-// per key in the editor's Advanced (each key's proxy, keyProxyPicker; each
-// key's price rate, keyrates.js), drawn by proxyLines while folded.
+// per key in the editor's price rates.
 
 // keysScroller: rows in a box of their own that scrolls, its bar at the
 // right (Yink88564391 on X: past 50 keys the rest were only found by
@@ -114,30 +113,30 @@ window.keyMatches = function (k, q) {
   return words.every((w) => text.includes(w));
 };
 
-// proxyLinesOpen: proxyLines' box opened on a filter over every key's line,
+// keyRateLinesOpen: keyRateLines' box opened on a filter over every key's line,
 // scrolling in a box of their own a page at a time, as the Accounts list;
 // Show fewer or Escape draws it folded again (closed)
-window.proxyLinesOpen = function (box, items, lineOf, tail, closed) {
+window.keyRateLinesOpen = function (box, items, lineOf, tail, closed) {
   let q = "";
-  const tools = el("div", "acct-proxy-tools");
+  const tools = el("div", "key-rates-tools");
   const draw = () => {
     for (const n of [...box.childNodes]) if (n !== tools && n !== tail) n.remove();
     const matched = items.filter((it) => keyMatches(it.info, q));
-    const rows = el("div", "acct-proxy-rows");
+    const rows = el("div", "key-rates-rows");
     const page = () => {
       const n = rows.childElementCount;
       rows.append(...matched.slice(n, n + KEYS_PAGE).map(lineOf));
       return rows.childElementCount > n;
     };
     page();
-    box.insertBefore(matched.length ? keysScroller(rows, page) : el("div", "hint acct-proxy-none", t("No key matches")), tail);
+    box.insertBefore(matched.length ? keysScroller(rows, page) : el("div", "hint key-rates-none", t("No key matches")), tail);
   };
   const close = () => {
     for (const n of [...box.childNodes]) if (n !== tail) n.remove();
     closed();
   };
   const f = input("", t("Filter {n} keys — name, key, off, resting…", { n: items.length }));
-  f.className = "acct-proxy-filter";
+  f.className = "key-rates-filter";
   f.setAttribute("aria-label", f.placeholder);
   // only the lines are drawn again: the filter stays in the page, so an
   // IME's text never lands twice (#1055)

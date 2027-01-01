@@ -241,7 +241,7 @@ func TestImageUsageIncludesCaller(t *testing.T) {
 	}
 }
 
-func TestCallerIdentitySurvivesStreamingFailover(t *testing.T) {
+func TestCallerIdentitySurvivesStreamingRateLimit(t *testing.T) {
 	fresh(t)
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") == "Bearer first" {
@@ -265,11 +265,20 @@ func TestCallerIdentitySurvivesStreamingFailover(t *testing.T) {
 	w := httptest.NewRecorder()
 	s := New()
 	s.Handler().ServeHTTP(w, r)
+	first := lastUsage(t)
+	if w.Code != 429 || w.Body.String() != `{"error":{"message":"rate limited"}}` || first.Status != 429 || first.RouteID != lastRoute(s).ID || first.CallerKeyID != keys[0].ID || first.ProviderKeyID != provider.KeyID("first") || first.HandedOn || first.RetriedRequest() || first.Input+first.Output != 0 {
+		t.Fatalf("first: %d %s, record %+v", w.Code, w.Body, first)
+	}
+	r = httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"plan/m1","messages":[{"role":"user","content":"hi"}],"stream":true}`))
+	r.Header.Set("Authorization", "Bearer "+secrets[0])
+	r.Header.Set(AccountHeader, provider.KeyID("backup"))
+	w = httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, r)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), "[DONE]") {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	rec := lastUsage(t)
-	if rec.RouteID == 0 || rec.RouteID != lastRoute(s).ID || rec.CallerKeyID != keys[0].ID || rec.CallerKeyName != "Stream" || rec.ProviderKeyID != provider.KeyID("backup") || rec.ProviderKeyName != "Backup" || rec.Input != 100 || rec.Output != 20 {
+	if rec.RouteID == first.RouteID || rec.RetriedRequest() || rec.RouteID == 0 || rec.RouteID != lastRoute(s).ID || rec.CallerKeyID != keys[0].ID || rec.CallerKeyName != "Stream" || rec.ProviderKeyID != provider.KeyID("backup") || rec.ProviderKeyName != "Backup" || rec.Input != 100 || rec.Output != 20 {
 		t.Fatal(rec)
 	}
 }

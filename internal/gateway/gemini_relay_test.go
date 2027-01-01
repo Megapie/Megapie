@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -70,12 +71,7 @@ func (g *gmiRelay) take() []gmiAsk {
 	return a
 }
 
-// #9764 (aiandcloud on X, tao12345666333): a custom provider's Gemini URL
-// at GMI Cloud's relay, google/gemini-4-neon asked on the Gemini API from
-// Codex. Every route reaches the relay with the model in the body as
-// well as the path, and the key, refused in x-goog-api-key, goes as a
-// Bearer token: asked again once, then so from the first answer on.
-func TestGeminiRelayGetsModelAndBearer(t *testing.T) {
+func TestGeminiRelayDoesNotChangeAuthAfterRefusal(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	provider.ForgetGeminiBearers()
@@ -88,25 +84,31 @@ func TestGeminiRelayGetsModelAndBearer(t *testing.T) {
 	}
 	const at = "/v1beta/models/google/gemini-4-neon:"
 	gem := `{"contents":[{"role":"user","parts":[{"text":"hi there"}]}]}`
-	for i, c := range []struct{ name, path, body, want string }{
+	for _, c := range []struct{ name, path, body, want string }{
 		{"responses stream", "/v1/responses", `{"model":"gm/google/gemini-4-neon","stream":true,"input":"hi there"}`, "from-gmi"},
 		{"chat", "/v1/chat/completions", `{"model":"gm/google/gemini-4-neon","messages":[{"role":"user","content":"hi there"}]}`, "hello-from-gmi"},
 		{"messages", "/v1/messages", `{"model":"gm/google/gemini-4-neon","max_tokens":64,"messages":[{"role":"user","content":"hi there"}]}`, "hello-from-gmi"},
 		{"gemini stream", "/v1beta/models/gm/google/gemini-4-neon:streamGenerateContent?alt=sse", gem, "from-gmi"},
 		{"gemini json", "/v1beta/models/gm/google/gemini-4-neon:generateContent", gem, "hello-from-gmi"},
 	} {
+		relay.mu.Lock()
+		relay.bearerOff = false
+		relay.mu.Unlock()
 		code, body := post(t, c.path, c.body)
+		if code != 401 || !strings.Contains(body, "missing_token") {
+			t.Fatalf("%s: %d %s", c.name, code, body)
+		}
+		if got := relay.take(); len(got) != 1 || got[0].key != "gmi-key" || got[0].auth != "" || !strings.HasPrefix(got[0].path, at) || gjson.GetBytes(got[0].body, "model").String() != "google/gemini-4-neon" {
+			t.Fatalf("%s: rejected request %+v", c.name, got)
+		}
+		relay.mu.Lock()
+		relay.bearerOff = true
+		relay.mu.Unlock()
+		code, body = post(t, c.path, c.body)
 		if code != 200 || !strings.Contains(body, c.want) {
 			t.Fatalf("%s: %d %s", c.name, code, body)
 		}
 		asks := relay.take()
-		if i == 0 {
-			// the first: x-goog-api-key refused, asked again as a Bearer
-			if len(asks) != 2 || asks[0].key != "gmi-key" || asks[0].auth != "" || asks[1].key != "" || asks[1].auth != "Bearer gmi-key" || asks[0].path != asks[1].path {
-				t.Fatalf("%s: asked %+v", c.name, asks)
-			}
-			asks = asks[1:]
-		}
 		if len(asks) != 1 {
 			t.Fatalf("%s: asked %d times: %+v", c.name, len(asks), asks)
 		}
@@ -114,7 +116,7 @@ func TestGeminiRelayGetsModelAndBearer(t *testing.T) {
 		if !strings.HasPrefix(a.path, at) {
 			t.Errorf("%s: asked %s", c.name, a.path)
 		}
-		if a.key != "" || a.auth != "Bearer gmi-key" {
+		if a.key != "gmi-key" || a.auth != "" {
 			t.Errorf("%s: signed key=%q auth=%q", c.name, a.key, a.auth)
 		}
 		if m := gjson.GetBytes(a.body, "model").String(); m != "google/gemini-4-neon" {
@@ -126,10 +128,7 @@ func TestGeminiRelayGetsModelAndBearer(t *testing.T) {
 	}
 }
 
-// A relay that takes x-goog-api-key is asked with it alone, once; one
-// that refuses the key both ways answers the client with its first
-// refusal, and nothing is learned from it.
-func TestGeminiRelayBearerOnlyWhenRefused(t *testing.T) {
+func TestGeminiRelayUsesOneAuthPerRequest(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	provider.ForgetGeminiBearers()
@@ -156,17 +155,12 @@ func TestGeminiRelayBearerOnlyWhenRefused(t *testing.T) {
 	relay.mu.Unlock()
 	for range 2 {
 		code, body := post(t, "/v1/chat/completions", chat)
-		if code == 200 || !strings.Contains(body, "missing_token") {
-			t.Fatalf("refused both ways: %d %s", code, body)
+		if code != 401 || !strings.Contains(body, "missing_token") {
+			t.Fatalf("refused: %d %s", code, body)
 		}
 		asks := relay.take()
-		if len(asks) == 0 || asks[0].key != "gmi-key" || asks[0].auth != "" {
-			t.Fatalf("refused both ways: asked %+v", asks)
-		}
-		for _, a := range asks {
-			if a.auth != "" && a.auth != "Bearer gmi-key" {
-				t.Fatalf("refused both ways: signed %+v", a)
-			}
+		if len(asks) != 1 || asks[0].key != "gmi-key" || asks[0].auth != "" {
+			t.Fatalf("refused: asked %+v", asks)
 		}
 	}
 }
@@ -266,9 +260,6 @@ func TestGoogleGeminiUnchangedByRelayRules(t *testing.T) {
 	}
 }
 
-// A relay's Gemini TTS model, behind no OpenAI-style API, is asked on
-// the relay's generateContent as #9764's requests are: the model in the
-// body too, the key as a Bearer token once x-goog-api-key is refused.
 func TestGeminiSpeechAtRelay(t *testing.T) {
 	fresh(t)
 	provider.ForgetGeminiBearers()
@@ -276,6 +267,7 @@ func TestGeminiSpeechAtRelay(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "gm", Name: "GMI", Gemini: "https://gmi.example/v1beta", Key: "gmi-key", Models: []string{"gemini-2.5-flash-preview-tts"}}); err != nil {
 		t.Fatal(err)
 	}
+	var accept atomic.Bool
 	var mu sync.Mutex
 	var seen []gmiAsk
 	s := New()
@@ -288,21 +280,27 @@ func TestGeminiSpeechAtRelay(t *testing.T) {
 		switch {
 		case r.URL.Host != "gmi.example":
 			return nil, io.ErrUnexpectedEOF
-		case r.Header.Get("Authorization") != "Bearer gmi-key":
+		case !accept.Load() || r.Header.Get("Authorization") != "" || r.Header.Get("x-goog-api-key") != "gmi-key":
 			return &http.Response{StatusCode: 401, Header: json, Body: io.NopCloser(strings.NewReader(`{"error":"missing_token"}`))}, nil
 		case gjson.GetBytes(b, "model").String() != "gemini-2.5-flash-preview-tts":
 			return &http.Response{StatusCode: 400, Header: json, Body: io.NopCloser(strings.NewReader(`{"error":"Missing model"}`))}, nil
 		}
 		return &http.Response{StatusCode: 200, Header: json, Body: io.NopCloser(strings.NewReader(geminiSpoken))}, nil
 	})}
-	code, h, got := postSpeech(t, s, "/v1/audio/speech", `{"model":"gm/gemini-2.5-flash-preview-tts","input":"hi","response_format":"pcm"}`)
+	const body = `{"model":"gm/gemini-2.5-flash-preview-tts","input":"hi","response_format":"pcm"}`
+	code, h, got := postSpeech(t, s, "/v1/audio/speech", body)
+	if code != 401 || string(got) != `{"error":"missing_token"}` {
+		t.Fatalf("%d %s", code, got)
+	}
+	accept.Store(true)
+	code, h, got = postSpeech(t, s, "/v1/audio/speech", body)
 	if code != 200 || h.Get("Content-Type") != "audio/pcm" {
 		t.Fatalf("%d %q %s", code, h.Get("Content-Type"), got)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	const at = "https://gmi.example/v1beta/models/gemini-2.5-flash-preview-tts:generateContent"
-	if len(seen) != 2 || seen[0].path != at || seen[0].key != "gmi-key" || seen[0].auth != "" || seen[1].path != at || seen[1].key != "" || seen[1].auth != "Bearer gmi-key" {
+	if len(seen) != 2 || seen[0].path != at || seen[0].key != "gmi-key" || seen[0].auth != "" || seen[1].path != at || seen[1].key != "gmi-key" || seen[1].auth != "" || gjson.GetBytes(seen[0].body, "model").String() != "gemini-2.5-flash-preview-tts" {
 		t.Fatalf("asked %+v", seen)
 	}
 }

@@ -59,12 +59,12 @@ func TestFactoryPolicyRejectedIsARefusal(t *testing.T) {
 // asked again of the same account, and the account not rested.
 func TestFactoryPolicyRefusalReachesAgentsAsARefusal(t *testing.T) {
 	asks := []struct{ name, path, body, inShape string }{
-		{"messages", "/v1/messages", `{"model":"f/m","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, `"type":"invalid_request_error"`},
-		{"messages stream", "/v1/messages", `{"model":"f/m","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, `"type":"invalid_request_error"`},
-		{"chat", "/v1/chat/completions", `{"model":"f/m","messages":[{"role":"user","content":"hi"}]}`, `"type":"invalid_request_error"`},
-		{"responses", "/v1/responses", `{"model":"f/m","input":"hi"}`, `"type":"invalid_request_error"`},
-		{"responses stream", "/v1/responses", `{"model":"f/m","stream":true,"input":"hi"}`, `"type":"invalid_request_error"`},
-		{"gemini", "/v1beta/models/f/m:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, `"status":"INVALID_ARGUMENT"`},
+		{"messages", "/v1/messages", `{"model":"f/m","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, `"type":"permission_error"`},
+		{"messages stream", "/v1/messages", `{"model":"f/m","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, `"type":"permission_error"`},
+		{"chat", "/v1/chat/completions", `{"model":"f/m","messages":[{"role":"user","content":"hi"}]}`, `"type":"permission_error"`},
+		{"responses", "/v1/responses", `{"model":"f/m","input":"hi"}`, `"type":"permission_error"`},
+		{"responses stream", "/v1/responses", `{"model":"f/m","stream":true,"input":"hi"}`, `"type":"permission_error"`},
+		{"gemini", "/v1beta/models/f/m:generateContent", `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, `"status":"PERMISSION_DENIED"`},
 	}
 	for _, up := range []provider.Protocol{provider.Anthropic, provider.Chat} {
 		for _, ask := range asks {
@@ -74,11 +74,14 @@ func TestFactoryPolicyRefusalReachesAgentsAsARefusal(t *testing.T) {
 				scriptedOn(t, "f", up, f)
 				s := New()
 				code, out := sendTo(s, ask.path, ask.body)
-				if code != http.StatusBadRequest {
-					t.Fatalf("status %d, want 400: %s", code, out)
+				if code != http.StatusForbidden {
+					t.Fatalf("status %d, want 403: %s", code, out)
 				}
-				if !strings.Contains(out, ask.inShape) || strings.Contains(out, "permission_error") || strings.Contains(out, "PERMISSION_DENIED") {
-					t.Errorf("not the protocol's request error: %s", out)
+				if !strings.Contains(out, ask.inShape) {
+					t.Errorf("not the protocol's 403 error: %s", out)
+				}
+				if (up == provider.Anthropic && ask.path == "/v1/messages" || up == provider.Chat && ask.path == "/v1/chat/completions") && out != factoryPolicy403(up == provider.Anthropic) {
+					t.Errorf("refusal rewritten: %s", out)
 				}
 				if !strings.Contains(out, "content_policy_rejected") || !strings.Contains(out, "are the usual cause") {
 					t.Errorf("Factory's words or advice lost: %s", out)
@@ -87,7 +90,7 @@ func TestFactoryPolicyRefusalReachesAgentsAsARefusal(t *testing.T) {
 					t.Errorf("Factory asked %d times, want once", f.n)
 				}
 				r := lastRoute(s)
-				if n := len(r.Tries); n == 0 || r.Tries[n-1].Fail != failRefused || r.Tries[n-1].Rest != nil {
+				if n := len(r.Tries); n != 1 || r.Tries[n-1].Fail != failRefused || r.Tries[n-1].Rest != nil {
 					t.Errorf("tries: %+v", r.Tries)
 				}
 				if rests := liveRests(); len(rests) != 0 {
@@ -101,11 +104,5 @@ func TestFactoryPolicyRefusalReachesAgentsAsARefusal(t *testing.T) {
 // Any route that rests a candidate after a failure leaves it be for
 // Factory's 403 refusal, as for a 400 one.
 func TestFactoryPolicyRefusalRestsNobody(t *testing.T) {
-	fresh(t)
-	s := &Server{}
-	p := provider.Provider{ID: "f", Name: "Factory", Chat: "https://api.factory.ai/api/llm/o/v1", Key: "k"}
-	c := candidate{p: p, model: "glm-5.3", rest: p.ID}
-	if r := s.restAfter(&c, 403, http.Header{}, []byte(factoryPolicy403(false))); r.Why != failRefused || r.By != "off" {
-		t.Errorf("rests as %s by %s, want %s by off", r.Why, r.By, failRefused)
-	}
+	assertGroupError(t, http.StatusForbidden, factoryPolicy403(false), false)
 }

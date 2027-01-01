@@ -92,9 +92,6 @@ func readClaudeDir(dir string) (claudeCredentials, bool) {
 // .credentials.json that is there but can't be read, or isn't whole JSON,
 // is errClaudeDirUnread.
 func readClaudeDirErr(dir string) (claudeCredentials, bool, error) {
-	if settings.AccountDiscoveryOff() {
-		return claudeCredentials{}, false, nil
-	}
 	if claudeKeychain {
 		// apart from the caller, who holds logins.json.lock (#9846): one
 		// still waiting for an answer is unknown, as any read not answered
@@ -112,7 +109,7 @@ func readClaudeDirErr(dir string) (claudeCredentials, bool, error) {
 			// the keychain left alone (MAGPIE_NO_KEYCHAIN): a sign-in in
 			// the file is the one there is, and none is unknown, as
 			// Claude Code may keep it in the item unread
-			b, _ := readAccountFile(filepath.Join(dir, ".credentials.json"))
+			b, _ := os.ReadFile(filepath.Join(dir, ".credentials.json"))
 			if c, ok := parseClaudeCredentials(b); ok {
 				return c, true, nil
 			}
@@ -121,7 +118,7 @@ func readClaudeDirErr(dir string) (claudeCredentials, bool, error) {
 			return claudeCredentials{}, false, errClaudeKeychainUnread
 		}
 	}
-	b, err := readAccountFile(filepath.Join(dir, ".credentials.json"))
+	b, err := os.ReadFile(filepath.Join(dir, ".credentials.json"))
 	if os.IsNotExist(err) {
 		return claudeCredentials{}, false, nil
 	}
@@ -139,9 +136,6 @@ func readClaudeDirErr(dir string) (claudeCredentials, bool, error) {
 // clearClaudeDir takes the sign-in out of config directory dir, so the one
 // it was moved to is its only holder.
 func clearClaudeDir(dir string) {
-	if discoveryOff() {
-		return
-	}
 	if claudeKeychain {
 		dropClaudeItem(dir)
 	}
@@ -165,7 +159,7 @@ func dropClaudeItem(dir string) {
 // with nothing changed.
 func CarryClaudeDir(from, to string) (done func(renamed bool), err error) {
 	done = func(bool) {}
-	if !claudeKeychain || discoveryOff() || settings.KeychainOff() {
+	if !claudeKeychain || settings.KeychainOff() {
 		return done, nil
 	}
 	out, err := securityRun(keychainAsk, false, "find-generic-password", "-s", claudeDirService(from), "-a", claudeKeychainAccount(), "-w")
@@ -380,7 +374,7 @@ func readSavedClaudeUsage(ctx context.Context, user string) ([]QuotaWindow, erro
 	}
 	err := inSavedClaudeDir(user, func(dir string) error {
 		var err error
-		ws, err = readClaudeUsage(ViaLogin(ctx, "claude", user), dir)
+		ws, err = readClaudeUsage(ctx, dir)
 		return err
 	})
 	return ws, err
@@ -886,7 +880,7 @@ func claudeDirUnsure(dir string, unread bool) bool {
 // one that couldn't be read (claudeKeychainUnknown: a locked screen, a
 // prompt not answered) is unsure for as long as it can't (#9846).
 func claudeSignInUnsure() bool {
-	if settings.AccountDiscoveryOff() || ClaudeIsolated() {
+	if ClaudeIsolated() {
 		return false
 	}
 	if claudeKeychain {
@@ -913,7 +907,7 @@ func claudeSignInUnsure() bool {
 // a sign-in read whole now, which a read a moment ago (claudeCredential's)
 // didn't find.
 func claudeSignInUnread() bool {
-	b, err := readAccountFile(claudeCredentialsPath())
+	b, err := os.ReadFile(claudeCredentialsPath())
 	if err != nil {
 		return !os.IsNotExist(err)
 	}

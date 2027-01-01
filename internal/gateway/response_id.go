@@ -28,6 +28,9 @@ func (e *usageEncoder) capture() {
 }
 
 func (e *usageEncoder) event(ev Event) {
+	if ev.Kind == KStop && ev.Stop == "filter" {
+		e.usage.Stop = ev.Stop
+	}
 	e.streamEncoder.event(ev)
 	e.capture()
 }
@@ -44,5 +47,9 @@ func renderUsage(proto provider.Protocol, res Result, req *Request, usage *Usage
 	sniff := newSniffer(proto, "application/json")
 	sniff.write(out)
 	usage.ResponseID = sniff.usage().ResponseID
+	if res.Stop == "filter" {
+		usage.Stop = res.Stop
+		usage.refusal = refusedDetail(res.Stop, res.StopDetails)
+	}
 	return out
 }

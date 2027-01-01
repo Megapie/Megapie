@@ -22,7 +22,15 @@ func From(c pluginrt.Composed) State {
 	return State{c.Enabled, off}
 }
 
+// Current is how the switches stand; nothing is on while they can't be read.
 func Current() State {
+	s, _ := Read()
+	return s
+}
+
+// Read is Current for what a closed section is taken back by: switches that
+// can't be read are unknown, not closed.
+func Read() (State, error) {
 	s, err := filememo.ReadNow("library switches", pluginrt.Path(), func(b []byte) (State, error) {
 		var f pluginrt.File
 		if err := yaml.Unmarshal(b, &f); err != nil {
@@ -31,12 +39,9 @@ func Current() State {
 		return From(pluginrt.Compose([]pluginrt.Manifest{{ID: "library"}}, f)[0]), nil
 	})
 	if errors.Is(err, os.ErrNotExist) {
-		return State{Enabled: true}
+		return State{Enabled: true}, nil
 	}
-	if err != nil {
-		return State{}
-	}
-	return s
+	return s, err
 }
 
 func Retired(part string) bool {

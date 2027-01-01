@@ -129,7 +129,7 @@ func cloneOrigin(dir string) string {
 // answered was left running for good when git alone was killed.
 func gitCommand(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := proc.ProbeContext(ctx, "git", args...)
-	cmd.Env = append(dlEnv(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	cmd.Env = append(env(), "GIT_TERMINAL_PROMPT=0", "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
 	return cmd
 }
 

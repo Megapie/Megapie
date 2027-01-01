@@ -98,12 +98,18 @@ func TestOwnAskInTheProvidersAPI(t *testing.T) {
 		{"resp/r-model", "/v1/responses", provider.Responses},
 		{"anth/a-model", "/v1/messages", provider.Anthropic},
 	} {
-		if got := gw.AskProtocol(c.model); got != c.proto {
-			t.Fatalf("%s asked on %s, want %s", c.model, got, c.proto)
+		var body string
+		switch c.proto {
+		case provider.Chat:
+			body = `"messages":[{"role":"system","content":"SYS"},{"role":"user","content":"USER"}]`
+		case provider.Responses:
+			body = `"instructions":"SYS","input":"USER"`
+		case provider.Anthropic:
+			body = `"system":"SYS","messages":[{"role":"user","content":"USER"}]`
 		}
-		reply, err := completeAs(gw, gateway.OwnAgent, gateway.TranslateAgent, context.Background(), c.model, "", "SYS", "USER")
-		if err != nil || reply != `["读取 PDF。"]` {
-			t.Fatalf("%s: %q %v", c.model, reply, err)
+		rec := ownRequest(t.Context(), gw, c.path, `{"model":"`+c.model+`","max_tokens":4096,`+body+`}`)
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "读取 PDF。") {
+			t.Fatalf("%s: %d %s", c.model, rec.Code, rec.Body)
 		}
 		paths, bodies := u.take()
 		if len(paths) != 1 || paths[0] != c.path {
@@ -132,10 +138,7 @@ func TestOwnAskInTheProvidersAPI(t *testing.T) {
 	}
 }
 
-// A Chat reply cut at its length with nothing said, from a model whose
-// levels aren't known, is asked again with room for its reasoning, as a
-// Messages one was (with no level sent: none is known to go).
-func TestOwnAskChatCutIsAskedAgain(t *testing.T) {
+func TestOwnAskChatCutIsReturnedOnce(t *testing.T) {
 	sandboxHome(t)
 	var u ownAskUp
 	n := 0
@@ -151,12 +154,25 @@ func TestOwnAskChatCutIsAskedAgain(t *testing.T) {
 	}
 	prev := served.Swap(gateway.New())
 	t.Cleanup(func() { served.Store(prev) })
-	got, err := completeAs(served.Load(), gateway.OwnAgent, "", context.Background(), "idx/m", "", "s", "u")
-	if err != nil || got != "done" {
-		t.Fatalf("%q %v", got, err)
-	}
+	rec := ownRequest(t.Context(), served.Load(), "/v1/chat/completions", `{"model":"idx/m","max_tokens":4096,"messages":[{"role":"user","content":"u"}]}`)
 	_, bodies := u.take()
-	if len(bodies) != 2 || bodies[0]["max_tokens"] != float64(sideReplyLimit) || bodies[1]["max_tokens"] != float64(8192) {
-		t.Fatalf("asked %v", bodies)
+	if rec.Code != 502 || !strings.Contains(rec.Body.String(), "cut at its length") || !strings.Contains(rec.Body.String(), "4096 tokens") || len(bodies) != 1 || bodies[0]["max_tokens"] != float64(4096) {
+		t.Fatalf("reply %d %s, requests %v", rec.Code, rec.Body, bodies)
 	}
+}
+
+func ownRequest(ctx context.Context, gw *gateway.Server, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequestWithContext(ctx, "POST", gateway.URL()+path, strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:0"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", gateway.TranslateAgent)
+	if path == "/v1/messages" {
+		req.Header.Set("anthropic-version", "2023-06-01")
+		req.Header.Set("x-api-key", gateway.TokenFor(gateway.OwnAgent))
+	} else {
+		req.Header.Set("Authorization", "Bearer "+gateway.TokenFor(gateway.OwnAgent))
+	}
+	rec := httptest.NewRecorder()
+	gw.Handler().ServeHTTP(rec, req)
+	return rec
 }

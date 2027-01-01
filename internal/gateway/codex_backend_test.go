@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -264,7 +265,7 @@ func TestCodexCompactEmptyFailureRecordsNoRoute(t *testing.T) {
 	req := httptest.NewRequest("POST", CodexPath+"/responses/compact", strings.NewReader(`{"model":"gpt-5.5","input":[]}`))
 	req.Header.Set("Authorization", "Bearer chatgpt-token")
 	s.Handler().ServeHTTP(rec, req)
-	if rec.Code != http.StatusInternalServerError || !strings.Contains(rec.Body.String(), "this compaction") {
+	if rec.Code != http.StatusInternalServerError || rec.Body.Len() != 0 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	calls := s.Recent()
@@ -427,10 +428,6 @@ func TestCodexOwnModelOmitsNonemptyReasoning(t *testing.T) {
 	}
 }
 
-// Back on one of Codex's own models after another vendor's: its reasoning,
-// an id with nothing sealed in it, would be looked up by OpenAI and not
-// found, so it doesn't go. An item OpenAI still refuses is taken out and
-// the rest asked again.
 func TestCodexOwnModelAfterAnotherVendor(t *testing.T) {
 	setup(t, provider.Chat, &fake{t: t})
 	var got [][]byte
@@ -455,14 +452,14 @@ func TestCodexOwnModelAfterAnotherVendor(t *testing.T) {
 	  {"type":"compaction","id":"cmp_0217abc","encrypted_content":"not-openai"},
 	  {"type":"reasoning","id":"rs_own","summary":[],"encrypted_content":"openai-own"},
 	  {"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}]}`)
-	if code != 200 || !strings.Contains(body, `response.completed`) {
+	if code != 400 || body != `{"error":{"message":"The encrypted content for item cmp_0217abc could not be verified. Reason: Encrypted content could not be decrypted or parsed.","code":"invalid_encrypted_content"}}` {
 		t.Fatalf("%d %s", code, body)
 	}
-	if len(got) != 3 || bytes.Contains(got[0], []byte("volc thought")) {
-		t.Fatalf("%d asks, first: %s", len(got), got[0])
+	if len(got) != 1 || bytes.Contains(got[0], []byte("volc thought")) {
+		t.Fatalf("expected one request without unsealed reasoning, got %q", got)
 	}
-	last := string(got[2])
-	if strings.Contains(last, "cmp_0217abc") || strings.Contains(last, "rs_other") ||
+	last := string(got[0])
+	if !strings.Contains(last, "cmp_0217abc") || !strings.Contains(last, "rs_other") ||
 		!strings.Contains(last, "openai-own") || !strings.Contains(last, "go on") {
 		t.Errorf("last ask: %s", last)
 	}
@@ -831,11 +828,11 @@ func TestCodexOwnModelKeepsReasoningWithNullContent(t *testing.T) {
 	}
 }
 
-// Codex signed in with an API key OpenAI refuses, asked for one of its own
-// models: the refusal says what happened and what to do.
 func TestCodexOwnModelKeyRefused(t *testing.T) {
 	setup(t, provider.Chat, &fake{t: t})
+	var calls atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		w.WriteHeader(401)
 		io.WriteString(w, `{"error":{"message":"Incorrect API key provided: sk-A2sz0****owqK.","code":"invalid_api_key"}}`)
 	}))
@@ -848,7 +845,7 @@ func TestCodexOwnModelKeyRefused(t *testing.T) {
 	req.Header.Set("Authorization", "Bearer sk-relay-key")
 	New().Handler().ServeHTTP(rec, req)
 	body := rec.Body.String()
-	if rec.Code != 401 || !strings.Contains(body, "Incorrect API key provided") || !strings.Contains(body, "pick one of MegaPie's models") {
+	if rec.Code != 401 || calls.Load() != 1 || strings.Contains(body, "sk-relay-key") || body != `{"error":{"message":"Incorrect API key provided: sk-A2sz0****owqK.","code":"invalid_api_key"}}` {
 		t.Fatalf("%d %s", rec.Code, body)
 	}
 }

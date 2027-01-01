@@ -1,13 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Every text field is magpie's own, never the system's (the owner, 11-12:
-// Settings › Network's saved-proxy form showed four bare white boxes, "根本
-// 就不是我们整个产品的输入框组件"). A field the CSS names nowhere still
-// gets the product's look from app.css's base rule, so a new form can't
-// fall back to the browser's. Settings' every part (Network with the
-// saved-proxy form and each Custom proxy open), a provider's editor and a
-// signed-in subscription's (Advanced open, each Custom proxy open) and a
-// routing group's editor (Advanced open) are read: no visible field may
-// have the browser's inset border, and none is white on the dark theme.
+// Visible fields must use the app’s border and theme in settings and editors.
 // Every language, Chromium and WebKit, light and dark, wide and narrow; no
 // backend, the API is faked here.
 // A provider's Other addresses and Connect to fields are
@@ -25,14 +17,13 @@ const assets = path.resolve(__dirname, "../assets");
 const relay = {
   id: "relay", name: "Relay", icon: "generic", chat: "https://relay.example.com/v1", responses: "", anthropic: "", catalog: "",
   models: [{ id: "model-a", name: "Model A", on: true }], agents: [], fallback: [], headers: {},
-  key: { set: true, masked: "sk-…one" }, keyList: [], balanceToken: { takes: false, set: false }, proxy: "",
+  key: { set: true, masked: "sk-…one" }, keyList: [], balanceToken: { takes: false, set: false },
   takesAddresses: true, takesResolve: true,
 };
 const codex = {
   id: "codex", name: "Codex", icon: "codex-color", chat: "", responses: "", anthropic: "", catalog: "",
   models: [{ id: "gpt-6", name: "GPT-6", on: true }], agents: [], fallback: [], headers: {}, keyList: [],
   account: { agent: "codex", agentName: "Codex", user: "me@example.com", plan: "PLUS", logins: [{ user: "me@example.com", plan: "PLUS", active: true, on: true }, { user: "two@example.com", plan: "PLUS", on: true }] },
-  proxy: "",
 };
 const models = [{ id: "relay/model-a", name: "Model A", provider: "relay", providerName: "Relay", icon: "generic" }];
 const groups = {
@@ -43,9 +34,8 @@ const groups = {
 function serve(lang, theme, web = true) {
   const settings = {
     theme, lang, tray: "panel", currency: "usd", textSize: 100, version: "test", dir: "/test", gateway: "http://127.0.0.1:3425",
-    proxy: "", proxyNow: "none", proxySource: "none", pluginProxy: "", updateProxy: "", syncProxy: "", lanURLs: [], visionModels: [], imageGenModels: [],
+    proxy: "", proxyNow: "none", proxySource: "none", lanURLs: [], visionModels: [], imageGenModels: [],
     redactWords: [], trayUsageEvery: 3,
-    proxies: [{ id: "px1", name: "Office", url: "http://10.0.0.1:8080" }],
   };
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
@@ -88,23 +78,6 @@ const bare = (page, where, dark) => page.evaluate(([where, dark]) => {
   return out;
 }, [where, dark]);
 
-// presses every Custom of a proxy's options under root, one at a time (a
-// press draws the row again)
-async function customs(page, root) {
-  for (let i = 0; i < 12; i++) {
-    const on = await page.evaluate((root) => {
-      const b = [...document.querySelectorAll(`${root} .segs > .opt[data-seg="custom"]`)].find((x) => !x.classList.contains("on") && !x.dataset.looked);
-      if (!b) return -1;
-      const n = document.querySelectorAll(`${root} .segs > .opt.on[data-seg="custom"]`).length;
-      b.dataset.looked = "1";
-      b.click();
-      return n;
-    }, root);
-    if (on < 0) return;
-    await page.waitForFunction(([root, n]) => document.querySelectorAll(`${root} .segs > .opt.on[data-seg="custom"]`).length > n, [root, on]);
-  }
-}
-
 const unfold = (page, sel) => page.evaluate((sel) => { for (const d of document.querySelectorAll(sel)) d.open = true; }, sel);
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -122,17 +95,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           page.on("pageerror", (e) => errors.push(e.message));
           await page.route("**/*", serve(lang, theme));
           await watchSettingsReads(page);
-          for (const tab of ["general", "usage", "network", "models", "privacy", "sync", "plugins", "about"]) {
+          for (const tab of ["general", "usage", "network", "privacy", "sync", "plugins", "about"]) {
             await page.goto(`http://magpie.test/?view=settings&tab=${tab}`);
             await page.locator(`#setTab-${tab}`).waitFor({ state: "attached" });
             await settingsDrawn(page);
-            if (tab === "network") {
-              await page.locator("#proxiesList .saved-proxy").first().waitFor();
-              // Add proxy: the list's last row, under the saved ones
-              await page.evaluate(() => [...document.querySelectorAll("#proxiesList > .row:not(.saved-proxy) button")].pop().click());
-              await page.locator("#proxiesList .proxy-form input").first().waitFor();
-              await customs(page, "#view-settings");
-            }
+            if (tab === "network") assert.equal(await page.locator("#proxySegs .opt").count(), 2);
             found.push(...await bare(page, `${theme} settings/${tab}`, dark));
           }
           for (const id of ["relay", "codex"]) {
@@ -140,19 +107,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             await page.locator(".editor section.advanced").waitFor({ state: "attached" });
             if (id === "relay") await page.locator(".editor .address-add").click();
             await unfold(page, ".editor details");
-            await customs(page, ".editor");
-            await unfold(page, ".editor details");
+            assert.equal(await page.locator(".editor .proxy-pick, .editor .acct-proxy").count(), 0);
             found.push(...await bare(page, `${theme} provider ${id}`, dark));
           }
           await page.goto("http://magpie.test/?view=groups");
           const card = page.locator(".rt-group", { hasText: "Work" });
           await card.waitFor();
-          await card.locator("button", { hasText: words[lang].edit }).first().evaluate((b) => b.click());
-          await page.locator(".rt-gedit .rt-gadv").waitFor();
-          await unfold(page, ".rt-gedit details");
+          const title = card.locator(".sg-title");
+          if (await title.getAttribute("aria-expanded") === "false") await title.click();
+          await card.locator(".sg-details").waitFor();
           found.push(...await bare(page, `${theme} group editor`, dark));
           // the probe itself: a field nothing styles is caught here
-          if (await page.evaluate(() => { const i = document.createElement("input"); i.className = "nothing-names-this"; document.querySelector(".rt-gedit").append(i); const s = getComputedStyle(i).borderTopStyle; i.remove(); return s === "inset"; })) found.push(`${theme}: a field nothing names falls back to the browser's look`);
+          if (await page.evaluate(() => { const i = document.createElement("input"); i.className = "nothing-names-this"; document.querySelector(".sg-details").append(i); const s = getComputedStyle(i).borderTopStyle; i.remove(); return s === "inset"; })) found.push(`${theme}: a field nothing names falls back to the browser's look`);
         }
         assert.deepEqual(found, [], "fields drawn as the browser's:\n" + found.join("\n"));
         assert.deepEqual(errors, []);

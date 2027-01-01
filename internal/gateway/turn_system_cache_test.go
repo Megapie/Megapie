@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -76,16 +77,6 @@ func lastMark(body []byte) (int, int) {
 // Anthropic-compatible relays): with the per-turn-control beta Claude Code
 // ends each request with a {role: "system"} message holding the request's
 // only cache_control in messages, and keeps it in the conversation after.
-// The relays refuse a system message, and magpie moved every one's text,
-// mark and all, onto the end of the top-level system: no breakpoint was
-// left in the conversation and the system prompt changed every turn, so
-// the cache read 15k to 21k of a 100k to 170k conversation. Since
-// 62849fc828 one after the first reply is said as user text where it
-// stood. On Claude Code's own turns of that shape, each turn's tools and
-// system are the turn before's, marks aside, and from the second turn on
-// each body is the turn before's up to that one's breakpoint, which is
-// where Claude Code put it.
-//
 // Turns 1 and 2 are Claude Code's own, captured (its environment as the
 // last message, then kept as a string without the mark); turns 3 and 4 go
 // on in the reporter's shape, a reminder ending each.
@@ -98,7 +89,8 @@ func TestTurnSystemMessageKeepsTheCachedPrefix(t *testing.T) {
 		Models: []string{"claude-opus-5-5"}}); err != nil {
 		t.Fatal(err)
 	}
-	h := New().Handler() // one gateway, which learns
+	server := New()
+	h := server.Handler()
 
 	first := readClaudeCodeCapture(t, "1-turn.json")
 	second := readClaudeCodeCapture(t, "2-turn.json")
@@ -149,26 +141,32 @@ func TestTurnSystemMessageKeepsTheCachedPrefix(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		if rec.Code != 200 {
-			t.Fatalf("turn %d: %d %s", i+1, rec.Code, rec.Body.String())
+		want := 200
+		for _, m := range gjson.GetBytes(b, "messages").Array() {
+			if m.Get("role").Str == "system" {
+				want = 400
+			}
+		}
+		if rec.Code != want || want == 400 && !strings.Contains(rec.Body.String(), "role") {
+			t.Fatalf("turn %d: got %d %s, want %d", i+1, rec.Code, rec.Body.String(), want)
 		}
 		all := up.all()
-		sent = append(sent, all[len(all)-1])
+		if len(all) != i+1 {
+			t.Fatalf("turn %d: relay asked %d times", i+1, len(all))
+		}
+		if got, want := gjson.GetBytes(all[i], "messages").Value(), gjson.GetBytes(b, "messages").Value(); !reflect.DeepEqual(got, want) {
+			t.Errorf("turn %d: relay received different messages", i+1)
+		}
+		sent = append(sent, all[i])
 	}
-	if n := len(up.all()); n != 5 {
-		t.Errorf("relay asked %d times, want 5: the first turn again once after its 400, then each as it takes it", n)
-	}
-
 	for i, body := range sent {
 		mi, bi := lastMark(body)
 		if mi < 0 && i > 0 { // the first turn's, before any reply, goes on top
 			t.Errorf("turn %d: no cache_control in messages: %.2000s", i+1, gjson.GetBytes(body, "messages").Raw)
 		}
-		// where Claude Code put it: on its system message's text, when the
-		// turn ended on one after a reply (turns 3 and 4), said in place
 		if i >= 2 {
 			text := gjson.GetBytes(body, fmt.Sprintf("messages.%d.content.%d.text", mi, bi)).String()
-			if !strings.HasPrefix(text, "<system-reminder>\n") || mi != len(gjson.GetBytes(body, "messages").Array())-1 {
+			if text == "" || gjson.GetBytes(body, fmt.Sprintf("messages.%d.role", mi)).Str != "system" || mi != len(gjson.GetBytes(body, "messages").Array())-1 {
 				t.Errorf("turn %d: the mark is on messages.%d.content.%d %q, want the last message's reminder", i+1, mi, bi, text)
 			}
 		}
@@ -199,6 +197,11 @@ func TestTurnSystemMessageKeepsTheCachedPrefix(t *testing.T) {
 		for k := 0; k <= pb; k++ {
 			a := gjson.GetBytes(was, fmt.Sprintf("messages.%d.content.%d", pi, k)).Raw
 			b := gjson.GetBytes(body, fmt.Sprintf("messages.%d.content.%d", pi, k)).Raw
+			if pb == 0 && gjson.GetBytes(was, fmt.Sprintf("messages.%d.role", pi)).Str == "system" {
+				if text := gjson.GetBytes(body, fmt.Sprintf("messages.%d.content", pi)); text.Type == gjson.String && text.Str == gjson.Get(a, "text").Str {
+					continue
+				}
+			}
 			if b == "" || unmarked(t, a) != unmarked(t, b) {
 				t.Errorf("turn %d: messages.%d.content.%d = %.300s, the turn before sent %.300s", i+1, pi, k, b, a)
 			}

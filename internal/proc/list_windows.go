@@ -66,6 +66,13 @@ func commandLine(pid uint32) string {
 	return strings.TrimSpace((*windows.NTUnicodeString)(unsafe.Pointer(&buf[0])).String())
 }
 
+// argv is a process's command line, the program first; none when it can't
+// be read.
+func argv(pid int) []string {
+	args, _ := windows.DecomposeCommandLine(CommandLine(pid))
+	return args
+}
+
 // family walks a Toolhelp snapshot of every process, with its parent's
 // id and its command line.
 func family(ctx context.Context) ([]Kin, error) {

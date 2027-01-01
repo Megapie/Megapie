@@ -74,22 +74,6 @@ func decisionMembers(g provider.Group, ms []provider.Member, audio bool) ([]prov
 	return ms, 0, ""
 }
 
-func (s *Server) decideFailed(c *candidate, status int, header http.Header, raw []byte) (string, *Rest, bool) {
-	r := c.sideFailure(status, raw)
-	if r == nil {
-		return "", nil, false
-	}
-	if _, refused := policyRefusal(r.body); refused {
-		return failRefused, nil, true
-	}
-	if !r.retryable || r.listedOnly || shapeRefused(status, r.words) || promptRefused(status, r.body) ||
-		protectionRefused(status, r.body) || zdrRefused(status, r.body) || retentionRefused(status, r.words) {
-		return r.failureOf(c, status), nil, r.retryable
-	}
-	rest := s.restAfterMarked(*c, status, header, r.errorText, provider.SharedPoolLimit(r.body))
-	return rest.Why, &rest, true
-}
-
 // decideKeys are a decision provider's keys or accounts that may be asked
 // model, in its own routing's order (Smart, In order, In turn…), those
 // resting after a failure behind the rest — planned as a chat's are, its
@@ -146,7 +130,7 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 		call.Usage = decisionUsage(d.answer)
 	}
 	if call.Status < 400 {
-		servedCandidate(&c, call.Usage.Input+call.Usage.Output)
+		servedCandidate(&c)
 	}
 	defer func() {
 		call.ResponseBody, call.ResponseTruncated = capture.body.text(), capture.body.truncated
@@ -161,8 +145,8 @@ func (s *Server) serveDecideTries(w http.ResponseWriter, r *http.Request, body [
 		ctype = "application/json"
 	}
 	if call.Status >= 400 {
-		keepRetryOut(w.Header(), d.header, d.answer)
-		d.answer = []byte(c.p.MaskError(string(d.answer)))
+		copyErrorHeaders(w.Header(), d.header)
+		d.answer = clientErrorBody(&c.p, d.answer)
 	}
 	w.Header().Set("Content-Type", ctype)
 	w.WriteHeader(call.Status)
@@ -176,20 +160,11 @@ func (s *Server) askDecision(ctx context.Context, c *candidate, body []byte) sid
 		got.status = http.StatusBadGateway
 		if ctx.Err() == context.DeadlineExceeded {
 			got.status, got.err = http.StatusGatewayTimeout, context.Cause(ctx)
-		} else if ctx.Err() == nil {
-			if d.sent == nil {
-				got.retry = true
-			} else {
-				got.fail, got.rest, got.retry = s.decideFailed(c, got.status, nil, []byte(err.Error()))
-			}
 		}
 		return got
 	}
 	if d.status >= 300 {
 		got.err = errors.New(c.p.MaskError(provider.APIError(d.answer, fmt.Sprintf("%d %s", d.status, http.StatusText(d.status)))))
-	}
-	if d.status >= 400 {
-		got.fail, got.rest, got.retry = s.decideFailed(c, d.status, d.header, d.answer)
 	}
 	return got
 }

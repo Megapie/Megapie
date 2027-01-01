@@ -3,6 +3,7 @@ package appgateway
 
 import (
 	"context"
+	"time"
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/backup"
@@ -28,6 +29,8 @@ func New() *gateway.Server {
 		agent.KeepTelemetryAllOff,
 		claudecode.KeepCurrent,
 		library.KeepSkillsCurrent,
+		func(ctx context.Context) { library.KeepLinked(ctx, 30*time.Second) },
+		func(ctx context.Context) { agent.KeepFollowingRemote(ctx, 30*time.Second) },
 	)
 	return s
 }

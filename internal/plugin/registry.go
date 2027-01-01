@@ -449,7 +449,7 @@ func NPMLatest(ctx context.Context, name string) (string, error) {
 // fetchRegistry gets u from a registry of the user's, with its token; the
 // token never goes to any other address (a mirror, a redirect elsewhere).
 func fetchRegistry(ctx context.Context, u, token string, limit int64) ([]byte, error) {
-	ctx = netproxy.Downloads(ctx) // plugin downloads' proxy
+	ctx = netproxy.WithoutProvider(ctx)
 	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
 	if err != nil {
 		return nil, err

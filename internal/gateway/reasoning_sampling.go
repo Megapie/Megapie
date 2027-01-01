@@ -69,7 +69,7 @@ type ownSamplingKey struct{}
 
 // OwnSampling is ctx for a request magpie makes of its own with
 // temperature or top_p it chose, nobody else: a side call's cooler try
-// (internal/gui's completeAs), Claude's sign-in check. Such sampling is left out for an OpenAI
+// such as Claude's sign-in check. Such sampling is left out for an OpenAI
 // reasoning model wherever it goes (openAIReasoningSampling's own).
 func OwnSampling(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ownSamplingKey{}, true)
@@ -108,74 +108,6 @@ func openAIReasoningModel(model string) bool {
 	return openAIReasoningName.MatchString(m) && !strings.Contains(m, "-chat")
 }
 
-// withReasoningSampling is refused, the sampling fields a refusal named,
-// with the other ones body carries when it went to an OpenAI reasoning
-// model where OpenAI's rules run: such a model takes neither temperature
-// nor top_p while it reasons, and Copilot names one field a refusal, so a
-// request carrying both was asked again with the other and turned away a
-// second time, the client given the 400 (#6388).
-func withReasoningSampling(p provider.Provider, to provider.Protocol, model string, body []byte, refused []string) []string {
-	if len(refused) == 0 || !openAIRules(p, to) || !openAIReasoningModel(model) {
-		return refused
-	}
-	for _, f := range []string{"temperature", "top_p"} {
-		if !slices.Contains(refused, f) && topGet(body, f).Exists() {
-			refused = append(refused, f)
-		}
-	}
-	return refused
-}
-
-// onlyDefaultSampling is a vendor taking a sampling field at its default
-// value alone, in OpenAI's words: "Unsupported value: 'temperature' does
-// not support 0.1 with this model. Only the default (1) value is
-// supported." (#7867). Leaving the field out asks for that default, so
-// this is the field's refusal, unlike a value out of a range the model
-// takes ("'1.5' is not supported for 'temperature'", #9114), which goes
-// back to the client as it came. The quotes may come escaped, in a
-// relay's prose around the vendor's JSON.
-var onlyDefaultSampling = lazyre.New(`(?i)\\?['"\x60](temperature|top_p|top_k|presence_penalty|frequency_penalty)\\?['"\x60]\s+does not support\b.{0,120}?\bonly the default\b`)
-
-// fixedSampling is a server that fixes a sampling field naming the one
-// value it takes: Moonshot's "invalid temperature: only 1 is allowed for
-// this model" and Volcengine Ark's "`temperature` only 1 is allowed for
-// this model" (#4495), which a relay in front of either passes on
-// (heliar126 on X, Kimi K3.2 Flash). It is asked again at that value first
-// (onlySampling), and without the field when that is refused too: left out,
-// most servers fill the value in. A range or a list of values ("only 0 to 1
-// is allowed") is a value's refusal, and goes back to the client as it came
-// (#9114).
-var fixedSampling = lazyre.New(`(?i)(?:^|[^\w.-])(temperature|top_?p|top_?k|presence_?penalty|frequency_?penalty)\\?['"\x60]?\s*:?\s+only (-?(?:0|[1-9]\d*)(?:\.\d+)?) is allowed\b`)
-
-// fixedRefused lists the sampling fields body carries that msg says the
-// model takes at one value alone: its default (onlyDefaultSampling), one
-// it names (fixedSampling), or none at all, in Claude's words
-// (samplingDeprecated). A Claude calling one of temperature, top_p and
-// top_k deprecated takes none of the three (samplingRefused), so all are
-// listed at once.
-func fixedRefused(status int, msg, body []byte) []string {
-	if !badRequest(status) {
-		return nil
-	}
-	var out []string
-	add := func(f string) {
-		if !slices.Contains(out, f) && topGet(body, f).Exists() {
-			out = append(out, f)
-		}
-	}
-	for _, re := range []*lazyre.RE{onlyDefaultSampling, fixedSampling, samplingDeprecated} {
-		for _, m := range re.FindAllSubmatch(msg, -1) {
-			add(strings.ToLower(string(m[1])))
-			if len(m) > 2 && strings.EqualFold(string(m[2]), "deprecated") {
-				add("temperature")
-				add("top_p")
-				add("top_k")
-			}
-		}
-	}
-	return out
-}
-
 // withoutFixedSampling is a Messages body without temperature and top_p
 // when the provider's own list says its model takes neither
 // (RejectsTemperature), as a Chat or Responses one goes: MiniMax fixes
@@ -186,36 +118,4 @@ func withoutFixedSampling(p provider.Provider, model string, body []byte) []byte
 		return body
 	}
 	return withoutFields(body, "temperature", "top_p")
-}
-
-// samplingClassOf is samplingClass of the turn body asks for. A Messages
-// body may say it by its thinking alone, with no effort named: a refusal
-// while the model thinks says nothing of a turn with thinking off.
-func samplingClassOf(proto provider.Protocol, body []byte) string {
-	e := bodyEffort(proto, body)
-	if e == "" && proto == provider.Anthropic {
-		switch topGet(body, "thinking").Get("type").String() {
-		case "":
-		case "disabled", "between_tools":
-			e = "none"
-		default:
-			e = "on"
-		}
-	}
-	return samplingClass(e)
-}
-
-// samplingClass is the reasoning a turn asked for, as a sampling field's
-// refusal is remembered under it (samplingFieldRefused): "none" with
-// reasoning off, "default" with no effort named, and "on" at any level.
-// OpenAI's reasoning models take temperature at none alone, so a refusal
-// at medium says nothing of a turn at none (#7867).
-func samplingClass(effort string) string {
-	switch e := strings.ToLower(strings.TrimSpace(effort)); e {
-	case "none":
-		return "none"
-	case "":
-		return "default"
-	}
-	return "on"
 }

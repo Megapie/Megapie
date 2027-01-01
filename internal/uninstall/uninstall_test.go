@@ -14,6 +14,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
@@ -532,5 +533,46 @@ func TestRunSaysAConfigItCantRead(t *testing.T) {
 	b, _ := os.ReadFile(path)
 	if !strings.Contains(string(b), "GOOSE_PROVIDER: openai") || !strings.Contains(string(b), "GOOSE_MODEL: gpt-5") {
 		t.Fatalf("Goose isn't back on its own model:\n%s", b)
+	}
+}
+
+// providers.json can't be read: every agent on MegaPie read as not on it, and
+// uninstalling left them on the gateway it took away, with the only copy of
+// what they had before.
+func TestRunWhileProvidersCantBeRead(t *testing.T) {
+	fakes(t, nil, nil, nil)
+	connected, disconnectOne = (*agent.Agent).Connected, disconnect
+	h := home(t)
+	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1"}}); err != nil {
+		t.Fatal(err)
+	}
+	claude, openCode := filepath.Join(h, ".claude", "settings.json"), filepath.Join(h, ".config", "opencode", "opencode.json")
+	write(t, claude, `{"model": "opus", "env": {"ANTHROPIC_BASE_URL": "https://mine.example", "ANTHROPIC_AUTH_TOKEN": "sk-mine"}}`)
+	write(t, openCode, `{"model": "anthropic/claude-opus-5-5"}`)
+	var list []*agent.Agent
+	for _, id := range []string{"claude", "opencode"} {
+		a, err := agent.Find(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Connect(); err != nil {
+			t.Fatal(err)
+		}
+		list = append(list, a)
+	}
+	agents = func() []*agent.Agent { return list }
+	write(t, provider.Path(), "oops {")
+
+	if r := Run(context.Background()); r.Failed() || !gone(t, appdir.Config()) {
+		t.Errorf("not uninstalled: %q", r.Says())
+	}
+	for p, had := range map[string][]string{claude: {`"opus"`, "https://mine.example", "sk-mine"}, openCode: {"anthropic/claude-opus-5-5"}} {
+		b, _ := os.ReadFile(p)
+		for _, v := range had {
+			if s := string(b); !strings.Contains(s, v) || strings.Contains(s, gateway.Addr()) {
+				t.Errorf("%s, where the user had %s, says\n%s", p, v, b)
+				break
+			}
+		}
 	}
 }

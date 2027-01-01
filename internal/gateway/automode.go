@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/access"
-	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -204,37 +203,6 @@ func fitAutoModeClassifier(p provider.Provider, model string, req *Request) {
 			req.Effort, req.OwnEffort = "none", true
 		}
 	}
-}
-
-// ownEffortField is the effort magpie added (OwnEffort), remembered in
-// unfit for a model whose upstream turned the field away.
-func ownEffortField(model string) string { return "own effort\x00" + model }
-
-var (
-	// effortFieldUnknown is an upstream that doesn't know the effort's
-	// field: OpenAI's "Unrecognized request argument supplied:
-	// reasoning_effort", a validator's "Extra inputs are not permitted"
-	effortFieldUnknown = lazyre.New(`(?i)(?:unrecogni[sz]ed|unknown|unsupported|unexpected|extra)\s+(?:request\s+)?(?:argument|parameter|field|property|name|key)s?(?:\s+supplied)?\W{0,4}reasoning(?:[._]effort)?\b|\breasoning(?:[._]effort)?['"\x60]?\W{0,4}(?:extra inputs are not permitted|is not (?:supported|allowed|permitted)|unsupported)`)
-)
-
-// ownEffortRefused reads a 400 to the effort magpie added (OwnEffort) as
-// turned away, and whether it was the level sent (value) rather than the
-// field. Anything else is the request's own fault and reaches the client.
-func ownEffortRefused(status int, body []byte, sent string) (refused, value bool) {
-	if !badRequest(status) || sent == "" {
-		return false, false
-	}
-	_, named := effortRefused(body, sent)
-	if !named && !effortFieldUnknown.Match(body) {
-		return false, false
-	}
-	low := strings.ToLower(string(body))
-	for _, q := range []string{"'", `"`, "`", `\"`} {
-		if strings.Contains(low, q+sent+q) {
-			return true, true
-		}
-	}
-	return true, false
 }
 
 // autoModeClassifierBody is fitAutoModeClassifier for a request relayed to

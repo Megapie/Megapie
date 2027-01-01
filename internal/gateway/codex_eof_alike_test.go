@@ -17,16 +17,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Zanghaihuase6m on X: a Cindy subagent's turn on two ChatGPT accounts
-// ended in 502 "Codex: Post …/backend-api/codex/responses: EOF" after
-// 1.7s. Each account's connection had closed before a byte of a reply,
-// and the two errors read word for word alike while Codex was answering
-// other requests, so the accounts loop took them for a 5xx the request
-// itself gets (plainUnavailable, sameRefusal) and told the agent at
-// once, where the last one left is asked again after a moment, as for
-// any 502 that passes. A connection closed unanswered is no vendor's
-// words about the request: it is asked again, and the retry answers.
-func TestCodexEOFOnTwoAccountsAskedAgain(t *testing.T) {
+func TestCodexEOFStopsOnFirstAccount(t *testing.T) {
 	fresh(t)
 	home := os.Getenv("HOME")
 	claims := func(m map[string]any) string {
@@ -51,8 +42,6 @@ func TestCodexEOFOnTwoAccountsAskedAgain(t *testing.T) {
 	var mu sync.Mutex
 	var posts []string
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// a fresh connection each time: one kept alive and closed is
-		// sent again by the transport itself (replayable), unseen here
 		w.Header().Set("Connection", "close")
 		if strings.HasSuffix(r.URL.Path, "/models") {
 			w.Write(mustJSON(map[string]any{"models": []map[string]any{{"slug": "gpt-6.2-astra", "display_name": "GPT-6.2-Astra",
@@ -103,16 +92,12 @@ func TestCodexEOFOnTwoAccountsAskedAgain(t *testing.T) {
 	posts = nil
 	mu.Unlock()
 
-	// both accounts' connections close unanswered, then one answers
 	drop.Store(2)
 	code, out := turn()
 	mu.Lock()
 	got := strings.Join(posts, ",")
 	mu.Unlock()
-	if code != 200 || !strings.Contains(out, "pong") {
-		t.Fatalf("two accounts' EOF: status %d after posts %s, not asked again: %.300s", code, got, out)
-	}
-	if n := len(strings.Split(got, ",")); n != 3 {
-		t.Errorf("posts %s, want two asks unanswered and a third (unreached.go)", got)
+	if code != 502 || !strings.Contains(out, "EOF") || got != "acct-a" {
+		t.Fatalf("dropped request: status %d after posts %s: %.300s", code, got, out)
 	}
 }

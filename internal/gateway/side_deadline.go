@@ -64,12 +64,15 @@ func sideTimeout(ctx context.Context) (sideTimedOut, bool) {
 	return t, ok
 }
 
+var errGatewayShutdown = errors.New("MegaPie shut down before the request finished")
+
 // canceled is what the usage log says of a request whose context ended
-// before it was answered: the agent canceled it, or magpie's own limit for
-// a request it asked of itself ran out — still no fault of the vendor's,
-// told apart (#2318). The first is no failure either, as the usage log and
-// the pages count it (usage.CanceledBy); the second is.
+// before it was answered. Only the agent leaving counts as its own
+// cancellation (usage.CanceledBy), unlike a shutdown or timeout (#2318).
 func canceled(ctx context.Context) (int, string) {
+	if errors.Is(context.Cause(ctx), errGatewayShutdown) {
+		return usage.StatusCanceled, errGatewayShutdown.Error()
+	}
 	if t, ok := sideTimeout(ctx); ok {
 		return usage.StatusCanceled, "MegaPie stopped waiting: its " + t.what + " had " + t.Error()
 	}

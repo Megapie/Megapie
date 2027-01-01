@@ -55,6 +55,10 @@ func pluginSkillText(dir, name string) error {
 	if err != nil {
 		return err
 	}
+	// one that came read-only can't be written over
+	if err := os.Remove(f); err != nil {
+		return err
+	}
 	return os.WriteFile(f, []byte(pluginSub(name)(s)), fi.Mode().Perm())
 }
 

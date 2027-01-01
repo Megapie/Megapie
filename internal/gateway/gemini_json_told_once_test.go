@@ -15,9 +15,7 @@ import (
 // in the system prompt already, so an upstream told the format in words
 // (inSystem) is not told "a single JSON object" on top of it: told both, a
 // model asked for a list wrapped it as {"items":[...]}. That is a Messages
-// upstream, which can't be asked for any JSON in a field, and a Chat one
-// that turned json_object away (DeepSeek's "This response_format type is
-// unavailable now", formatRefused), asked again with it in words.
+// upstream. A Chat endpoint can reject the actual response_format field.
 func TestGeminiJSONToldOnce(t *testing.T) {
 	const ask = `{"systemInstruction":{"parts":[{"text":"be brief"}]},
 		"contents":[{"role":"user","parts":[{"text":"list three colors as a JSON array"}]}],
@@ -53,13 +51,13 @@ func TestGeminiJSONToldOnce(t *testing.T) {
 		if err := provider.Save(provider.Provider{ID: "ds", Name: "DS", Key: "k", Chat: srv.URL + "/v1", Models: []string{"deepseek-chat"}}); err != nil {
 			t.Fatal(err)
 		}
-		if code, body := post(t, "/v1beta/models/ds/deepseek-chat:generateContent", ask); code != 200 {
+		if code, body := post(t, "/v1beta/models/ds/deepseek-chat:generateContent", ask); code != 400 || !strings.Contains(body, "This response_format type is unavailable now") {
 			t.Fatalf("status %d: %s", code, body)
 		}
 		bodies := up.all()
-		if len(bodies) != 2 || bodies[1]["response_format"] != nil {
-			t.Fatalf("want json_object refused, then asked again without it: %s", jsonOf(bodies))
+		if len(bodies) != 1 || !strings.Contains(jsonOf(bodies[0]["response_format"]), "json_object") {
+			t.Fatalf("want one request with json_object: %s", jsonOf(bodies))
 		}
-		toldOnce(t, jsonOf(bodies[1]["messages"]))
+		toldOnce(t, jsonOf(bodies[0]["messages"]))
 	})
 }

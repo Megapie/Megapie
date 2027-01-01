@@ -8,29 +8,31 @@ import (
 	"testing"
 )
 
-// TestReadReply: an answer is passed on as far as it came, its length said
-// or not, and one whose length is said is read into a buffer of it.
+// TestReadReply: an answer is read as far as it came, its length said or
+// not, and one that isn't all there says so. One whose length is said is read
+// into a buffer of it.
 func TestReadReply(t *testing.T) {
 	text := strings.Repeat("a picture, ", 200000)
 	for _, c := range []struct {
-		name string
-		said int64
-		body string
+		name  string
+		said  int64
+		body  string
+		whole bool
 	}{
-		{"said", int64(len(text)), text},
-		{"not said", -1, text},
-		{"cut off", int64(len(text)) + 5000, text},
-		{"none", 0, ""},
-		{"said, and nothing came", 5000, ""},
-		{"said to be 0", 0, text},
+		{"said", int64(len(text)), text, true},
+		{"not said", -1, text, true},
+		{"cut off", int64(len(text)) + 5000, text, false},
+		{"none", 0, "", true},
+		{"said, and nothing came", 5000, "", false},
+		{"said to be 0", 0, text, true},
 	} {
-		got := readReply(&http.Response{ContentLength: c.said, Body: io.NopCloser(strings.NewReader(c.body))})
-		if string(got) != c.body {
-			t.Errorf("%s: %d bytes of %d", c.name, len(got), len(c.body))
+		got, err := readReply(&http.Response{ContentLength: c.said, Body: io.NopCloser(strings.NewReader(c.body))})
+		if string(got) != c.body || (err == nil) != c.whole {
+			t.Errorf("%s: %d bytes of %d, %v", c.name, len(got), len(c.body), err)
 		}
 	}
-	// a length past the most that is passed on isn't set aside for
-	got := readReply(&http.Response{ContentLength: 1 << 50, Body: io.NopCloser(strings.NewReader("little"))})
+	// no buffer is set aside for a length nothing has
+	got, _ := readReply(&http.Response{ContentLength: 1 << 50, Body: io.NopCloser(strings.NewReader("little"))})
 	if string(got) != "little" {
 		t.Errorf("%q", got)
 	}

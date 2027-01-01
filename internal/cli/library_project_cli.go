@@ -98,12 +98,16 @@ func libraryProjectCmd(args []string) error {
 		if err != nil {
 			return err
 		}
-		if _, err := library.RemoveProject(dir, keep); err != nil {
+		res, err := library.RemoveProject(dir, keep)
+		if err != nil {
 			return err
 		}
 		// what couldn't be taken out keeps the project listed
 		if p, _ := library.ProjectAt(dir); p != "" {
-			return fmt.Errorf("%s stays a project: MegaPie couldn't take everything it placed out of it (megapie library project skills %s)", dir, quoteArg(dir))
+			for _, p := range library.Failed(res.Problems) {
+				printProblem(p)
+			}
+			return fmt.Errorf("%s stays a project: MegaPie couldn't take everything it placed out of it", dir)
 		}
 		if keep {
 			fmt.Println(green.Render("✓"), dir, "is no project now; what MegaPie put there is left as it is")

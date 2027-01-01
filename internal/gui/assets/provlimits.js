@@ -19,7 +19,6 @@ window.queueError = function queueError(ed, bad) {
   const [sel, msg] = {
     maxRPM: ["input.rpm", "Requests per minute: a whole number from 0 to 10000"],
     maxSessions: ["input.max-sessions", "Sessions at once: a whole number from 0 to 1000"],
-    firstToken: ["input.first-token", "Slow to start: a whole number of seconds from 0 to 600"],
     queueLimit: ["input.queue-limit", "Queue size: a whole number from 0 to 10000"],
   }[bad] || ["input.queue-wait", "Queue wait: a whole number of seconds from 0 to 3600"];
   focusStill(ed.querySelector(sel));

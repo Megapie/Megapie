@@ -9,7 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
-	"strings"
+
 	"sync"
 	"time"
 
@@ -38,9 +38,7 @@ const stalledWords = "request body stalled"
 // progress for bodyStall. The vendor never had the whole request, so
 // nothing was done for it and no account is at fault (failure).
 type errUploadStalled struct {
-	after time.Duration
-	// pooled is the HTTP/2 connection it stalled on staying its transport's
-	// to use, which takes the retry elsewhere (netproxy.Fresh)
+	after  time.Duration
 	pooled bool
 }
 
@@ -48,67 +46,19 @@ func (e errUploadStalled) Error() string {
 	return fmt.Sprintf("%s: nothing more could be sent for %s, as the vendor's connection stopped taking data (its flow-control window stayed shut); the upload was given up, and the vendor never had the whole request", stalledWords, e.after.Round(time.Millisecond))
 }
 
-// stallGuard bounds every request's body sending (bodyStall): a try whose
-// body makes no progress is cancelled, the connection it was on is closed,
-// or over HTTP/2, where other replies may be on it, retired
-// (netproxy.Retire), so no request is put on it again, and the request is
-// sent once more on
-// a new connection when its body can be had again (GetBody), else it ends
-// with errUploadStalled. It never limits the wait for a reply: a long
-// stream, or a vendor that thinks, is the header wait's and the
-// connection health check's.
 type stallGuard struct{ next http.RoundTripper }
 
 func (g stallGuard) RoundTrip(r *http.Request) (*http.Response, error) {
-	res, err := g.try(r)
-	stalled, ok := err.(errUploadStalled)
-	if !ok || r.GetBody == nil {
-		return res, err
-	}
-	ctx := r.Context()
-	if stalled.pooled {
-		ctx = netproxy.Fresh(ctx)
-	}
-	// once more, on a new connection. The one just closed can still be
-	// the pool's for a moment, and a request put on it fails as closed:
-	// that is asked again, a few times, not counted as the vendor's
-	for n := 0; r.Context().Err() == nil; n++ {
-		body, gerr := r.GetBody()
-		if gerr != nil {
-			return nil, stalled
-		}
-		again := r.Clone(ctx)
-		again.Body = body
-		res, err = g.try(again)
-		if err == nil || n >= 3 || !errors.Is(err, net.ErrClosed) && !strings.Contains(err.Error(), "use of closed network connection") {
-			return res, err
-		}
-		select {
-		case <-r.Context().Done():
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-	return nil, stalled
-}
-
-func (g stallGuard) try(r *http.Request) (*http.Response, error) {
 	if r.Body == nil || r.Body == http.NoBody {
 		return g.next.RoundTrip(r)
 	}
 	ctx, cancel := context.WithCancelCause(r.Context())
-	// Go's transports send a request again on another connection (a kept
-	// one found closed) with a body from GetBody, which must be watched as
-	// this one is, or a retried send is not bounded
 	st := &stallTry{pace: bodyPaceOf(r.Context())}
 	dropped := make(chan struct{})
 	var dropOnce sync.Once
 	st.onStall = func() {
 		dropOnce.Do(func() {
-			// an HTTP/2 connection carries other requests' replies too, and
-			// closing it cut them all off (#7182). The cancelled try's own
-			// stream is reset, and the connection takes no more requests:
-			// its window may be shut for the next one as well, the retry
-			// first of all. One that carries this try alone is closed
+			// HTTP/2 may have other replies on this connection (#7182).
 			c := st.theConn()
 			h2 := h2Conn(c)
 			cancel(errUploadStalled{after: bodyStall, pooled: h2 && !netproxy.Retire(c)})
@@ -122,7 +72,6 @@ func (g stallGuard) try(r *http.Request) (*http.Response, error) {
 	trace := &httptrace.ClientTrace{
 		GotConn: func(i httptrace.GotConnInfo) { st.setConn(i.Conn) },
 		WroteRequest: func(i httptrace.WroteRequestInfo) {
-			// A failed write may be followed by a new body from GetBody.
 			if i.Err == nil {
 				st.stop()
 			}
@@ -132,6 +81,10 @@ func (g stallGuard) try(r *http.Request) (*http.Response, error) {
 	out.Body = sb
 	if r.GetBody != nil {
 		out.GetBody = func() (io.ReadCloser, error) {
+			// Allow netproxy to choose another address only before it gets a connection.
+			if st.theConn() != nil {
+				return nil, errors.New("upstream connection lost before response")
+			}
 			rc, err := r.GetBody()
 			if err != nil {
 				return nil, err
@@ -145,8 +98,6 @@ func (g stallGuard) try(r *http.Request) (*http.Response, error) {
 		cause := context.Cause(ctx)
 		cancel(nil)
 		if s, ok := cause.(errUploadStalled); ok {
-			// Cancellation wakes RoundTrip before the timer has finished
-			// closing the connection. Do not retry through that live socket.
 			<-dropped
 			if s.pooled {
 				g.CloseIdleConnections() // it too, with nothing else on it

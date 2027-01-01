@@ -204,24 +204,6 @@ func (st *dsFileStore) save() {
 	}
 }
 
-// forget lets the images keys named go, after DeepSeek said it has no
-// such file.
-func (st *dsFileStore) forget(keys []string) {
-	st.mu.Lock()
-	for _, k := range keys {
-		delete(st.refs, k)
-	}
-	st.mu.Unlock()
-	st.save()
-}
-
-// breakFor leaves the key's uploads alone for dsFilesBreak.
-func (st *dsFileStore) breakFor(acct string) {
-	st.mu.Lock()
-	st.broken[acct] = dsNow().Add(dsFilesBreak)
-	st.mu.Unlock()
-}
-
 // dsImage is an inline image of a request: its hash and the base64 it
 // came as.
 type dsImage struct {
@@ -230,12 +212,23 @@ type dsImage struct {
 	b64  string
 }
 
-// dsSent is what a try named by file, kept in its context for forward:
-// the store's keys of the images, so a reply that says DeepSeek has no
-// such file lets them go, and whether this try goes inline instead.
 type dsSent struct {
-	keys   []string
-	inline bool
+	ids map[string]string
+}
+
+func (sent *dsSent) forgetGone(status int, body []byte) {
+	if sent == nil || len(sent.ids) == 0 || !dsFileGone(status, body) {
+		return
+	}
+	st := dsStore()
+	st.mu.Lock()
+	for key, id := range sent.ids {
+		if st.refs[key].ID == id {
+			delete(st.refs, key)
+		}
+	}
+	st.mu.Unlock()
+	st.save()
 }
 
 type dsSentKey struct{}
@@ -300,7 +293,7 @@ func dsImageKey(acct, b64 string) string {
 // yet, and whether any was. An image whose upload failed stays inline.
 func (s *Server) withDeepSeekFiles(ctx context.Context, p provider.Provider, to provider.Protocol, path, model string, body []byte) ([]byte, bool) {
 	sent := dsSentOf(ctx)
-	if sent != nil && sent.inline || !dsFilesOn(p, to, path, model) {
+	if !dsFilesOn(p, to, path, model) {
 		return body, false
 	}
 	acct := dsKeyHash(p.Key)
@@ -356,9 +349,7 @@ func (s *Server) withDeepSeekFiles(ctx context.Context, p provider.Provider, to 
 		return body, false
 	}
 	if sent != nil {
-		for k := range ids {
-			sent.keys = append(sent.keys, k)
-		}
+		sent.ids = ids
 	}
 	if u := upBytesOf(ctx); u != nil {
 		// the inline images this try left out, for the request's row
@@ -599,32 +590,4 @@ func dsBeta(betas []string) []string {
 		return betas
 	}
 	return append(slices.Clone(betas), dsFilesBeta)
-}
-
-// dsRetryGone asks again a request DeepSeek refused because a file it
-// named is gone (expired early, deleted, or the store out of date): the
-// images are let go and uploaded again, once; refused again so, the
-// request goes with them inline, and the key's uploads rest a while.
-func (s *Server) dsRetryGone(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header, res *http.Response) (*http.Response, error) {
-	sent := dsSentOf(ctx)
-	for try := 0; sent != nil && len(sent.keys) > 0 && !sent.inline && try < 2; try++ {
-		b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-		res.Body.Close()
-		res.Body = io.NopCloser(bytes.NewReader(b))
-		if !dsFileGone(res.StatusCode, b) {
-			return res, nil
-		}
-		st := dsStore()
-		st.forget(sent.keys)
-		sent.keys = nil
-		if try == 1 {
-			st.breakFor(dsKeyHash(p.Key))
-			sent.inline = true
-		}
-		var err error
-		if res, err = s.forwardOnce(ctx, p, to, path, upstreamBody{data: body}, in); err != nil || res.StatusCode < 400 {
-			return res, err
-		}
-	}
-	return res, nil
 }

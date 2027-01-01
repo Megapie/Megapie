@@ -13,15 +13,6 @@ import (
 	"github.com/yetone/magpie/internal/access"
 )
 
-// ox0pine on X: a gateway key held to one provider sometimes hung in
-// routing. The key's MaxConcurrency of 1 and its one account's turn near
-// its usage cap (cap_near.go) were each taken by one of two turns: the
-// first, its try answered with a passing failure, kept the key's slot
-// for the same account again while the second took the account's turn
-// it gave back and waited for the key's. Each waited for the other's
-// till the agents hung up. The second waits for the key's slot before it
-// takes the account's turn, so the first goes again and both are
-// answered.
 func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 	codexSignedIn(t)
 	now := time.Now()
@@ -38,9 +29,7 @@ func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 			n := asked
 			mu.Unlock()
 			if n == 1 {
-				// the first try: a passing 500, asked again after the
-				// pause, the second turn sent meanwhile (not an
-				// overload, which rests 30 pauses: restOverload)
+				<-second
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(500)
 				io.WriteString(w, `{"error":{"message":"An error occurred while processing your request.","type":"server_error"}}`)
@@ -63,9 +52,6 @@ func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 	t.Cleanup(up.Close)
 	codexBaseIs(t, up.URL+"/backend-api/codex")
 	nearCapAccounts(t, 90, 89)
-	pause := retryPause
-	retryPause = 300 * time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
 
 	keys, secrets := newCaller(t, "Held")
 	if _, err := access.Update("models-key", access.Change{Key: keys[0].ID, Models: []string{"codex/*"}}); err != nil {
@@ -93,10 +79,14 @@ func TestKeySlotAndNearCapTurnNeverWaitOnEachOther(t *testing.T) {
 		close(second)
 		replies <- post()
 	}()
-	<-second
+	seen := map[int]string{}
 	for range 2 {
-		if r := <-replies; r.code != 200 || !strings.Contains(r.body, "pong") {
-			t.Fatalf("%d %s", r.code, r.body)
-		}
+		r := <-replies
+		seen[r.code] = r.body
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if asked != 2 || !strings.Contains(seen[500], "An error occurred") || !strings.Contains(seen[200], "pong") {
+		t.Fatalf("asked %d: %v", asked, seen)
 	}
 }

@@ -63,18 +63,13 @@ func (f *decideFleet) serve() *httptest.Server {
 	}))
 }
 
-// A routing group of decision models answers /v1/systemone (ARNO on
-// Discord): its keys and accounts asked in the group's order, one that
-// fails as a chat's would resting and the next asked, every try in the
-// routing log; asked by "group/<id>" or by the group's name.
-func TestSystemOneDecisionGroupFailsOver(t *testing.T) {
+func TestSystemOneDecisionGroupPassesErrors(t *testing.T) {
 	fresh(t)
 	f := &decideFleet{status: map[string]int{}}
 	a, b := f.serve(), f.serve()
 	defer a.Close()
 	defer b.Close()
 	for _, p := range []provider.Provider{
-		// a decision provider alone, two keys: each one a try of its own
 		{ID: "ja", Name: "JA", Key: "ka1", Keys: []provider.KeyAccount{{Key: "ka2"}}, Decide: a.URL + "/v1"},
 		{ID: "jb", Name: "JB", Key: "kb", Decide: b.URL + "/v1"},
 	} {
@@ -95,51 +90,54 @@ func TestSystemOneDecisionGroupFailsOver(t *testing.T) {
 	f.set("ka1", 429)
 	f.set("ka2", 503)
 	rec := call("/v1/systemone", strings.Replace(ask, "%q", `"auto/jev-latest"`, 1))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"choice":"bug"`) {
+	if rec.Code != 429 || rec.Body.String() != `{"detail":{"message":"no capacity for •••"}}` {
 		t.Fatalf("group: %d %s", rec.Code, rec.Body)
 	}
-	if got := strings.Join(f.took(), ","); got != "ka1,ka2,kb" {
-		t.Fatalf("asked %s, want ka1,ka2,kb", got)
+	if got := strings.Join(f.took(), ","); got != "ka1" {
+		t.Fatalf("asked %s, want ka1", got)
 	}
 	if n := len(s.trace.routes); n != 1 {
 		t.Fatalf("traced %d", n)
 	}
 	r := s.trace.routes[0]
-	if r.Model != "auto/jev-latest" || r.Group == nil || r.Provider != "jb" || !r.Done || r.Status != 200 || len(r.Tries) != 3 {
+	if r.Model != "auto/jev-latest" || r.Group == nil || r.Provider != "ja" || !r.Done || r.Status != 429 || len(r.Tries) != 1 {
 		t.Fatalf("route %+v", r)
 	}
-	for i, want := range []int{429, 503, 200} {
-		try := r.Tries[i]
-		if try.Status != want || try.Model != "jev-latest" || (want != 200) != (try.Rest != nil) {
-			t.Errorf("try %d: %+v, want %d, a rest when it failed", i, try, want)
-		}
-	}
-	if len(r.Usage) != 1 || r.Usage[0].Provider != "jb" || r.Usage[0].PricingRecord(time.Time{}).ProviderKeyID != provider.KeyID("kb") {
-		t.Fatalf("usage %+v", r.Usage)
+	if tr := r.Tries[0]; tr.Status != 429 || tr.Model != "jev-latest" || tr.Rest != nil || tr.Fail == "" || len(r.Usage) != 0 {
+		t.Fatalf("failed decision: %+v, usage %+v", tr, r.Usage)
 	}
 	rows := usageRows(t, "", 1)
-	if len(rows) != 1 || rows[0].RouteID != r.ID || rows[0].Tries != len(r.Tries) || !rows[0].RetriedRequest() ||
-		rows[0].ProviderKeyID != provider.KeyID("kb") || rows[0].Input != 10 || rows[0].Output != 2 {
-		t.Fatalf("Usage should count one decision on the third key: %+v", rows)
+	if len(rows) != 1 || rows[0].RouteID != r.ID || rows[0].RetriedRequest() || rows[0].ProviderKeyID != provider.KeyID("ka1") || rows[0].Input != 0 || rows[0].Output != 0 {
+		t.Fatalf("first decision: %+v", rows)
 	}
-	// the two that failed rest: by the group's name, the one that answered
-	// goes first
+	orderedTestGroup(t, "jev-latest", "jb/jev-latest", "ja/jev-latest")
 	rec = call("/v1/systemone", strings.Replace(ask, "%q", `"jev-latest"`, 1))
-	if rec.Code != 200 {
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"choice":"bug"`) {
 		t.Fatalf("by name: %d %s", rec.Code, rec.Body)
 	}
 	if got := strings.Join(f.took(), ","); got != "kb" {
 		t.Fatalf("by name asked %s, want kb", got)
 	}
-	// all failing: the one not resting tried, then of those resting only
-	// the one back soonest (ka1, rested first, #1799), and the last
-	// one's answer passed on
+	r = s.trace.routes[1]
+	if len(r.Tries) != 1 || r.Status != 200 || len(r.Usage) != 1 || r.Usage[0].Provider != "jb" || r.Usage[0].PricingRecord(time.Time{}).ProviderKeyID != provider.KeyID("kb") {
+		t.Fatalf("successful route %+v", r)
+	}
+	rows = usageRows(t, "", 2)
+	charged := 0
+	for _, row := range rows {
+		if row.RouteID == r.ID && !row.RetriedRequest() && row.ProviderKeyID == provider.KeyID("kb") && row.Input == 10 && row.Output == 2 {
+			charged++
+		}
+	}
+	if len(rows) != 2 || charged != 1 {
+		t.Fatalf("two independent decisions: %+v", rows)
+	}
 	f.set("kb", 429)
 	rec = call("/v1/systemone", strings.Replace(ask, "%q", `"auto/jev-latest"`, 1))
-	if got := strings.Join(f.took(), ","); got != "kb,ka1" {
-		t.Fatalf("all failing asked %s, want kb,ka1", got)
+	if got := strings.Join(f.took(), ","); got != "kb" {
+		t.Fatalf("all failing asked %s, want kb", got)
 	}
-	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "no capacity for •••") {
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "no capacity for ••") {
 		t.Fatalf("all failing: %d %s", rec.Code, rec.Body)
 	}
 	// a chat request to it is told where it is asked
@@ -149,12 +147,7 @@ func TestSystemOneDecisionGroupFailsOver(t *testing.T) {
 	}
 }
 
-// One decision provider of several keys (fflake33 on Discord: TypeSafe Jev,
-// Smart, a key out of quota) is asked over its keys in its routing's
-// order, at /v1/systemone and as a group's classifier, as a decision
-// group's members are: the key refused rests, the next answers, and the
-// next request asks the one that answered first.
-func TestDecisionProviderKeysFailOver(t *testing.T) {
+func TestDecisionProviderKeysReturnRateLimit(t *testing.T) {
 	for _, routing := range []string{"", provider.Ordered} {
 		t.Run("routing="+routing, func(t *testing.T) {
 			fresh(t)
@@ -178,25 +171,26 @@ func TestDecisionProviderKeysFailOver(t *testing.T) {
 			}
 			// the first key out of quota: the second answers
 			f.set("k1", 429)
-			if rec := call(); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"choice":"bug"`) {
+			if rec := call(); rec.Code != 429 || rec.Body.String() != `{"detail":{"message":"no capacity for ••"}}` {
 				t.Fatalf("systemone: %d %s", rec.Code, rec.Body)
 			}
-			if got := strings.Join(f.took(), ","); got != "k1,k2" {
-				t.Fatalf("asked %s, want k1,k2", got)
+			if got := strings.Join(f.took(), ","); got != "k1" {
+				t.Fatalf("asked %s, want k1", got)
 			}
 			r := s.trace.routes[len(s.trace.routes)-1]
-			if r.Model != "jev/jev-latest" || r.Group != nil || !r.Done || r.Status != 200 || len(r.Tries) != 2 || r.Tries[0].Rest == nil || r.Tries[1].Rest != nil {
+			if r.Model != "jev/jev-latest" || r.Group != nil || !r.Done || r.Status != 429 || len(r.Tries) != 1 || r.Tries[0].Rest != nil || r.Tries[0].Fail == "" {
 				t.Fatalf("route %+v", r)
 			}
-			if len(r.Usage) != 1 || r.Usage[0].Provider != "jev" {
+			if len(r.Usage) != 0 {
 				t.Fatalf("usage %+v", r.Usage)
 			}
-			// it rests: the next request asks the second alone
-			if rec := call(); rec.Code != 200 {
+			f.set("k1", 200)
+			if rec := call(); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"choice":"bug"`) {
 				t.Fatalf("again: %d %s", rec.Code, rec.Body)
 			}
-			if got := strings.Join(f.took(), ","); got != "k2" {
-				t.Fatalf("again asked %s, want k2", got)
+			r = s.trace.routes[len(s.trace.routes)-1]
+			if got := strings.Join(f.took(), ","); got != "k1" || len(r.Usage) != 1 || r.Usage[0].Provider != "jev" {
+				t.Fatalf("again asked %s, usage %+v", got, r.Usage)
 			}
 		})
 	}

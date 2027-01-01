@@ -87,6 +87,36 @@ func TestLinkedSet(t *testing.T) {
 	}
 }
 
+// The file is edited before MegaPie's next look at it, as soon as the set is
+// kept in it, here or by another MegaPie (the command line's): the agents
+// get the edit.
+func TestLinkedSetEditedAtOnce(t *testing.T) {
+	h := sandbox(t)
+	cx, shared := filepath.Join(h, ".codex/AGENTS.md"), filepath.Join(h, ".agents/AGENTS.md")
+	write(t, shared, "Shared rules.\n")
+	ok(t)(SaveInstructions(InstructionsChange{Agents: []string{"codex"}}))
+	ok(t)(SaveInstructions(InstructionsChange{Create: &InstrSet{ID: "agents", Name: "Everyone", File: shared}}))
+	edited := func(text string) {
+		t.Helper()
+		write(t, shared, text+"\n")
+		if _, err := SyncLinked(); err != nil {
+			t.Fatal(err)
+		}
+		if s := read(t, cx); s != mpart(text) {
+			t.Errorf("codex has %q, want %q", s, text)
+		}
+	}
+	edited("Edited here.")
+
+	linked := read(t, path())
+	ok(t)(SaveInstructions(InstructionsChange{Activate: "default"}))
+	if _, err := SyncLinked(); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path(), linked)
+	edited("Edited after another MegaPie had it on again.")
+}
+
 // A set can't be kept in a file magpie writes into, or in the library's
 // own, or in a file another set has.
 func TestLinkRefused(t *testing.T) {

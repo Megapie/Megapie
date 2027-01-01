@@ -144,7 +144,6 @@ func (l *Library) syncProjectPi(p *Project, fail func(what string, err error)) {
 	p.PiRecs = recs
 	if len(recs) == 0 {
 		p.PiRecs = nil
-		p.dropMadeFile(piSettingsRel)
 	}
 }
 

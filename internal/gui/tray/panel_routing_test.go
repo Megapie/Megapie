@@ -52,7 +52,7 @@ func routingPanel(t *testing.T, initial []gateway.Route) (*ui.Tester, chan<- []g
 	}))
 	t.Cleanup(peer.Close)
 	t.Setenv("MAGPIE_ADDR", peer.Listener.Addr().String())
-	panel := ui.NewTester(func() { (&host{}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	t.Cleanup(panel.Close)
 	waitForPanelText(t, panel, initial[0].Model)
 	return panel, next
@@ -222,7 +222,7 @@ func TestQuickPanelRecoversAfterRouteFeedBreaks(t *testing.T) {
 	}))
 	defer peer.Close()
 	t.Setenv("MAGPIE_ADDR", peer.Listener.Addr().String())
-	panel := ui.NewTester(func() { (&host{}).panelView("", "light", 100) }, 440, 560)
+	panel := ui.NewTester(func() { (&host{}).panelView("light", 100) }, 440, 560)
 	defer panel.Close()
 	waitForPanelText(t, panel, "Retry")
 	clickPanel(t, panel, "Retry")

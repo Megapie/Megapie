@@ -51,7 +51,6 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await page.goto("http://magpie.test/?view=" + view);
           return page;
         };
-        const tr = (page, s) => page.evaluate((s) => t(s), s);
 
         let page = await open(false, "settings&tab=usage");
         await page.locator("#currencySegs .opt").first().waitFor();
@@ -67,19 +66,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert(await fits(page), "fits in megapie web");
         assert.deepEqual(page.errors, []);
 
-        // Models › Routing: the rows about where a request goes, after the
-        // replies' own rows, and the busy model's place out of Network
         page = await open(false, "settings&tab=models");
-        const rhead = page.locator("#routeList").locator("xpath=preceding-sibling::*[1]");
-        await rhead.waitFor();
-        assert.equal((await rhead.textContent()).trim(), await tr(page, "Routing"));
-        for (const id of ["refusalRetriesRow", "retryAfterCapRow", "busyLoadRow"]) {
-          assert.equal(await page.locator(`#routeList > #${id}`).count(), 1, id + " under Routing");
-        }
-        assert(await page.evaluate(() => document.querySelector("#replyList").compareDocumentPosition(document.querySelector("#routeList")) & Node.DOCUMENT_POSITION_FOLLOWING), "after the replies' rows");
-        assert.equal(await page.locator("#busyLoadRow").count(), 1, "one busy model row, not one in Network too");
-        assert(await page.locator("#busyLoadRow").isVisible(), "shown on the Models tab");
-        assert(await fits(page), "fits");
+        await page.locator("#themeSegs .opt").first().waitFor();
+        assert.equal(await page.locator("#setTab-models, #setPage-models, #busyLoadRow, #routeList, #replyList").count(), 0);
+        assert(await fits(page), "old Settings links fit");
         assert.deepEqual(page.errors, []);
 
         page = await open(false, "routing");

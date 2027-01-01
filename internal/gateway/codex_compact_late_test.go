@@ -54,10 +54,7 @@ func withCompactWithin(t *testing.T, d time.Duration) {
 	t.Cleanup(func() { compactWithin = was })
 }
 
-// A summary that hasn't come by compactWithin is magpie's own, sent while
-// Codex still waits: the compaction completes, saying why, and the vendor
-// is no longer waited on.
-func TestCodexCompactLateSummaryCompactsLocallyInTime(t *testing.T) {
+func TestCodexCompactLateSummaryTimesOutBeforeClient(t *testing.T) {
 	asked := silentUpstream(t)
 	withCompactWithin(t, 300*time.Millisecond)
 	// Codex's patience, far past compactWithin here as 300s is past 4m
@@ -76,29 +73,15 @@ func TestCodexCompactLateSummaryCompactsLocallyInTime(t *testing.T) {
 	default:
 		t.Fatal("the vendor was never asked")
 	}
-	if rec.Code != 200 {
-		t.Fatalf("%d %s", rec.Code, rec.Body)
-	}
-	sum := compactedText(t, rec.Body.String())
-	for _, want := range []string{"no summary came in 300ms", "fix the login bug", "now add a test"} {
-		if !strings.Contains(sum, want) {
-			t.Errorf("summary %q, want it to say %q", sum, want)
-		}
+	if rec.Code != 504 || !strings.Contains(rec.Body.String(), "300ms") || strings.Contains(rec.Body.String(), "encrypted_content") || len(asked) != 0 {
+		t.Fatalf("extra requests %d: %d %s", len(asked), rec.Code, rec.Body)
 	}
 }
 
-// A compaction Codex left before it was answered is no success: what was
-// made reached nobody, so the conversation's failures still count and its
-// compaction is held after compactFailsMost of them, rather than cleared
-// for the next to wait as long again.
-func TestCodexCompactLeftBeforeAnsweredStillCounts(t *testing.T) {
+func TestCodexCompactClientCancellationDoesNotBlockNextRequest(t *testing.T) {
 	asked := silentUpstream(t)
 	withCompactWithin(t, time.Minute)
 	s := New()
-	key := compactKey([]byte(codexCompactOf("fake/m1", "thread-left")))
-	for range compactFailsMost - 1 {
-		s.compactFails.failed(key, 502, "the reply ended before it was complete")
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
 		<-asked
@@ -112,18 +95,9 @@ func TestCodexCompactLeftBeforeAnsweredStillCounts(t *testing.T) {
 		t.Errorf("a compaction written to a Codex that left: %s", rec.Body)
 	}
 	// held, it is answered at once; asked, the vendor would hold it
-	actx, acancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer acancel()
-	again := httptest.NewRecorder()
-	areq := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(codexCompactOf("fake/m1", "thread-left"))).WithContext(actx)
-	areq.Header.Set("Authorization", "Bearer chatgpt-token")
-	s.Handler().ServeHTTP(again, areq)
-	if again.Code != 400 || !strings.Contains(again.Body.String(), "times in a row") {
-		t.Fatalf("after Codex left a third time: %d %s", again.Code, again.Body)
-	}
-	select {
-	case <-asked:
-		t.Error("the vendor was asked again while the conversation is held")
-	default:
+	withCompactWithin(t, 300*time.Millisecond)
+	again := codexPostTo(s, codexCompactOf("fake/m1", "thread-left"))
+	if again.Code != 504 || len(asked) != 1 {
+		t.Fatalf("after cancellation, %d requests: %d %s", len(asked), again.Code, again.Body)
 	}
 }

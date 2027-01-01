@@ -157,7 +157,7 @@ func TestCrushOldCopyAndDistinctNames(t *testing.T) {
 		t.Fatalf("Crush sees %d distinct names, want two", len(seen))
 	}
 	old := filepath.Join(root, "pdf_tools")
-	if err := copyIn(old, "pdf_tools"); err != nil {
+	if err := copyIn("crush", old, "pdf_tools"); err != nil {
 		t.Fatal(err)
 	}
 	file := filepath.Join(old, "SKILL.md")

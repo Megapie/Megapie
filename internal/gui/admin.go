@@ -144,14 +144,13 @@ func adminAPI() http.Handler {
 	mux.HandleFunc("POST /signin", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
 			Agent, Site string
-			Proxy       *string
 			User        string
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			adminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		st, err := provider.StartSignInWith(in.Agent, provider.SignInOptions{Site: in.Site, Proxy: in.Proxy, User: in.User})
+		st, err := provider.StartSignInWith(in.Agent, provider.SignInOptions{Site: in.Site, User: in.User})
 		if err != nil {
 			adminError(w, http.StatusBadRequest, err.Error())
 			return
@@ -443,17 +442,16 @@ var adminProviderFree = map[string]bool{
 	"byhand": true, "modelprefs": true, "outputs": true, "compacts": true, "detectmodels": true,
 	"picked": true, "allow": true, "offered": true, "alias": true, "typed": true,
 	"nomodels": true, "bestinfamily": true, "freeonly": true, "listoff": true,
-	"fallback": true, "accountmodels": true, "accountmodelsall": true,
+	"accountmodels": true, "accountmodelsall": true,
 
 	"routing": true, "usefirst": true, "nostandin": true,
 	"accountorder": true, "accountconcurrency": true,
 	"account": true, "agent": true, "allkeys": true,
 
 	"maxconcurrency": true, "maxaccounts": true, "queuelimit": true, "queuewait": true,
-	"noqueue": true, "firsttoken": true, "maxrpm": true, "maxsessions": true,
+	"noqueue": true, "maxrpm": true, "maxsessions": true,
 	"maximages": true, "imageside": true, "limit": true, "ratewindows": true,
-	"limitrestoff": true, "raterestoff": true, "limitrestcap": true, "retryinplaceoff": true,
-	"retrycount": true, "retrycodes": true, "passcodes": true,
+
 	"hours": true,
 
 	"pricerate": true, "topuprate": true, "ratereadhours": true, "countfree": true,
@@ -461,7 +459,7 @@ var adminProviderFree = map[string]bool{
 	"spend": true, "period": true, "tokens": true, "balance": true, "currency": true, "refill": true,
 	"expiring": true, "nobalanceprobe": true,
 
-	"streamoff": true, "streamonly": true, "passerrors": true, "replayreasoning": true,
+	"streamoff": true, "streamonly": true, "replayreasoning": true,
 	"nativecompaction": true, "codexassent": true, "imagefilesoff": true, "flex": true,
 	"clearbalancetoken": true, "clearaccesskey": true, "clearsessiontoken": true,
 

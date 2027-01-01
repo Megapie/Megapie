@@ -12,10 +12,6 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// Claude Opus 5.5 turns a forced tool_choice away whatever the schema (#668:
-// OmO forces its todo tool on a session's first turn). The request is asked
-// again with the call left to the model and only the named tool offered,
-// and that model isn't forced again; the client gets the call.
 func TestForcedToolChoiceRefused(t *testing.T) {
 	for _, refusal := range []string{
 		// Anthropic's API and OpenRouter, for Opus 5.5, Sonnet 5.5, Fable 5.1
@@ -61,20 +57,27 @@ func TestForcedToolChoiceRefused(t *testing.T) {
 			s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
 			return rec
 		}
-		rec := ask()
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"name":"todo"`) {
-			t.Fatalf("%d %s", rec.Code, rec.Body)
+		var e struct{ Error struct{ Message string } }
+		if err := json.Unmarshal([]byte(refusal), &e); err != nil {
+			t.Fatal(err)
 		}
-		if len(asked) != 2 {
-			t.Fatalf("asked %d times", len(asked))
-		}
-		again := asked[1]
-		tools, _ := again["tools"].([]any)
-		if tc, _ := again["tool_choice"].(map[string]any); tc != nil && tc["type"] != "auto" || len(tools) != 1 || tools[0].(map[string]any)["name"] != "todo" {
-			t.Fatalf("asked again with tool_choice %v and %d tools", again["tool_choice"], len(tools))
-		}
-		if rec := ask(); rec.Code != 200 || len(asked) != 3 {
-			t.Fatalf("next request: %d, asked %d times: %s", rec.Code, len(asked), rec.Body)
+		for turn := range 2 {
+			rec := ask()
+			var out struct{ Error struct{ Message string } }
+			if rec.Code != 400 || json.Unmarshal(rec.Body.Bytes(), &out) != nil || out.Error.Message != e.Error.Message {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+			mu.Lock()
+			got := append([]map[string]any(nil), asked...)
+			mu.Unlock()
+			if len(got) != turn+1 {
+				t.Fatalf("turn %d: %d calls", turn+1, len(got))
+			}
+			tools, _ := got[turn]["tools"].([]any)
+			tc, _ := got[turn]["tool_choice"].(map[string]any)
+			if tc["type"] != "tool" || tc["name"] != "todo" || len(tools) != 2 || tools[0].(map[string]any)["name"] != "read" || tools[1].(map[string]any)["name"] != "todo" {
+				t.Fatalf("changed tool choice or tools: %v", got[turn])
+			}
 		}
 		up.Close()
 	}

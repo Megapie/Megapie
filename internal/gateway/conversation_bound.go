@@ -8,8 +8,8 @@ import (
 )
 
 // What magpie remembers of each conversation is bounded here: who answered
-// it last (sticks.m), the history a fork finds it by (sticks.forks), what
-// it was refused for (refusedSeals, overflowLearned). Each map has one function that puts an entry in
+// it last (sticks.m) and the history a fork finds it by (sticks.forks).
+// Each map has one function that puts an entry in
 // it, and that function trims it (trimMap), so none of the ways to it is
 // past the bound; TestConversationMapsHaveOneWriter holds the source to
 // it. Without one, a gateway many short conversations go through kept each
@@ -194,42 +194,4 @@ func trimSticks(now time.Time) {
 func keepFork(at, key string, now time.Time) {
 	sticks.forks[at] = key
 	trimMap(&sticks.forksBound, sticks.forks, now, func(k string) time.Time { return sticks.m[k].at }, func(_, k string) bool { return turnHeld(k) })
-}
-
-// keepRefused remembers r, what key|who refused, used now. Called with
-// refusedSeals held.
-func keepRefused(k string, r sealsRefused, now time.Time) {
-	r.used = now
-	refusedSeals.m[k] = r
-	trimMap(&refusedSeals.bound, refusedSeals.m, now, sealsRefused.lastUsed, func(_ string, r sealsRefused) bool { return turnHeld(r.conv) })
-}
-
-// lastUsed is when a request of the conversation last went by it: it is
-// known since at, and read again on each request there.
-func (r sealsRefused) lastUsed() time.Time {
-	if r.used.After(r.at) {
-		return r.used
-	}
-	return r.at
-}
-
-// keepOverflow remembers what the models of a conversation refused as too
-// long, used now. Called with overflowLearned held.
-func keepOverflow(key string, m map[string]refusedLong, now time.Time) {
-	for model, r := range m {
-		r.used = now
-		m[model] = r
-	}
-	overflowLearned.m[key] = m
-	trimMap(&overflowLearned.bound, overflowLearned.m, now, func(m map[string]refusedLong) time.Time {
-		var last time.Time
-		for _, r := range m {
-			for _, t := range []time.Time{r.at, r.used} {
-				if t.After(last) {
-					last = t
-				}
-			}
-		}
-		return last
-	}, func(k string, _ map[string]refusedLong) bool { return turnHeld(k) })
 }

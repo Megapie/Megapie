@@ -21,57 +21,6 @@ import (
 // nothing.
 const wbInvalidParams = `{"code":11133,"msg":"Invalid request parameters","requestId":"c80aae1d690abd7a4ea25ed6125b1aa8"}`
 
-// WorkBuddy's 400 11133 is read as its model's state in each envelope it
-// comes in, from a WorkBuddy account only; another vendor's, another
-// code, or another status is not.
-func TestWBModelStateScoped(t *testing.T) {
-	wb := provider.Provider{ID: provider.WorkBuddyAIID, Account: &provider.Account{Agent: provider.WorkBuddyAIID, User: "u1"}}
-	cn := provider.Provider{ID: "workbuddy", Account: &provider.Account{Agent: "workbuddy", User: "u1"}}
-	for _, body := range []string{
-		wbInvalidParams,
-		`{"code":"11133","msg":"Invalid request parameters"}`,
-		`{"error":{"code":"400001","internal_code":"11133","message":"thinking_signature_invalid"}}`,
-		`{"data":{"code":11133,"msg":"Invalid request parameters"}}`,
-		`{"error":{"code":11133,"message":"Invalid request parameters"}}`,
-	} {
-		if !wb.ModelUnavailable(400, []byte(body)) || !cn.ModelUnavailable(400, []byte(body)) {
-			t.Fatalf("WorkBuddy's 400 %s not read as the model's state", body)
-		}
-	}
-	for _, body := range []string{
-		`{"code":11128,"msg":"Illegal API invocation from an unapproved channel"}`,
-		`{"code":111330,"msg":"Invalid request parameters"}`,
-		`{"msg":"Invalid request parameters"}`,
-		`Invalid request parameters (11133)`,
-	} {
-		if wb.ModelUnavailable(400, []byte(body)) {
-			t.Fatalf("WorkBuddy's 400 %s read as 11133", body)
-		}
-	}
-	if wb.ModelUnavailable(403, []byte(wbInvalidParams)) || wb.ModelUnavailable(500, []byte(wbInvalidParams)) {
-		t.Fatal("a status other than 400 read as 11133")
-	}
-	for _, p := range []provider.Provider{
-		{ID: "acme", Name: "Acme", Key: "k"},
-		{ID: "fakeco", Account: &provider.Account{Agent: "plugin", User: "u1"}},
-	} {
-		if p.ModelUnavailable(400, []byte(wbInvalidParams)) {
-			t.Fatalf("%s's 400 11133 read as WorkBuddy's", p.ID)
-		}
-	}
-	// nobody rests for it; another vendor's same 400 rests as before
-	fresh(t)
-	s := New()
-	c := candidate{p: wb, model: "hy4flash-free", rest: wb.ID + "#u1"}
-	if r := s.restAfter(&c, 400, nil, []byte(wbInvalidParams)); r.By != "off" {
-		t.Fatalf("WorkBuddy's 11133 rests %+v", r)
-	}
-	other := candidate{p: provider.Provider{ID: "acme", Name: "Acme", Key: "k"}, model: "m", rest: "acme"}
-	if r := s.restAfter(&other, 400, nil, []byte(wbInvalidParams)); r.By == "off" {
-		t.Fatalf("another vendor's 400 11133 rests %+v, as WorkBuddy's", r)
-	}
-}
-
 // The reporter's case (#8096, aEgoist, on workbuddy/hy4flash-free): a
 // group whose WorkBuddy member, served by its plugin, answers 400 11133
 // "Invalid request parameters" ended the route there, with members left.

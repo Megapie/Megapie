@@ -213,12 +213,10 @@ func TestDeepTutorConnect(t *testing.T) {
 		t.Fatalf("the user's profiles changed:\n%s", got)
 	}
 	want := map[string]string{
-		"id": "llm-profile-megapie", "name": "megapie", "binding": "custom",
+		"id": "llm-profile-megapie", "name": "MegaPie", "binding": "custom",
 		"base_url": gw + "/v1", "api_key": agentKeyAt(deeptutorID, gw),
 		"api_format": "openai_chat", "wire_api": "chat_completions",
 		"models.0.id": "llm-model-megapie", "models.0.model": "relay/glm-4.6",
-		"service_overrides.search.enabled": "true", "service_overrides.search.binding": "firecrawl",
-		"service_overrides.search.base_url": gw + "/firecrawl/v2/search",
 	}
 	for k, w := range want {
 		if g := ps[2].Get(k).String(); g != w || w == "" {
@@ -262,7 +260,7 @@ func TestDeepTutorConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ = os.ReadFile(path)
-	if gjson.GetBytes(got, "services.llm.profiles.2.base_url").String() != gw2+"/v1" || gjson.GetBytes(got, "services.llm.profiles.2.api_key").String() != agentKeyAt(deeptutorID, gw2) || gjson.GetBytes(got, "services.llm.profiles.2.service_overrides.search.base_url").String() != gw2+"/firecrawl/v2/search" || a.Check() != "" {
+	if gjson.GetBytes(got, "services.llm.profiles.2.base_url").String() != gw2+"/v1" || gjson.GetBytes(got, "services.llm.profiles.2.api_key").String() != agentKeyAt(deeptutorID, gw2) || a.Check() != "" {
 		t.Fatalf("after the move:\n%s\ncheck %q", got, a.Check())
 	}
 	// a fallback the user added on magpie's profile goes with it
@@ -312,9 +310,9 @@ func TestDeepTutorFreshCatalog(t *testing.T) {
 	if n := len(gjson.Get(mustRead(t, path), "services.llm.profiles").Array()); n != 1 || a.Field("model").Get() != "relay/glm-4.6" {
 		t.Fatalf("%d profiles, model %q", n, a.Field("model").Get())
 	}
-	// the first connect alone offers magpie's search
-	if u := gjson.Get(mustRead(t, path), "services.llm.profiles.0.service_overrides.search.base_url").String(); u != gateway.URL()+"/firecrawl/v2/search" {
-		t.Fatalf("search asked at %q", u)
+	// the gateway has no search for DeepTutor to be offered
+	if s := gjson.Get(mustRead(t, path), "services.llm.profiles.0.service_overrides"); s.Exists() {
+		t.Fatalf("offered for more than chat: %s", s.Raw)
 	}
 	// no embedding model: the row says magpie doesn't set one
 	if a.Notice() != noticeDeepTutorEmbed.String() {
@@ -444,112 +442,191 @@ func TestDeepTutorModelChangeKeepsTheProvider(t *testing.T) {
 	}
 }
 
-// anan_0615 on X: DeepTutor searches with what is set up in magpie once
-// its provider there says so. One connected before magpie wrote that gets
-// it from a sync, and nothing else of the file changes; a search the user
-// set on it, an address of theirs or off, stays theirs, and magpie never
-// picks the search DeepTutor uses.
-func TestDeepTutorIsOfferedMagpiesSearch(t *testing.T) {
+// search setups of DeepTutor's Search page, as it writes them: one added
+// from magpie's profile, the user's own, and one added from another provider
+// of theirs
+const (
+	deeptutorFromUs = `{"id":"search-m","name":"megapie","provider":"firecrawl","provider_ref":{"service":"llm","profile_id":"llm-profile-megapie","binding":"firecrawl"},"api_key":"","models":[]}`
+	deeptutorTavily = `{"id":"search-t","name":"Tavily","provider":"tavily","api_key":"tvly-mine","models":[]}`
+	deeptutorBrave  = `{"id":"search-b","name":"Brave","provider":"brave","api_key":"b-mine","models":[]}`
+	deeptutorKeys   = `{"id":"search-k","name":"Keys only","provider":"exa","api_key":"e-mine","provider_only":true,"models":[]}`
+	deeptutorLinked = `{"id":"search-l","name":"Theirs","provider":"exa","provider_ref":{"service":"llm","profile_id":"llm-profile-keys","binding":"exa"},"models":[]}`
+)
+
+// deeptutorSearch is DeepTutor's search service with these setups, the one
+// of id active in use ("" for none).
+func deeptutorSearch(active string, setups ...string) string {
+	id := "null"
+	if active != "" {
+		id = `"` + active + `"`
+	}
+	return `{"active_profile_id":` + id + `,"profiles":[` + strings.Join(setups, ",") + `]}`
+}
+
+// Until 2026-12-27 magpie's profile offered DeepTutor a web search of the
+// gateway's, which answers 404 there now: DeepTutor on it got an error for
+// every search. The next sync, or the next model picked, takes the offer out
+// with the setups that ask it, and DeepTutor searches with the first of the
+// user's own, else as it does with none. A search the user set on magpie's
+// profile stays, with a setup that uses it, and so does one turned off; with
+// nothing of that search left a sync writes nothing.
+func TestDeepTutorOldSearchGoes(t *testing.T) {
+	const (
+		profile = "services.llm.profiles.2"
+		tts     = `"tts":{"enabled":false}`
+		searxng = `{"search":{"enabled":true,"binding":"searxng","base_url":"http://127.0.0.1:8080"}}`
+	)
+	offer := func(gw string) string {
+		return `"search":{"enabled":true,"binding":"firecrawl","base_url":"` + gw + `/firecrawl/v2/search"}`
+	}
+	gw := gateway.URL()
+	off := `{` + strings.Replace(offer(gw), "true", "false", 1) + `}`
+	fromUs, mine := deeptutorSearch("search-m", deeptutorFromUs), deeptutorSearch("search-t", deeptutorTavily)
+	for name, c := range map[string]struct {
+		services, search string // what magpie's profile is used for, and the setups
+		offered, left    string // the same, after
+	}{
+		"in use, the only one":       {`{` + offer(gw) + `}`, fromUs, `{}`, deeptutorSearch("")},
+		"in use, another key alone":  {`{` + offer(gw) + `}`, deeptutorSearch("search-m", deeptutorFromUs, deeptutorKeys), `{}`, deeptutorSearch("", deeptutorKeys)},
+		"in use, beside the user's":  {`{` + offer(gw) + `}`, deeptutorSearch("search-m", deeptutorKeys, deeptutorFromUs, deeptutorTavily, deeptutorBrave), `{}`, deeptutorSearch("search-t", deeptutorKeys, deeptutorTavily, deeptutorBrave)},
+		"not in use":                 {`{` + offer(gw) + `}`, deeptutorSearch("search-t", deeptutorFromUs, deeptutorTavily), `{}`, mine},
+		"never added":                {`{` + offer(gw) + `}`, mine, `{}`, mine},
+		"beside another service":     {`{` + offer(gw) + `,` + tts + `}`, fromUs, `{` + tts + `}`, deeptutorSearch("")},
+		"at a port the gateway left": {`{` + offer("http://127.0.0.1:43111") + `}`, fromUs, `{}`, deeptutorSearch("")},
+		"without the offer":          {``, fromUs, ``, deeptutorSearch("")},
+		"the offer turned off":       {off, fromUs, off, deeptutorSearch("")},
+
+		"the user's on the profile": {searxng, fromUs, searxng, fromUs},
+		"Firecrawl's own":           {`{` + strings.Replace(offer(""), "/firecrawl", "https://api.firecrawl.dev", 1) + `}`, fromUs, `{` + strings.Replace(offer(""), "/firecrawl", "https://api.firecrawl.dev", 1) + `}`, fromUs},
+		"a Firecrawl of the user's": {`{` + offer("http://127.0.0.1:9/corp") + `}`, fromUs, `{` + offer("http://127.0.0.1:9/corp") + `}`, fromUs},
+		"none of MegaPie's":         {``, deeptutorSearch("search-l", deeptutorTavily, deeptutorLinked), ``, deeptutorSearch("search-l", deeptutorTavily, deeptutorLinked)},
+	} {
+		ugly := func(s string) string { return gjson.Get(s, "@ugly").Raw }
+		connected := func(t *testing.T) (a *Agent, path string) {
+			home, path := deeptutorSandbox(t, deeptutorUser)
+			a = deeptutorAgent(home)
+			if err := a.Pick("model", "relay/glm-4.6"); err != nil {
+				t.Fatal(err)
+			}
+			set := []edit.KV{{Path: "services.search", Value: json.RawMessage(c.search)}}
+			if c.services != "" {
+				set = append(set, edit.KV{Path: profile + ".service_overrides", Value: json.RawMessage(c.services)})
+			}
+			if err := edit.SetJSON(path, set...); err != nil {
+				t.Fatal(err)
+			}
+			return a, path
+		}
+		check := func(t *testing.T, got string) {
+			t.Helper()
+			if g := gjson.Get(got, profile+".service_overrides").Raw; ugly(g) != ugly(c.offered) {
+				t.Errorf("MegaPie's profile is used for %s, not %s", g, c.offered)
+			}
+			if g := gjson.Get(got, "services.search").Raw; ugly(g) != ugly(c.left) {
+				t.Errorf("the search is\n%s\nnot\n%s", ugly(g), c.left)
+			}
+		}
+		synced := func(t *testing.T, a *Agent, path string) {
+			before := mustRead(t, path)
+			for i := range 2 {
+				stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+				os.Chtimes(path, stamp, stamp)
+				if err := a.Sync(); err != nil {
+					t.Fatal(err)
+				}
+				fi, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if changes := i == 0 && (c.services != c.offered || c.search != c.left); fi.ModTime().Equal(stamp) == changes {
+					t.Errorf("sync %d: written is %v, want %v", i+1, !changes, changes)
+				}
+			}
+			got := mustRead(t, path)
+			check(t, got)
+			rest := func(s string) string {
+				b, err := edit.PatchJSON([]byte(s), nil, []string{profile + ".service_overrides", "services.search"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return ugly(string(b))
+			}
+			if rest(got) != rest(before) {
+				t.Errorf("more than its search changed:\n%s", got)
+			}
+		}
+		t.Run(name+"/a sync", func(t *testing.T) {
+			a, path := connected(t)
+			synced(t, a, path)
+		})
+		// the chat model picked in DeepTutor is the user's own: the profile
+		// waits as it was, at the port the gateway had then
+		t.Run(name+"/a sync, on a model of the user's own", func(t *testing.T) {
+			a, path := connected(t)
+			if err := edit.SetJSON(path,
+				edit.KV{Path: profile + ".base_url", Value: "http://127.0.0.1:43111/v1"},
+				edit.KV{Path: "services.llm.active_profile_id", Value: "llm-profile-ds"},
+				edit.KV{Path: "services.llm.active_model_id", Value: "llm-model-ds-r"}); err != nil {
+				t.Fatal(err)
+			}
+			synced(t, a, path)
+		})
+		t.Run(name+"/another model", func(t *testing.T) {
+			a, path := connected(t)
+			if err := a.Pick("model", "relay/glm-4.7"); err != nil {
+				t.Fatal(err)
+			}
+			check(t, mustRead(t, path))
+		})
+	}
+}
+
+// The user put a proxy of theirs in front of the gateway, and the search
+// went through it as the models do: it is the gateway's all the same.
+func TestDeepTutorOldSearchGoesThroughAProxy(t *testing.T) {
+	was := magpieAt
+	magpieAt = func(string) (bool, bool) { return true, true }
+	t.Cleanup(func() { magpieAt = was })
 	home, path := deeptutorSandbox(t, deeptutorUser)
 	a := deeptutorAgent(home)
 	if err := a.Pick("model", "relay/glm-4.6"); err != nil {
 		t.Fatal(err)
 	}
-	const services = "services.llm.profiles.2.service_overrides"
-	gw := gateway.URL()
-	offered := `{"enabled":true,"binding":"firecrawl","base_url":"` + gw + `/firecrawl/v2/search"}`
-	ugly := func(s string) string { return gjson.Get(s, "@ugly").Raw }
-	sync := func() string {
-		t.Helper()
-		if err := a.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		return mustRead(t, path)
-	}
-	connected := mustRead(t, path)
-	for name, c := range map[string]struct{ had, want string }{
-		"connected by an older MegaPie":    {"", `{"search":` + offered + `}`},
-		"no services":                      {`null`, `{"search":` + offered + `}`},
-		"another service set there":        {`{"tts":{"enabled":false}}`, `{"search":` + offered + `,"tts":{"enabled":false}}`},
-		"search turned off":                {`{"search":{"enabled":false}}`, `{"search":{"enabled":false}}`},
-		"MegaPie's search turned off":      {`{"search":` + strings.Replace(offered, "true", "false", 1) + `}`, `{"search":` + strings.Replace(offered, "true", "false", 1) + `}`},
-		"another search":                   {`{"search":{"enabled":true,"binding":"tavily"}}`, `{"search":{"enabled":true,"binding":"tavily"}}`},
-		"Firecrawl's own":                  {`{"search":{"enabled":true,"binding":"firecrawl","base_url":"https://api.firecrawl.dev/v2/search"}}`, `{"search":{"enabled":true,"binding":"firecrawl","base_url":"https://api.firecrawl.dev/v2/search"}}`},
-		"a Firecrawl of the user's":        {`{"search":{"enabled":true,"binding":"firecrawl","base_url":"http://127.0.0.1:9/corp/firecrawl/v2/search"}}`, `{"search":{"enabled":true,"binding":"firecrawl","base_url":"http://127.0.0.1:9/corp/firecrawl/v2/search"}}`},
-		"MegaPie's, at an address it left": {`{"search":{"enabled":true,"binding":"firecrawl","base_url":"http://127.0.0.1:43111/firecrawl/v2/search"}}`, `{"search":` + offered + `}`},
-	} {
-		body, err := edit.PatchJSON([]byte(connected), nil, []string{services})
-		if err == nil && c.had != "" {
-			body, err = edit.PatchJSON(body, []edit.KV{{Path: services, Value: json.RawMessage(c.had)}}, nil)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.WriteFile(path, body, 0o644)
-		got := sync()
-		if g := ugly(gjson.Get(got, services).Raw); g != ugly(c.want) {
-			t.Errorf("%s: %s, not %s", name, g, c.want)
-		}
-		rest := func(s string) string {
-			b, err := edit.PatchJSON([]byte(s), nil, []string{services})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return ugly(string(b))
-		}
-		if rest(got) != rest(connected) {
-			t.Errorf("%s: more than the services changed:\n%s", name, got)
-		}
-		stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
-		os.Chtimes(path, stamp, stamp)
-		sync()
-		if fi, _ := os.Stat(path); !fi.ModTime().Equal(stamp) {
-			t.Errorf("%s: written again with nothing new", name)
-		}
-	}
-	// on another model of the user's own, magpie writes nothing there
-	if err := a.Pick("model", "deepseek-chat"); err != nil {
+	const profile = "services.llm.profiles.2"
+	if err := edit.SetJSON(path,
+		edit.KV{Path: profile + ".base_url", Value: "https://ai.corp.example/magpie/v1"},
+		edit.KV{Path: profile + ".service_overrides", Value: json.RawMessage(`{"search":{"enabled":true,"binding":"firecrawl","base_url":"https://ai.corp.example/magpie/firecrawl/v2/search"}}`)},
+		edit.KV{Path: "services.search", Value: json.RawMessage(deeptutorSearch("search-m", deeptutorFromUs))}); err != nil {
 		t.Fatal(err)
 	}
-	if got := sync(); strings.Contains(got, "firecrawl") {
-		t.Fatalf("written with DeepTutor on the user's own model:\n%s", got)
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	got := mustRead(t, path)
+	if strings.Contains(got, "firecrawl") || gjson.Get(got, profile+".base_url").String() != "https://ai.corp.example/magpie/v1" {
+		t.Fatalf("after a sync:\n%s", got)
 	}
 }
 
 // A search setup whose provider is gone fails every search in DeepTutor
 // ("This provider is no longer configured"; seen in the app), one not in
-// use too, so those on magpie's profile go out with it at Disconnect and
+// use too, so those on magpie's profile go out with it at Disconnect, and
 // DeepTutor is left on the first of the user's own, else on its default.
-// They are back at the next connect, in use again unless the user has
-// picked another search meanwhile. What was picked of magpie's for another
-// service stays as it is all along.
+// They don't come back at the next connect, which has no search for them, one
+// an older magpie kept aside for it included. What was picked of magpie's for
+// another service stays as it is all along.
 func TestDeepTutorSearchLeavesWithMagpie(t *testing.T) {
-	const (
-		ours   = `{"id":"search-m","name":"megapie","provider":"firecrawl","provider_ref":{"service":"llm","profile_id":"llm-profile-megapie","binding":"firecrawl"},"api_key":"","models":[]}`
-		tavily = `{"id":"search-t","name":"Tavily","provider":"tavily","api_key":"tvly-mine","models":[]}`
-		brave  = `{"id":"search-b","name":"Brave","provider":"brave","api_key":"b-mine","models":[]}`
-		keys   = `{"id":"search-k","name":"Keys only","provider":"exa","api_key":"e-mine","provider_only":true,"models":[]}`
-		linked = `{"id":"search-l","name":"Theirs","provider":"exa","provider_ref":{"service":"llm","profile_id":"llm-profile-keys","binding":"exa"},"models":[]}`
-		voice  = `{"active_profile_id":"tts-m","active_model_id":"v","profiles":[{"id":"tts-m","provider_ref":{"service":"llm","profile_id":"llm-profile-megapie"},"models":[{"id":"v","model":"relay/tts-1"}]}]}`
-	)
-	search := func(active string, ps ...string) string {
-		if active != "null" {
-			active = `"` + active + `"`
-		}
-		return `{"active_profile_id":` + active + `,"profiles":[` + strings.Join(ps, ",") + `]}`
-	}
+	const voice = `{"active_profile_id":"tts-m","active_model_id":"v","profiles":[{"id":"tts-m","provider_ref":{"service":"llm","profile_id":"llm-profile-megapie"},"models":[{"id":"v","model":"relay/tts-1"}]}]}`
 	for name, c := range map[string]struct {
 		had, off string
 		since    string // what the user makes of it while disconnected
-		back     string
 	}{
-		"in use, the only one":      {search("search-m", ours), search("null"), "", search("search-m", ours)},
-		"in use beside the user's":  {search("search-m", keys, ours, tavily, brave), search("search-t", keys, tavily, brave), "", search("search-m", keys, tavily, brave, ours)},
-		"in use, another key alone": {search("search-m", ours, keys), search("null", keys), "", search("search-m", keys, ours)},
-		"not in use":                {search("search-t", ours, tavily), search("search-t", tavily), "", search("search-t", tavily, ours)},
-		"another picked since":      {search("search-m", ours, tavily), search("search-t", tavily), search("search-b", tavily, brave), search("search-b", tavily, brave, ours)},
-		"one added since":           {search("search-m", ours), search("null"), search("search-b", brave), search("search-b", brave, ours)},
-		"none of MegaPie's":         {search("search-l", tavily, linked), search("search-l", tavily, linked), "", search("search-l", tavily, linked)},
+		"in use, the only one":      {deeptutorSearch("search-m", deeptutorFromUs), deeptutorSearch(""), ""},
+		"in use beside the user's":  {deeptutorSearch("search-m", deeptutorKeys, deeptutorFromUs, deeptutorTavily, deeptutorBrave), deeptutorSearch("search-t", deeptutorKeys, deeptutorTavily, deeptutorBrave), ""},
+		"in use, another key alone": {deeptutorSearch("search-m", deeptutorFromUs, deeptutorKeys), deeptutorSearch("", deeptutorKeys), ""},
+		"not in use":                {deeptutorSearch("search-t", deeptutorFromUs, deeptutorTavily), deeptutorSearch("search-t", deeptutorTavily), ""},
+		"another picked since":      {deeptutorSearch("search-m", deeptutorFromUs, deeptutorTavily), deeptutorSearch("search-t", deeptutorTavily), deeptutorSearch("search-b", deeptutorTavily, deeptutorBrave)},
+		"none of MegaPie's":         {deeptutorSearch("search-l", deeptutorTavily, deeptutorLinked), deeptutorSearch("search-l", deeptutorTavily, deeptutorLinked), ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			home, path := deeptutorSandbox(t, deeptutorUser)
@@ -564,8 +641,8 @@ func TestDeepTutorSearchLeavesWithMagpie(t *testing.T) {
 			is := func(when, want string) {
 				t.Helper()
 				got := mustRead(t, path)
-				if g := ugly(gjson.Get(got, "services.search").Raw); g != ugly(want) {
-					t.Fatalf("%s:\n%s\nnot\n%s", when, g, ugly(want))
+				if g := ugly(gjson.Get(got, "services.search").Raw); g != want {
+					t.Fatalf("%s:\n%s\nnot\n%s", when, g, want)
 				}
 				if g := ugly(gjson.Get(got, "services.tts").Raw); g != voice {
 					t.Fatalf("%s, the voice picked is %s", when, g)
@@ -578,28 +655,24 @@ func TestDeepTutorSearchLeavesWithMagpie(t *testing.T) {
 				t.Fatal(err)
 			}
 			put(c.had)
-			// another of magpie's models leaves search alone
-			if err := a.Pick("model", "relay/glm-4.7"); err != nil {
-				t.Fatal(err)
-			}
-			is("on another model", c.had)
 			if err := a.Disconnect(); err != nil {
 				t.Fatal(err)
 			}
 			is("disconnected", c.off)
+			now := c.off
 			if c.since != "" {
-				put(c.since)
+				now = c.since
+				put(now)
 			}
+			kept := "deeptutor:" + path + ":search"
+			stash(map[string]string{kept: `{"profiles":[` + deeptutorFromUs + `],"active":"search-m","then":` + gjson.Get(now, "active_profile_id").Raw + `}`})
 			if err := a.Pick("model", "relay/glm-4.6"); err != nil {
 				t.Fatal(err)
 			}
-			is("connected again", c.back)
-			// put back once: one the user deletes from here on stays deleted
-			put(search("null"))
-			if err := a.Pick("model", "relay/glm-4.7"); err != nil {
-				t.Fatal(err)
+			is("connected again", now)
+			if left := peek(kept); len(left) != 0 {
+				t.Fatalf("still kept aside: %v", left)
 			}
-			is("deleted by the user", search("null"))
 		})
 	}
 }

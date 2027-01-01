@@ -39,7 +39,15 @@ var saidKeys = map[string]bool{
 
 var oldOwnName = lazyre.New(`^((?:custom|custom_provider):)?` + legacy.Agents + `(-(?:responses|anthropic|gemini|systemone|images))?($|[/:])`)
 
-func newOwnName(v string) string {
+// newOwnName is v, a provider or a model in agent's records, by the name it
+// has now: a route in DeepSeek Harness, one of its own provider's too, is
+// MegaPie's for the same protocol.
+func newOwnName(agent, v string) string {
+	if agent == "dsh" {
+		if id, proto, ok := ident.DshRoute(v); ok && id == legacy.Agents {
+			return ident.ID + proto
+		}
+	}
 	return oldOwnName.ReplaceAllString(v, "${1}"+ident.ID+"${2}${3}")
 }
 
@@ -56,6 +64,7 @@ type OwnNames struct {
 // are those of the agents in but, which still use the old id.
 func MoveOwnNames(but []string) (done OwnNames, err error) {
 	var paths []string
+	agents := map[string]string{} // by path
 	for _, l := range [][]file{piFiles(), raftFiles(), stepcodeFiles(), ompFiles(), droidFiles(), kimiFiles(), grokFiles(), minimaxFiles(), dshFiles(),
 		openCodeJSONFiles(filepath.Join(OpenCodeDir(), "storage")), liveagentFiles(), clineFiles(), workbuddyFiles(), workbuddyAIFiles(), codebuddyFiles()} {
 		for _, f := range l {
@@ -67,6 +76,7 @@ func MoveOwnNames(but []string) (done OwnNames, err error) {
 				continue
 			}
 			paths = append(paths, f.path)
+			agents[f.path] = f.agent
 			if s := strings.TrimSuffix(f.path, ".jsonl") + ".settings.json"; f.agent == "droid" && fileExists(s) {
 				paths = append(paths, s)
 			}
@@ -79,7 +89,7 @@ func MoveOwnNames(but []string) (done OwnNames, err error) {
 		if !fileExists(p) {
 			continue
 		}
-		if has, err := namesOld(p); err != nil {
+		if has, err := namesOld(agents[p], p); err != nil {
 			done.Left++
 		} else if has {
 			old = append(old, p)
@@ -92,7 +102,7 @@ func MoveOwnNames(but []string) (done OwnNames, err error) {
 			done.Left++
 			continue
 		}
-		switch did, err := moveNamesIn(p); {
+		switch did, err := moveNamesIn(agents[p], p); {
 		case errors.Is(err, ErrActive):
 			done.Left++
 		case err != nil:
@@ -116,7 +126,7 @@ func MoveOwnNames(but []string) (done OwnNames, err error) {
 			done.Left++
 			continue
 		}
-		n, err := moveNamesInDB(p)
+		n, err := moveNamesInDB(b.agent, p)
 		if err != nil {
 			done.Left++
 			errs = append(errs, fmt.Errorf("%s: %w", p, err))
@@ -165,9 +175,9 @@ func eachBatch(path string, do func(b []byte) (more bool, err error)) error {
 	}
 }
 
-func namesOld(path string) (has bool, err error) {
+func namesOld(agent, path string) (has bool, err error) {
 	err = eachBatch(path, func(b []byte) (bool, error) {
-		_, n := renameOwn(b)
+		_, n := renameOwn(agent, b)
 		has = n > 0
 		return !has, nil
 	})
@@ -176,7 +186,7 @@ func namesOld(path string) (has bool, err error) {
 
 // moveNamesIn writes path again with the names in it moved, its frames and
 // its time as they were.
-func moveNamesIn(path string) (bool, error) {
+func moveNamesIn(agent, path string) (bool, error) {
 	was, err := os.Stat(path)
 	if err != nil {
 		return false, err
@@ -199,7 +209,7 @@ func moveNamesIn(path string) (bool, error) {
 	}
 	changed := 0
 	err = eachBatch(path, func(b []byte) (bool, error) {
-		out, n := renameOwn(b)
+		out, n := renameOwn(agent, b)
 		changed += n
 		if enc != nil {
 			out = enc.EncodeAll(out, nil)
@@ -220,10 +230,10 @@ func moveNamesIn(path string) (bool, error) {
 	return true, steady.Rename(tmp.Name(), path)
 }
 
-// renameOwn is b, JSON or a line of it each, with the old name of MegaPie's
-// provider made its new one where a record names the provider or model of a
+// renameOwn is b of agent's, JSON or a line of it each, with the old name of
+// MegaPie's provider made its new one where a record names the provider or model of a
 // turn, and how many it made. Every other byte stays.
-func renameOwn(b []byte) ([]byte, int) {
+func renameOwn(agent string, b []byte) ([]byte, int) {
 	if !bytes.Contains(b, []byte(legacy.Agents)) {
 		return b, 0
 	}
@@ -270,7 +280,7 @@ func renameOwn(b []byte) ([]byte, int) {
 				continue
 			}
 			if len(stack) > 0 && !stack[len(stack)-1].said && ownNameKeys[key] {
-				if now := newOwnName(v); now != v {
+				if now := newOwnName(agent, v); now != v {
 					out = append(append(out, b[from:start]...), now...)
 					from = i
 					n++
@@ -286,7 +296,7 @@ func renameOwn(b []byte) ([]byte, int) {
 
 // moveNamesInDB is moveNamesIn for a database of sessions: each text column
 // that holds a record, or is itself one of ownNameKeys.
-func moveNamesInDB(path string) (n int, err error) {
+func moveNamesInDB(agent, path string) (n int, err error) {
 	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path)+"?_pragma=busy_timeout(2000)&_txlock=immediate")
 	if err != nil {
 		return 0, err
@@ -317,10 +327,10 @@ func moveNamesInDB(path string) (n int, err error) {
 		for _, r := range rows {
 			now := r[1]
 			if t := strings.TrimSpace(now); strings.HasPrefix(t, "{") || strings.HasPrefix(t, "[") {
-				b, _ := renameOwn([]byte(now))
+				b, _ := renameOwn(agent, []byte(now))
 				now = string(b)
 			} else if plain {
-				now = newOwnName(now)
+				now = newOwnName(agent, now)
 			}
 			if now == r[1] {
 				continue

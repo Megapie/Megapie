@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -31,33 +30,31 @@ func inJSON(s string) string {
 	return strings.ReplaceAll(strings.Trim(string(b), `"`), `\u0026`, "&")
 }
 
-// @gptchan404 on X: a vendor's refusal reached the agent wrapped in
-// magpie's words ("claude-opus-5-5 refused this request (safety filter:
-// content_policy_rejected — <Factory's words>) via Factory"), so the user
-// had no error of the vendor's own to take back to it. Every protocol,
-// whole and streamed, is now told the vendor's words first, with its
-// status, on a line of their own, and magpie's after them.
-func TestRefusalToldWithTheVendorsWordsFirst(t *testing.T) {
+func TestPolicyRefusalKeepsVendorMessage(t *testing.T) {
 	for _, up := range []provider.Protocol{provider.Anthropic, provider.Chat} {
 		for _, ask := range toldAsks {
 			t.Run(string(up)+"/"+ask.name, func(t *testing.T) {
 				fresh(t)
 				f := &scripted{replies: []reply{{403, "application/json", factoryPolicy403(up == provider.Anthropic)}}}
 				scriptedOn(t, "f", up, f)
-				_, out := sendTo(New(), ask.path, ask.body)
-				first := "F: " + factoryPolicyMsg + " (HTTP 403)"
-				if !strings.Contains(out, inJSON(first+"\nMegaPie: m refused this request (safety filter: content_policy_rejected) via F")) {
-					t.Errorf("not the vendor's words first, then MegaPie's:\n%s", out)
+				status, out := sendTo(New(), ask.path, ask.body)
+				if status != 403 || f.n != 1 || topGet([]byte(out), "error").Get("message").String() != factoryPolicyMsg {
+					t.Fatalf("got %d %s after %d requests", status, out, f.n)
+				}
+				if up == provider.Anthropic && ask.path == "/v1/messages" || up == provider.Chat && ask.path == "/v1/chat/completions" {
+					if out != factoryPolicy403(up == provider.Anthropic) {
+						t.Fatalf("changed response: %s", out)
+					}
+				}
+				if !strings.HasPrefix(ask.path, "/v1beta/") && !strings.Contains(out, "content_policy_rejected") {
+					t.Fatalf("missing policy code: %s", out)
 				}
 			})
 		}
 	}
 }
 
-// Any other error of a vendor's is told the same way: its words, status,
-// code and request id first, as it said them; and a client of OpenAI's
-// shape keeps the vendor's code on the error.
-func TestVendorErrorToldWithItsOwnWordsFirst(t *testing.T) {
+func TestVendorErrorKeepsStatusCodeAndRequestID(t *testing.T) {
 	for _, up := range []provider.Protocol{provider.Anthropic, provider.Chat} {
 		for _, ask := range toldAsks {
 			t.Run(string(up)+"/"+ask.name, func(t *testing.T) {
@@ -83,82 +80,21 @@ func TestVendorErrorToldWithItsOwnWordsFirst(t *testing.T) {
 				if err := provider.Save(p); err != nil {
 					t.Fatal(err)
 				}
-				_, out := sendTo(New(), ask.path, ask.body)
-				code := "invalid_value"
-				if up == provider.Anthropic {
-					code = "invalid_request_error"
+				rec := httptest.NewRecorder()
+				New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", ask.path, strings.NewReader(ask.body)))
+				out := rec.Body.String()
+				e := topGet(rec.Body.Bytes(), "error")
+				if rec.Code != 400 || rec.Header().Get("Request-Id") != "req_7Hq2" || e.Get("message").String() != "messages.0.content: Input should be a valid list" {
+					t.Fatalf("%d %s headers %v", rec.Code, out, rec.Header())
 				}
-				first := "F: messages.0.content: Input should be a valid list (HTTP 400, " + code + ", request id req_7Hq2)"
-				if !strings.Contains(out, inJSON(first)) {
-					t.Errorf("not the vendor's words, status, code and request id first:\n%s", out)
-				}
-				oai := strings.HasPrefix(ask.path, "/v1/chat") || strings.HasPrefix(ask.path, "/v1/responses")
-				if oai && up == provider.Chat && !strings.Contains(out, `"invalid_value"`) {
-					t.Errorf("the vendor's code left out of the error: %s", out)
+				if strings.HasPrefix(ask.path, "/v1beta/") {
+					if e.Get("code").Int() != 400 || e.Get("status").String() != "INVALID_ARGUMENT" {
+						t.Fatalf("Gemini: %s", out)
+					}
+				} else if e.Get("type").String() != "invalid_request_error" || up == provider.Chat && e.Get("code").String() != "invalid_value" {
+					t.Fatalf("wrong error type or code: %s", out)
 				}
 			})
 		}
-	}
-}
-
-func TestUpstreamTold(t *testing.T) {
-	b := []byte(`{"error":{"message":"Your credit balance is too low","type":"invalid_request_error"}}`)
-	h := http.Header{"X-Request-Id": {"r1"}}
-	for _, c := range []struct{ msg, want string }{
-		{"P: Your credit balance is too low", "P: Your credit balance is too low (HTTP 400, invalid_request_error, request id r1)"},
-		{"P: Your credit balance is too low — top up at example.com", "P: Your credit balance is too low (HTTP 400, invalid_request_error, request id r1)\nMegaPie: top up at example.com"},
-		{"", "P: Your credit balance is too low (HTTP 400, invalid_request_error, request id r1)"},
-	} {
-		if got := upstreamTold("P", 400, h, b, c.msg, false); got != c.want {
-			t.Errorf("%q:\n got %q\nwant %q", c.msg, got, c.want)
-		}
-	}
-	// an empty body: who, and its status, first; magpie's reading after
-	if got := upstreamTold("P", 403, http.Header{}, nil, "P: 403 Forbidden: "+provider.NoDetails, false); got != "P: HTTP 403\nMegaPie: "+provider.NoDetails {
-		t.Errorf("empty body: %q", got)
-	}
-}
-
-func TestUpstreamToldKeepsAnUpstreamProviderPrefixOnce(t *testing.T) {
-	for _, tc := range []struct {
-		name, message string
-		plugin        bool
-		want          string
-	}{
-		{"plain with space", "P: message", false, "P: message (HTTP 403)"},
-		{"plain without space", "P:message", false, "P:message (HTTP 403)"},
-		{"plugin advice with space", "P: message — advice", true, "P: message (HTTP 403)\nMegaPie: advice"},
-		{"plugin advice without space", "P:message — advice", true, "P:message (HTTP 403)\nMegaPie: advice"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := []byte(`{"error":{"message":` + strconv.Quote(tc.message) + `}}`)
-			if got := upstreamTold("P", 403, http.Header{}, body, tc.message, tc.plugin); got != tc.want {
-				t.Fatalf("upstreamTold = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
-
-// The Factory plugin's refusal (packages/factory, @gptchan404's case):
-// Factory's words and its request id and code on the first line, the
-// plugin's advice on magpie's, after the refusal.
-func TestPluginAdviceToldOnMagpiesLine(t *testing.T) {
-	advice := factoryPolicyMsg[strings.Index(factoryPolicyMsg, " — ")+len(" — "):]
-	factory := "This request was blocked by Factory's usage policy check. (upstream request id 8d1f0c2a3b4e5f60::LAX, code content_policy_rejected)"
-	p := provider.Provider{ID: "factory", Name: "Factory"}
-	got := refusalTold(p, "claude-opus-5-5", 400, "", "safety filter: content_policy_rejected — "+factoryPolicyMsg, true)
-	want := "Factory: " + factory + " (HTTP 400)\nMegaPie: claude-opus-5-5 refused this request (safety filter: content_policy_rejected) via Factory — " + advice
-	if got != want {
-		t.Errorf("refusal:\n got %q\nwant %q", got, want)
-	}
-	b := []byte(`{"error":{"type":"permission_error","message":` + strconv.Quote(factoryPolicyMsg) + `}}`)
-	got = upstreamTold("Factory", 403, http.Header{}, b, "Factory: "+factoryPolicyMsg, true)
-	if want := "Factory: " + factory + " (HTTP 403, permission_error)\nMegaPie: " + advice; got != want {
-		t.Errorf("error:\n got %q\nwant %q", got, want)
-	}
-	// a vendor's own words keep their dash when no plugin wrote them
-	got = upstreamTold("Factory", 403, http.Header{}, b, "Factory: "+factoryPolicyMsg, false)
-	if want := "Factory: " + factoryPolicyMsg + " (HTTP 403, permission_error)"; got != want {
-		t.Errorf("not a plugin's:\n got %q\nwant %q", got, want)
 	}
 }

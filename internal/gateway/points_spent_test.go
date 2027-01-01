@@ -40,9 +40,7 @@ func TestPointsUsedUpIsOutOfCredit(t *testing.T) {
 		if got := failure(r.status, b); got != failCredit {
 			t.Errorf("%d %s: %s, want %s", r.status, r.body, got, failCredit)
 		}
-		if !retryable(r.status, b) {
-			t.Errorf("%d %s: not handed to the next member", r.status, r.body)
-		}
+		checkErrorOutput(t, r.status, b)
 	}
 	for _, r := range []struct {
 		status int
@@ -58,14 +56,10 @@ func TestPointsUsedUpIsOutOfCredit(t *testing.T) {
 			t.Errorf("%d %s: %s, want %s", r.status, r.body, got, r.want)
 		}
 	}
-	if retryable(400, []byte(`{"error":{"message":"采样点数不足","type":"invalid_request_error"}}`)) {
-		t.Error("a request's own fault naming 点数 went on to the next member")
-	}
+	checkErrorOutput(t, 400, []byte(`{"error":{"message":"采样点数不足","type":"invalid_request_error"}}`))
 }
 
-// FarSignalX on X: in a group, the members whose 积分
-// were used up were tried again and again.
-func TestGroupSkipsMemberWithPointsSpent(t *testing.T) {
+func TestGroupPointsMessageCannotChangeAccounts(t *testing.T) {
 	for _, routing := range []string{"", provider.Ordered, provider.Rotate} {
 		t.Run("routing="+routing, func(t *testing.T) {
 			fresh(t)
@@ -91,28 +85,21 @@ func TestGroupSkipsMemberWithPointsSpent(t *testing.T) {
 			s := New()
 			const n = 4
 			for i := 0; i < n; i++ {
+				beforeSpent, beforeOK := spentAsked.Load(), okAsked.Load()
 				code, body := postAs(t, s, "", fmt.Sprintf(`{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"q %d"}]}`, i))
-				if code != http.StatusOK {
-					t.Fatalf("request %d failed with %d, the healthy member unasked (%d): %s", i, code, okAsked.Load(), body)
+				spent, good := spentAsked.Load()-beforeSpent, okAsked.Load()-beforeOK
+				if spent+good != 1 || len(lastRoute(s).Tries) != 1 {
+					t.Fatalf("request %d made %d/%d calls", i, spent, good)
 				}
-			}
-			if got := spentAsked.Load(); got != 1 {
-				t.Errorf("the spent member was asked %d times in %d requests, want once", got, n)
-			}
-			if got := okAsked.Load(); got != n {
-				t.Errorf("the healthy member answered %d of %d requests", got, n)
-			}
-			spent := candidate{p: provider.Provider{ID: "spent"}, rest: "spent", model: "m"}
-			r, ok := restOf("spent")
-			if !ok {
-				for _, id := range []string{spent.restID(), spent.restKey()} {
-					if r, ok = restOf(id); ok {
-						break
-					}
+				if spent == 1 {
+					checkReply(t, code, body, 400, "积分已经用完")
+				} else {
+					checkReply(t, code, body, 200, "[DONE]")
 				}
+				checkNoAccountPenalty(t, "spent", "spent/m")
 			}
-			if !ok || r.Why != failCredit {
-				t.Errorf("the spent member rests %v as %q, want out of credit", ok, r.Why)
+			if spentAsked.Load() == 0 || routing == provider.Ordered && spentAsked.Load() != n || routing == provider.Rotate && spentAsked.Load() != n/2 {
+				t.Errorf("spent=%d healthy=%d", spentAsked.Load(), okAsked.Load())
 			}
 		})
 	}

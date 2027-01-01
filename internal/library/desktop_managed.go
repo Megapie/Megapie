@@ -297,7 +297,7 @@ func desktopSame(old map[string]any, o ordered) bool {
 // holding one magpie gave it, the profiles its last sync found
 // (Target.MCP.Managed): KeepLinked syncs again once they change, Desktop
 // put on magpie's gateway or taken off it, which no change of the
-// library's does. In memory: the app's start syncs every agent.
+// library's does. In memory: KeepLinked starts with a sync of every agent.
 var desktopSeen = seenProfiles{m: map[string]string{}}
 
 type seenProfiles struct {

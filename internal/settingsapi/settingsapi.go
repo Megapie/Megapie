@@ -26,19 +26,19 @@ var Keys = []string{
 	// Appearance
 	"theme", "contrast", "colorblind", "reduceMotion", "noBird", "lang", "uiFont", "codeFont",
 	// the tray and this computer
-	"tray", "trayNoActivity", "keepAwake", "keepAwakeDisplay",
+	"tray", "trayNoActivity",
 	"signInLinkOnly", "quitNoAsk",
 	// the menu bar's allowance cards
 	"trayUsages", "trayUsage", "trayNoLogos", "trayNoBird", "trayNoNumber", "trayNoCost", "trayWindows",
 	// usage
 	"currency", "chineseUnits", "cardHide", "cardColumns",
 	// network
-	"proxy", "pluginProxy",
+	"proxy",
 	// privacy
 	"skillCheckOff", "directContext",
 	"claudeWarmup", "claudeWarmAt", "claudeWarmAts",
-	// models
-	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap", "keepHeldAfter", "retryCount", "retryCodes", "passCodes",
+	// Claude
+	"claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode",
 }
 
 // Choices are the values a setting with a closed set takes, for
@@ -54,7 +54,6 @@ var Choices = map[string][]string{
 
 	"claudeWarmup": {"off", "all"},
 	"cardColumns":  {"0", "1", "2", "3", "4"},
-	"replyModel":   settings.ReplyModels,
 }
 
 // Field is the struct field of settings.Settings saved under the JSON name
@@ -82,11 +81,11 @@ func Value(s settings.Settings, key string) (any, bool) {
 // Known says whether key is one Apply saves.
 func Known(key string) bool { return slices.Contains(Keys, key) }
 
-// Body is what the Settings page sends to set key to value (its JSON) and
+// body is what the Settings page sends to set key to value (its JSON) and
 // leave everything else as cur has it: cur whole, with key sent even when
 // it is a zero value, which a field omitted would not be (an omitted
 // noBird is "keep", false is "show the bird").
-func Body(cur settings.Settings, key string, value json.RawMessage) ([]byte, error) {
+func body(cur settings.Settings, key string, value json.RawMessage) ([]byte, error) {
 	if !Known(key) {
 		return nil, fmt.Errorf("unknown setting %q", key)
 	}
@@ -102,6 +101,19 @@ func Body(cur settings.Settings, key string, value json.RawMessage) ([]byte, err
 	return json.Marshal(m)
 }
 
+// Set saves key as value (its JSON), and every other setting as the file
+// has it now.
+func Set(key string, value json.RawMessage) error {
+	return settings.Edit(func(s *settings.Settings) error {
+		b, err := body(*s, key, value)
+		if err != nil {
+			return err
+		}
+		*s, err = Merge(b, *s, false)
+		return err
+	})
+}
+
 // Apply is POST /api/settings: body read over the settings saved now
 // (Merge), checked and saved. It returns what was saved and what was there
 // before, for the caller's reactions to a change (fonts,
@@ -109,19 +121,15 @@ func Body(cur settings.Settings, key string, value json.RawMessage) ([]byte, err
 // another computer's and never saved.
 func Apply(body []byte, web bool) (in, cur settings.Settings, err error) {
 	// Unreadable settings are never carried as the defaults (an empty
-	// allow list, every address let in): Save would refuse them too.
-	cur, err = settings.LoadChecked()
-	if err != nil {
-		return in, cur, err
-	}
-	in, err = Merge(body, cur, web)
-	if err != nil {
-		return in, cur, err
-	}
-	if err := settings.Save(in); err != nil {
-		return in, cur, err
-	}
-	return in, cur, nil
+	// allow list, every address let in): Edit refuses them.
+	err = settings.Edit(func(s *settings.Settings) error {
+		cur = *s
+		var err error
+		in, err = Merge(body, cur, web)
+		*s = in
+		return err
+	})
+	return in, cur, err
 }
 
 // Merge is the settings body sets over cur: the page's own choices from
@@ -148,35 +156,6 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["codeFont"]; !sent || web {
 		in.CodeFont = cur.CodeFont
 	}
-	// and pages from before it do not send how often a refusal is asked
-	// again, which null sets back to every one left
-	if _, sent := fields["refusalRetries"]; !sent {
-		in.RefusalRetries = cur.RefusalRetries
-	}
-	// nor the longest wait an agent is told (#5371)
-	if _, sent := fields["retryAfterCap"]; !sent {
-		in.RetryAfterCap = cur.RetryAfterCap
-	}
-	// nor how long a held stream waits before its 200 (#1421)
-	if _, sent := fields["keepHeldAfter"]; !sent {
-		in.KeepHeldAfter = cur.KeepHeldAfter
-	}
-	// nor how often a failed request is asked again, nor the codes that
-	// are or go straight to the agent (#10287)
-	if _, sent := fields["retryCount"]; !sent {
-		in.RetryCount = cur.RetryCount
-	}
-	if _, sent := fields["retryCodes"]; !sent {
-		in.RetryCodes = cur.RetryCodes
-	}
-	if _, sent := fields["passCodes"]; !sent {
-		in.PassCodes = cur.PassCodes
-	}
-	// nor whether replies ask for a shorter final answer, drawn by the
-	// gateway's settings script (#8530)
-	if _, sent := fields["conciseOutput"]; !sent {
-		in.ConciseOutput = cur.ConciseOutput
-	}
 	// nor whether animations are stilled (#3813)
 	if _, sent := fields["reduceMotion"]; !sent {
 		in.ReduceMotion = cur.ReduceMotion
@@ -201,9 +180,6 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// (zhujiu on Discord), which the Quit question sets too
 	if _, sent := fields["quitNoAsk"]; !sent {
 		in.QuitNoAsk = cur.QuitNoAsk
-	}
-	if _, sent := fields["replyModel"]; !sent {
-		in.ReplyModel = cur.ReplyModel
 	}
 	// nor whether plugins and skills are checked (gandli on X): a page
 	// from before the switch leaves the user's choice as it is
@@ -250,15 +226,11 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.Tunnels = cur.Tunnels   // set on its own (tunnels)
 	in.LocalKey = cur.LocalKey // set on its own (local-key)
 	in.HTTPS = cur.HTTPS
-	in.RouterNote = cur.RouterNote               // set on its own (the Library's servers/hub-note)
-	in.RouterAllTools = cur.RouterAllTools       // set on its own (the Library's servers/hub-tools)
-	in.RouterNoCode = cur.RouterNoCode           // set on its own (the Library's servers/hub-code)
-	in.MCPTelemetry = cur.MCPTelemetry           // set on its own (the Library's servers/no-track)
-	in.GitHubToken = cur.GitHubToken             // set on its own (github-token), never sent to the page
-	in.ProxyCustom = cur.ProxyCustom             // set by settings.Save from the proxy, never by the page
-	in.PluginProxyCustom = cur.PluginProxyCustom // and plugin downloads' from theirs
-	in.ProxyNames = cur.ProxyNames
-	in.Proxies = cur.Proxies                           // set on its own (proxies), the password never sent to the page
+	in.RouterNote = cur.RouterNote                     // set on its own (the Library's servers/hub-note)
+	in.RouterAllTools = cur.RouterAllTools             // set on its own (the Library's servers/hub-tools)
+	in.RouterNoCode = cur.RouterNoCode                 // set on its own (the Library's servers/hub-code)
+	in.MCPTelemetry = cur.MCPTelemetry                 // set on its own (the Library's servers/no-track)
+	in.GitHubToken = cur.GitHubToken                   // set on its own (github-token), never sent to the page
 	in.ClaudeCodeNoDownload = cur.ClaudeCodeNoDownload // set on its own (claude-code-download)
 
 	in.AgentTelemetryOff = cur.AgentTelemetryOff // set on its own (agent-telemetry), which writes the agents' files
@@ -289,7 +261,6 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.AgentSuffix = cur.AgentSuffix   // and each agent's own (agent-suffix)
 	in.BareModelIDs = cur.BareModelIDs // set on its own (bare-ids)
 	in.BareModelIDsOnly = cur.BareModelIDsOnly
-	in.BusyLoad = cur.BusyLoad           // and so is this (busy-load)
 	in.FullContext = cur.FullContext     // set on its own (full-context)
 	in.DefaultWindow = cur.DefaultWindow // and so is Default window
 	in.CompactAt = cur.CompactAt         // and so is the threshold
@@ -297,8 +268,6 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// and where in its window each compacts (agent-compact-pct)
 	in.AgentCompactPcts = cur.AgentCompactPcts
 	in.AgentContexts = cur.AgentContexts // and the windows each is told (agent-contexts)
-	in.ContextCap = cur.ContextCap       // and the longest window of every model (context-cap)
-	in.ContextCapAll = cur.ContextCapAll // and whether it holds the user's own windows
 	// Codex's background compaction, set on its own (codex-async-compact)
 	in.CodexAsyncCompact, in.CodexAsyncCompactPercent = cur.CodexAsyncCompact, cur.CodexAsyncCompactPercent
 	// Claude Desktop's list, set in its row on the Agents page
@@ -349,7 +318,6 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// and the quick panel's shortcut, set on its own (panel-shortcut)
 	// gateway mode, set on its own (gateway-mode)
 	in.GatewayMode = cur.GatewayMode
-	in.NoAccountDiscovery = cur.NoAccountDiscovery // set on its own (account-discovery, or the CLI)
 	if c := in.Contrast; c != "" && c != settings.ContrastMore && c != settings.ContrastNormal {
 		return in, fmt.Errorf("contrast is %q, %q or \"\" (as the system), not %q", settings.ContrastMore, settings.ContrastNormal, c)
 	}

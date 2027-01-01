@@ -37,13 +37,18 @@ func TestRefusalKeepsStopDetails(t *testing.T) {
 		}
 	}
 	whole := `{"id":"m1","type":"message","role":"assistant","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"bio","explanation":null}}`
-	if msg, ok := refusedReply([]byte(whole)); !ok || msg != "safety filter: refusal (category bio)" {
-		t.Errorf("whole reply: %v %q", ok, msg)
+	for _, replyBody := range []string{whole, `{"content":[],"stop_reason":"refusal"}`} {
+		fresh(t)
+		first := &scripted{replies: []reply{{200, "application/json", replyBody}}}
+		spare := &scripted{replies: []reply{{200, "application/json", chatOK}}}
+		scriptedOn(t, "a", provider.Anthropic, first)
+		scriptedOn(t, "b", provider.Chat, spare)
+		orderedTestGroup(t, "m", "a/m", "b/m")
+		status, body := sendTo(New(), "/v1/messages", `{"model":"auto/m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+		if status != 200 || body != replyBody || first.n != 1 || spare.n != 0 {
+			t.Errorf("HTTP %d a=%d b=%d: %s", status, first.n, spare.n, body)
+		}
 	}
-	if msg, ok := refusedReply([]byte(`{"content":[],"stop_reason":"refusal"}`)); !ok || msg != "safety filter: refusal" {
-		t.Errorf("whole reply without details: %v %q", ok, msg)
-	}
-	// an explanation is the vendor's own words, kept to a line
 	long := `data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"category":"general_harms","explanation":"` + strings.Repeat("x", 1000) + `"}}}`
 	if _, _, msg := streamEvent([]byte(long)); len(msg) > 400 || !strings.Contains(msg, "category general_harms: xxx") {
 		t.Errorf("long explanation: %d %q", len(msg), msg)
@@ -70,11 +75,11 @@ func TestRefusalCategoryOnTheTry(t *testing.T) {
 	}
 	s := New()
 	code, body := sendTo(s, "/v1/messages", `{"model":"a/m","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "from b") {
+	if code != 200 || strings.Contains(body, "from b") || !strings.Contains(body, `"stop_reason":"refusal"`) || !strings.Contains(body, `"category":"cyber"`) {
 		t.Fatalf("status %d: %s", code, body)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failRefused || !strings.Contains(r.Tries[0].Error, "category cyber") {
+	if len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || !strings.Contains(r.Tries[0].Error, "category cyber") {
 		t.Fatalf("tries: %+v", r.Tries)
 	}
 }

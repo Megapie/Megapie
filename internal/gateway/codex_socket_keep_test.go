@@ -230,9 +230,7 @@ func TestCodexKeptDeltaDoesNotIgnoreDifferentReasoning(t *testing.T) {
 	}
 }
 
-// A backend that lost the response (previous_response_not_found) is
-// asked again whole, on a new socket, and the turn ends as it should.
-func TestCodexKeptSocketLostResponseGoesWhole(t *testing.T) {
+func TestCodexKeptSocketLostResponseReachesClient(t *testing.T) {
 	socketOn(t)
 	f := &fakeSocketBackend{keep: true}
 	reply := keptReply(f)
@@ -245,32 +243,35 @@ func TestCodexKeptSocketLostResponseGoesWhole(t *testing.T) {
 	chatgpt(t, f.ServeHTTP)
 
 	keptPost(t, "acct-1", keptTurn("conv-1", "gpt-5.5", userPing))
-	keptPost(t, "acct-1", keptTurn("conv-1", "gpt-5.5", userPing, asstPong, userAgain))
-	if posts, sockets := f.counts(); posts != 0 || sockets != 3 || f.opened() != 2 {
-		t.Fatalf("%d posts, %d turns on %d sockets; want the refused delta again whole on a second socket", posts, sockets, f.opened())
+	code, body, _ := alivePost(t, "acct-1", keptTurn("conv-1", "gpt-5.5", userPing, asstPong, userAgain), 10*time.Second)
+	if code != 400 || gjson.Get(body, "error.code").String() != "previous_response_not_found" {
+		t.Fatalf("%d %s", code, body)
 	}
-	last := f.turn(2)
-	if last.socket != 2 || gjson.GetBytes(last.msg, "previous_response_id").Exists() ||
-		len(gjson.GetBytes(last.msg, "input").Array()) != 3 {
-		t.Errorf("retry on socket %d: %s", last.socket, last.msg)
+	if posts, turns := f.counts(); posts != 0 || turns != 2 || f.opened() != 1 || !gjson.GetBytes(f.turn(1).msg, "previous_response_id").Exists() {
+		t.Fatalf("%d posts, %d turns on %d sockets", posts, turns, f.opened())
 	}
 }
 
-// A kept socket the backend closed meanwhile is found closed on the next
-// turn, which goes whole on a new socket.
-func TestCodexKeptSocketClosedMeanwhileGoesWhole(t *testing.T) {
+func TestCodexKeptSocketClosedAfterDeltaFailsOnce(t *testing.T) {
 	socketOn(t)
-	f := &fakeSocketBackend{} // closes after each turn
-	f.frames = keptReply(f)
+	f := &fakeSocketBackend{keep: true}
+	reply := keptReply(f)
+	f.frames = func(turn socketTurn) []string {
+		if gjson.GetBytes(turn.msg, "previous_response_id").Exists() {
+			f.keep = false
+			return nil
+		}
+		return reply(turn)
+	}
 	chatgpt(t, f.ServeHTTP)
 
 	keptPost(t, "acct-1", keptTurn("conv-1", "gpt-5.5", userPing))
-	keptPost(t, "acct-1", keptTurn("conv-1", "gpt-5.5", userPing, asstPong, userAgain))
-	if posts, sockets := f.counts(); posts != 0 || sockets != 2 || f.opened() != 2 {
-		t.Fatalf("%d posts, %d turns on %d sockets", posts, sockets, f.opened())
+	code, body, _ := alivePost(t, "acct-1", keptTurn("conv-1", "gpt-5.5", userPing, asstPong, userAgain), 3*time.Second)
+	if code != 502 || !strings.Contains(body, "error") {
+		t.Fatalf("%d %s", code, body)
 	}
-	if m := f.turn(1).msg; gjson.GetBytes(m, "previous_response_id").Exists() {
-		t.Errorf("a new socket was sent the delta: %s", m)
+	if posts, turns := f.counts(); posts != 0 || turns != 2 || f.opened() != 1 {
+		t.Fatalf("%d posts, %d turns on %d sockets", posts, turns, f.opened())
 	}
 }
 
@@ -435,5 +436,48 @@ func TestCodexSocketRowCountsWhatTheSocketSent(t *testing.T) {
 	}
 	if rows[1].UpBytes > 1000 {
 		t.Errorf("the delta turn counted %d bytes up, the whole conversation", rows[1].UpBytes)
+	}
+}
+
+func TestCodexKeptSocketReturnsEarlyFailure(t *testing.T) {
+	for _, relay := range []bool{false, true} {
+		t.Run(map[bool]string{false: "native", true: "relay"}[relay], func(t *testing.T) {
+			fresh(t)
+			socketOn(t)
+			f := &fakeSocketBackend{keep: true}
+			reply := keptReply(f)
+			const failed = `{"type":"response.failed","response":{"id":"resp-2","status":"failed","error":{"code":"previous_response_not_found","message":"expired upstream"}}}`
+			f.frames = func(turn socketTurn) []string {
+				if gjson.GetBytes(turn.msg, "previous_response_id").String() != "" {
+					return []string{failed}
+				}
+				return reply(turn)
+			}
+			model, path := "gpt-5.5", CodexPath+"/responses"
+			if relay {
+				relaySocket(t, f, provider.SocketOn)
+				model, path = "relay/m1", "/v1/responses"
+			} else {
+				chatgpt(t, f.ServeHTTP)
+			}
+			s := New()
+			post := func(items ...string) *httptest.ResponseRecorder {
+				rec := httptest.NewRecorder()
+				req := httptest.NewRequest("POST", path, strings.NewReader(keptTurn("conv-1", model, items...)))
+				if !relay {
+					req.Header.Set("Authorization", "Bearer chatgpt-token-acct-1")
+					req.Header.Set("chatgpt-account-id", "acct-1")
+				}
+				s.Handler().ServeHTTP(rec, req)
+				return rec
+			}
+			if r := post(userPing); r.Code != 200 || !strings.Contains(r.Body.String(), "pong") {
+				t.Fatal(r.Code, r.Body.String())
+			}
+			rec := post(userPing, asstPong, userAgain)
+			if posts, sockets := f.counts(); posts != 0 || sockets != 2 || f.opened() != 1 || rec.Code != 200 || !strings.Contains(rec.Body.String(), failed) {
+				t.Fatalf("HTTP %d socket %d status %d: %s", posts, sockets, rec.Code, rec.Body)
+			}
+		})
 	}
 }

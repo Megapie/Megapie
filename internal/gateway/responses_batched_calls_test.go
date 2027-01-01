@@ -149,6 +149,43 @@ func TestResponsesBatchedCallsByTurnsToChat(t *testing.T) {
 	}
 }
 
+// The same upstream, its calls argued and done in another order than the
+// model made them: the client gets them in the model's, their output_index's,
+// each with its own arguments.
+func TestResponsesCallsGoInTheModelsOrder(t *testing.T) {
+	a, b, c := jsonStr(`{"path": "a.py"}`), jsonStr(`{"path": "b.py"}`), jsonStr(`{"path": "c.py"}`)
+	for name, lines := range map[string][]string{
+		"the last done first": {
+			responsesCallLine("delta", "fc_3", 2, c), responsesCallLine("done", "fc_3", 2, c), responsesCallLine("itemdone", "fc_3", 2, c),
+			responsesCallLine("delta", "fc_2", 1, b), responsesCallLine("done", "fc_2", 1, b), responsesCallLine("itemdone", "fc_2", 1, b),
+			responsesCallLine("delta", "fc_1", 0, a), responsesCallLine("done", "fc_1", 0, a), responsesCallLine("itemdone", "fc_1", 0, a),
+		},
+		"the last whole at once, the second half argued as the first is done": {
+			responsesCallLine("itemdone", "fc_3", 2, c),
+			responsesCallLine("delta", "fc_2", 1, `"{\"path\":"`),
+			responsesCallLine("delta", "fc_1", 0, a), responsesCallLine("itemdone", "fc_1", 0, a),
+			responsesCallLine("delta", "fc_2", 1, `" \"b.py\"}"`), responsesCallLine("itemdone", "fc_2", 1, b),
+		},
+		"the first said only as it is done, last": {
+			responsesCallLine("delta", "fc_2", 1, b), responsesCallLine("itemdone", "fc_2", 1, b),
+			responsesCallLine("itemdone", "fc_3", 2, c),
+			responsesCallLine("itemdone", "fc_1", 0, a),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fresh(t)
+			responsesCallsUpstream(t, append(append([]string{
+				`{"type":"response.created","response":{"id":"resp_1","model":"gpt-5.5","status":"in_progress","output":[]}}`,
+				responsesCallLine("added", "fc_1", 0, ""), responsesCallLine("added", "fc_2", 1, ""), responsesCallLine("added", "fc_3", 2, ""),
+			}, lines...), responsesCompleted()))
+			code, body := post(t, "/v1/chat/completions", `{"model":"up/gpt-5.5","stream":true,"messages":[{"role":"user","content":"Read a.py, b.py and c.py."}],"tools":[{"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}]}`)
+			if got, want := readChatCalls(t, body), wantTwoCalls+"call_3 read_file {\"path\": \"c.py\"}\n"; code != 200 || got != want {
+				t.Fatalf("%d, tool calls:\n%swant:\n%s", code, got, want)
+			}
+		})
+	}
+}
+
 // A Responses upstream in its own order — an item added, argued and done
 // before the next — reads as it did before (#3985's fix).
 func TestResponsesOwnOrderUnchanged(t *testing.T) {

@@ -6,20 +6,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/yetone/magpie/internal/netproxy"
 )
 
-// #1938 (kensenzhao): two Claude accounts, each with its own proxy. magpie
-// switches Claude Code to max, and a Claude Code started on pro writes
-// pro's profile after. Claude Code's sign-in is max's, so its /usage goes
-// through max's proxy and is max's reading, not through pro's and shown
-// as pro's.
-func TestClaudeUsageGoesThroughTheSignedInAccountsProxy(t *testing.T) {
+func TestClaudeUsageReadsOnlyTheSignedInAccount(t *testing.T) {
 	prof, _ := claudeThree(t)
-	if err := Save(Provider{ID: "claude", AccountProxies: map[string]string{"max@x.com": "http://127.0.0.1:17902", "pro@x.com": "http://127.0.0.1:7897"}}); err != nil {
-		t.Fatal(err)
-	}
 	if err := SwitchLogin("claude", "max@x.com"); err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +38,7 @@ func TestClaudeUsageGoesThroughTheSignedInAccountsProxy(t *testing.T) {
 	var via []string
 	UsageClaudeVia(func(ctx context.Context, dir string) (string, error) {
 		mu.Lock()
-		via = append(via, dir+"|"+netproxy.Choice(ctx))
+		via = append(via, dir)
 		mu.Unlock()
 		return text.Load().(string), nil
 	})
@@ -61,8 +51,8 @@ func TestClaudeUsageGoesThroughTheSignedInAccountsProxy(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(via) != 1 || via[0] != "|http://127.0.0.1:17902" {
-		t.Errorf("/usage ran %v, want once in Claude Code's own directory through max's proxy", via)
+	if len(via) != 1 || via[0] != "" {
+		t.Errorf("/usage ran %v, want once in Claude Code's own directory", via)
 	}
 	if read != "max@x.com" {
 		t.Errorf("the reading is on %q's card, want max@x.com's", read)

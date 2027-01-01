@@ -507,7 +507,7 @@ func getURLOfficial(ctx context.Context, url string, limit int64) ([]byte, error
 // off (netproxy.AgainOverHTTP1): Bun's zip is tens of MB, which a proxy
 // that cuts HTTP/2 streams part way breaks on each try over HTTP/2.
 func getURLFrom(ctx context.Context, url string, limit int64, mirror bool) ([]byte, error) {
-	ctx = netproxy.Downloads(ctx)
+	ctx = netproxy.WithoutProvider(ctx)
 	var b []byte
 	err := netproxy.AgainOverHTTP1(ctx, func(ctx context.Context) error {
 		var buf bytes.Buffer
@@ -534,7 +534,7 @@ const (
 // failure leaves in f can be gone on from; f is empty after one that says
 // it can't be (too large, or a disk that took no more).
 func getURLTo(ctx context.Context, url string, limit int64, f *os.File) (n int64, pieced bool, err error) {
-	ctx = netproxy.Downloads(ctx)
+	ctx = netproxy.WithoutProvider(ctx)
 	size := func() int64 {
 		if fi, err := f.Stat(); err == nil {
 			return fi.Size()
@@ -673,13 +673,8 @@ func askURL(ctx context.Context, url string, mirror bool, from int64) (*http.Res
 var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exec.Cmd {
 	cmd := command(ctx, bun, args...)
 	cmd.Dir = dir
-	// bun run is the host, whose requests are the plugins' own to their
-	// vendors: magpie's proxy. Every other command downloads plugins, and
-	// takes plugin downloads' proxy (dlEnv).
-	e := dlEnv()
-	if len(args) > 0 && args[0] == "run" {
-		e = env()
-	} else {
+	e := env()
+	if len(args) == 0 || args[0] != "run" {
 		e = append(e, silenceEnv(e)...)
 		// one stopped takes the git clone it runs with it, and what that
 		// had of the repository

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/tidwall/gjson"
 	"gopkg.in/yaml.v3"
 
 	"github.com/yetone/magpie/internal/edit"
@@ -206,7 +207,7 @@ func syncGooseProvider(path string, at place) error {
 // config at cfg once its model is no longer one of magpie's: its file, and
 // the entry a new layout keeps for it; other providers' entries are kept.
 func dropGooseProvider(cfg string) error {
-	if err := edit.DelYAML(cfg, "providers."+gooseProviderID); err != nil {
+	if err := edit.DelYAML(cfg, gooseEntry(gooseProviderID)); err != nil {
 		return err
 	}
 	if err := edit.Remove(gooseProviderPath(cfg)); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -250,6 +251,10 @@ func gooseNewLayout(cfg string) bool {
 	return providers || active
 }
 
+// gooseEntry is the key path of a provider's entry in a new layout's map: the
+// name of a custom provider can have a dot in it.
+func gooseEntry(provider string) string { return "providers." + gjson.Escape(provider) }
+
 // gooseActive is the provider and model the Goose config at cfg uses, read
 // as goose reads them (the environment aside).
 func gooseActive(cfg string) (provider, model string) {
@@ -257,8 +262,8 @@ func gooseActive(cfg string) (provider, model string) {
 	if provider == "" {
 		provider, _ = edit.GetYAMLTop(cfg, "GOOSE_PROVIDER")
 	}
-	if provider != "" && !strings.Contains(provider, ".") {
-		model, _ = edit.GetYAML(cfg, "providers."+provider+".model")
+	if provider != "" {
+		model, _ = edit.GetYAML(cfg, gooseEntry(provider)+".model")
 	}
 	if model == "" {
 		model, _ = edit.GetYAMLTop(cfg, "GOOSE_MODEL")
@@ -288,22 +293,42 @@ func setGooseModel(cfg, v string) error {
 		return fmt.Errorf("expected provider/model, got %q", v)
 	}
 	if !gooseNewLayout(cfg) {
-		return edit.SetYAMLTop(cfg, edit.KV{Path: "GOOSE_PROVIDER", Value: p}, edit.KV{Path: "GOOSE_MODEL", Value: m})
-	}
-	if strings.Contains(p, ".") {
-		return fmt.Errorf("goose provider %q: a dot can't be written into its providers map", p)
+		return edit.SetYAMLTopPreserving(cfg, edit.KV{Path: "GOOSE_PROVIDER", Value: p}, edit.KV{Path: "GOOSE_MODEL", Value: m})
 	}
 	if err := edit.SetYAML(cfg,
 		edit.KV{Path: "active_provider", Value: p},
-		edit.KV{Path: "providers." + p + ".enabled", Value: true},
-		edit.KV{Path: "providers." + p + ".model", Value: m},
-		edit.KV{Path: "providers." + p + ".configured", Value: true},
+		edit.KV{Path: gooseEntry(p) + ".enabled", Value: true},
+		edit.KV{Path: gooseEntry(p) + ".model", Value: m},
+		edit.KV{Path: gooseEntry(p) + ".configured", Value: true},
 	); err != nil {
 		return err
 	}
 	// flat keys left beside the map would be read by no goose that reads
 	// the map, and deleted by the next one that writes
 	return edit.DelYAMLTop(cfg, "GOOSE_PROVIDER", "GOOSE_MODEL")
+}
+
+// backGooseModel has the Goose config at cfg use v, the model gooseModel read
+// there before magpie's, and takes magpie's provider away. Each key's value
+// changes in its place: taken out and put in again, the key would be at the
+// end of the file, without what the user wrote after it.
+func backGooseModel(cfg, v string) error {
+	if err := edit.Once(cfg, func(file string) error {
+		if !strings.Contains(v, "/") { // it named no provider beside it
+			if err := edit.SetYAMLTopPreserving(file, edit.KV{Path: "GOOSE_MODEL", Value: v}); err != nil {
+				return err
+			}
+			if err := edit.DelYAMLTop(file, "active_provider", "GOOSE_PROVIDER"); err != nil {
+				return err
+			}
+		} else if err := setGooseModel(file, v); err != nil {
+			return err
+		}
+		return edit.DelYAML(file, gooseEntry(gooseProviderID))
+	}); err != nil {
+		return err
+	}
+	return dropGooseProvider(cfg) // its file: the entry went with the model
 }
 
 // clearGooseModel takes the Goose config at cfg off any model, as goose's

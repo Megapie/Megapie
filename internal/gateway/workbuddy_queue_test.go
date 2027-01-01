@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -69,9 +68,6 @@ func wbPool(t *testing.T, id string, up http.Handler) {
 	t.Helper()
 	movedFake(t, id, up)
 	// a second is 10ms here, the minute a provider is patient for too
-	pause, patience := retryPause, singlePatience
-	retryPause, singlePatience = 10*time.Millisecond, 600*time.Millisecond
-	t.Cleanup(func() { retryPause, singlePatience = pause, patience })
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	for _, k := range []string{"k2", "k3", "k4"} {
@@ -102,67 +98,6 @@ func restsNobody(t *testing.T, id string) {
 	}
 }
 
-// Only a WorkBuddy account's 429 whose whole message is the queue's is the
-// queue (ggbdpq's cases): its other 429s, the words with more after them or
-// in what the reply repeats of the request, another status and another
-// provider's are what they were.
-func TestWorkBuddyQueueScope(t *testing.T) {
-	fresh(t)
-	wb := provider.Provider{ID: "workbuddy", Name: "WorkBuddy", Account: &provider.Account{Agent: "workbuddy", User: "u1"}}
-	ai := provider.Provider{ID: "workbuddy-ai", Name: "Mine", Account: &provider.Account{Agent: "workbuddy-ai", User: "u1"}}
-	s := New()
-	for _, said := range []string{
-		`{"msg":"queue.waiting.title"}`,
-		`{"error":{"message":"WorkBuddy: queue.waiting.title"}}`,
-		`{"error":{"message":"WorkBuddy AI: queue.waiting.title"}}`,
-		`{"code":6020,"msg":"queue.waiting.\u0074itle"}`,
-		`WorkBuddy: queue.waiting.title`,
-	} {
-		for _, p := range []provider.Provider{wb, ai} {
-			c := candidate{p: p, model: "m", rest: p.ID + "#u1"}
-			if !p.ModelQueued(429, []byte(said)) {
-				t.Errorf("%s: not read as the queue: %s", p.ID, said)
-			}
-			text := readError([]byte(said))
-			if got := text.failureOf(&c, 429); got != failOther {
-				t.Errorf("%s: the queue is the account's %s: %s", p.ID, got, said)
-			}
-			if r := s.restAfter(&c, 429, nil, []byte(said)); r.By != "off" {
-				t.Errorf("%s: the account rested for the queue: %+v", p.ID, r)
-			}
-		}
-	}
-	restsNobody(t, "workbuddy")
-	for _, said := range []string{
-		`{"code":6020,"msg":"too many requests"}`,
-		`{"error":{"message":"WorkBuddy: too many requests"}}`,
-		`{"error":{"message":"queue.waiting.title later"}}`,
-		`{"error":{"message":"quota exceeded"},"request":{"message":"queue.waiting.title"}}`,
-		`{"error":{"message":"Another: queue.waiting.title"}}`,
-	} {
-		if wb.ModelQueued(429, []byte(said)) {
-			t.Errorf("read as the queue: %s", said)
-		}
-	}
-	// a drawing's error names the host and status first
-	for drawn, want := range map[string]bool{
-		`copilot.tencent.com: 429 Too Many Requests: {"msg":"queue.waiting.title"}`:  true,
-		`copilot.tencent.com: 429 Too Many Requests: WorkBuddy: queue.waiting.title`: true,
-		`copilot.tencent.com: 429 Too Many Requests: too many requests`:              false,
-		`copilot.tencent.com: 400 Bad Request: queue.waiting.title`:                  false,
-	} {
-		if drawingQueued(wb, 429, errors.New(drawn)) != want {
-			t.Errorf("want %v: %s", want, drawn)
-		}
-	}
-	said := []byte(`{"msg":"queue.waiting.title"}`)
-	key := provider.Provider{ID: "workbuddy", Key: "k"}
-	other := provider.Provider{ID: "qoder", Account: &provider.Account{Agent: "qoder", User: "u1"}}
-	if wb.ModelQueued(503, said) || key.ModelQueued(429, said) || other.ModelQueued(429, said) {
-		t.Error("the words are the queue's outside a WorkBuddy account's 429 too")
-	}
-}
-
 // The accounts that wait in one queue: the model's, on the subscription.
 // One known to be on another plan is asked for itself.
 func TestWorkBuddySameQueue(t *testing.T) {
@@ -189,8 +124,6 @@ func TestWorkBuddySameQueue(t *testing.T) {
 
 // evaghw0088: one request asked 30 accounts four times over while the model
 // had a queue, and left each resting and noted as rate limited for hours.
-// One account asks, again 2, 4, 8 and 16 seconds after, and the agent is
-// told WorkBuddy's own 429; every account is as good as before.
 func TestWorkBuddyQueueAsksOneAccount(t *testing.T) {
 	for _, id := range []string{"workbuddy", "workbuddy-ai"} {
 		t.Run(id, func(t *testing.T) {
@@ -202,17 +135,15 @@ func TestWorkBuddyQueueAsksOneAccount(t *testing.T) {
 			if w.Code != 429 || !strings.Contains(w.Body.String(), "queue.waiting.title") {
 				t.Errorf("the agent was told %d: %s", w.Code, w.Body)
 			}
-			if len(keys) < 2 || len(keys) > 5 || len(slices.Compact(slices.Clone(keys))) != 1 {
-				t.Errorf("asked with %v; want one account's, again after each pause", keys)
+			if !slices.Equal(keys, []string{"k1"}) {
+				t.Errorf("asked with %v; want k1 once", keys)
 			}
 			route := lastRoute(s)
 			if len(route.Order) != 4 {
 				t.Fatalf("want a choice of four accounts, got %+v", route.Order)
 			}
-			for _, try := range route.Tries {
-				if try.Fail != failOther || try.Rest != nil && try.Rest.By != "off" {
-					t.Fatalf("a try counts against its account: %s, rest %+v", try.Fail, try.Rest)
-				}
+			if len(route.Tries) != 1 || route.Tries[0].Status != 429 || route.Tries[0].Rest != nil {
+				t.Fatalf("tries: %+v", route.Tries)
 			}
 			restsNobody(t, id)
 			// the queue gone, the next request is answered by the first
@@ -227,10 +158,7 @@ func TestWorkBuddyQueueAsksOneAccount(t *testing.T) {
 	}
 }
 
-// An account's own limit, a 429 too, rests it and is noted as before, and
-// the next account is asked, whether that one answers or has the queue: the
-// queue alone is waited for, and the limited account isn't asked again.
-func TestWorkBuddyLimitStillRestsItsAccount(t *testing.T) {
+func TestWorkBuddyFrequencyLimitsStayOnSelectedAccount(t *testing.T) {
 	back := time.Now().Add(3 * time.Hour).In(time.FixedZone("", 8*3600)).Format("2006-01-02 15:04:05")
 	for _, id := range []string{"workbuddy", "workbuddy-ai"} {
 		for name, said := range map[string]string{
@@ -249,45 +177,45 @@ func TestWorkBuddyLimitStillRestsItsAccount(t *testing.T) {
 				up.mu.Lock()
 				up.limited = map[string]string{first: said}
 				up.mu.Unlock()
-				if w := askWB(s, id+"/fake-1"); w.Code != 200 {
-					t.Fatalf("the next account didn't answer: %d %s", w.Code, w.Body)
-				}
-				if keys := slices.Compact(up.asked()); len(keys) != 2 || keys[0] != first {
-					t.Errorf("asked with %v; want %s's, then one other's", keys, first)
-				}
-				limited := func() {
-					t.Helper()
-					if rs, ns := RestsUnder(id), LimitNoticesUnder(id); len(rs) != 1 || rs[0].Status != 429 || rs[0].Why == failOther || len(ns) != 1 {
-						t.Errorf("want one account resting for its limit: rests %+v, notices %+v", rs, ns)
+				for range 2 {
+					w := askWB(s, id+"/fake-1")
+					checkReply(t, w.Code, w.Body.String(), 429, said)
+					if keys := up.asked(); !slices.Equal(keys, []string{first}) {
+						t.Fatalf("asked with %v, want %s once", keys, first)
 					}
+					restsNobody(t, id)
 				}
-				limited()
-				// now the model has a queue: the limited account rests on, one
-				// other waits
 				up.mu.Lock()
 				up.free = nil
+				up.limited = nil
 				up.mu.Unlock()
-				if w := askWB(s, id+"/fake-1"); w.Code != 429 || !strings.Contains(w.Body.String(), "queue.waiting.title") {
-					t.Errorf("the agent was told %d: %s", w.Code, w.Body)
+				w := askWB(s, id+"/fake-1")
+				checkReply(t, w.Code, w.Body.String(), 429, "queue.waiting.title")
+				if keys := up.asked(); !slices.Equal(keys, []string{first}) {
+					t.Errorf("queue: %v", keys)
 				}
-				if keys := up.asked(); slices.Contains(keys, first) || len(slices.Compact(slices.Clone(keys))) != 1 {
-					t.Errorf("asked with %v; want one account's, not %s's", keys, first)
-				}
-				limited()
+				restsNobody(t, id)
 			})
 		}
 	}
 }
 
-// A queue that ends within the pauses is waited out: the agent has its
-// answer from the account that waited.
-func TestWorkBuddyQueueWaitedOut(t *testing.T) {
+func TestWorkBuddyQueueLeavesFurtherCallsToClient(t *testing.T) {
 	up := &wbQueue{open: 3}
 	wbPool(t, "workbuddy", up)
-	w := askWB(New(), "workbuddy/fake-1")
-	keys := up.asked()
-	if w.Code != 200 || len(keys) != 3 || keys[0] != keys[1] || keys[1] != keys[2] || !strings.Contains(w.Body.String(), "from "+keys[0]) {
-		t.Errorf("%d %s, asked with %v", w.Code, w.Body, keys)
+	s := New()
+	for turn := 1; turn <= 3; turn++ {
+		w := askWB(s, "workbuddy/fake-1")
+		if turn < 3 {
+			checkReply(t, w.Code, w.Body.String(), 429, "queue.waiting.title")
+		} else {
+			checkReply(t, w.Code, w.Body.String(), 200, "from k1")
+		}
+		up.mu.Lock()
+		if len(up.keys) != turn || up.keys[turn-1] != "k1" {
+			t.Errorf("turn %d: %v", turn, up.keys)
+		}
+		up.mu.Unlock()
 	}
 	restsNobody(t, "workbuddy")
 }
@@ -309,9 +237,7 @@ func TestWorkBuddyQueueGoesToTheNextMember(t *testing.T) {
 	restsNobody(t, "workbuddy")
 }
 
-// An account on another plan is asked before the pool is given up on, one
-// for each plan.
-func TestWorkBuddyQueueAsksAnotherPlan(t *testing.T) {
+func TestWorkBuddyQueueDoesNotChangePlan(t *testing.T) {
 	up := &wbQueue{}
 	wbPool(t, "workbuddy", up)
 	path := filepath.Join(filepath.Dir(provider.Path()), "logins.json")
@@ -337,15 +263,16 @@ func TestWorkBuddyQueueAsksAnotherPlan(t *testing.T) {
 	s := New()
 	w := askWB(s, "workbuddy/fake-1")
 	keys := up.asked()
-	if distinct := len(slices.Compact(slices.Sorted(slices.Values(keys)))); w.Code != 429 || distinct != 2 || keys[0] == keys[1] {
-		t.Fatalf("%d %s, asked with %v; want one account of each plan", w.Code, w.Body, keys)
+	checkReply(t, w.Code, w.Body.String(), 429, "queue.waiting.title")
+	if !slices.Equal(keys, []string{"k1"}) {
+		t.Fatalf("asked with %v", keys)
 	}
-	// the other plan's isn't told to wait: it answers in the first round
 	up.mu.Lock()
-	up.free = []string{keys[1]}
+	up.free = []string{"k4"}
 	up.mu.Unlock()
 	w = askWB(s, "workbuddy/fake-1")
-	if again := up.asked(); w.Code != 200 || !strings.Contains(w.Body.String(), "from "+keys[1]) || !slices.Equal(again, keys[:2]) {
+	checkReply(t, w.Code, w.Body.String(), 429, "queue.waiting.title")
+	if again := up.asked(); !slices.Equal(again, keys) {
 		t.Errorf("%d %s, asked with %v", w.Code, w.Body, again)
 	}
 	restsNobody(t, "workbuddy")

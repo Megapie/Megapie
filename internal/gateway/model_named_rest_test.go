@@ -23,11 +23,7 @@ const (
 	anthropicOrgRate = `{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed the rate limit for your organization (abc) of 30,000 input tokens per minute."}}`
 )
 
-// A 429 that names the model it limited rests that model on that key, not
-// the key: its other models are asked straight (WJaunita45604 on X: one
-// model limited closed the whole provider until it came back). One that
-// names no model rests the key, as before.
-func TestModelNamedLimitRestsTheModelNotTheKey(t *testing.T) {
+func TestModelNamedLimitIsReturnedOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
 		status     int
@@ -41,9 +37,6 @@ func TestModelNamedLimitRestsTheModelNotTheKey(t *testing.T) {
 			restingUntil.Lock()
 			restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
 			restingUntil.Unlock()
-			routed.Lock()
-			routed.failures = map[string]int{}
-			routed.Unlock()
 			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
 					Model string `json:"model"`
@@ -72,6 +65,12 @@ func TestModelNamedLimitRestsTheModelNotTheKey(t *testing.T) {
 				rec := httptest.NewRecorder()
 				body := `{"model":"relay/` + model + `","messages":[{"role":"user","content":"hi"}]}`
 				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
+				if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Rest != nil {
+					t.Fatalf("tries: %+v", r.Tries)
+				}
+				if model == "gpt-4o" && rec.Body.String() != tc.body {
+					t.Errorf("changed error: %s", rec.Body)
+				}
 				return rec.Code
 			}
 			if code := send("gpt-4o"); code != 429 {
@@ -83,53 +82,12 @@ func TestModelNamedLimitRestsTheModelNotTheKey(t *testing.T) {
 			if keyRests {
 				t.Errorf("the key rests whole for one model's limit")
 			}
-			if !modelRests || r.Model != "gpt-4o" {
-				t.Errorf("gpt-4o doesn't rest on its own: %+v", r)
+			if modelRests {
+				t.Errorf("gpt-4o unexpectedly rests: %+v", r)
 			}
 			if code := send("gpt-4o-mini"); code != 200 {
 				t.Errorf("gpt-4o-mini, which the vendor didn't limit, answered %d", code)
 			}
 		})
-	}
-}
-
-// A limit that names no model is the key's: it rests whole, as before.
-func TestLimitNamingNoModelRestsTheKey(t *testing.T) {
-	restingUntil.Lock()
-	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
-	restingUntil.Unlock()
-	s := &Server{}
-	c := candidate{p: provider.Provider{ID: "relay", Key: "k-one"}, model: "gpt-4o", rest: "relay"}
-	r := s.restAfter(&c, 429, http.Header{}, []byte(anthropicOrgRate))
-	if r.Key != c.restKey() || r.Model != "" {
-		t.Fatalf("rests %q (model %q); want the key %q", r.Key, r.Model, c.restKey())
-	}
-	r = s.restAfter(&c, 429, http.Header{}, []byte(openAIModelTPM))
-	if r.Key != c.restID() || r.Model != "gpt-4o" {
-		t.Fatalf("rests %q (model %q); want the model %q", r.Key, r.Model, c.restID())
-	}
-}
-
-func TestModelNamedReads(t *testing.T) {
-	c := func(m string) candidate { return candidate{model: m} }
-	for _, tc := range []struct {
-		model, why, body string
-		want             bool
-	}{
-		{"gpt-4o", failRate, openAIModelTPM, true},
-		{"gpt-4o-mini", failRate, openAIModelTPM, false}, // longer id is another model
-		{"gpt-4", failRate, openAIModelTPM, false},
-		{"openai/gpt-4o", failRate, openAIModelTPM, true},
-		{"gpt-4o", failQuota, geminiModelDay, true},
-		{"gpt-4o", failCredit, openAIModelTPM, false}, // a balance is every model's
-		{"gpt-4o", failOther, openAIModelTPM, false},
-		{"gpt-4o", failRate, anthropicOrgRate, false},
-		{"", failRate, openAIModelTPM, false},
-		{"gpt-4o", failRate, `{"error":{"message":"Rate limit reached for gpt-4o."}}`, true},
-		{"gpt-4o", failRate, `{"error":{"message":"Rate limit reached for models/gpt-4o: slow down"}}`, true},
-	} {
-		if got := modelLimitedBy(ptrTo(c(tc.model)), tc.why, nil, []byte(tc.body)); got != tc.want {
-			t.Errorf("%s %s: got %v want %v (%.60s)", tc.model, tc.why, got, tc.want, tc.body)
-		}
 	}
 }

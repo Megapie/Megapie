@@ -42,11 +42,11 @@ func TestMonthlyResetCountsFromItsOwnDay(t *testing.T) {
 	who := access.Identity{KeyID: k.ID, KeyName: k.Name, Limit: k.Limit, More: k.More}
 	// before the reset: last month's, whatever the calendar month says
 	Append(usage.Record{Time: rs.Add(-time.Minute), Provider: "p", Model: "m", Input: 1000, Status: 200, CallerKeyID: k.ID})
-	if _, _, r := Reserve(who, -1, "", now); r != nil {
+	if _, _, r := Reserve(who, -1, 0, "", now); r != nil {
 		t.Fatalf("a call before the month's own reset still counts: %v", r)
 	}
 	Append(usage.Record{Time: rs.Add(time.Second), Provider: "p", Model: "m", Input: 1000, Status: 200, CallerKeyID: k.ID})
-	_, _, r := Reserve(who, -1, "", now)
+	_, _, r := Reserve(who, -1, 0, "", now)
 	if r == nil {
 		t.Fatal("a call after the month's own reset doesn't count")
 	}

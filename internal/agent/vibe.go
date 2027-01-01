@@ -148,7 +148,7 @@ func vibeWant(was []vibeModel) []vibeModel {
 	for _, m := range sharedModels(vibeID) {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = unknownWindow(vibeContext)
+			ctx = vibeContext
 		}
 		e := vibeModel{Name: m.ID, Provider: magpieID, Alias: vibeAlias(m.ID), MaxContext: ctx, ThinkingLevels: []string{"off"}}
 		var levels []string

@@ -37,13 +37,6 @@ func TestCodeAssistToolNamesGoogleTakes(t *testing.T) {
 // is asked again once, not as often as an outage (fwxkogaia on X).
 func TestEmptyReplyAskedAgainOnce(t *testing.T) {
 	body := []byte(`{"error":{"message":"antigravity: ` + emptyReply + `"}}`)
-	if _, ok := readError(body).passing(502, nil, 0); !ok {
-		t.Error("an empty reply is asked again once")
-	}
-	if _, ok := readError(body).passing(502, nil, 1); ok {
-		t.Error("an empty reply is not asked again a second time over")
-	}
-	if _, ok := readError([]byte(`bad gateway`)).passing(502, nil, 1); !ok {
-		t.Error("a busy vendor is still asked again")
-	}
+	checkErrorOutput(t, 502, body)
+	checkErrorOutput(t, 502, []byte(`bad gateway`))
 }

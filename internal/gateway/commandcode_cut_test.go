@@ -89,10 +89,9 @@ func TestAnotherChatStreamWithoutAFinishReasonStaysAsItCame(t *testing.T) {
 	}
 }
 
-// Nothing said yet, and the stream ends with no finish_reason: the try
-// fails while the stream is still held, and the group's next member
-// answers (esp32gallery on #2471).
-func TestCommandCodeTaillessFailsOver(t *testing.T) {
+// Nothing said yet, and the stream ends with no finish_reason: the failure
+// goes to the client, and the next member is not asked.
+func TestCommandCodeTaillessGoesToTheClient(t *testing.T) {
 	fresh(t)
 	lead := sse(`data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant"}}]}`)
 	b := &scripted{replies: []reply{{200, "text/event-stream",
@@ -105,20 +104,18 @@ func TestCommandCodeTaillessFailsOver(t *testing.T) {
 		Models: []string{"m"}, Chat: "https://api.commandcode.ai/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"cc/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "cc/m", "b/m")
 	s := New()
 	s.client = &http.Client{Transport: ccStream{frames: lead, next: http.DefaultTransport}}
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
-		strings.NewReader(`{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+		strings.NewReader(`{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 	code, body := rec.Code, rec.Body.String()
-	if code != 200 || !strings.Contains(body, "from b") || strings.Contains(body, "half said") {
+	if code != 200 || !strings.Contains(body, "ended before it was complete") || strings.Contains(body, "from b") || b.n != 0 {
 		t.Fatalf("%d %s %+v", code, body, s.trace.routes[len(s.trace.routes)-1])
 	}
 	r := s.trace.routes[len(s.trace.routes)-1]
-	if len(r.Tries) != 2 || r.Tries[0].Status != 502 ||
+	if len(r.Tries) != 1 || r.Tries[0].Status != 200 ||
 		!strings.Contains(r.Tries[0].Error, "ended before it was complete") {
 		t.Fatalf("tries: %+v", r.Tries)
 	}

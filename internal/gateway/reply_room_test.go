@@ -56,14 +56,7 @@ func (d *deepseekWindow) took() []int64 {
 	return out
 }
 
-// A client asking DeepSeek for its whole 384K reply on a conversation of
-// 706,784 tokens is refused by DeepSeek as too long, since its 1M window
-// counts the reply asked for: since #2355 passed max_completion_tokens on
-// as max_tokens, every such turn at the official DeepSeek member of a
-// group failed as "too long for its model" (molvqingtai on Discord). It
-// is asked again for the reply the window has left, and answers. Room
-// too small to be worth a reply still reaches the agent as the overflow.
-func TestDeepSeekReplyFitsTheWindowLeft(t *testing.T) {
+func TestDeepSeekOverflowKeepsRequestedReplyLimit(t *testing.T) {
 	fresh(t)
 	d := &deepseekWindow{window: 1000000, prompt: 706784}
 	up := httptest.NewServer(d)
@@ -83,21 +76,22 @@ func TestDeepSeekReplyFitsTheWindowLeft(t *testing.T) {
 	msgs := `"messages":[{"role":"user","content":"hi"}]`
 	for _, c := range []struct {
 		path, body string
-		want       []int64
+		want       int64
+		status     int
 	}{
 		// DSH's pi-ai, OpenAI's field (#2355)
-		{"/v1/chat/completions", `{"model":"deepseek/deepseek-flash","stream":true,"max_completion_tokens":393216,` + msgs + `}`, []int64{393216, 293216}},
-		{"/v1/chat/completions", `{"model":"deepseek/deepseek-flash","stream":true,"max_tokens":393216,` + msgs + `}`, []int64{393216, 293216}},
+		{"/v1/chat/completions", `{"model":"deepseek/deepseek-flash","stream":true,"max_completion_tokens":393216,` + msgs + `}`, 393216, 400},
+		{"/v1/chat/completions", `{"model":"deepseek/deepseek-flash","stream":true,"max_tokens":393216,` + msgs + `}`, 393216, 400},
 		// a Responses client, translated to DeepSeek's chat API
-		{"/v1/responses", `{"model":"deepseek/deepseek-flash","stream":true,"max_output_tokens":393216,"input":"hi"}`, []int64{393216, 293216}},
+		{"/v1/responses", `{"model":"deepseek/deepseek-flash","stream":true,"max_output_tokens":393216,"input":"hi"}`, 393216, 400},
 		// one that fits is asked once
-		{"/v1/chat/completions", `{"model":"deepseek/deepseek-flash","stream":true,"max_tokens":32000,` + msgs + `}`, []int64{32000}},
+		{"/v1/chat/completions", `{"model":"deepseek/deepseek-flash","stream":true,"max_tokens":32000,` + msgs + `}`, 32000, 200},
 	} {
 		code, reply := post(t, c.path, c.body)
-		if code != 200 {
+		if code != c.status || code == 400 && !strings.Contains(reply, "maximum context length") {
 			t.Fatalf("%s: HTTP %d: %s", c.body, code, reply)
 		}
-		if got := d.took(); fmt.Sprint(got) != fmt.Sprint(c.want) {
+		if got := d.took(); len(got) != 1 || got[0] != c.want {
 			t.Fatalf("%s: DeepSeek was asked max_tokens %v, want %v", c.body, got, c.want)
 		}
 	}
@@ -135,14 +129,7 @@ func TestReplyLeft(t *testing.T) {
 	}
 }
 
-// Claude Code and Codex reach an endpoint speaking Anthropic's API (as
-// DeepSeek's /anthropic does) with a reply limit of their own (Claude
-// Code's 64000) or the model's whole (Codex names none, so magpie asks
-// the model's, #1792). Told a 1M window, they compact only near it, and
-// a turn whose prompt and reply together pass it was refused, so Codex
-// stopped with "ran out of room in the model's context window" (da34,
-// Jeremy.Zhou on Discord). Each is asked again for what the window left.
-func TestAnthropicReplyFitsTheWindowLeft(t *testing.T) {
+func TestAnthropicOverflowDoesNotReduceMaxTokens(t *testing.T) {
 	fresh(t)
 	const window, prompt = 1000000, 970000
 	var mu sync.Mutex
@@ -184,13 +171,13 @@ func TestAnthropicReplyFitsTheWindowLeft(t *testing.T) {
 		name, path, body string
 		want             string
 	}{
-		{"Claude Code", "/v1/messages", `{"model":"a/m","max_tokens":64000,"messages":[{"role":"user","content":"hi"}]}`, "[64000 30000]"},
-		{"Codex", "/v1/responses", `{"model":"a/m","input":"hi"}`, "[393216 30000]"},
+		{"Claude Code", "/v1/messages", `{"model":"a/m","max_tokens":64000,"messages":[{"role":"user","content":"hi"}]}`, "[64000]"},
+		{"Codex", "/v1/responses", `{"model":"a/m","input":"hi"}`, "[393216]"},
 	} {
 		mu.Lock()
 		asked = nil
 		mu.Unlock()
-		if code, raw := postJSON(t, s, c.path, c.body); code != 200 {
+		if code, raw := postJSON(t, s, c.path, c.body); code != 400 || !strings.Contains(raw, "exceed context limit") {
 			t.Fatalf("%s: %d %s", c.name, code, raw)
 		}
 		mu.Lock()

@@ -196,7 +196,7 @@ func TestPieceOfReadsPlainPieces(t *testing.T) {
 	d := &responsesDecoder{}
 	for name, dec := range map[string]func(string, func(Event)) error{
 		"decoded":    d.decode,
-		"translated": carryReasoning(signersNoted((&responsesDecoder{}).decode, "one"), provider.Anthropic, provider.Responses, "one"),
+		"translated": carryReasoning(signersNoted((&responsesDecoder{}).decode, "one"), provider.Anthropic, provider.Responses),
 	} {
 		dec(data, emit)
 		if n := testing.AllocsPerRun(200, func() { dec(data, emit) }); n > 0 {
@@ -400,7 +400,7 @@ func TestTextEndsTheCallBeforeIt(t *testing.T) {
 // TestCarriedEventsGoWhereTheyAreAsked: each event is emitted to the
 // function its own decode was given.
 func TestCarriedEventsGoWhereTheyAreAsked(t *testing.T) {
-	dec := carryReasoning((&responsesDecoder{}).decode, provider.Anthropic, provider.Responses, "")
+	dec := carryReasoning((&responsesDecoder{}).decode, provider.Anthropic, provider.Responses)
 	for i := range 2 {
 		n := 0
 		if err := dec(`{"type":"response.output_text.delta","item_id":"m","output_index":0,"delta":"a"}`, func(Event) { n++ }); err != nil || n != 1 {

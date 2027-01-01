@@ -87,15 +87,6 @@ func askQuietClaude(t *testing.T) (string, time.Duration, time.Duration) {
 	return b.String(), gap, time.Since(began)
 }
 
-// Wing8Aqua on X: pi asked Claude Fable 5.2 through magpie and gave up
-// with "stream idle timeout after 300000ms". A relayed Claude stream, held
-// before its headers or quiet after message_start, was kept alive with
-// comments for keepaliveLongest (5 minutes) after the vendor was last
-// heard, then left with nothing, and pi's 300s idle timeout ended it at
-// ~10 minutes with no word of why. It is kept alive as long as a
-// translated stream is (translatedQuietLongest): here the old 5 minutes
-// is 100ms, the vendor is quiet for 1.5s, and the client, whose idle
-// timeout stands for pi's, must never go 500ms without a byte.
 func TestQuietClaudeStreamKeptAlivePastFiveMinutes(t *testing.T) {
 	for _, c := range []struct {
 		name   string
@@ -117,7 +108,10 @@ func TestQuietClaudeStreamKeptAlivePastFiveMinutes(t *testing.T) {
 			if !strings.Contains(body, "answered") || !strings.Contains(body, "message_stop") {
 				t.Fatalf("the reply didn't come whole:\n%s", body)
 			}
-			if gap >= 500*time.Millisecond {
+			if c.noHead && (gap < 1500*time.Millisecond || strings.HasPrefix(body, ": keepalive")) {
+				t.Fatalf("reply began before the upstream headers: %v %s", gap, body)
+			}
+			if !c.noHead && gap >= 500*time.Millisecond {
 				t.Fatalf("the client heard nothing for %v while the vendor was quiet (an idle timeout of 500ms ends it):\n%s", gap, body)
 			}
 			if n := asked.Load(); n != 1 {
@@ -132,38 +126,27 @@ func TestQuietClaudeStreamKeptAlivePastFiveMinutes(t *testing.T) {
 // naming the provider: before, the comments stopped and the client met
 // only its own idle timeout. Nobody is asked again after so long a wait.
 func TestQuietClaudeStreamStuckEndsWithAnError(t *testing.T) {
-	for _, c := range []struct {
-		name   string
-		head   string
-		noHead bool
-	}{
-		{"quiet after message_start", stuckStart, false},
-		{"quiet before its headers", "", true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			fresh(t)
-			quietFast(t)
-			keepaliveLongest = 100 * time.Millisecond
-			was := translatedQuietLongest
-			translatedQuietLongest = 400 * time.Millisecond
-			t.Cleanup(func() { translatedQuietLongest = was })
-			asked := quietClaude(t, c.head, c.noHead, 5*time.Second)
-			body, gap, took := askQuietClaude(t)
-			if !strings.Contains(body, "event: error") || !strings.Contains(body, "Relay sent nothing for") {
-				t.Fatalf("no error told the client of the stuck vendor:\n%s", body)
-			}
-			if strings.Contains(body, "answered") {
-				t.Fatalf("the reply went on after its error:\n%s", body)
-			}
-			if took >= 4*time.Second {
-				t.Fatalf("the stream ended after %v, with the vendor's own end at 5s: it wasn't let go", took)
-			}
-			if gap >= 300*time.Millisecond {
-				t.Fatalf("the client heard nothing for %v before the error:\n%s", gap, body)
-			}
-			if n := asked.Load(); n != 1 {
-				t.Fatalf("the vendor was asked %d times, want 1", n)
-			}
-		})
+	fresh(t)
+	quietFast(t)
+	keepaliveLongest = 100 * time.Millisecond
+	was := translatedQuietLongest
+	translatedQuietLongest = 400 * time.Millisecond
+	t.Cleanup(func() { translatedQuietLongest = was })
+	asked := quietClaude(t, stuckStart, false, 5*time.Second)
+	body, gap, took := askQuietClaude(t)
+	if !strings.Contains(body, "event: error") || !strings.Contains(body, "Relay sent nothing for") {
+		t.Fatalf("no error told the client of the stuck vendor:\n%s", body)
+	}
+	if strings.Contains(body, "answered") {
+		t.Fatalf("the reply went on after its error:\n%s", body)
+	}
+	if took >= 4*time.Second {
+		t.Fatalf("the stream ended after %v, with the vendor's own end at 5s: it wasn't let go", took)
+	}
+	if gap >= 300*time.Millisecond {
+		t.Fatalf("the client heard nothing for %v before the error:\n%s", gap, body)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Fatalf("the vendor was asked %d times, want 1", n)
 	}
 }

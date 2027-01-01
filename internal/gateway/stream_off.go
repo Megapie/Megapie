@@ -73,12 +73,17 @@ func streamedWhole(to provider.Protocol, res *http.Response) *http.Response {
 	}
 	b, err := io.ReadAll(res.Body)
 	res.Body.Close()
-	if err != nil {
-		// what was read, and the failure, as the reader would have met it
+	t := bytes.TrimLeft(b, " \t\r\n")
+	if err := wholeCut(t, err); err != nil {
+		// a stream cut where the reply was: at the events it came as, or
+		// before its first where it came as half a body
+		if !eventsStart(t) {
+			b = nil
+		}
 		res.Body = io.NopCloser(io.MultiReader(bytes.NewReader(b), errReader{err}))
+		res.Header.Set("Content-Type", "text/event-stream")
 		return res
 	}
-	t := bytes.TrimLeft(b, " \t\r\n")
 	var events []wholeEvent
 	if !eventsStart(t) {
 		if to == provider.Gemini {

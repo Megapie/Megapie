@@ -1,31 +1,23 @@
 package gateway
 
 import (
-	"bufio"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A group's first member, its stream held while its vendor said nothing,
-// had the agent kept alive (keepAlive: the stream's 200 and comments);
-// then the vendor, ignoring stream:true, answered 200 with its reply whole.
-// The reply is no failure, so it was released as one would be: as the
-// stream's error, "OK: {…the reply…}", a billed answer the agent never got.
-// It now goes to the agent as the stream it asked for, every protocol a
-// keepalive goes to (Gemini gets none).
-func TestQuietWholeReplyStreamed(t *testing.T) {
+func TestSlowWholeReplyStaysWhole(t *testing.T) {
 	const (
-		think = "The user wants the weather."
-		text  = "Checking."
-		args  = `{"city":"Paris"}`
+		think   = "The user wants the weather."
+		text    = "Checking."
+		example = text + "\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"
+		args    = `{"city":"Paris"}`
 	)
 	tools := map[provider.Protocol]string{
 		provider.Chat:      `"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]`,
@@ -40,10 +32,8 @@ func TestQuietWholeReplyStreamed(t *testing.T) {
 	}{
 		{"chat", "application/json", `{"id":"chatcmpl-9f2","object":"chat.completion","created":1791370000,"model":"m","system_fingerprint":"fp_1","choices":[{"index":0,"message":{"role":"assistant","content":"` + text + `","reasoning_content":"` + think + `","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},"logprobs":null,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21}}`,
 			provider.Chat, "think:" + think + "|text:" + text + "|tool:get_weather " + args + "|stop:tool", 0},
-		// a call the model wrote into its text, made the call it is as a
-		// stream's would be (#1845)
-		{"chat with a call in its text", "application/json", `{"id":"chatcmpl-9f4","object":"chat.completion","created":1791370000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"` + text + `\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"get_weather\">\n<｜DSML｜parameter name=\"city\" string=\"true\">Paris</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21}}`,
-			provider.Chat, "text:" + text + "\n|tool:get_weather " + args + "|stop:tool", 0},
+		{"chat with a call in its text", "application/json", `{"id":"chatcmpl-9f4","object":"chat.completion","created":1791370000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":` + string(mustJSON(example)) + `},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":9,"total_tokens":21}}`,
+			provider.Chat, "text:" + example + "|stop:stop", 0},
 		// a reply that isn't streamed, whatever its type says
 		{"chat as text/plain", "text/plain; charset=utf-8", `{"id":"chatcmpl-9f3","object":"chat.completion","created":1791370000,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"` + text + `"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}`,
 			provider.Chat, "text:" + text + "|stop:stop", 0},
@@ -51,9 +41,7 @@ func TestQuietWholeReplyStreamed(t *testing.T) {
 			provider.Responses, "think:" + think + "|text:" + text + "|tool:get_weather " + args + "|stop:tool", 0},
 		{"anthropic", "application/json", `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"thinking","thinking":"` + think + `","signature":"EqQBCkYIBxgC"},{"type":"text","text":"` + text + `"},{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{"city":"Paris"}}],"stop_reason":"tool_use","stop_sequence":null,"usage":{"input_tokens":12,"output_tokens":9}}`,
 			provider.Anthropic, "think:" + think + "|sig:EqQBCkYIBxgC|text:" + text + "|tool:get_weather " + args + "|stop:tool", 0},
-		// a 200 that is no reply of the protocol's failed, as a translated
-		// reply that didn't stream does: the next member answers
-		{"not a reply", "application/json", `{"status":"queued","task":"t1"}`, provider.Chat, "text:from b|stop:stop", 1},
+		{"not a reply", "application/json", `{"status":"queued","task":"t1"}`, provider.Chat, "", 0},
 		// a stream under a type that doesn't say so goes through as it
 		// comes, as it did before whole replies were held for the agent
 		{"a stream as octet-stream", "application/octet-stream", chatChunk(`{"role":"assistant","content":"from a"}`, "null") + chatChunk(`{}`, `"stop"`) + "data: [DONE]\n\n", provider.Chat, "text:from a|stop:stop", 0},
@@ -61,17 +49,9 @@ func TestQuietWholeReplyStreamed(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			fresh(t)
 			quietFast(t)
-			heard := make(chan struct{})
-			var timedOut atomic.Bool
 			a := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.ReadAll(r.Body)
-				select {
-				case <-heard: // the agent was kept alive meanwhile
-				case <-time.After(3 * time.Second):
-					timedOut.Store(true)
-				case <-r.Context().Done():
-					return
-				}
+				time.Sleep(5 * watchEvery)
 				w.Header().Set("Content-Type", c.ctype)
 				io.WriteString(w, c.whole)
 			}))
@@ -93,35 +73,46 @@ func TestQuietWholeReplyStreamed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			refusalGroup(t, "a/m", "b/m")
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			ask := map[provider.Protocol]struct{ path, body string }{
-				provider.Chat:      {"/v1/chat/completions", `{"model":"G","stream":true,"messages":[{"role":"user","content":"weather in Paris?"}],` + tools[provider.Chat] + `}`},
-				provider.Responses: {"/v1/responses", `{"model":"G","stream":true,"input":"weather in Paris?",` + tools[provider.Responses] + `}`},
-				provider.Anthropic: {"/v1/messages", `{"model":"G","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"weather in Paris?"}],` + tools[provider.Anthropic] + `}`},
+				provider.Chat:      {"/v1/chat/completions", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"weather in Paris?"}],` + tools[provider.Chat] + `}`},
+				provider.Responses: {"/v1/responses", `{"model":"auto/m","stream":true,"input":"weather in Paris?",` + tools[provider.Responses] + `}`},
+				provider.Anthropic: {"/v1/messages", `{"model":"auto/m","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"weather in Paris?"}],` + tools[provider.Anthropic] + `}`},
 			}[c.proto]
-			gw := httptest.NewServer(New().Handler())
+			s := New()
+			gw := httptest.NewServer(s.Handler())
 			t.Cleanup(gw.Close)
 			resp, err := http.Post(gw.URL+ask.path, "application/json", strings.NewReader(ask.body))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer resp.Body.Close()
-			var once sync.Once
-			var body strings.Builder
-			rd := bufio.NewReader(resp.Body)
-			for {
-				line, err := rd.ReadString('\n')
-				body.WriteString(line)
-				if strings.HasPrefix(line, ": keepalive") {
-					once.Do(func() { close(heard) })
-				}
-				if err != nil {
-					break
-				}
+			raw, err := io.ReadAll(resp.Body)
+			wantType := strings.Split(c.ctype, ";")[0]
+			if c.ctype == "application/octet-stream" {
+				wantType = "text/event-stream"
 			}
-			got := body.String()
-			if timedOut.Load() || resp.StatusCode != 200 || !strings.HasPrefix(got, ": keepalive") || b.n != c.bAsked {
-				t.Fatalf("timed out %v, b asked %d times: %d %q", timedOut.Load(), b.n, resp.StatusCode, got)
+			if err != nil || resp.StatusCode != 200 || b.n != c.bAsked || strings.HasPrefix(string(raw), ": keepalive") || !strings.HasPrefix(resp.Header.Get("Content-Type"), wantType) {
+				t.Fatalf("b asked %d times: %v %d %v %q", b.n, err, resp.StatusCode, resp.Header, raw)
+			}
+			if c.name == "not a reply" {
+				if string(raw) != c.whole || len(lastRoute(s).Tries) != 1 {
+					t.Fatalf("unexpected reply: %s", raw)
+				}
+				return
+			}
+			got := string(raw)
+			if !eventsStart(raw) {
+				if !json.Valid(raw) {
+					t.Fatalf("invalid JSON: %q", raw)
+				}
+				res := streamedWhole(c.proto, &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(got))})
+				defer res.Body.Close()
+				wire, err := io.ReadAll(res.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = string(wire)
 			}
 			if said := saidIn(c.proto, got); said != c.said || strings.Contains(got, "OK: ") {
 				t.Fatalf("the agent's stream says %q, want %q:\n%s", said, c.said, got)
@@ -175,11 +166,7 @@ func chatChunk(delta, finish string) string {
 	return `data: {"id":"c1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":` + delta + `,"finish_reason":` + finish + `}]}` + "\n\n"
 }
 
-// The last member left answers a 200 that is no reply of the protocol's
-// after an earlier member's stream had the agent kept alive: the agent is
-// told it didn't stream, as the stream's error, and the request is logged
-// as that failure, not as a 200 answered.
-func TestQuietNotAReplyLastFails(t *testing.T) {
+func TestQuietErrorEndsTheFirstMembersStream(t *testing.T) {
 	fresh(t)
 	quietFast(t)
 	heard := make(chan struct{})
@@ -191,18 +178,36 @@ func TestQuietNotAReplyLastFails(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "b", Name: "B", Key: "k", Models: []string{"gpt-test"}, Chat: up.URL + "/v1"}); err != nil {
 		t.Fatal(err)
 	}
-	refusalGroup(t, "a/gpt-test", "b/gpt-test")
+	orderedTestGroup(t, "gpt-test", "a/gpt-test", "b/gpt-test")
 	s := New()
-	code, body, _ := askChat(t, s, "G", heard)
-	if code != 200 || !strings.HasPrefix(body, ": keepalive") || b.n == 0 || strings.Contains(body, "OK: ") {
+	code, body, _ := askChat(t, s, "auto/gpt-test", heard)
+	if code != 200 || !strings.Contains(body, ": keepalive") || b.n != 0 || strings.Contains(body, "OK: ") {
 		t.Fatalf("%d %q (b %d)", code, body, b.n)
 	}
-	if said := saidIn(provider.Chat, body); !strings.HasPrefix(said, "error:b did not stream: ") {
+	if said := saidIn(provider.Chat, body); !strings.Contains(said, "overloaded") || !strings.Contains(said, "error:") {
 		t.Fatalf("the agent's stream says %q:\n%s", said, body)
 	}
-	if calls := s.Recent(); len(calls) == 0 || calls[0].Status != http.StatusBadGateway || !strings.Contains(calls[0].Error, "did not stream") {
+	if calls := s.Recent(); len(calls) != 1 || calls[0].Status != 529 || !strings.Contains(calls[0].Error, "overloaded") || len(lastRoute(s).Tries) != 1 {
 		t.Fatalf("logged as %+v", calls)
 	}
+}
+
+func readStreamOffReply(t *testing.T, proto provider.Protocol, whole string) string {
+	t.Helper()
+	res := streamedWhole(proto, &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(whole)),
+	})
+	defer res.Body.Close()
+	if got := res.Header.Get("Content-Type"); got != "text/event-stream" {
+		t.Fatalf("content type %q, want a stream", got)
+	}
+	b, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // What a client reads off a stream that it can't off the whole reply
@@ -210,12 +215,9 @@ func TestQuietNotAReplyLastFails(t *testing.T) {
 // or not, over message_start's; and a Responses item with no id can be
 // named by no event of its own, which openai-node refuses.
 func TestWholeAsStreamClientReads(t *testing.T) {
-	rec := httptest.NewRecorder()
-	if !wholeAsStream(rec, provider.Anthropic, []byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"Partial."}],"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"x"},"usage":{"input_tokens":3,"output_tokens":2}}`)) {
-		t.Fatal("not streamed")
-	}
+	stream := readStreamOffReply(t, provider.Anthropic, `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"Partial."}],"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":"cyber","explanation":"x"},"usage":{"input_tokens":3,"output_tokens":2}}`)
 	var delta map[string]any
-	for _, ev := range events(rec.Body.String()) {
+	for _, ev := range events(stream) {
 		if ev["type"] == "message_delta" {
 			delta, _ = ev["delta"].(map[string]any)
 		}
@@ -223,11 +225,8 @@ func TestWholeAsStreamClientReads(t *testing.T) {
 	if d, _ := delta["stop_details"].(map[string]any); d["category"] != "cyber" {
 		t.Fatalf("message_delta: %v", delta)
 	}
-	rec = httptest.NewRecorder()
-	if !wholeAsStream(rec, provider.Responses, []byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"type":"function_call","call_id":"call_1","name":"f","arguments":"{\"a\":1}","status":"completed"}]}`)) {
-		t.Fatal("not streamed")
-	}
-	if got := rec.Body.String(); strings.Contains(got, `"item_id":null`) || !strings.Contains(got, `"arguments":"{\"a\":1}"`) || saidIn(provider.Responses, got) != "tool:f {\"a\":1}|stop:tool" {
+	stream = readStreamOffReply(t, provider.Responses, `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"type":"function_call","call_id":"call_1","name":"f","arguments":"{\"a\":1}","status":"completed"}]}`)
+	if got := stream; strings.Contains(got, `"item_id":null`) || !strings.Contains(got, `"arguments":"{\"a\":1}"`) || saidIn(provider.Responses, got) != "tool:f {\"a\":1}|stop:tool" {
 		t.Fatalf("%s\nsays %q", got, saidIn(provider.Responses, got))
 	}
 }
@@ -235,14 +234,11 @@ func TestWholeAsStreamClientReads(t *testing.T) {
 // A Responses text's citations go as their own events too, before its
 // text is done: ai-sdk (opencode) makes its sources of these alone.
 func TestWholeAsStreamResponsesCitations(t *testing.T) {
-	rec := httptest.NewRecorder()
 	cite := `{"type":"url_citation","start_index":0,"end_index":4,"url":"https://example.com/w","title":"W"}`
-	if !wholeAsStream(rec, provider.Responses, []byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Sun.","annotations":[`+cite+`]}]}]}`)) {
-		t.Fatal("not streamed")
-	}
+	stream := readStreamOffReply(t, provider.Responses, `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Sun.","annotations":[`+cite+`]}]}]}`)
 	var types []string
 	var added map[string]any
-	for _, ev := range events(rec.Body.String()) {
+	for _, ev := range events(stream) {
 		types = append(types, ev["type"].(string))
 		if ev["type"] == "response.output_text.annotation.added" {
 			added = ev
@@ -265,13 +261,9 @@ func TestWholeAsStreamResponsesCitations(t *testing.T) {
 // holds the replay is refused whole. The text and a citation that carries
 // its offsets go as the vendor wrote them.
 func TestWholeAsStreamDropsCitationsWithoutOffsets(t *testing.T) {
-	rec := httptest.NewRecorder()
-	if !wholeAsStream(rec, provider.Responses, []byte(`{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Sun.","annotations":[`+
+	got := readStreamOffReply(t, provider.Responses, `{"id":"resp_1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"type":"message","id":"msg_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"Sun.","annotations":[`+
 		`{"type":"url_citation","url":"https://example.com/ark","title":"Ark","site_name":"example.com"},`+
-		`{"type":"url_citation","start_index":0,"end_index":3,"url":"https://example.com/w","title":"W"}]}]}]}`)) {
-		t.Fatal("not streamed")
-	}
-	got := rec.Body.String()
+		`{"type":"url_citation","start_index":0,"end_index":3,"url":"https://example.com/w","title":"W"}]}]}]}`)
 	if strings.Contains(got, "example.com/ark") {
 		t.Fatalf("the offsetless citation reached the client:\n%s", got)
 	}
@@ -285,98 +277,55 @@ func TestWholeAsStreamDropsCitationsWithoutOffsets(t *testing.T) {
 	}
 }
 
-// A held try's reply under a type that says neither JSON nor a stream,
-// once the agent has a stream's headers: its first bytes decide, however
-// they are split. A stream is held as a stream from there, read event by
-// event like one that says so: its frames stay held, a failure among them
-// is the try's (#1418: it went straight through before, and an error
-// after its frames reached the agent), and the first word of the reply
-// lets it through, the bytes held of its start too.
-func TestHeldUnsureStreamPasses(t *testing.T) {
+func TestUnspecifiedReplyPreservesHeadersAndBytes(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		writes []string
-		stream bool
 	}{
-		{"a stream split in its first word", []string{"\n da", "ta: {\"x\":1}\n\n"}, true},
-		{"a comment", []string{": hi\n\n"}, true},
-		{"an id first", []string{"id: 1\n", "data: {\"x\":1}\n\n"}, true},
-		{"a retry first, split", []string{"ret", "ry: 1000\ndata: {}\n\n"}, true},
-		{"a whole reply", []string{"{\"id\":", "1}"}, false},
+		{"split data", []string{"\n da", "ta: {\"x\":1}\n\n"}},
+		{"comment", []string{": hi\n\n"}},
+		{"id", []string{"id: 1\n", "data: {\"x\":1}\n\n"}},
+		{"retry", []string{"ret", "ry: 1000\ndata: {}\n\n"}},
+		{"whole", []string{"{\"id\":", "1}"}},
+		{"failed", []string{strings.Join(overloadedLead, "\n\n") + "\n\n",
+			"event: response.rate_limits.updated\ndata: {\"type\":\"response.rate_limits.updated\"}\n\n",
+			overloadedFailed + "\n\n"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			h := newHoldWriter(rec, true)
-			h.alive = &keptAlive{proto: provider.Chat, sent: true}
+			h := newHoldWriter(rec)
+			h.proto, h.streams = provider.Responses, true
 			h.Header().Set("Content-Type", "application/octet-stream")
+			h.Header().Set("X-Request-Id", "opaque")
 			h.WriteHeader(http.StatusOK)
-			all := strings.Join(c.writes, "")
 			for _, w := range c.writes {
 				if n, err := h.Write([]byte(w)); n != len(w) || err != nil {
 					t.Fatalf("wrote %d of %q: %v", n, w, err)
 				}
 			}
-			if c.stream {
-				if h.passing || h.whole || !h.stream || h.held.String() != all || rec.Body.Len() != 0 {
-					t.Fatalf("frames only: passing %v, whole %v, stream %v, held %q, agent has %q", h.passing, h.whole, h.stream, h.held.String(), rec.Body.String())
-				}
-				said := "data: " + chatOK + "\n\n"
-				h.Write([]byte(said))
-				if !h.passing || rec.Body.String() != all+said {
-					t.Fatalf("said: passing %v, agent has %q", h.passing, rec.Body.String())
-				}
-			}
-			if !c.stream && (h.passing || !h.whole || h.held.String() != all || rec.Body.Len() != 0) {
-				t.Fatalf("passing %v, whole %v, held %q, agent has %q", h.passing, h.whole, h.held.String(), rec.Body.String())
+			h.release()
+			if r := rec.Result(); r.StatusCode != http.StatusOK || r.Header.Get("Content-Type") != "application/octet-stream" || r.Header.Get("X-Request-Id") != "opaque" || rec.Body.String() != strings.Join(c.writes, "") {
+				t.Fatalf("unexpected reply %d %v %q", r.StatusCode, r.Header, rec.Body)
 			}
 		})
 	}
 }
 
-// A held try's reply under a type that says neither JSON nor a stream,
-// its first bytes slow to come: the agent, sent nothing of it yet, is
-// kept alive meanwhile, as it was before such a reply was held.
-func TestHeldUnsureKeptAlive(t *testing.T) {
+func TestUnknownContentTypeHasNoSSEHeartbeat(t *testing.T) {
 	quietFast(t)
 	rec := httptest.NewRecorder()
-	h := newHoldWriter(rec, true)
-	h.alive = &keptAlive{proto: provider.Chat, sent: true}
-	h.atLine = true
+	h := newHoldWriter(rec)
+	h.proto = provider.Chat
 	h.Header().Set("Content-Type", "application/octet-stream")
 	h.WriteHeader(http.StatusOK)
-	time.Sleep(2 * keepaliveEvery)
-	h.mu.Lock()
-	h.keepQuiet()
-	h.mu.Unlock()
-	if got := rec.Body.String(); got != ": keepalive\n" {
-		t.Fatalf("the agent has %q", got)
+	h.wrote = time.Now().Add(-time.Hour)
+	h.keepAlive()
+	if rec.Flushed || rec.Body.Len() != 0 {
+		t.Fatalf("unexpected heartbeat %q", rec.Body)
 	}
-	h.Write([]byte("data: {}\n\n"))
-	if got := rec.Body.String(); got != ": keepalive\n" {
-		t.Fatalf("a frame went: the agent has %q", got)
-	}
-	h.Write([]byte("data: " + chatOK + "\n\n"))
-	if got := rec.Body.String(); got != ": keepalive\ndata: {}\n\ndata: "+chatOK+"\n\n" {
-		t.Fatalf("the agent has %q", got)
-	}
-}
-
-// A held try's reply under a type that says neither JSON nor a stream,
-// which begins as a stream, frames only, then fails: the failure is the
-// try's, for the next candidate to answer, and nothing of it went to the
-// agent (#1418, Aliceonly: the sseStart branch passed such a stream
-// through at once).
-func TestHeldUnsureStreamFailsHeld(t *testing.T) {
-	rec := httptest.NewRecorder()
-	h := newHoldWriter(rec, true)
-	h.alive = &keptAlive{proto: provider.Responses, sent: true}
-	h.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	h.WriteHeader(http.StatusOK)
-	h.Write([]byte(strings.Join(overloadedLead, "\n\n") + "\n\n"))
-	h.Write([]byte("event: response.rate_limits.updated\ndata: {\"type\":\"response.rate_limits.updated\"}\n\n"))
-	h.Write([]byte(overloadedFailed + "\n\n"))
-	retryable := rulesOf(h.p).classify(h, &candidate{p: h.p}).retryable
-	if h.passing || !retryable || rec.Body.Len() != 0 {
-		t.Fatalf("passing %v, retryable %v, agent has %q", h.passing, retryable, rec.Body.String())
+	io.WriteString(h, "data: {}\n\n")
+	io.WriteString(h, "data: "+chatOK+"\n\n")
+	if got := rec.Body.String(); got != "data: {}\n\ndata: "+chatOK+"\n\n" {
+		t.Fatalf("unexpected reply %q", got)
 	}
 }

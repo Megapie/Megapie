@@ -2,17 +2,20 @@ package gateway
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
 // wholeChatTail is chatTail.see as it read a chunk before its choices
-// were read one at a time: the chunk decoded whole, encoding/json's way.
+// were read one at a time: the chunk decoded whole, encoding/json's way,
+// which passes over a value of another kind and reads the rest.
 func wholeChatTail(t *chatTail, data []byte) {
 	var v struct {
 		Choices []chatTailChoice `json:"choices"`
 		Usage   *cUsage          `json:"usage"`
 	}
-	if json.Unmarshal(data, &v) != nil {
+	var odd *json.UnmarshalTypeError
+	if err := json.Unmarshal(data, &v); err != nil && (!errors.As(err, &odd) || odd.Field == "") {
 		return
 	}
 	t.usage = v.Usage != nil && (v.Usage.PromptTokens > 0 || v.Usage.CompletionTokens > 0)

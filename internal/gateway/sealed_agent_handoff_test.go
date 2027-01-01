@@ -108,12 +108,17 @@ func TestCodexSealedAgentHandoffGoesToGroupsChatGPTAccount(t *testing.T) {
 	sticks.m = map[string]stick{}
 	sticks.Unlock()
 	grok := &scripted{replies: []reply{{200, "text/event-stream", grokAnswer}}}
-	scriptedOn(t, "xai", provider.Chat, grok)
-	refusalGroup(t, "xai/m", "codex/gpt-5.5")
+	up := httptest.NewServer(grok)
+	t.Cleanup(up.Close)
+	if err := provider.Save(provider.Provider{ID: "xai", Name: "XAI", Key: "k", Chat: up.URL + "/v1", Models: []string{"gpt-5.5"}}); err != nil {
+		t.Fatal(err)
+	}
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "xai/gpt-5.5", "codex/gpt-5.5")
 	s := New()
 	ask := func(session, parent, pin, input string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"group/g","stream":true,"input":[`+input+`]}`))
+		req := httptest.NewRequest("POST", CodexPath+"/responses", strings.NewReader(`{"model":"auto/gpt-5.5","stream":true,"input":[`+input+`]}`))
 		req.Header.Set("Authorization", "Bearer chatgpt-token")
 		req.Header.Set("chatgpt-account-id", "acct-1")
 		req.Header.Set("session_id", session)

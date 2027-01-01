@@ -14,13 +14,20 @@
 //     its cache reads when the limit says so; cost is an estimate at the
 //     Usage page's prices, and a call with no known price adds none.
 //   - A request refused before any upstream (no model, a refusal like
-//     this one) uses nothing; a failed call counts the tokens it recorded.
-//   - A streamed reply is settled when it ends, with the usage its vendor
-//     reported; one cut off before that counts what was recorded.
-//   - While a request is in flight it holds a reservation: its body's
-//     size in tokens (4 bytes a token) plus the key's mean output per
-//     call this window. A request is let in while used + reserved is
-//     under the cap, so parallel requests overshoot by about one call.
+//     this one) uses nothing, nor does one the vendor turned away; a call
+//     that failed on the way counts what it had used by then.
+//   - A reply is settled when it ends, with the usage its vendor reported.
+//     What the vendor didn't say counts at the gateway's estimate, of what
+//     was asked and what came of the reply (usage.Record.WithEstimates): a
+//     stream asked for without its usage, one cut off before it. Unknown
+//     is never nothing.
+//   - While a request is in flight it holds a reservation: what the
+//     latest calls like it came to, for a body of its size (Expect),
+//     whatever the window has seen; while nobody has made one, the most
+//     it may come to. A request is let in while used + reserved is under
+//     the cap, so parallel requests overshoot by about one call. One
+//     turned away for those in flight alone is told to try again soon
+//     (HeldRetry), not when the window ends.
 //   - A limit can follow one subscription account's window ("account",
 //     ljayic on X): it starts and resets when the account's 5 hours or
 //     week does, as the account's last reading says (provider
@@ -108,10 +115,10 @@ type sums struct {
 // stop alone goes by the account's reading.
 func needsLog(l *access.Limit) bool { return l.Tokens > 0 || l.Cost > 0 }
 
-// add counts r in s. A try that failed and handed the request on
-// (usage.Record.HandedOn) is counted for what it billed, not as a call:
-// the request is the row that ends it, and every such try has a row now,
-// a 429 too (Dazzle_sys on X).
+// add counts r, with its estimates, in s. A try that failed and handed the
+// request on (usage.Record.HandedOn) is counted for what it billed, not as
+// a call: the request is the row that ends it, and every such try has a row
+// now, a 429 too (Dazzle_sys on X).
 func (s *sums) add(r usage.Record, cost float64, priced bool) {
 	if !r.HandedOn {
 		s.calls++
@@ -156,15 +163,6 @@ func (s *sums) tokens(l *access.Limit) int64 {
 		n += s.cacheRead
 	}
 	return n
-}
-
-// allTokens is every token spent in the window, cache reads included. Cost
-// reservations price an estimate of the full request body (cached context
-// included) against s.cost (which includes cache-read cost), so the rate
-// uses all tokens regardless of whether a token cap counts cache reads
-// (#7803).
-func (s *sums) allTokens() int64 {
-	return s.input + s.output + s.cacheWrite + s.cacheRead
 }
 
 type held struct {
@@ -295,6 +293,7 @@ func read(keyID string, start time.Time, l *access.Limit) *sums {
 	s.unread = usage.VisitWhole(start, func(r usage.Record) {
 		// a key issued under keyID spends from its limits too
 		if (r.CallerKeyID == keyID || r.CallerIssuerID == keyID) && counts(r) && !r.Time.Before(start) && s.counts(r, names) {
+			r = r.WithEstimates()
 			c, ok := cost(r)
 			s.add(r, c, ok)
 		}
@@ -338,6 +337,7 @@ func AppendWith(rec usage.Record, x usage.Extra) {
 	if !counts(rec) {
 		return
 	}
+	rec = rec.WithEstimates()
 	var cost func(usage.Record) (float64, bool)
 	// the call counts for its key, and for the key that one was issued under
 	for _, id := range []string{rec.CallerKeyID, rec.CallerIssuerID} {
@@ -434,6 +434,11 @@ const unknownUsedRetry = time.Minute
 // unreadRetry is how long a client refused because the usage log can't be
 // read is told to wait: it is read again meanwhile (usage.WholeLog).
 const unreadRetry = time.Minute
+
+// HeldRetry is how long a client refused for its key's requests in flight
+// alone is told to wait: each ends in seconds to minutes, and leaves what it
+// held and didn't use.
+const HeldRetry = 5 * time.Second
 
 // share is an account window's used share as a limit with a stop reads it.
 type share struct {
@@ -714,6 +719,7 @@ func statusesOf(keys []access.Key, lists [][]*access.Limit, now time.Time) [][]S
 					if len(ws) == 0 || !counts(r) {
 						return
 					}
+					r = r.WithEstimates()
 					var c float64
 					var ok, priced bool
 					for _, x := range ws {
@@ -875,13 +881,22 @@ func (r *Refusal) WholeKey() bool { return len(r.Models) == 0 }
 // readable, and not of one that is spent.
 func (r *Refusal) unread() bool { return r.Unread != "" && !r.Spent }
 
+// Held: r is of a limit with something left, all of it held by the key's
+// requests in flight.
+func (r *Refusal) Held() bool { return r.Unread == "" && !r.Spent }
+
+// capped: what the key used has reached a cap of r's limit.
+func (r *Refusal) capped() bool {
+	return r.TokenLimit > 0 && r.Tokens >= r.TokenLimit || r.CostLimit > 0 && r.Cost >= r.CostLimit
+}
+
 // before: r is said rather than o, both being why a request is turned
-// away. One spent is said before one that can't be checked, which may be
-// over in a minute; of two alike the one that resets last, as the request
-// is refused until then.
+// away. One spent is said before one that can't be checked or is held,
+// which may be over in a minute; of two alike the one that resets last, as
+// the request is refused until then.
 func (r *Refusal) before(o *Refusal) bool {
-	if o == nil || r.unread() != o.unread() {
-		return o == nil || o.unread()
+	if o == nil || r.Spent != o.Spent {
+		return o == nil || r.Spent
 	}
 	return resetsLater(r.Reset, o.Reset)
 }
@@ -897,8 +912,7 @@ func (r *Refusal) Error() string {
 		}
 		return fmt.Sprintf("MegaPie gateway key %q has a limit%s that MegaPie can't check now, as %s; it is read again, try again in a minute", r.Key, on, usage.LogUnreadable)
 	}
-	capped := (r.TokenLimit > 0 && r.Tokens+r.Reserved >= r.TokenLimit) || (r.CostLimit > 0 && r.Cost+r.ReservedCost >= r.CostLimit)
-	if r.Stopped && !capped {
+	if r.Stopped && !r.capped() {
 		on := ""
 		if len(r.Models) > 0 {
 			on = " on " + strings.Join(r.Models, ", ")
@@ -915,7 +929,7 @@ func (r *Refusal) Error() string {
 			r.Key, on, r.UsedPct, r.AccountWindow, r.Account, r.AccountUsed, when)
 	}
 	what := ""
-	if r.TokenLimit > 0 && r.Tokens+r.Reserved >= r.TokenLimit {
+	if r.TokenLimit > 0 && (r.Tokens >= r.TokenLimit || r.Held() && r.Tokens+r.Reserved >= r.TokenLimit) {
 		counted := "input, output and cache-write tokens"
 		if r.CacheReads {
 			counted = "input, output and cache tokens"
@@ -924,12 +938,12 @@ func (r *Refusal) Error() string {
 	} else {
 		what = fmt.Sprintf("$%.2f of its $%.2f estimated cost", r.Cost, r.CostLimit)
 	}
-	if !r.Spent {
-		what += fmt.Sprintf(", with %d requests in flight holding the rest", r.InFlight)
-	}
 	on := ""
 	if len(r.Models) > 0 {
 		on = " on " + strings.Join(r.Models, ", ")
+	}
+	if r.Held() {
+		return fmt.Sprintf("MegaPie gateway key %q has used %s%s, and its requests in flight (%d) hold the rest; try again when they end", r.Key, what, on, r.InFlight)
 	}
 	if r.Period == "total" {
 		return fmt.Sprintf("MegaPie gateway key %q has used %s%s of its total limit; it stays refused until the limit is reset or raised", r.Key, what, on)
@@ -949,6 +963,9 @@ func (r *Refusal) Error() string {
 // RetryAfter is how long until the window resets, in whole seconds;
 // five minutes when that isn't known (unknownRetry).
 func (r *Refusal) RetryAfter(now time.Time) int {
+	if r.Held() {
+		return int(HeldRetry / time.Second)
+	}
 	if r.unread() {
 		return int(unreadRetry / time.Second)
 	}
@@ -964,6 +981,9 @@ func (r *Refusal) RetryAfter(now time.Time) int {
 // ResetAt is when the window resets; when that isn't known, when to ask
 // again (unknownRetry from now).
 func (r *Refusal) ResetAt() time.Time {
+	if r.Held() {
+		return time.Now().Add(HeldRetry)
+	}
 	if r.unread() {
 		return time.Now().Add(unreadRetry)
 	}
@@ -979,16 +999,15 @@ func (r *Refusal) ResetAt() time.Time {
 // unknownShare: r is a stop's whose share isn't known, and no cap of its
 // limit is spent besides.
 func (r *Refusal) unknownShare() bool {
-	capped := (r.TokenLimit > 0 && r.Tokens >= r.TokenLimit) || (r.CostLimit > 0 && r.Cost >= r.CostLimit)
-	return r.Stopped && r.AccountUsedUnknown && !capped
+	return r.Stopped && r.AccountUsedUnknown && !r.capped()
 }
 
 // Limiter is Reserve as the gateway's budget point asks it
 // (gwbudget.Limiter); plugins/gateway serves it.
 type Limiter struct{}
 
-func (Limiter) Reserve(who access.Identity, body int64, model string, now time.Time) (func(), []access.SpentScope, gwbudget.Refusal) {
-	release, spent, refused := Reserve(who, body, model, now)
+func (Limiter) Reserve(who access.Identity, body, reply int64, model string, now time.Time) (func(), []access.SpentScope, gwbudget.Refusal) {
+	release, spent, refused := Reserve(who, body, reply, model, now)
 	if refused != nil {
 		return nil, nil, refused
 	}
@@ -999,10 +1018,11 @@ func (Limiter) Spent(who access.Identity, now time.Time) []access.SpentScope { r
 
 // Reserve lets a request of who's in, holding a reservation for it until
 // the release it returns is called, or refuses it. body is the request's
-// size in bytes (-1 unknown) and model the model it named, for a cost cap
-// before the key has a price of its own this window.
-func Reserve(who access.Identity, body int64, model string, now time.Time) (release func(), spent []access.SpentScope, refused *Refusal) {
-	req := &charge{body: body, model: model}
+// size in bytes (-1 unknown), reply the most tokens it asks its reply to
+// hold (0 when it doesn't say) and model the model it named, for what it is
+// expected to come to (Expect).
+func Reserve(who access.Identity, body, reply int64, model string, now time.Time) (release func(), spent []access.SpentScope, refused *Refusal) {
+	req := &charge{model, Expect(who.KeyID, model, body, reply, now)}
 	own, spent, refused := check(who, req, now)
 	if refused != nil || who.Issuer == nil {
 		return own, spent, refused
@@ -1016,8 +1036,8 @@ func Reserve(who access.Identity, body int64, model string, now time.Time) (rele
 }
 
 type charge struct {
-	body  int64
 	model string
+	Expected
 }
 
 // check reads all limits under one lock so a request never sees its
@@ -1030,14 +1050,8 @@ func check(who access.Identity, req *charge, now time.Time) (release func(), spe
 	}
 	starts, resets, shares := windowsAt(ls, now)
 	var served provider.CountedNames
-	var perToken float64
-	if req != nil {
-		if scoped {
-			served = servedAs(req.model)
-		}
-		if slices.ContainsFunc(ls, func(l *access.Limit) bool { return l.Cost > 0 }) {
-			perToken = holdPrice(req.model, max(req.body, 0)/4, now)
-		}
+	if req != nil && scoped {
+		served = servedAs(req.model)
 	}
 	readAhead(who.KeyID, ls, starts)
 	state.Lock()
@@ -1046,7 +1060,6 @@ func check(who access.Identity, req *charge, now time.Time) (release func(), spe
 	type hold struct {
 		k    window
 		h    *held
-		est  int64
 		cost float64
 	}
 	var holds []hold
@@ -1077,21 +1090,11 @@ func check(who access.Identity, req *charge, now time.Time) (release func(), spe
 		// Multiple limits may count the same window (#2942).
 		j := slices.IndexFunc(holds, func(x hold) bool { return x.k == k })
 		if j < 0 {
-			est := max(req.body, 0) / 4
-			if s.calls > 0 {
-				est += s.output / int64(s.calls)
-			}
-			holds = append(holds, hold{k: k, est: est})
+			holds = append(holds, hold{k: k})
 			j = len(holds) - 1
 		}
-		x := &holds[j]
-		if l.Cost > 0 && x.cost == 0 {
-			used := s.allTokens()
-			if used > 0 && s.cost > 0 {
-				x.cost = float64(x.est) * s.cost / float64(used)
-			} else {
-				x.cost = float64(x.est) * perToken
-			}
+		if l.Cost > 0 {
+			holds[j].cost = req.USD
 		}
 	}
 	if refused != nil {
@@ -1108,7 +1111,7 @@ func check(who access.Identity, req *charge, now time.Time) (release func(), spe
 			state.held[x.k] = x.h
 		}
 		x.h.n++
-		x.h.tokens += x.est
+		x.h.tokens += req.Tokens
 		x.h.cost += x.cost
 	}
 	once := sync.Once{}
@@ -1118,7 +1121,7 @@ func check(who access.Identity, req *charge, now time.Time) (release func(), spe
 			defer state.Unlock()
 			for _, x := range holds {
 				x.h.n--
-				x.h.tokens -= x.est
+				x.h.tokens -= req.Tokens
 				x.h.cost -= x.cost
 				if x.h.n == 0 && state.held[x.k] == x.h {
 					delete(state.held, x.k)
@@ -1140,12 +1143,7 @@ func refuses(l *access.Limit, s *sums, ht int64, hc float64, u share) bool {
 // whose models routing decides.
 func servedAs(model string) provider.CountedNames {
 	var none provider.CountedNames
-	// Claude Code's 1M mark, and an effort of its own ("m:high"), are how
-	// the model is asked for (reachedPrice)
-	model = strings.TrimSuffix(strings.TrimSpace(model), "[1m]")
-	if m, e := provider.MemberEffort(model); e != "" && !strings.Contains(e, "+") {
-		model = m
-	}
+	model = named(model)
 	if model == "" || provider.IsGroupRef(model) {
 		return none
 	}

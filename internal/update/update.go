@@ -345,9 +345,9 @@ func openCommand(bundle string, window, quiet bool) string {
 	// shows the tray icon alone (gui.PlainOpen), and a restart with the
 	// window up brings it back
 	if window {
-		return fmt.Sprintf("open -n %s%q --args gui", g, bundle)
+		return "open -n " + g + shellQuote(bundle) + " --args gui"
 	}
-	return fmt.Sprintf("open -n %s%q --args tray", g, bundle)
+	return "open -n " + g + shellQuote(bundle) + " --args tray"
 }
 
 const besideStage = ".megapie-update"

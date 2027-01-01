@@ -214,14 +214,9 @@ func TestKeyConcurrency(t *testing.T) {
 	}
 }
 
-// A stream waiting for its key's slot past keepHeldAfter is sent its 200
-// and SSE comments meanwhile, as one waiting for a provider's slot is
-// (keepQueued): its agent's timeout for headers doesn't end it.
-func TestKeyConcurrencyKeepsStreamAlive(t *testing.T) {
+func TestKeyConcurrencyWaitsForSlotBeforeHeaders(t *testing.T) {
 	fresh(t)
-	k, e := keepHeldAfter, watchEvery
-	keepHeldAfter, watchEvery = 10*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { keepHeldAfter, watchEvery = k, e })
+	oldStreamSetting(t)
 	v := &slowVendor{release: map[string]chan struct{}{}, quit: make(chan struct{})}
 	up := httptest.NewServer(v)
 	t.Cleanup(up.Close)
@@ -233,42 +228,52 @@ func TestKeyConcurrencyKeepsStreamAlive(t *testing.T) {
 	s := New()
 	gw := lanServer(t, s)
 	t.Cleanup(func() { close(v.quit) })
-	post := func(tag string) *http.Response {
+	post := func(tag string) (*http.Response, error) {
 		body := `{"model":"slow/m","stream":true,"messages":[{"role":"user","content":"` + tag + `"}]}`
 		req, _ := http.NewRequest("POST", gw.URL+"/v1/chat/completions", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+secrets[0])
-		res, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { res.Body.Close() })
-		return res
+		return (&http.Client{Timeout: 10 * time.Second}).Do(req)
 	}
-	first := post("first")
-	// keepHeldAfter is 10ms here, so a slow first chunk (under -race on CI)
-	// can come after a ": keepalive" comment: the first data line is the one
-	// about the vendor's reply.
-	r := bufio.NewReader(first.Body)
-	line, err := r.ReadString('\n')
-	for err == nil && (strings.HasPrefix(line, ":") || strings.TrimSpace(line) == "") {
-		line, err = r.ReadString('\n')
+	first, err := post("first")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(line, "from first") {
+	defer first.Body.Close()
+	line, err := bufio.NewReader(first.Body).ReadString('\n')
+	if err != nil || !strings.Contains(line, "from first") {
 		t.Fatalf("first = %q (%v)", line, err)
 	}
-	// the second has its headers while it waits, nothing sent upstream
-	second := post("second")
-	if second.StatusCode != 200 || !strings.Contains(second.Header.Get("Content-Type"), "event-stream") {
-		t.Fatalf("waiting stream: %d %s", second.StatusCode, second.Header.Get("Content-Type"))
+	type response struct {
+		res *http.Response
+		err error
+	}
+	headers := make(chan response, 1)
+	go func() {
+		res, err := post("second")
+		headers <- response{res, err}
+	}()
+	within(t, "queued request", func() bool { return s.KeyLanes()[keys[0].ID].Waiting == 1 })
+	select {
+	case early := <-headers:
+		if early.res != nil {
+			early.res.Body.Close()
+		}
+		t.Fatalf("second request ended while waiting: %v %v", early.res, early.err)
+	case <-time.After(1250 * time.Millisecond):
 	}
 	if slices.Contains(v.seen(), "second") {
 		t.Fatal("second reached the vendor with first out")
 	}
 	close(v.gate("first"))
 	close(v.gate("second"))
-	b, _ := io.ReadAll(second.Body)
-	if !strings.Contains(string(b), "from second") || !strings.Contains(string(b), "[DONE]") {
-		t.Fatalf("second's stream = %.300s", b)
+	second := <-headers
+	if second.err != nil {
+		t.Fatal(second.err)
+	}
+	defer second.res.Body.Close()
+	b, err := io.ReadAll(second.res.Body)
+	if err != nil || second.res.StatusCode != 200 || !strings.Contains(second.res.Header.Get("Content-Type"), "event-stream") || !strings.Contains(string(b), "from second") || !strings.Contains(string(b), "[DONE]") {
+		t.Fatalf("second stream: %d %v %.300s", second.res.StatusCode, err, b)
 	}
 }
 

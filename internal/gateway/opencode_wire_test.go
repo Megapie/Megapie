@@ -4,7 +4,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -136,42 +135,5 @@ func TestOtherRelayKeepsItsOneAPI(t *testing.T) {
 	}
 	if got := provider.NativeEndpoints(provider.Entry{Provider: p, Model: "gpt-6-luna", ID: "relay/gpt-6-luna"}); len(got) != 1 || got[0] != "/v1/chat/completions" {
 		t.Errorf("relay native_endpoints %v", got)
-	}
-}
-
-// When the upstream says the model isn't served on the API asked and no
-// other is left, the error says which URL was asked, and which API the
-// vendor's list serves the model on that the provider has no URL for
-// (#1215 asked for the error to be diagnosable). A key in the query isn't
-// repeated.
-func TestWrongAPINote(t *testing.T) {
-	fresh(t)
-	writeCatalog(t, openCodeGoCatalog)
-	// as a provider is before normalize fills in Go's other APIs: one the
-	// user cleared by hand, say, or a remote's
-	p := provider.Provider{ID: "opencode-go", Name: "OpenCode Go", Catalog: "opencode-go", Chat: "https://opencode.ai/zen/go/v1"}
-	u, _ := url.Parse("https://opencode.ai/zen/go/v1/chat/completions?key=secret")
-	res := &http.Response{Request: &http.Request{URL: u}}
-	got := wrongAPINote(p, "gpt-6-luna", res, nil)
-	for _, want := range []string{"asked at https://opencode.ai/zen/go/v1/chat/completions", "gpt-6-luna is served on /v1/responses, which OpenCode Go has no URL for"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("note %q lacks %q", got, want)
-		}
-	}
-	if strings.Contains(got, "secret") {
-		t.Errorf("note repeats the query: %q", got)
-	}
-	if got := wrongAPINote(p, "glm-5.3", res, nil); got != " (asked at https://opencode.ai/zen/go/v1/chat/completions)" {
-		t.Errorf("glm note %q", got)
-	}
-	// a relay with its chat URL alone that names Responses in Chinese:
-	// the note says to set that URL (#3766)
-	ar := provider.Provider{ID: "agentrouter", Name: "AgentRouter", Chat: "https://agentrouter.org/v1"}
-	u, _ = url.Parse("https://agentrouter.org/v1/chat/completions")
-	res = &http.Response{Request: &http.Request{URL: u}}
-	for _, body := range []string{agentRouterRefusal, agentRouterEscaped} {
-		if got := wrongAPINote(ar, "gpt-5.6-sol", res, []byte(body)); got != " (asked at https://agentrouter.org/v1/chat/completions; gpt-5.6-sol is served on /v1/responses, which AgentRouter has no URL for)" {
-			t.Errorf("AgentRouter note %q for %s", got, body)
-		}
 	}
 }

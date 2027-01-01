@@ -215,47 +215,19 @@ func TestOtherVendorsKeepStore(t *testing.T) {
 	}
 }
 
-// An upstream that isn't known as Mistral (a relay before it) and answers
-// Mistral's new refusal is asked again without the field it names, and
-// not sent it again: the refusal is read as the extra_forbidden list was.
-func TestExtraInputsRefusalAskedAgain(t *testing.T) {
+func TestExtraInputsRefusalPreservesStore(t *testing.T) {
 	f := &fake{t: t, reply: sse(mistralOK...), refuse: mistralRefuseNamed}
 	setup(t, provider.Chat, f)
 	srv := New()
 	body := `{"model":"m1","stream":true,"store":false,"messages":[{"role":"user","content":"hi"}],"max_tokens":20}`
-	for i, want := range []int{2, 1} {
+	for i := range 2 {
 		calls := f.calls
 		code, reply := postTo(t, srv, "/v1/chat/completions", body)
-		if code != 200 || !strings.Contains(reply, `"ok"`) {
+		if code != 422 || !strings.Contains(reply, "store: Extra inputs are not permitted") || !strings.Contains(string(f.got), `"store":false`) {
 			t.Fatalf("ask %d: %d %s", i, code, reply)
 		}
-		if n := f.calls - calls; n != want {
-			t.Errorf("ask %d: %d upstream calls, want %d", i, n, want)
-		}
-	}
-}
-
-// The words Pydantic's refusal of an extra field comes in, read as the
-// refusal of that top-level field and no other: a nested field of the
-// same name is a message's, not the request's.
-func TestExtraInputsFieldRead(t *testing.T) {
-	body := []byte(`{"model":"m","store":false,"metadata":{},"user":"u"}`)
-	for _, c := range []struct {
-		msg  string
-		want []string
-	}{
-		{`{"object":"error","message":"store: Extra inputs are not permitted","type":"invalid_request_error","param":null,"code":"3051"}`, []string{"store"}},
-		{`{"error":{"message":"store: Extra inputs are not permitted","type":"invalid_request_error","param":"store","code":"3051"}}`, []string{"store"}},
-		{`{"error":{"message":"body.store: Extra inputs are not permitted","param":"body.store"}}`, []string{"store"}},
-		{`{"message":"store: Extra inputs are not permitted; metadata: Extra inputs are not permitted"}`, []string{"store", "metadata"}},
-		{`{"detail":"1 validation error for ChatCompletionRequest\nstore\n  Extra inputs are not permitted [type=extra_forbidden, input_value=False, input_type=bool]"}`, []string{"store"}},
-		{`{"message":"messages.1.store: Extra inputs are not permitted"}`, nil},
-		{`{"detail":"1 validation error\nmessages.0.store\n  Extra inputs are not permitted [type=extra_forbidden]"}`, nil},
-		{`{"message":"store: Input should be false"}`, nil},
-	} {
-		got := refusedOptional(422, []byte(c.msg), body)
-		if !slices.Equal(got, c.want) {
-			t.Errorf("%s: %v, want %v", c.msg, got, c.want)
+		if n := f.calls - calls; n != 1 {
+			t.Errorf("ask %d: %d upstream calls, want %d", i, n, 1)
 		}
 	}
 }

@@ -232,10 +232,7 @@ func TestCarefulEveryAccountUnread(t *testing.T) {
 	}
 }
 
-// Every account at its cap, with a fallback set: it takes the request,
-// as before; with Stop at the caps on, the client is answered 429 and
-// neither the vendor nor the fallback is sent anything.
-func TestCapStopSkipsTheFallbacks(t *testing.T) {
+func TestLocalCapIgnoresLegacyStopAndFallback(t *testing.T) {
 	b := carefulPool(t, 95, 92, false)
 	if err := provider.SetAccountCap("codex", "spare@example.com", 90); err != nil {
 		t.Fatal(err)
@@ -251,13 +248,12 @@ func TestCapStopSkipsTheFallbacks(t *testing.T) {
 		return postAs(t, New(), "", `{"model":"codex/gpt-5.5","messages":[{"role":"user","content":"hi"}]}`)
 	}
 	code, body := post()
-	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "from kf") || tried != "" {
+	if tried, _ := b.seen(); code != 429 || !strings.Contains(body, "usage cap reached") || tried != "" || len(fb.tried) != 0 {
 		t.Fatalf("stop off: %d %s, codex tried %q", code, body, tried)
 	}
 	if err := provider.SetCapStop("codex", true); err != nil {
 		t.Fatal(err)
 	}
-	fb.tried = nil
 	code, body = post()
 	if tried, _ := b.seen(); code != 429 || tried != "" || len(fb.tried) != 0 {
 		t.Fatalf("stop on: %d %s, codex tried %q, fallback %v", code, body, tried, fb.tried)
@@ -267,8 +263,6 @@ func TestCapStopSkipsTheFallbacks(t *testing.T) {
 			t.Errorf("no %q in %s", want, body)
 		}
 	}
-	// an account with room still takes it (the first request's stick to
-	// the fallback let go, as it would be once the session moves on)
 	capUsage(t, map[string]float64{"me@example.com": 50, "spare@example.com": 92})
 	sticks.Lock()
 	sticks.m = map[string]stick{}

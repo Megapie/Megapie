@@ -1,11 +1,11 @@
 package gui
 
 import (
-	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -14,12 +14,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// A side call's cooler try (temperature 0, thinking off) to an OpenAI
-// reasoning model behind a relay goes without the temperature: it is
-// magpie's own, and OpenAI refuses it at any effort but none (zyh6036 on
-// X, the classifier's sibling). Before, the relay was sent it, answered
-// 400, and the call spent a third request asked again without.
-func TestSideCallCoolTryLeavesOwnTemperature(t *testing.T) {
+func TestOwnAskOmitsTemperatureOnReasoningModel(t *testing.T) {
 	sandboxHome(t)
 	catalog.Reset()
 	t.Cleanup(catalog.Reset)
@@ -37,10 +32,6 @@ func TestSideCallCoolTryLeavesOwnTemperature(t *testing.T) {
 			io.WriteString(w, `{"error":{"message":"Unsupported value: 'temperature' does not support 0 with this model. Only the default (1) value is supported.","type":"invalid_request_error","param":"temperature","code":"unsupported_value"}}`)
 			return
 		}
-		if _, ok := body["reasoning_effort"]; ok {
-			io.WriteString(w, glmCutChat(int64(body["max_tokens"].(float64))))
-			return
-		}
 		io.WriteString(w, chatReply(`{"merge":[]}`, "stop"))
 	}))
 	t.Cleanup(up.Close)
@@ -54,16 +45,13 @@ func TestSideCallCoolTryLeavesOwnTemperature(t *testing.T) {
 	prev := served.Swap(gateway.New())
 	t.Cleanup(func() { served.Store(prev) })
 
-	got, err := completeVia(served.Load(), context.Background(), "rl/gpt-6.2-sol", "high", "s", "u")
-	if err != nil || got != `{"merge":[]}` {
-		t.Fatalf("%q %v", got, err)
-	}
+	got := ownRequest(gateway.OwnSampling(t.Context()), served.Load(), "/v1/chat/completions", `{"model":"rl/gpt-6.2-sol","messages":[{"role":"user","content":"u"}],"temperature":0,"reasoning_effort":"high"}`)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(bodies) != 2 || bodies[0]["reasoning_effort"] != "high" {
-		t.Fatalf("asked %d times: %v", len(bodies), bodies)
+	if got.Code != 200 || !strings.Contains(got.Body.String(), "merge") || len(bodies) != 1 || bodies[0]["reasoning_effort"] != "high" {
+		t.Fatalf("reply %d %s, requests %v", got.Code, got.Body, bodies)
 	}
-	if _, ok := bodies[1]["temperature"]; ok {
-		t.Fatalf("the cooler try went with temperature: %v", bodies[1])
+	if _, ok := bodies[0]["temperature"]; ok {
+		t.Fatalf("sent own temperature: %v", bodies[0])
 	}
 }

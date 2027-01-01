@@ -118,9 +118,8 @@ func lanStatus() error {
 	} else {
 		fmt.Println("Require a key on this computer: off")
 	}
-	env := os.Getenv("MAGPIE_ADDR")
-	if env != "" && !s.LAN {
-		fmt.Printf("sharing is off, so MAGPIE_ADDR=%s is restricted to loopback (%s)\n", env, gateway.Addr())
+	if l := addrHeldBack(); l != "" {
+		fmt.Println(l)
 	}
 	if l, ok := gateway.ReadListening(); ok {
 		fmt.Printf("the gateway listens on %s (%s, pid %d)\n", l.Addr, l.Serves, l.Pid)
@@ -128,4 +127,14 @@ func lanStatus() error {
 		fmt.Println("no MegaPie serves the gateway now")
 	}
 	return nil
+}
+
+// addrHeldBack says that the gateway isn't at the host MAGPIE_ADDR names,
+// as Docker's image does (0.0.0.0), while sharing is off; "" when it is.
+func addrHeldBack() string {
+	env := os.Getenv("MAGPIE_ADDR")
+	if env == "" || env == gateway.Addr() || settings.Load().LAN {
+		return ""
+	}
+	return fmt.Sprintf("sharing is off, so MAGPIE_ADDR=%s is restricted to loopback (%s)", env, gateway.Addr())
 }

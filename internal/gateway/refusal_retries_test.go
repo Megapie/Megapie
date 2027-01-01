@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // Claude's refusal with what its classifier said of it, streamed and
@@ -23,14 +22,9 @@ var (
 	anthropicAnswerWhole  = `{"id":"m2","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"from b"}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":4}}`
 )
 
-// refusalRetries sets Settings' RefusalRetries for the test.
 func refusalRetries(t *testing.T, n int) {
 	t.Helper()
-	s := settings.Load()
-	s.RefusalRetries = &n
-	if err := settings.Save(s); err != nil {
-		t.Fatal(err)
-	}
+	legacyOptions(t, map[string]any{"refusalRetries": n})
 }
 
 // keyedClaude is a keyed Anthropic provider "a" with keys k1, k2, k3 in
@@ -105,48 +99,30 @@ func TestRefusalRetriesNoneHandsClaudeCodeTheRefusal(t *testing.T) {
 // RefusalRetries counts the tries after the first refusal: at 1, two keys
 // of three are asked; unset, as by default, every one is (#248), and the
 // one that answers is what the agent gets.
-func TestRefusalRetriesCountsTheTries(t *testing.T) {
-	fresh(t)
-	refusalRetries(t, 1)
-	keys := keyedClaude(t, "k1", "k2", "k3")
-	code, body := sendTo(New(), "/v1/messages", messagesAsk)
-	if !handedBack(code, body) || strings.Join(*keys, ",") != "k1,k2" {
-		t.Fatalf("status %d: %s (keys %v)", code, body, *keys)
-	}
-
-	fresh(t)
-	keys = keyedClaude(t, "k1", "k2")
-	code, body = sendTo(New(), "/v1/messages", messagesAsk)
-	if code != 200 || !strings.Contains(body, "from b") || strings.Join(*keys, ",") != "k1,k2,k3" {
-		t.Fatalf("unset: status %d: %s (keys %v)", code, body, *keys)
-	}
-
-	// nobody left by default either: the vendor's refusal, every key asked
-	fresh(t)
-	keys = keyedClaude(t, "k1", "k2", "k3")
-	code, body = sendTo(New(), "/v1/messages", messagesAsk)
-	if !handedBack(code, body) || strings.Join(*keys, ",") != "k1,k2,k3" {
-		t.Fatalf("unset, all refusing: status %d: %s (keys %v)", code, body, *keys)
+func TestRefusalRetriesNeverChangeKeys(t *testing.T) {
+	for _, n := range []int{-1, 1, 3} {
+		fresh(t)
+		if n >= 0 {
+			refusalRetries(t, n)
+		}
+		keys := keyedClaude(t, "k1")
+		code, body := sendTo(New(), "/v1/messages", messagesAsk)
+		if !handedBack(code, body) || strings.Join(*keys, ",") != "k1" || strings.Contains(body, "from b") {
+			t.Fatalf("setting %d: %d %s (keys %v)", n, code, body, *keys)
+		}
 	}
 }
 
-// Codex, on the Responses API, is still told a refusal with nobody left as
-// a 400 it doesn't ask again for (#248): an empty reply that looks whole
-// it would ask for again and again. RefusalRetries holds for it as well.
-func TestRefusalRetriesCodexStillTold400(t *testing.T) {
+func TestRefusalRetriesCodexKeepsFilter(t *testing.T) {
 	fresh(t)
 	refusalRetries(t, 0)
 	keys := keyedClaude(t, "k1")
 	code, body := sendTo(New(), "/v1/responses", `{"model":"a/m","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
-	if code != 400 || !strings.Contains(body, "refused this request") || strings.Join(*keys, ",") != "k1" {
+	if code != 200 || !strings.Contains(body, "response.incomplete") || !strings.Contains(body, `"reason":"content_filter"`) || strings.Contains(body, "response.completed") || strings.Join(*keys, ",") != "k1" {
 		t.Fatalf("status %d: %s (keys %v)", code, body, *keys)
 	}
 }
 
-// A routing group whose first member refuses: at RefusalRetries 0 the next
-// member, another model, isn't asked and Claude Code has the refusal, to
-// switch to the fallback model it was set up with; unset, the next member
-// answers (#248).
 func TestRefusalRetriesGroup(t *testing.T) {
 	for _, none := range []bool{true, false} {
 		fresh(t)
@@ -157,16 +133,13 @@ func TestRefusalRetriesGroup(t *testing.T) {
 		b := &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 		scriptedOn(t, "a", provider.Anthropic, a)
 		scriptedOn(t, "b", provider.Anthropic, b)
-		refusalGroup(t, "a/m", "b/m")
+		orderedTestGroup(t, "m", "a/m", "b/m")
 		s := New()
-		code, body := sendTo(s, "/v1/messages", strings.Replace(messagesAsk, "a/m", "group/g", 1))
-		if none && (!handedBack(code, body) || a.n != 1 || b.n != 0) {
+		code, body := sendTo(s, "/v1/messages", strings.Replace(messagesAsk, "a/m", "auto/m", 1))
+		if !handedBack(code, body) || a.n != 1 || b.n != 0 {
 			t.Fatalf("none: status %d: %s (a %d, b %d)", code, body, a.n, b.n)
 		}
-		if !none && (code != 200 || !strings.Contains(body, "from b") || a.n != 1 || b.n != 1) {
-			t.Fatalf("unset: status %d: %s (a %d, b %d)", code, body, a.n, b.n)
-		}
-		if r := lastRoute(s); r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
+		if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Fail != failRefused || r.Tries[0].Rest != nil {
 			t.Fatalf("none %v: tries: %+v", none, r.Tries)
 		}
 	}

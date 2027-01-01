@@ -321,77 +321,6 @@ func chunkAnthropicSSE(stream, how string) []string {
 	return out
 }
 
-// The relayed Messages reply is read from whole events, whatever write
-// boundaries the upstream used: an event line, its data line and the blank
-// line may each arrive alone. Every event reaches the client with its name
-// and one parseable data value, blocks open and close in order, and the
-// native tool_use stays the call it was.
-func TestAnthropicTextCallsSSEChunksKeepFraming(t *testing.T) {
-	cases := []struct {
-		name   string
-		stream string
-		blocks []string
-		text   string
-		stop   string
-		calls  []wantAnthropicCall
-	}{
-		{
-			name: "native text then tool use", stream: nativeAnthropicToolStream,
-			blocks: []string{"text", "tool_use"}, text: "Checking: ", stop: "tool_use",
-			calls: []wantAnthropicCall{{name: "Bash", id: "toolu_native_01", args: `{"command":"echo hi"}`}},
-		},
-		{
-			name: "written call after text", stream: writtenAnthropicToolStream,
-			blocks: []string{"text", "tool_use"}, text: "I'll check: ", stop: "tool_use",
-			calls: []wantAnthropicCall{{name: "Bash", args: `{"command":"echo hi"}`}},
-		},
-		{
-			name: "written call at the start", stream: writtenAtStartAnthropicToolStream,
-			blocks: []string{"tool_use"}, text: "", stop: "tool_use",
-			calls: []wantAnthropicCall{{name: "Bash", args: `{"command":"echo hi"}`}},
-		},
-		{
-			name: "held text released whole", stream: heldTextAnthropicStream,
-			blocks: []string{"text"}, text: `<invoke name="NotOffered"><parameter name="x">y</parameter></invoke>`, stop: "end_turn",
-		},
-	}
-	chunkings := []string{"whole", "events", "lines", "bytes", "crlf lines"}
-	for _, c := range cases {
-		for _, how := range chunkings {
-			t.Run(c.name+"/"+how, func(t *testing.T) {
-				tc := &anthropicTextCalls{names: map[string]bool{"Bash": true}}
-				var out strings.Builder
-				for _, part := range chunkAnthropicSSE(c.stream, how) {
-					out.Write(tc.write([]byte(part)))
-				}
-				out.Write(tc.flush())
-				checkAnthropicStream(t, readAnthropicSSE(t, out.String()), c.blocks, c.text, c.stop, c.calls)
-			})
-		}
-		// two reads, cut at every byte: every place one line ends and
-		// the next begins among them, LF and CRLF
-		for _, crlf := range []bool{false, true} {
-			stream := c.stream
-			if crlf {
-				stream = strings.ReplaceAll(stream, "\n", "\r\n")
-			}
-			t.Run(fmt.Sprintf("%s/every cut crlf=%v", c.name, crlf), func(t *testing.T) {
-				for at := 1; at < len(stream); at++ {
-					tc := &anthropicTextCalls{names: map[string]bool{"Bash": true}}
-					out := append(tc.write([]byte(stream[:at])), tc.write([]byte(stream[at:]))...)
-					out = append(out, tc.flush()...)
-					ok := t.Run(fmt.Sprintf("at %d", at), func(t *testing.T) {
-						checkAnthropicStream(t, readAnthropicSSE(t, string(out)), c.blocks, c.text, c.stop, c.calls)
-					})
-					if !ok {
-						return // one cut's failure says it; the rest would say it again
-					}
-				}
-			})
-		}
-	}
-}
-
 // lineCuts is the stream in two reads, cut after each of its lines.
 func lineCuts(stream string) [][]string {
 	var out [][]string
@@ -459,13 +388,11 @@ func TestAnthropicMessagesSSEChunksKeepFraming(t *testing.T) {
 		},
 		{
 			name: "written call after text", stream: writtenAnthropicToolStream,
-			blocks: []string{"text", "tool_use"}, text: "I'll check: ", stop: "tool_use",
-			calls: []wantAnthropicCall{{name: "Bash", args: `{"command":"echo hi"}`}},
+			blocks: []string{"text"}, text: `I'll check: <invoke name="Bash"><parameter name="command">echo hi</parameter></invoke>`, stop: "end_turn",
 		},
 		{
 			name: "written call at the start", stream: writtenAtStartAnthropicToolStream,
-			blocks: []string{"tool_use"}, text: "", stop: "tool_use",
-			calls: []wantAnthropicCall{{name: "Bash", args: `{"command":"echo hi"}`}},
+			blocks: []string{"text"}, text: `<invoke name="Bash"><parameter name="command">echo hi</parameter></invoke>`, stop: "end_turn",
 		},
 		{
 			name: "held text released whole", stream: heldTextAnthropicStream,

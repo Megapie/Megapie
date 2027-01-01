@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/library/sections"
 )
@@ -328,8 +327,9 @@ func (l *Library) setPaths(agent string) []string {
 	return out
 }
 
-// split takes a file apart: what is before magpie's part, magpie's part,
-// and what is after it. ok is false when magpie has no part in it.
+// split takes a file apart: what is before magpie's part, magpie's part as
+// a library text is (LF line ends, whichever the file has), and what is
+// after it. ok is false when magpie has no part in it.
 func split(file string) (before, block, after string, ok bool) {
 	file = legacy.Remark(file, blockBegin, blockEnd)
 	i := strings.Index(file, blockBegin)
@@ -341,7 +341,7 @@ func split(file string) (before, block, after string, ok bool) {
 	if j < 0 {
 		return file, "", "", false
 	}
-	return file[:i], strings.TrimSpace(rest[:j]), rest[j+len(blockEnd):], true
+	return file[:i], strings.TrimSpace(strings.ReplaceAll(rest[:j], "\r\n", "\n")), rest[j+len(blockEnd):], true
 }
 
 // own is the file without magpie's part: the user's own instructions.
@@ -459,6 +459,10 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 		return
 	}
 	id := t.Agent.ID
+	a := l.applied(id)
+	if l.withheld.instructions && !a.Instructions && len(a.InstrFiles) == 0 {
+		return
+	}
 	if id == "cursor" {
 		if err := renameCursorRule(t); err != nil {
 			res.fail(id, "instructions", err)
@@ -479,7 +483,6 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 	} else {
 		former = nil
 	}
-	a := l.applied(id)
 	if o := l.instrOwner(t, all); o != "" && o != id {
 		// the file is the part of another agent that reads it, switched
 		// on: Antigravity's app, switched off, took agy's part out of
@@ -515,9 +518,6 @@ func (l *Library) syncInstructions(t *Target, all []*Target, b *backups, res *Re
 		return
 	}
 	if l.withheld.instructions {
-		if !a.Instructions && len(a.InstrFiles) == 0 {
-			return
-		}
 		if _, have, _, ok := split(string(raw)); ok && (a.InstrHash == "" || hash(have) != a.InstrHash) {
 			res.fail(id, "instructions", errors.New("edited instructions kept"))
 			return
@@ -910,6 +910,7 @@ func changeInstructions(f func(l *Library) error) (*Result, error) {
 		b = newBackups()
 	}
 	all := Targets()
+	l.seeLinked()
 	for _, t := range all {
 		l.syncInstructions(t, all, b, res, false)
 	}
@@ -1325,89 +1326,93 @@ func (l *Library) linkable(file string) (string, error) {
 	return file, nil
 }
 
-// fileSeen is a linked file as SyncLinked last saw it.
+// fileSeen is a linked file as seeLinked last saw it.
 type fileSeen struct {
 	mod  time.Time
 	size int64
 }
 
-// linkSeen are the linked files SyncLinked last looked at, as they were then.
+// linkSeen are the linked files as the instructions were last written from
+// them here.
 var linkSeen struct {
 	sync.Mutex
 	files map[string]fileSeen
 }
 
-// SyncLinked writes the instructions into the agents again when a set on
-// is kept in a file of the user's that changed since it was last looked
-// at — edited by hand, or by another tool that keeps it — and not
-// otherwise: nil, nil. The first look at a file only notes it.
-func SyncLinked() (*Result, error) {
-	mu.Lock()
-	l, err := load()
+// seeLinked notes the file of each set on that is kept in one of the user's,
+// and says whether the agents were last given another: noted before the first
+// agent is written, an edit made meanwhile is told by the next look.
+func (l *Library) seeLinked() (changed bool) {
 	now := map[string]fileSeen{}
-	if err == nil {
-		for _, s := range l.onSets() {
-			if s.File == "" {
-				continue
-			}
-			seen := fileSeen{size: -1}
-			if st, err := os.Stat(s.File); err == nil {
-				seen = fileSeen{st.ModTime(), st.Size()}
-			}
-			now[s.File] = seen
+	for _, s := range l.onSets() {
+		if s.File == "" {
+			continue
 		}
-	}
-	mu.Unlock()
-	if err != nil {
-		return nil, err
+		seen := fileSeen{size: -1}
+		if st, err := os.Stat(s.File); err == nil {
+			seen = fileSeen{st.ModTime(), st.Size()}
+		}
+		now[s.File] = seen
 	}
 	linkSeen.Lock()
-	changed := false
+	defer linkSeen.Unlock()
 	for file, seen := range now {
-		if was, ok := linkSeen.files[file]; ok && (!was.mod.Equal(seen.mod) || was.size != seen.size) {
+		was, given := linkSeen.files[file]
+		if !given || !was.mod.Equal(seen.mod) || was.size != seen.size {
 			changed = true
 		}
 	}
 	linkSeen.files = now
-	linkSeen.Unlock()
+	return changed
+}
+
+// SyncLinked writes the instructions into the agents again when a set on
+// is kept in a file of the user's that changed since they were last given
+// it — edited by hand, or by another tool that keeps it — and not
+// otherwise: nil, nil.
+func SyncLinked() (*Result, error) {
+	mu.Lock()
+	l, err := load()
+	changed := err == nil && l.seeLinked()
+	mu.Unlock()
 	if !changed {
-		return nil, nil
+		return nil, err
 	}
 	return changeInstructions(func(*Library) error { return nil })
 }
 
-// KeepLinked runs SyncLinked and a due PublishMemory every
-// interval, until ctx ends:
-// the app's backend, which ends once it has handed the gateway to the
-// new version (gui/handover.go). Before, it ran for as long as the
-// process did, and the copy an update left finishing its requests went
-// on writing the agents' files beside the new one (#4938).
+// KeepLinked has the agents hold what the Library gives them until ctx
+// ends: all of it is written again as it starts, for what happened to them
+// while no MegaPie ran, and every interval what the user changed outside
+// MegaPie is followed. The MegaPie serving the gateway runs it, and only
+// that one (appgateway): the copy an update left finishing its requests
+// went on writing the agents' files beside the new one (#4938).
 func KeepLinked(ctx context.Context, interval time.Duration) {
-	t := time.NewTicker(interval)
-	defer t.Stop()
-	for ctx.Err() == nil {
-		if res, err := SyncLinked(); err != nil {
-			log.Println("library: linked instructions:", err)
-		} else if res != nil {
-			for _, p := range res.Problems {
-				log.Println("library: linked instructions:", p.Agent, p.What, p.Error)
+	said := func(of string, res *Result, err error) {
+		if err != nil && !errors.Is(err, ErrDisabled) {
+			log.Printf("library: %s: %v", of, err)
+		}
+		if res != nil {
+			for _, p := range Failed(res.Problems) {
+				log.Printf("library: %s: %s %s %s", of, p.Agent, p.What, p.Error)
 			}
 		}
-		// Claude Desktop's remote servers, once it is on magpie's gateway
-		keepDesktopManaged()
+	}
+	res, err := Sync()
+	said("the sync at start", res, err)
+	sectionTimer(ctx, "", interval, interval, func(time.Time) {
+		res, err := SyncLinked()
+		said("linked instructions", res, err)
 		// a git worktree made or removed beside a project follows it
 		keepProjectTrees()
-		// the router's entry in Codex, as an address or a command, after
-		// a proxy was set or taken out (hubBridged)
-		keepHubBridged()
-		// the models a Remote magpie's agents are on, for the agents
-		// here still on them (agent/remote_picks.go)
-		agent.FollowRemotePicks(ctx)
-		select {
-		case <-ctx.Done():
-		case <-t.C:
+		if sections.On("mcp") {
+			// Claude Desktop's remote servers, once it is on magpie's gateway
+			keepDesktopManaged()
+			// the router's entry in Codex, as an address or a command, after
+			// a proxy was set or taken out (hubBridged)
+			keepHubBridged()
 		}
-	}
+	}, nil)
 }
 
 // newSetID is an id no set has, made as the page makes one: "s" and the

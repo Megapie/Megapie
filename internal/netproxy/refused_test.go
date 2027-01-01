@@ -13,8 +13,8 @@ func TestRefusedIsExplainedOnEverySystem(t *testing.T) {
 		"proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused",
 		"proxyconnect tcp: dial tcp 127.0.0.1:7890: connectex: No connection could be made because the target machine actively refused it.",
 	} {
-		w := Explain("http://127.0.0.1:7890", msg)
-		if w == nil || !strings.HasPrefix(w.Why, "nothing answers at {addr}") {
+		w := proxyProblem("http://127.0.0.1:7890", msg)
+		if !strings.HasPrefix(w, "nothing answers at 127.0.0.1:7890") {
 			t.Errorf("%q: %+v, want nothing answers", msg, w)
 		}
 	}

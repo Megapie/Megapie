@@ -535,7 +535,7 @@ func switchAgyLogin(pp plugin.Provider, user string) error {
 	if s, err := agyParse(cur); err != nil || s.Email != "" && email != "" && !strings.EqualFold(s.Email, email) {
 		return fmt.Errorf("%s's home holds another account's sign-in; nothing was changed", user)
 	}
-	ctx, cancel := context.WithTimeout(ViaLogin(context.Background(), agyCLIID, user), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	fresh, err := agyRenew(ctx, cur)
 	if err != nil {

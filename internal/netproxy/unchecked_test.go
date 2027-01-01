@@ -72,7 +72,7 @@ func TestUncheckedTLSOnlyItsHost(t *testing.T) {
 	if err := get(t, c, mine, own.URL+"/elsewhere"); !certRefused(err) {
 		t.Fatalf("a redirect to another host: want a certificate error, got %v", err)
 	}
-	if err := get(t, c, With(mine, ""), own.URL); !certRefused(err) {
+	if err := get(t, c, WithoutProvider(mine), own.URL); !certRefused(err) {
 		t.Fatalf("a request made for another provider: want a certificate error, got %v", err)
 	}
 	if err := get(t, c, bg, own.URL); !certRefused(err) {
@@ -141,11 +141,15 @@ func TestUncheckedTLSStillChecksItsProxy(t *testing.T) {
 	t.Cleanup(d.CloseIdleConnections)
 	c := &http.Client{Transport: d}
 	const base = "https://vllm.lan.test:8443/v1"
-	via := func(proxy string) context.Context { return WithUncheckedTLS(With(context.Background(), proxy), base) }
+	clearProxyEnv(t)
+	via := func(proxy string) context.Context {
+		t.Setenv("ALL_PROXY", proxy)
+		return WithUncheckedTLS(context.Background(), base)
+	}
 	if err := get(t, c, via(plain.URL), base+"/models"); err != nil {
 		t.Fatalf("through an http:// proxy: %v", err)
 	}
-	if err := get(t, c, With(context.Background(), plain.URL), base+"/models"); !certRefused(err) {
+	if err := get(t, c, context.Background(), base+"/models"); !certRefused(err) {
 		t.Fatalf("through an http:// proxy without the leave: want a certificate error, got %v", err)
 	}
 	if err := get(t, c, via(tlsProxy.URL), base+"/models"); !errors.Is(err, ErrUncheckedOverHTTPSProxy) {

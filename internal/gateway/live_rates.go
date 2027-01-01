@@ -58,6 +58,15 @@ func (t *tokenRates) estimate(provider, model string, content int64) int {
 	return int(float64(content) * float64(s.output) / float64(s.bytes))
 }
 
+// tokens is content's output tokens at the pair's learned rate or, before it
+// has one, at 4 bytes a token, as a request's body is estimated.
+func (t *tokenRates) tokens(provider, model string, content int64) int {
+	if rate, ok := t.rate(provider, model); ok {
+		return int(float64(content) * rate)
+	}
+	return int((content + 3) / 4)
+}
+
 // learn adds one finished reply: content bytes and the vendor's output.
 func (t *tokenRates) learn(provider, model string, content int64, output int) {
 	key := rateKey(provider, model)

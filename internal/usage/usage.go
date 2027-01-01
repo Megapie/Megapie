@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"maps"
 	"math"
 	"os"
@@ -97,6 +98,13 @@ type Record struct {
 	// has none: its 0 still reads as a miss.
 	CacheUnknown bool `json:"cache_unknown,omitempty"`
 	Reasoning    int  `json:"reasoning,omitempty"`
+	// EstInput, EstCacheRead and EstOutput are the tokens the gateway
+	// estimates the call used beyond the ones its vendor said: of a stream
+	// that ended without its usage, all of them. What holds a cap counts
+	// them (WithEstimates); every page shows what the vendor said.
+	EstInput     int `json:"est_in,omitempty"`
+	EstCacheRead int `json:"est_cache_read,omitempty"`
+	EstOutput    int `json:"est_out,omitempty"`
 	// Effort is the reasoning the model was asked for — a routing group's
 	// pick for the turn, or the agent's own — as it takes it; "" for none
 	Effort string `json:"effort,omitempty"`
@@ -329,8 +337,8 @@ var mu sync.Mutex
 // reads the gateway's calls from its index instead.
 var loads int
 
-// Append writes one record. Errors are swallowed: accounting must never
-// break a call.
+// Append writes one record. One that can't be written is only told of
+// (tellLogWrite): accounting must never break a call.
 func Append(r Record) {
 	if r.Time.IsZero() {
 		r.Time = Clock()
@@ -347,22 +355,55 @@ func Append(r Record) {
 	mu.Lock()
 	defer mu.Unlock()
 	path := Path()
-	f, before := openLog(path)
-	if f == nil {
-		return
+	_, _, err = writeLog(path, append(b, '\n'))
+	tellLogWrite(path, err)
+}
+
+// writeLog adds lines, each with its end, to the log at path, and gives its
+// state before and after. A write that a full disk or a stop cut short left
+// a line without its end, which the next one run into it would be lost with.
+// Called with mu held.
+func writeLog(path string, lines []byte) (before, after os.FileInfo, err error) {
+	f, before, err := openLog(path)
+	if err != nil {
+		return nil, nil, err
 	}
 	if !holdLog {
 		defer f.Close()
 	}
-	if _, err := f.Write(append(b, '\n')); err != nil {
+	if before != nil && before.Size() > 0 && !newlineEnds(f, before.Size()) {
+		lines = append([]byte{'\n'}, lines...)
+	}
+	if _, err := f.Write(lines); err != nil {
 		if holdLog {
 			f.Close()
 			heldLog.f = nil
 		}
-		return
+		return before, nil, err
 	}
-	after, _ := statLogHandle(f)
+	after, _ = statLogHandle(f)
 	noteLogAppend(path, before, after)
+	return before, after, nil
+}
+
+// unwritten is how many calls in a row couldn't be written to the log, under
+// mu.
+var unwritten int
+
+// tellLogWrite tells magpie's own log of the first call in a row that
+// couldn't be written to the usage log at path, and once one is again, how
+// many are missing.
+func tellLogWrite(path string, err error) {
+	switch {
+	case err != nil:
+		if unwritten++; unwritten == 1 {
+			f := &LogFault{File: path, Err: err}
+			log.Printf("usage: the usage log %s can't be written (%s); calls are missing from it meanwhile", f.Where(), f.Why())
+		}
+	case unwritten > 0:
+		log.Printf("usage: the usage log is written again; calls missing from it: %d", unwritten)
+		unwritten = 0
+	}
 }
 
 // heldLog is the log Append keeps open between calls, under mu: every
@@ -378,9 +419,8 @@ var heldLog struct {
 
 const holdLog = runtime.GOOS != "windows"
 
-// openLog returns the log to append to and its state before the write,
-// or nil when it can't be opened.
-func openLog(path string) (*os.File, os.FileInfo) {
+// openLog returns the log to append to and its state before the write.
+func openLog(path string) (*os.File, os.FileInfo, error) {
 	if f := heldLog.f; f != nil {
 		heldLog.f = nil
 		if heldLog.path == path {
@@ -388,25 +428,34 @@ func openLog(path string) (*os.File, os.FileInfo) {
 			now, nerr := statLogFile(path)
 			if err == nil && nerr == nil && sameLogFile(before, now) {
 				heldLog.f = f
-				return f, before
+				return f, before, nil
 			}
 		}
 		f.Close()
 	}
 	// the folder is made only when it is missing: every request appends,
 	// and MkdirAll stat'ed it each time (#3725)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	if errors.Is(err, fs.ErrNotExist) && os.MkdirAll(filepath.Dir(path), 0o755) == nil {
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o600)
 	}
 	if err != nil {
-		return nil, nil
+		return nil, nil, err
 	}
 	before, _ := statLogHandle(f)
 	if holdLog {
 		heldLog.path, heldLog.f = path, f
 	}
-	return f, before
+	return f, before, nil
+}
+
+// WithEstimates is r as a cap counts it: a call whose vendor didn't say
+// what it used is counted at what the gateway estimates, never as free.
+func (r Record) WithEstimates() Record {
+	r.Input += r.EstInput
+	r.CacheRead += r.EstCacheRead
+	r.Output += r.EstOutput
+	return r
 }
 
 // IsRejected also recognizes local rejections written before the explicit flag.

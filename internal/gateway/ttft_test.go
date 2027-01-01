@@ -232,41 +232,31 @@ func TestUsageLeavesTTFTOfAWholeReply(t *testing.T) {
 	}
 }
 
-// In a group that fails over, each try keeps its own time to its first
-// token, from when it was sent, and the usage the request's, from when it
-// came: the time the failed try took is in it, as it is in ms. The
-// answering try's text comes a gap after the agent was sent its
-// reasoning, so a loaded machine can't read the two at once and time them
-// as one (#5948, as #2575 in TestUsageKeepsTimeToFirstToken).
-func TestGroupFailoverTimesEachTry(t *testing.T) {
+// A group's 429 goes to the client. The failed try has no first token,
+// and the next member is not asked.
+func TestGroupRateLimitKeepsTheFailedTry(t *testing.T) {
 	fresh(t)
 	rec := newHearing(0, "hmm", `"hi"`)
 	serveOn(t, "a", "ka", []string{"m"}, &paced{fail: 429, gap: pacedGap})
 	serveOn(t, "b", "kb", []string{"m"}, &paced{events: pacedChat, gap: pacedGap, heard: rec.heard})
-	if err := provider.SaveGroup(provider.Group{Name: "Mine", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"group/mine","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
 	code, body := rec.Code, rec.Body.String()
-	if code != 200 || !strings.Contains(body, `"hi"`) {
+	if code != 429 || !strings.Contains(body, "slow down") || strings.Contains(body, `"hi"`) {
 		t.Fatalf("%d %s", code, body)
 	}
 	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Status != 429 || r.Tries[1].Status != 200 {
+	if len(r.Tries) != 1 || r.Tries[0].Status != 429 {
 		t.Fatalf("tries %+v", r.Tries)
 	}
-	gap := pacedGap.Milliseconds()
-	failed, answered := r.Tries[0], r.Tries[1]
+	failed := r.Tries[0]
 	if failed.TTFT != 0 || failed.FirstText != 0 {
 		t.Errorf("the failed try timed: %+v", failed)
 	}
-	if answered.TTFT < gap || answered.FirstText < 2*gap || answered.TTFT >= answered.FirstText {
-		t.Errorf("the answering try: %+v", answered)
-	}
 	u := lastUsage(t)
-	if u.Provider != "b" || u.TTFT < answered.TTFT+failed.Millis || u.FirstText < answered.FirstText+failed.Millis || u.Millis <= u.FirstText {
-		t.Errorf("usage %+v; tries %+v", u, r.Tries)
+	if u.Provider != "a" || u.TTFT != 0 || u.FirstText != 0 {
+		t.Errorf("usage %+v; try %+v", u, failed)
 	}
 }
 

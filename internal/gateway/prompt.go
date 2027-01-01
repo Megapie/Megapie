@@ -70,6 +70,10 @@ type Prompt struct {
 	// counted (anchored); in memory only, 0 for a prompt read back from
 	// the history
 	est int
+	// again is how much of Tokens is the prompt of the request before in its
+	// conversation, where that one's vendor said it caches them (anchored);
+	// in memory only
+	again int
 }
 
 // sentSizes is a body's bytes by what they were, as the builder read the
@@ -2427,6 +2431,7 @@ func anchored(routes []*Route, r *Route, p *Prompt) *Prompt {
 		return p
 	}
 	var at *Prompt
+	var used []RouteUsage
 	for _, q := range routes {
 		if q == r || !q.Done || q.Agent != r.Agent || q.Model != r.Model || q.Session != r.Session {
 			continue
@@ -2439,7 +2444,7 @@ func anchored(routes []*Route, r *Route, p *Prompt) *Prompt {
 			continue
 		}
 		if at == nil || qp.est >= at.est {
-			at = qp
+			at, used = qp, q.Usage
 		}
 	}
 	if at == nil {
@@ -2457,6 +2462,9 @@ func anchored(routes []*Route, r *Route, p *Prompt) *Prompt {
 		c.Parts = append(c.Parts, PromptPart{Kind: PartUpstream, Tokens: up})
 		c.Tokens += up
 	}
+	if n := len(used); n > 0 && used[n-1].CacheRead+used[n-1].CacheWrite > 0 {
+		c.again = min(at.Tokens, c.Tokens)
+	}
 	return c
 }
 
@@ -2468,18 +2476,6 @@ func promptCounted(us []RouteUsage) int {
 	}
 	u := us[len(us)-1]
 	return u.Input + u.CacheRead + u.CacheWrite
-}
-
-// windowFor is the context window of a provider's model; 0 when unknown.
-func windowFor(id, model string) int {
-	if id == "" || model == "" {
-		return 0
-	}
-	p, err := provider.Find(id)
-	if err != nil || p == nil {
-		return 0
-	}
-	return windowOf(*p, model)
 }
 
 // livePrompt is p as a route still answering shows it: in the window of

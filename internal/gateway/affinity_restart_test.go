@@ -1,12 +1,25 @@
 package gateway
 
 import (
+	"github.com/yetone/magpie/internal/provider"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func setPrimaryKeyOn(t *testing.T, on bool) {
+	t.Helper()
+	if err := provider.SetKeyOn("a", provider.KeyID("ka"), on); err != nil {
+		t.Fatal(err)
+	}
+	if on {
+		if err := provider.UseKey("a", provider.KeyID("ka")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 // A conversation stays with the key or account that answered it across a
 // restart of magpie, an update's included, while the vendor still has it
@@ -15,8 +28,9 @@ import (
 // prompt cache was read by neither).
 func TestAffinitySurvivesRestart(t *testing.T) {
 	fresh(t)
-	v := &keyed{fail: map[string]int{"ka": 429}}
+	v := &keyed{}
 	serveOn(t, "a", "ka", []string{"m"}, v, "kb")
+	setPrimaryKeyOn(t, false)
 	s := New()
 	turn1 := `{"model":"a/m","messages":[{"role":"user","content":"hi"}]}`
 	if code, body := postAs(t, s, "sess-1", turn1); code != 200 || !strings.Contains(body, "from kb") {
@@ -30,14 +44,11 @@ func TestAffinitySurvivesRestart(t *testing.T) {
 		t.Fatalf("affinity file mode %v, want 0600", fi.Mode().Perm())
 	}
 
-	// a restart: what magpie had in memory is gone, ka is no longer resting
+	// Reload the saved affinity with both keys available.
 	sticks.Lock()
 	sticks.m, sticks.from, sticks.mod = map[string]stick{}, "", time.Time{}
 	sticks.Unlock()
-	restingUntil.Lock()
-	restingUntil.m = map[string]time.Time{}
-	restingUntil.Unlock()
-	v.fail = nil
+	setPrimaryKeyOn(t, true)
 	s = New()
 
 	turn2 := `{"model":"a/m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"from kb"},{"role":"user","content":"and then?"}]}`

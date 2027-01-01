@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -570,6 +571,10 @@ func printLibraryResult(res *library.Result, assigned bool) {
 			fmt.Println(muted.Render("  use the library's (the agent's kept aside): megapie library skill use-library " + n + " " + p.Agent))
 			fmt.Println(muted.Render("  or keep the agent's:                       megapie library skill keep-own " + n + " " + p.Agent))
 		}
+	}
+	for _, n := range slices.Sorted(maps.Keys(res.Replaced)) {
+		fmt.Println(amber.Render("!"), "the library's", n, "replaced", strings.Join(res.Replaced[n], ", ")+"'s own server of the same name")
+		fmt.Println(muted.Render("  turn it off there to get that one back"))
 	}
 	if len(res.Updated) > 0 {
 		fmt.Println(green.Render("✓"), "up to date:", strings.Join(res.Updated, ", "))

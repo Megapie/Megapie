@@ -199,9 +199,9 @@ func TestCalmIdleConnectionsCloseAndClonesKeepTheirOwn(t *testing.T) {
 	d := Dispatch(tr)
 	// the clone first: a connection it dialled and left in base's pool
 	// would carry base's next request
-	got, own, err := calmAskOn(d, With(ctx, "direct"), u)
+	got, own, err := calmAskOn(d, WithUncheckedTLS(ctx, u), u)
 	if err != nil || got != "HTTP/2.0" {
-		t.Fatalf("a request through a provider's own proxy: %q, %v", got, err)
+		t.Fatalf("a request on a provider-specific TLS transport: %q, %v", got, err)
 	}
 	got, base, err := calmAskOn(d, ctx, u)
 	if err != nil || got != "HTTP/2.0" {

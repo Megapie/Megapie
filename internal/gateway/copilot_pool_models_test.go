@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -173,11 +174,7 @@ func TestCopilotAccountsWithOtherModels(t *testing.T) {
 	}
 }
 
-// A model one account's /models lists but Copilot refuses it
-// (model_not_supported, as a Student plan is) is that account's no more:
-// once refused it goes only to the account that is served it, and stays
-// in the provider's list, which the other account still has it in.
-func TestCopilotRefusedModelGoesToTheAccountServedIt(t *testing.T) {
+func TestCopilotRefusedModelDoesNotRewriteRotation(t *testing.T) {
 	tried := copilotTwoPlansListing(t, []string{"gemini-9-pro"})
 	p, err := provider.Find("copilot")
 	if err != nil {
@@ -189,22 +186,44 @@ func TestCopilotRefusedModelGoesToTheAccountServedIt(t *testing.T) {
 	if err := provider.SetRouting("copilot", provider.Rotate); err != nil {
 		t.Fatal(err)
 	}
+	order, on := provider.Rotate, true
+	if err := provider.ConfigureGroup(provider.AutoGroupID("gemini-9-pro"), []string{"copilot/gemini-9-pro"}, &order, &on); err != nil {
+		t.Fatal(err)
+	}
 	s := New()
-	ask := func() string {
-		t.Helper()
-		postAs(t, s, "", `{"model":"copilot/gemini-9-pro","messages":[{"role":"user","content":"ping"}]}`)
-		return tried()
-	}
-	// until octocat is refused it once, rotation may send it there
-	for i := 0; !strings.Contains(ask(), "octocat:gemini-9-pro"); i++ {
-		if i == 6 {
-			t.Fatal("octocat, whose list has gemini-9-pro, was never sent it in turn")
+	counts := map[string]int{}
+	for i := range 6 {
+		code, body := postAs(t, s, strconv.Itoa(i), `{"model":"auto/gemini-9-pro","messages":[{"role":"user","content":"ping `+strconv.Itoa(i)+`"}]}`)
+		acct := tried()
+		switch acct {
+		case "octocat:gemini-9-pro":
+			checkReply(t, code, body, 400, "model_not_supported")
+		case "hubot:gemini-9-pro":
+			checkReply(t, code, body, 200, "hubot")
+		default:
+			t.Fatalf("expected one account: %s", acct)
 		}
+		if rt := lastRoute(s); len(rt.Tries) != 1 || len(rt.Order) != 2 || rt.Status != code || rt.Order[0].Who+":gemini-9-pro" != acct {
+			t.Fatalf("got %s, route %+v", acct, rt)
+		}
+		counts[acct]++
 	}
-	for range 4 {
-		code, body := postAs(t, s, "", `{"model":"copilot/gemini-9-pro","messages":[{"role":"user","content":"ping"}]}`)
-		if got := tried(); code != 200 || got != "hubot:gemini-9-pro" {
-			t.Fatalf("gemini-9-pro, refused octocat, went %s: %d %s", got, code, body)
+	if counts["octocat:gemini-9-pro"] != 3 || counts["hubot:gemini-9-pro"] != 3 {
+		t.Fatalf("rotation changed: %v", counts)
+	}
+	for i := range 4 {
+		code, body := postAs(t, s, "one", `{"model":"copilot/gemini-9-pro","messages":[{"role":"user","content":"ping"}]}`)
+		acct := tried()
+		if acct == "hubot:gemini-9-pro" && i < 2 {
+			checkReply(t, code, body, 200, "hubot")
+		} else {
+			if acct != "octocat:gemini-9-pro" {
+				t.Fatalf("direct turn %d: %s", i, acct)
+			}
+			checkReply(t, code, body, 400, "model_not_supported")
+		}
+		if rt := lastRoute(s); len(rt.Tries) != 1 || len(rt.Order) != 2 || rt.Status != code || rt.Order[0].Who+":gemini-9-pro" != acct {
+			t.Fatalf("got %s, route %+v", acct, rt)
 		}
 	}
 	p, err = provider.Find("copilot")

@@ -28,7 +28,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -131,19 +130,16 @@ func (b *backend) setWatching(on bool) {
 }
 
 // changed is the server saying its tools changed: they are listed again
-// now, and the hub's clients are told if they did (tools).
+// now, and the hub's clients are told if they did (ask).
 func (b *backend) changed() {
-	b.relist()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), hubRelistWait)
-		defer cancel()
-		_, _ = b.tools(ctx)
-	}()
+	forgetHubCatalog(b.catalog)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.listed = false
+	if b.listing == nil && !b.stopped {
+		b.ask(context.Background())
+	}
 }
-
-// hubRelistWait is how long a list asked for after a server said its
-// tools changed may take.
-var hubRelistWait = 40 * time.Second
 
 // watch holds the event stream of h, another magpie's router, open while
 // h is connected: each notifications/tools/list_changed on it has the
@@ -196,10 +192,8 @@ func (c *httpSession) listen(ctx context.Context, opened, changed func()) error 
 	if err != nil {
 		return err
 	}
+	req.Header = c.headers(c.token())
 	c.mu.Lock()
-	for k, v := range c.hdr {
-		req.Header[k] = slices.Clone(v)
-	}
 	session, version := c.session, c.version
 	c.mu.Unlock()
 	req.Header.Set("Accept", "text/event-stream")
@@ -207,7 +201,7 @@ func (c *httpSession) listen(ctx context.Context, opened, changed func()) error 
 		req.Header.Set("Mcp-Session-Id", session)
 		req.Header.Set("MCP-Protocol-Version", version)
 	}
-	res, err := checkClient.Do(req)
+	res, err := remoteClient(c.hdr).Do(req)
 	if err != nil {
 		return err
 	}

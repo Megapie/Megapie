@@ -49,7 +49,7 @@ func TestARequestInFlightHoldsOnlyItsOwnWindow(t *testing.T) {
 				t.Fatalf("the window before: %+v", st)
 			}
 			// a request begun between the two
-			release, _, refused := Reserve(access.Identity{KeyID: "k", Limit: &old}, 400, "m", at.Add(2*time.Millisecond))
+			release, _, refused := Reserve(access.Identity{KeyID: "k", Limit: &old}, 400, 0, "m", at.Add(2*time.Millisecond))
 			if refused != nil {
 				t.Fatal(refused)
 			}
@@ -61,7 +61,7 @@ func TestARequestInFlightHoldsOnlyItsOwnWindow(t *testing.T) {
 			// nor does the request in flight hold the new window's cap
 			tight := next
 			tight.Tokens, tight.Cost = 1, 0
-			release2, _, refused := Reserve(access.Identity{KeyID: "k", Limit: &tight}, 400, "m", now)
+			release2, _, refused := Reserve(access.Identity{KeyID: "k", Limit: &tight}, 400, 0, "m", now)
 			if refused != nil {
 				t.Fatalf("refused in a window nothing was spent in: %+v", refused.Status)
 			}
@@ -87,7 +87,7 @@ func TestARequestInFlightHoldsAnAccountWindowReadAgain(t *testing.T) {
 		return start, start.Add(5 * time.Hour), true
 	}))
 	l := access.Limit{Period: "account", Account: "codex/me@example.com", AccountWindow: "5h", Tokens: 1e6, Since: now.AddDate(0, 0, -10)}
-	release, _, refused := Reserve(access.Identity{KeyID: "k", Limit: &l}, 400, "m", now)
+	release, _, refused := Reserve(access.Identity{KeyID: "k", Limit: &l}, 400, 0, "m", now)
 	if refused != nil {
 		t.Fatal(refused)
 	}

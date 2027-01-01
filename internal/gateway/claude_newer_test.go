@@ -323,9 +323,7 @@ func TestClaudeTooOldNoNewer(t *testing.T) {
 			if code == 503 != claudeNoRoom(code, b) {
 				t.Errorf("the 503 rests the account: %s", body)
 			}
-			if code == 400 && retryable(code, b) {
-				t.Errorf("asked of the next account: %s", body)
-			}
+			checkErrorOutput(t, code, b)
 			// it is there by the next turn, which is told nothing
 			h.fetch = nil
 			if code, msg, _ := h.say(newModel, "", "first"); code != 200 {
@@ -374,7 +372,7 @@ func TestClaudeTooOldReplyBegun(t *testing.T) {
 		close(events)
 		rec := httptest.NewRecorder()
 		var u Usage
-		hw := newHoldWriter(rec, false)
+		hw := newHoldWriter(rec)
 		code, msg := relayFailing(hw, httptest.NewRequest("POST", "/v1/messages", nil), provider.Anthropic, "Claude Code",
 			&Request{Model: newModel, Stream: stream, tooOld: ask(true)}, events, &u, func(int, string) {}, nil, func(string, string, bool) {})
 		if code == redoAsNewer || !strings.Contains(msg, "2.1.337 does not support") || !strings.Contains(msg, "ask again") {
@@ -386,9 +384,10 @@ func TestClaudeTooOldReplyBegun(t *testing.T) {
 				t.Fatalf("the client isn't told: %s", rec.Body.String())
 			}
 			// a reply that breaks off with it is no failure of the account's
-			if n := failedNamed(hw.header, namedStatus([]byte(msg))); n != 400 || retryable(n, []byte(msg)) {
+			if n := failedNamed(hw.header, namedStatus([]byte(msg))); n != 400 {
 				t.Fatalf("status %d of %q", n, msg)
 			}
+			checkErrorOutput(t, failedNamed(hw.header, namedStatus([]byte(msg))), []byte(msg))
 		}
 	}
 	if calls != 2 || !h.here.Load() {

@@ -14,8 +14,9 @@ import (
 // doesn't read its config again until it restarts: Codex, the Codex app
 // and Claude Code. With every server turned off in the Library, one user's
 // agents went on holding 17.75 GB of node processes for them, one set more
-// for each Codex session (#3885). So the processes of a stdio server taken
-// out are ended, once no agent's config names that command any more.
+// for each Codex session (#3885). So once no agent has a stdio server any
+// more, the processes of it those agents started are ended, and no others:
+// the router ends its own, and the user may run the same command themselves.
 
 // ending ends the processes of the servers a change took out, before the
 // change returns, as magpie library mcp exits after it; tests keep it from
@@ -26,7 +27,7 @@ func endDropped(dropped []*Server) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	for _, s := range toEnd(dropped) {
-		n, err := proc.EndTrees(ctx, launchedBy(s))
+		n, err := proc.EndTrees(ctx, launchedBy(s), readsOnce)
 		if err != nil {
 			log.Printf("library: ending %s's processes: %v", s.Name, err)
 		} else if n > 0 {
@@ -35,12 +36,19 @@ func endDropped(dropped []*Server) {
 	}
 }
 
-// toEnd are the dropped servers whose processes are ended: those no
-// agent's config runs any more, and none while an agent's look hasn't
-// answered (#8245). Such an agent is left out of Targets for the pass,
-// so a server its config still runs would read as taken out of every
-// agent, and its processes, which that agent may be using, ended.
-// Unknown is never dropped: they are left running, as before #3885.
+// readsOnce is whether program is one of the agents above, which read their
+// config as they start.
+func readsOnce(program string) bool {
+	name := progName(program)
+	return name == "codex" || name == "claude"
+}
+
+// toEnd are the dropped servers whose processes are ended: those no agent
+// has any more, and none while an agent's look hasn't answered (#8245).
+// Such an agent is left out of Targets for the pass, so a server its config
+// still runs would read as taken out of every agent, and its processes,
+// which that agent may be using, ended. Unknown is never dropped: they are
+// left running, as before #3885.
 func toEnd(dropped []*Server) []*Server {
 	all, unknown := knownTargets()
 	if len(unknown) > 0 {
@@ -50,24 +58,43 @@ func toEnd(dropped []*Server) []*Server {
 	return unused(dropped, all)
 }
 
-// unused are the dropped stdio servers no agent's config runs any more, by
-// command and arguments: one the user has under another name, or another
-// agent still has, keeps running.
+// unused are the dropped stdio servers no agent has any more. One an agent's
+// config runs keeps running, by command and arguments, whatever its name
+// there. So does one the library has on for an agent whose config has no
+// command of it, given it through the router, at the gateway's address
+// (mcp_run.go) or by its own plugin: its open sessions may run the command
+// it had, which can be another line than the library's (npxDirect,
+// forSerena), so that one is told by its name too. None are unused while the
+// library or a config can't be read: what it has is unknown.
 func unused(dropped []*Server, all []*Target) []*Server {
-	held := map[string]bool{}
+	l, err := load()
+	if err != nil {
+		log.Printf("library: not ending the processes of %d servers taken out: %v", len(dropped), err)
+		return nil
+	}
+	held, on := map[string]bool{}, map[string]bool{}
 	for _, t := range all {
 		if t.MCP == nil {
 			continue
 		}
-		have, _ := t.MCP.read()
+		have, err := t.MCP.read()
+		if err != nil {
+			log.Printf("library: not ending the processes of %d servers taken out: can't read which %s has", len(dropped), t.Agent.Name)
+			return nil
+		}
 		for _, s := range have {
 			held[launchKey(s)] = true
+		}
+		for _, s := range l.MCP {
+			if slices.Contains(s.Agents, t.Agent.ID) && launchKey(have[s.Name]) == "" {
+				held[launchKey(s)], on[s.Name] = true, true
+			}
 		}
 	}
 	var out []*Server
 	for _, s := range dropped {
 		k := launchKey(s)
-		if k != "" && !held[k] && !slices.ContainsFunc(out, func(o *Server) bool { return launchKey(o) == k }) {
+		if k != "" && !held[k] && !on[s.Name] && !slices.ContainsFunc(out, func(o *Server) bool { return launchKey(o) == k }) {
 			out = append(out, s)
 		}
 	}

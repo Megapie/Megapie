@@ -56,11 +56,9 @@ func TestPassErrorsAskedOnce(t *testing.T) {
 			scriptedOn(t, "a", provider.Chat, a)
 			scriptedOn(t, "b", provider.Chat, b)
 			passOn(t, "a")
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			// alone, and as a group's first member
-			for i, model := range []string{"a/m", "group/g"} {
+			for i, model := range []string{"a/m", "auto/m"} {
 				code, body := postAs(t, New(), "", `{"model":"`+model+`","messages":[{"role":"user","content":"hi"}]}`)
 				if code != c.status || body != c.body || a.n != i+1 || b.n != 0 {
 					t.Fatalf("%s: got %d %s (a %d, b %d), want %d %s asked once", model, code, body, a.n, b.n, c.status, c.body)

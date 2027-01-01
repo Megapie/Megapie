@@ -151,16 +151,18 @@ func TestCustomVideoGoesToTheKeyThatServesIt(t *testing.T) {
 	}
 }
 
-// A video started on a key that answers 404 it doesn't serve the model
-// goes on to the next key, as a drawing does, and is asked after there
-// (#1657).
-func TestCustomVideoGoesPastAKeyThatLacksTheModel(t *testing.T) {
+func TestCustomVideoPassesMissingModelUntilClientChoosesAKey(t *testing.T) {
 	fresh(t)
 	up := newOpenAIVideos(t)
 	up.lacks = "kA"
 	saveFetched(t, provider.Provider{ID: "studio", Name: "Studio", Chat: up.URL + "/v1", Key: "kA", Keys: []provider.KeyAccount{{Key: "kB"}}})
-	h := New().Handler()
+	s := New()
+	h := s.Handler()
 	code, obj, raw := asKey(t, h, "", "POST", "/v1/videos", `{"model":"studio/vid-1","prompt":"a cat"}`)
+	if code != 404 || !strings.Contains(string(raw), "is not supported") || !slices.Equal(up.videos(), []string{"POST /v1/videos kA"}) {
+		t.Fatalf("first: %d %s, %v", code, raw, up.videos())
+	}
+	code, obj, raw, _ = request(t, s, "POST", "/v1/videos", "application/json", `{"model":"studio/vid-1","prompt":"a cat"}`, provider.KeyID("kB"))
 	id, _ := obj["id"].(string)
 	if code != 200 || id == "" {
 		t.Fatalf("start: %d %s", code, raw)
@@ -179,7 +181,7 @@ func TestCustomVideoGoesPastAKeyThatLacksTheModel(t *testing.T) {
 // is key-b's; magpie read that list less its image and video models, so
 // key-a looked as if it served it and drew first, and its 404 "not
 // supported by any configured account" asked no other key.
-func TestDrawGoesPastAKeyTheRelayListsForText(t *testing.T) {
+func TestDrawUsesKnownKeysAndPassesMissingModel(t *testing.T) {
 	v := &relayByKey{serves: map[string]string{"key-b": "gpt-image-2"}}
 	relay := func(t *testing.T) *Server {
 		t.Helper()
@@ -213,13 +215,13 @@ func TestDrawGoesPastAKeyTheRelayListsForText(t *testing.T) {
 		}
 	})
 
-	t.Run("no list: the relay's 404 about the model asks the next key", func(t *testing.T) {
+	t.Run("no list: the relay's 404 about the model is returned to the client", func(t *testing.T) {
 		s := relay(t)
-		if code, raw := postJSON(t, s, "/v1/images/generations", `{"model":"relay/gpt-image-2","prompt":"a cat","size":"1024x1024","n":1}`); code != 200 {
+		if code, raw := postJSON(t, s, "/v1/images/generations", `{"model":"relay/gpt-image-2","prompt":"a cat","size":"1024x1024","n":1}`); code != 404 || !strings.Contains(raw, "is not supported") {
 			t.Fatalf("draw: %d %s", code, raw)
 		}
-		if got := v.asked(); len(got) == 0 || !strings.HasPrefix(got[0], "key-a ") || got[len(got)-1] != "key-b /v1/images/generations" {
-			t.Fatalf("asked %v, want key-a, then key-b", got)
+		if got := v.asked(); !slices.Equal(got, []string{"key-a /v1/images/generations"}) {
+			t.Fatalf("asked %v, want only key-a", got)
 		}
 	})
 

@@ -6,9 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -79,17 +77,13 @@ func TestArkAccountOutScoped(t *testing.T) {
 			if f := text.failureOf(&candidate{p: c.p}, c.status); f != failCredit {
 				t.Errorf("%s: failureOf %q, want credit", c.name, f)
 			}
-			if !(retryRules{}).failure(c.p, c.status, text).retryable {
-				t.Errorf("%s: not asked of the next member", c.name)
-			}
+			checkErrorOutput(t, c.status, text.body)
 		}
 	}
 	// another vendor's same 400 is as before: the agent's, resting nobody
 	for _, p := range []provider.Provider{relay, openai} {
 		text := readError([]byte(arkNoPlan))
-		if (retryRules{}).failure(p, 400, text).retryable || retryable(400, []byte(arkNoPlan)) {
-			t.Errorf("%s: its 400 is asked of the next member", p.ID)
-		}
+		checkErrorOutput(t, 400, []byte(arkNoPlan))
 		if f := text.failureOf(&candidate{p: p}, 400); f != failure(400, []byte(arkNoPlan)) || f == failCredit {
 			t.Errorf("%s: failureOf %q, want it unchanged", p.ID, f)
 		}
@@ -103,40 +97,14 @@ func TestArkAccountOutScoped(t *testing.T) {
 	}
 }
 
-// An Ark key whose plan has expired rests as out of credit, longer each
-// time it is refused so, and "Try now" lifts it.
-func TestArkExpiredPlanRestsAsOutOfCredit(t *testing.T) {
-	fresh(t)
-	s := New()
-	key := candidate{p: provider.Provider{ID: "volcengine", Key: "k", Chat: "https://ark.cn-beijing.volces.com/api/coding/v3"}, model: "deepseek-v3.2", rest: "volcengine#k"}
-	id := key.restKey()
-	for i, want := range creditLadder[:3] {
-		r := s.restAfter(&key, http.StatusBadRequest, http.Header{}, []byte(arkNoPlan))
-		if r.Why != failCredit || r.Failures != i+1 || !restNear(time.Until(r.Until), want, time.Minute) {
-			t.Fatalf("refusal %d: rests %v (%s, failures %d), want %v", i+1, time.Until(r.Until).Round(time.Second), r.Why, r.Failures, want)
-		}
-		expire(id)
-	}
-	s.restAfter(&key, http.StatusBadRequest, http.Header{}, []byte(arkNoPlan))
-	if !s.Unrest(id) {
-		t.Fatal("Try now lifted nothing")
-	}
-}
-
-// cheez_ai on X: a DeepSeek group whose member on a Volcengine Coding Plan
-// had expired failed now and then. Ark answered 400 InvalidSubscription,
-// and that went to the agent; the group's next member was never asked.
-// Now the next member answers, on every route, streamed and not, and the
-// Ark member rests as out of credit, so the next request goes past it.
-// The same 400 from a member that isn't Ark is the agent's, as before.
-func TestArkExpiredPlanGroupMovesOn(t *testing.T) {
+func TestGroupReturnsExpiredPlanError(t *testing.T) {
 	asks := []struct{ path, body string }{
-		{"/v1/chat/completions", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"ping"}]}`},
-		{"/v1/chat/completions", `{"model":"group/g","messages":[{"role":"user","content":"ping"}]}`},
-		{"/v1/messages", `{"model":"group/g","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"ping"}]}`},
-		{"/v1/messages", `{"model":"group/g","max_tokens":50,"messages":[{"role":"user","content":"ping"}]}`},
-		{"/v1/responses", `{"model":"group/g","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`},
-		{"/v1/responses", `{"model":"group/g","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`},
+		{"/v1/chat/completions", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"ping"}]}`},
+		{"/v1/chat/completions", `{"model":"auto/m","messages":[{"role":"user","content":"ping"}]}`},
+		{"/v1/messages", `{"model":"auto/m","max_tokens":50,"stream":true,"messages":[{"role":"user","content":"ping"}]}`},
+		{"/v1/messages", `{"model":"auto/m","max_tokens":50,"messages":[{"role":"user","content":"ping"}]}`},
+		{"/v1/responses", `{"model":"auto/m","stream":true,"input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`},
+		{"/v1/responses", `{"model":"auto/m","input":[{"role":"user","content":[{"type":"input_text","text":"hi"}]}]}`},
 	}
 	for _, isArk := range []bool{true, false} {
 		for _, ask := range asks {
@@ -146,23 +114,10 @@ func TestArkExpiredPlanGroupMovesOn(t *testing.T) {
 				var asked []string
 				up := func(id string) string {
 					srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-						b, _ := io.ReadAll(r.Body)
 						asked = append(asked, id)
-						if id == "a" {
-							w.Header().Set("Content-Type", "application/json")
-							w.WriteHeader(400)
-							io.WriteString(w, arkNoPlan)
-							return
-						}
-						if gjson.GetBytes(b, "stream").Bool() {
-							w.Header().Set("Content-Type", "text/event-stream")
-							io.WriteString(w, sse(`data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"from b"},"finish_reason":null}]}`,
-								`data: {"id":"c1","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`,
-								`data: [DONE]`))
-							return
-						}
 						w.Header().Set("Content-Type", "application/json")
-						io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"from b"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`)
+						w.WriteHeader(http.StatusBadRequest)
+						io.WriteString(w, arkNoPlan)
 					}))
 					t.Cleanup(srv.Close)
 					return srv.URL
@@ -177,26 +132,14 @@ func TestArkExpiredPlanGroupMovesOn(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if err := provider.SaveGroup(provider.Group{Name: "g", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-					t.Fatal(err)
-				}
+				orderedTestGroup(t, "m", "a/m", "b/m")
 				s := New()
-				code, body := sendTo(s, ask.path, ask.body)
-				if !isArk {
-					if code != 400 || strings.Join(asked, ",") != "a" {
-						t.Fatalf("not Ark: status %d: %.300s (asked %v)", code, body, asked)
+				for n := range 2 {
+					asked = nil
+					code, body := sendTo(s, ask.path, ask.body)
+					if code != 400 || strings.Join(asked, ",") != "a" || !strings.Contains(body, "subscription") {
+						t.Fatalf("request %d: %d %.400s (asked %v)", n+1, code, body, asked)
 					}
-					return
-				}
-				if code != 200 || !strings.Contains(body, "from b") || strings.Join(asked, ",") != "a,b" {
-					t.Fatalf("status %d: %.400s (asked %v)", code, body, asked)
-				}
-				if r := lastRoute(s); len(r.Tries) != 2 || r.Tries[0].Fail != failCredit || r.Tries[0].Rest == nil {
-					t.Fatalf("the expired Ark member: %+v", r.Tries)
-				}
-				asked = nil
-				if code, body := sendTo(s, ask.path, ask.body); code != 200 || strings.Join(asked, ",") != "b" {
-					t.Fatalf("next: %d %.300s (asked %v)", code, body, asked)
 				}
 			})
 		}

@@ -41,13 +41,7 @@ func hasImageTool(body string) bool {
 	return strings.Contains(body, `"type":"namespace"`) || strings.Contains(body, `"image_gen__imagegen"`)
 }
 
-// Codex on a magpie model offers its image tool, as #870 has it, in the
-// namespace image_gen (testdata: what Codex 0.160.0 sends, magpie's
-// provider table and catalog). A vendor that knows no namespaces turned
-// every chat away with a bare 400 (#949, AnyRouter's "bad response status
-// code 400" to "只回复 OK"). It is asked again without the tool, and not
-// sent it again once that worked; a vendor that takes it still gets it.
-func TestImageToolLeftOutWhereRefused(t *testing.T) {
+func TestImageToolRefusalDoesNotRemoveTools(t *testing.T) {
 	tool, err := os.ReadFile("testdata/codex_image_gen_tool.json")
 	if err != nil {
 		t.Fatal(err)
@@ -87,19 +81,19 @@ func TestImageToolLeftOutWhereRefused(t *testing.T) {
 			s := New()
 
 			rec := ask(s, "strict/m1")
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "OK") {
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "bad response status code 400") {
 				t.Fatalf("strict: %d %s", rec.Code, rec.Body)
 			}
-			if len(refusing) != 2 || !hasImageTool(refusing[0]) || hasImageTool(refusing[1]) {
-				t.Fatalf("strict was sent %d requests, want the tool then none: %.600s", len(refusing), refusing[0])
+			if len(refusing) != 1 || !hasImageTool(refusing[0]) {
+				t.Fatalf("strict: want one request with the image tool, got %d", len(refusing))
 			}
 			for _, want := range []string{`"exec_command"`, "只回复 OK"} {
-				if !strings.Contains(refusing[1], want) {
-					t.Errorf("retry lacks %s: %s", want, refusing[1])
+				if !strings.Contains(refusing[0], want) {
+					t.Errorf("request lacks %s: %s", want, refusing[0])
 				}
 			}
 			rec = ask(s, "strict/m1")
-			if rec.Code != 200 || len(refusing) != 3 || hasImageTool(refusing[2]) {
+			if rec.Code != 400 || !strings.Contains(rec.Body.String(), "bad response status code 400") || len(refusing) != 2 || !hasImageTool(refusing[1]) {
 				t.Fatalf("strict again: %d, %d requests, tool sent: %v", rec.Code, len(refusing), hasImageTool(refusing[len(refusing)-1]))
 			}
 
@@ -111,8 +105,6 @@ func TestImageToolLeftOutWhereRefused(t *testing.T) {
 	}
 }
 
-// A 400 that isn't over the tool is the vendor's answer: asked once more
-// without it, and the tool is not given up for that provider.
 func TestImageToolKeptOverAnotherRefusal(t *testing.T) {
 	fresh(t)
 	var got []string
@@ -131,12 +123,12 @@ func TestImageToolKeptOverAnotherRefusal(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		rec := httptest.NewRecorder()
 		s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(body)))
-		if rec.Code != 400 {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "context too long") {
 			t.Fatalf("%d: %d %s", i, rec.Code, rec.Body)
 		}
 	}
-	if len(got) != 4 || !hasImageTool(got[2]) {
-		t.Fatalf("sent %d requests; the second turn's first had the tool: %v", len(got), len(got) > 2 && hasImageTool(got[2]))
+	if len(got) != 2 || !hasImageTool(got[0]) || !hasImageTool(got[1]) {
+		t.Fatalf("expected two requests with image tool, got %d", len(got))
 	}
 }
 

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"cmp"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -67,8 +68,8 @@ func saidParts(raw json.RawMessage, kinds ...string) string {
 func joinedParts(parts []rText, sep string, kinds ...string) string {
 	var some []string
 	for _, p := range parts {
-		if p.Text != "" && slices.Contains(kinds, p.Type) {
-			some = append(some, p.Text)
+		if text := cmp.Or(p.Text, p.Refusal); text != "" && slices.Contains(kinds, p.Type) {
+			some = append(some, text)
 		}
 	}
 	return strings.Join(some, sep)
@@ -83,7 +84,7 @@ func (d *responsesDecoder) giveDone(it rItem, index *int, emit func(Event)) {
 		if d.texts.had(it.ID, index) {
 			return
 		}
-		if text := saidParts(it.Content, "output_text", "text"); text != "" {
+		if text := saidParts(it.Content, "output_text", "text", "refusal"); text != "" {
 			d.texts.note(it.ID, index)
 			d.gave = true
 			d.emitAfterCall(Event{Kind: KText, Text: text}, emit)

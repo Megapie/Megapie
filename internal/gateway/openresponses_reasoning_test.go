@@ -188,7 +188,7 @@ func TestResponsesWholeEventsReasoningContentFallback(t *testing.T) {
 }
 
 // OpenResponses aliases (response.reasoning.delta/.done and
-// response.reasoning_summary.delta/.done) are recognized by ttft, loop_guard,
+// response.reasoning_summary.delta/.done) are recognized by ttft,
 // fallback event classification, responsesDecoder, and reasoningTidy (#10779).
 func TestOpenResponsesReasoningEventHelpers(t *testing.T) {
 	for _, c := range []struct {
@@ -201,10 +201,6 @@ func TestOpenResponsesReasoningEventHelpers(t *testing.T) {
 		content, text, reasoning, _, said := timingParts(frame)
 		if !content || text || !reasoning || said != len("pondering") {
 			t.Errorf("%s timingParts = (%v,%v,%v,%d), want (true,false,true,%d)", c.ev, content, text, reasoning, said, len("pondering"))
-		}
-		think, _, _, _ := eventSays(frame)
-		if think != "pondering" {
-			t.Errorf("%s eventSays think = %q, want %q", c.ev, think, "pondering")
 		}
 		if kind, _, _ := streamEvent(frame); kind != eventThinking {
 			t.Errorf("%s streamEvent = %d, want eventThinking (%d)", c.ev, kind, eventThinking)

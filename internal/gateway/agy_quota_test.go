@@ -5,7 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
+
 	"strings"
 	"sync"
 	"testing"
@@ -22,8 +22,7 @@ import (
 // 0.1.87) now ends such a turn with a rate_limit_error in these words,
 // after the message_start it has already streamed; the reset is Google's,
 // written as Go prints a duration ("Resets in 1h18m40s.", the words a
-// user quoted on discuss.ai.google.dev). The account rests until then and
-// the next member is asked.
+// user quoted on discuss.ai.google.dev).
 const agyQuotaNotice = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h18m40s."
 
 func agyQuotaStream(text string) string {
@@ -39,56 +38,38 @@ func agyQuotaStream(text string) string {
 	return sse(append(lines, "event: error\ndata: "+`{"type":"error","error":{"type":"rate_limit_error","message":"agy bridge: Antigravity quota reached: `+agyQuotaNotice+`"}}`)...)
 }
 
-func TestAgyCLIQuotaNoticeRestsUntilItsResetAndFallsOver(t *testing.T) {
+func TestAgyCLIQuotaNoticeDoesNotChangeProvider(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", agyQuotaStream("")}}}
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
-	code, body := postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "hello") || strings.Contains(body, "quota") || a.n != 1 || b.n != 1 {
-		t.Fatalf("%d %s (a %d, b %d)", code, body, a.n, b.n)
+	code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	checkReply(t, code, body, 200, "Individual quota reached")
+	if !strings.Contains(body, `"error"`) || strings.Contains(body, "hello") {
+		t.Fatalf("wrong stream: %s", body)
 	}
-	r := lastRoute(s)
-	if len(r.Tries) != 2 || r.Tries[0].Fail != failQuota || r.Tries[0].Rest == nil {
-		t.Fatalf("the used-up try: %+v", r.Tries)
+	if a.n != 1 || b.n != 0 {
+		t.Errorf("calls %d/%d", a.n, b.n)
 	}
-	want := time.Hour + 18*time.Minute + 40*time.Second
-	if d := time.Until(r.Tries[0].Rest.Until); r.Tries[0].Rest.By != "resets" || d < want-time.Minute || d > want {
-		t.Fatalf("a rests %v by %q, not the %v its quota resets in", d, r.Tries[0].Rest.By, want)
+	if r := lastRoute(s); len(r.Tries) != 1 || r.Tries[0].Status != 429 || r.Tries[0].Rest != nil {
+		t.Fatalf("tries %+v", r.Tries)
 	}
-	// the next turn goes to b without asking a
-	if code, _ := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"again"}]}`); code != 200 || a.n != 1 || b.n != 2 {
-		t.Fatalf("next turn %d (a %d, b %d)", code, a.n, b.n)
-	}
+	checkNoAccountPenalty(t, "a", "a/m")
 }
 
-// A reply that had begun before the quota ran out can't be taken back: the
-// client keeps its words and is told why it stopped, and the model rests
-// until its reset all the same.
-func TestAgyCLIQuotaNoticeMidReplyStillRests(t *testing.T) {
+func TestAgyCLIQuotaNoticeMidReplyPreservesPartialText(t *testing.T) {
 	fresh(t)
 	a := &scripted{replies: []reply{{200, "text/event-stream", agyQuotaStream("PARTIAL answer")}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	s := New()
-	_, body := postAs(t, s, "", `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
-	if !strings.Contains(body, "PARTIAL answer") || !strings.Contains(body, "Individual quota reached") {
+	code, body := postAs(t, s, "", `{"model":"a/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	if code != 200 || a.n != 1 || !strings.Contains(body, "PARTIAL answer") || !strings.Contains(body, "Individual quota reached") {
 		t.Fatalf("the client got %s", body)
 	}
-	// a key passing the agy-cli plugin's refusal on rests the model on it
-	// (TestRelayAgyQuotaRestsTheModelOnTheKey)
-	rest, ok := restOf("a/m")
-	want := time.Hour + 18*time.Minute + 40*time.Second
-	if !ok || rest.By != "resets" {
-		t.Fatalf("a rests %+v (%v)", rest, ok)
-	}
-	if d := time.Until(rest.Until); d < want-time.Minute || d > want {
-		t.Fatalf("a rests %v, not %v", d, want)
-	}
+	checkNoAccountPenalty(t, "a", "a/m")
 }
 
 // The reset as agy's notice writes it, as Go prints a duration.
@@ -106,59 +87,6 @@ func TestAgyQuotaNoticeResetIsRead(t *testing.T) {
 	} {
 		if got := provider.ResetInterval([]byte(c.body)); got != c.want {
 			t.Errorf("%s: %v, want %v", c.body, got, c.want)
-		}
-	}
-}
-
-// BruceLu73129013 on X (magpie 0.1.4342, agy-cli 0.1.87): Opus's quota used
-// up, Gemini 4 Carbon on the same account, its quota left, was answered the
-// same 429 from magpie's rest (holdsFor on agy-cli@<account>). Antigravity
-// counts quota per pool of models (Claude and GPT, Gemini apart), so its
-// refusal rests the model it was for, and the account's other models are
-// still asked. agy-cli's usage windows are display only (aside), so no
-// reading narrows the rest for it.
-func TestAgyCLIQuotaRestsTheModelNotTheAccount(t *testing.T) {
-	for _, said := range []string{
-		"agy bridge: Antigravity quota reached: " + agyQuotaNotice,
-		// Code Assist's words for the same, through any route
-		"You have exhausted your capacity on this model. Your quota will reset after 1h18m40s.",
-	} {
-		t.Run(said[:20], func(t *testing.T) {
-			fresh(t)
-			acct := func(model string) candidate {
-				return candidate{p: provider.PluginForTest("agy-cli", "agy-cli"), model: model, rest: "agy-cli"}
-			}
-			opus, carbon := acct("claude-opus-5-5"), acct("gemini-4-carbon")
-			s := &Server{}
-			r := s.restAfter(&opus, http.StatusTooManyRequests, http.Header{}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"`+said+`"}}`))
-			if r.Why != failQuota || r.By != "resets" || r.Key != opus.restID() || r.Model != opus.model {
-				t.Fatalf("rest: %+v", r)
-			}
-			if !holdsFor([]candidate{opus}).timed {
-				t.Fatal("Opus, refused until its reset, is asked again")
-			}
-			if r, ok := restingOf(carbon); ok {
-				t.Fatalf("Gemini 4 Carbon rests with Opus: %+v", r)
-			}
-			if holdsFor([]candidate{carbon}).timed {
-				t.Fatal("Gemini 4 Carbon is answered Opus's 429 from the rest")
-			}
-		})
-	}
-	// a quota refusal in other words, which tells no pool, still rests the
-	// account it came from; and so do Antigravity's words from another
-	// vendor, which has no pools
-	for _, c := range []struct {
-		p    provider.Provider
-		said string
-	}{
-		{provider.PluginForTest("agy-cli", "agy-cli"), "Quota exceeded. Resets in 1h."},
-		{provider.PluginForTest("other", "other"), agyQuotaNotice},
-	} {
-		fresh(t)
-		other := candidate{p: c.p, model: "m", rest: c.p.ID}
-		if r := (&Server{}).restAfter(&other, http.StatusTooManyRequests, http.Header{}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"`+c.said+`"}}`)); r.Key != other.restKey() {
-			t.Fatalf("%s %q rested %+v, want the account", c.p.ID, c.said, r)
 		}
 	}
 }
@@ -208,41 +136,6 @@ const agyThirdPartyNotice = "Third-party quota reached. Please switch to Gemini 
 
 const agyThirdPartyReset = 3*time.Hour + 22*time.Minute + 19*time.Second
 
-// The model rests until the reset the notice says, not quotaRest's quarter
-// of an hour, and the account's Gemini model isn't rested with it.
-func TestAgyThirdPartyQuotaRestsTheModelUntilItsReset(t *testing.T) {
-	if got := provider.ResetInterval([]byte(agyThirdPartyNotice)); got != agyThirdPartyReset {
-		t.Fatalf("the notice's reset reads %v, want %v", got, agyThirdPartyReset)
-	}
-	for _, said := range []string{
-		"agy bridge: Antigravity quota reached: " + agyThirdPartyNotice,
-		agyThirdPartyNotice,
-	} {
-		fresh(t)
-		acct := func(model string) candidate {
-			return candidate{p: provider.PluginForTest("agy-cli", "agy-cli"), model: model, rest: "agy-cli"}
-		}
-		opus, gemini := acct("claude-opus-5-5"), acct("gemini-4-carbon")
-		r := (&Server{}).restAfter(&opus, http.StatusTooManyRequests, http.Header{}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"`+said+`"}}`))
-		if r.Why != failQuota || r.Key != opus.restID() || r.Model != opus.model {
-			t.Fatalf("%q rested %+v, want the model %s", said, r, opus.restID())
-		}
-		if d := time.Until(r.Until); r.By != "resets" || d < agyThirdPartyReset-time.Minute || d > agyThirdPartyReset {
-			t.Fatalf("%q: Opus rests %v by %q, not the %v the notice says", said, d, r.By, agyThirdPartyReset)
-		}
-		if r, ok := restingOf(gemini); ok {
-			t.Fatalf("Gemini rests with Claude's pool: %+v", r)
-		}
-		if holdsFor([]candidate{gemini}).timed {
-			t.Fatal("Gemini is answered Claude's 429 from the rest")
-		}
-	}
-}
-
-// Through the gateway and the plugin host: the Claude model refused with
-// agy's third-party notice is answered a 429 whose Retry-After is the
-// notice's reset, is not asked again before it, and the account's other
-// model is asked and answers.
 func TestAgyThirdPartyQuotaThroughThePlugin(t *testing.T) {
 	var mu sync.Mutex
 	var claude, other int
@@ -273,9 +166,9 @@ func TestAgyThirdPartyQuotaThroughThePlugin(t *testing.T) {
 		if rec.Code != http.StatusTooManyRequests || strings.Contains(rec.Body.String(), `"content":"`) {
 			t.Fatalf("the Claude model, ask %d: %d %s", i+1, rec.Code, rec.Body.String())
 		}
-		ra, _ := strconv.Atoi(rec.Header().Get("Retry-After"))
-		if d := time.Duration(ra) * time.Second; d < agyThirdPartyReset-time.Minute || d > agyThirdPartyReset+time.Second {
-			t.Fatalf("ask %d: Retry-After %q, want the notice's %v", i+1, rec.Header().Get("Retry-After"), agyThirdPartyReset)
+		checkReply(t, rec.Code, rec.Body.String(), 429, agyThirdPartyNotice)
+		if delay := rec.Header().Get("Retry-After"); delay != "" {
+			t.Errorf("synthesized retry delay %q", delay)
 		}
 	}
 	rec := post("fake-1")
@@ -284,8 +177,8 @@ func TestAgyThirdPartyQuotaThroughThePlugin(t *testing.T) {
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "hello") {
 		t.Fatalf("the other pool's model: %d %s", rec.Code, rec.Body.String())
 	}
-	if claude != 1 || other != 1 {
-		t.Fatalf("the vendor was asked for Claude %d times and the other model %d, want once each", claude, other)
+	if claude != 2 || other != 1 {
+		t.Fatalf("the vendor was asked for Claude %d times and the other model %d, want two and one", claude, other)
 	}
 }
 
@@ -301,41 +194,6 @@ const agyTUIThirdParty = "agy-tui: Antigravity quota reached: Third-party quota 
 
 const agyTUIThirdPartyReset = 4*time.Hour + 41*time.Minute + 53*time.Second
 
-func TestAgyTUIQuotaRestsTheModelNotTheAccount(t *testing.T) {
-	for _, said := range []string{
-		agyTUIThirdParty,
-		"agy-tui: Antigravity quota reached: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h41m53s.",
-	} {
-		t.Run(said[36:58], func(t *testing.T) {
-			fresh(t)
-			acct := func(model string) candidate {
-				return candidate{p: provider.PluginForTest("agy-tui", "agy-tui"), model: model, rest: "agy-tui"}
-			}
-			opus, neon := acct("claude-opus-5-5"), acct("gemini-4-neon")
-			r := (&Server{}).restAfter(&opus, http.StatusTooManyRequests, http.Header{"Retry-After": {"16913"}}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"`+said+`"}}`))
-			if r.Why != failQuota || r.Key != opus.restID() || r.Model != opus.model {
-				t.Fatalf("rest: %+v, want the model %s", r, opus.restID())
-			}
-			if d := time.Until(r.Until); r.By != "resets" || d < agyTUIThirdPartyReset-time.Minute || d > agyTUIThirdPartyReset {
-				t.Fatalf("Opus rests %v by %q, not the %v the notice says", d, r.By, agyTUIThirdPartyReset)
-			}
-			if !holdsFor([]candidate{opus}).timed {
-				t.Fatal("Opus, refused until its reset, is asked again")
-			}
-			if r, ok := restingOf(neon); ok {
-				t.Fatalf("Gemini 4 Neon rests with Opus's pool: %+v", r)
-			}
-			if holdsFor([]candidate{neon}).timed {
-				t.Fatal("Gemini 4 Neon is answered Opus's 429 from the rest")
-			}
-		})
-	}
-}
-
-// Through the gateway and the plugin host, as evan-hakuya's group had it:
-// the agy-tui account's Claude model refused with the notice, the next
-// request for its Gemini model on the same account is asked and answers,
-// and the Claude model isn't asked again before its reset.
 func TestAgyTUIQuotaThroughThePlugin(t *testing.T) {
 	var mu sync.Mutex
 	var claude, other int
@@ -368,8 +226,8 @@ func TestAgyTUIQuotaThroughThePlugin(t *testing.T) {
 	if code != 200 || !strings.Contains(body, "hello") {
 		t.Fatalf("the Gemini pool's model: %d %s", code, body)
 	}
-	if claude != 1 || other != 1 {
-		t.Fatalf("the vendor was asked for Claude %d times and the other model %d, want once each", claude, other)
+	if claude != 2 || other != 1 {
+		t.Fatalf("the vendor was asked for Claude %d times and the other model %d, want two and one", claude, other)
 	}
 }
 
@@ -383,106 +241,10 @@ func TestAgyTUIQuotaThroughThePlugin(t *testing.T) {
 // of the whole account, still rests the account.
 const agyTUIExhausted = "agy-tui: Antigravity quota or rate limit reached: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."
 
-func TestAgyPluginRateLimitRestsTheModel(t *testing.T) {
-	for _, c := range []struct {
-		plugin, said string
-	}{
-		{"agy-tui", agyTUIExhausted},
-		{"agy-tui", "agy-tui: Antigravity quota reached: 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h46m34s."},
-		{"agy-tui", "agy-tui: Antigravity quota reached: Usage limit reached. Resets in 2h."},
-		{"agy-cli", "agy bridge: Antigravity quota or rate limit reached (429)"},
-		{"agy-cli", "agy bridge: Antigravity quota or rate limit reached: RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota)."},
-		// a relay passing an agy plugin's refusal on, behind a key
-		{"relay", agyTUIExhausted},
-		{"relay", "agy bridge: Antigravity quota or rate limit reached (429)"},
-	} {
-		t.Run(c.plugin+" "+c.said[strings.Index(c.said, ":")+2:][:40], func(t *testing.T) {
-			fresh(t)
-			acct := func(model string) candidate {
-				return candidate{p: provider.PluginForTest(c.plugin, c.plugin), model: model, rest: c.plugin}
-			}
-			gemini, claude := acct("gemini-3.5-flash"), acct("claude-sonnet-5")
-			r := (&Server{}).restAfter(&gemini, http.StatusTooManyRequests, http.Header{}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"`+c.said+`"}}`))
-			if r.Key != gemini.restID() || r.Model != gemini.model {
-				t.Fatalf("rest: %+v, want the model %s, not the account", r, gemini.restID())
-			}
-			if _, ok := restingOf(gemini); !ok {
-				t.Fatal("Gemini, refused, doesn't rest")
-			}
-			if r, ok := restingOf(claude); ok {
-				t.Fatalf("Claude rests with Gemini's pool: %+v", r)
-			}
-			if holdsFor([]candidate{claude}).timed {
-				t.Fatal("Claude is answered Gemini's 429 from the rest")
-			}
-		})
-	}
-	for _, said := range []string{
-		"agy-tui: Antigravity AI credits balance is too low to continue: Your AI credits balance is too low to continue.",
-		"agy bridge: Antigravity AI credits balance is too low to continue",
-	} {
-		fresh(t)
-		c := candidate{p: provider.PluginForTest("agy-tui", "agy-tui"), model: "gemini-3.5-flash", rest: "agy-tui"}
-		if r := (&Server{}).restAfter(&c, http.StatusTooManyRequests, http.Header{}, []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"`+said+`"}}`)); r.Key != c.restKey() {
-			t.Fatalf("%q rested %+v, want the account", said, r)
-		}
-	}
-}
-
 // agy-tui 0.1.92 reports a bare RESOURCE_EXHAUSTED without a reset
 // (plugins#2702). It only limits the model's pool, even via a relay (#10633).
 const agyTUIBareRate = "agy-tui: Antigravity rate limited (RESOURCE_EXHAUSTED, no reset given)"
 
-func TestAgyPluginBareRateLimitRestsTheModel(t *testing.T) {
-	for _, c := range []struct {
-		plugin, said string
-	}{
-		{"agy-tui", agyTUIBareRate},
-		{"agy-tui", agyTUIBareRate + " (after 3 tries)"},
-		{"agy-cli", "agy bridge: Antigravity rate limited (RESOURCE_EXHAUSTED, no reset given)"},
-		// a relay passing the plugin's refusal on, behind a key
-		{"relay", agyTUIBareRate},
-		{"relay", "agy bridge: Antigravity rate limited (RESOURCE_EXHAUSTED, no reset given)"},
-	} {
-		t.Run(c.plugin+" "+c.said, func(t *testing.T) {
-			fresh(t)
-			acct := func(model string) candidate {
-				return candidate{p: provider.PluginForTest(c.plugin, c.plugin), model: model, rest: c.plugin}
-			}
-			gemini, claude := acct("gemini-3.5-flash"), acct("claude-sonnet-5")
-			body := []byte(`{"type":"error","error":{"type":"rate_limit_error","message":"` + c.said + `"}}`)
-			if why := failure(http.StatusTooManyRequests, body); why != failRate {
-				t.Fatalf("failure = %q, want %q", why, failRate)
-			}
-			r := (&Server{}).restAfter(&gemini, http.StatusTooManyRequests, http.Header{}, body)
-			if r.Why != failRate || r.Key != gemini.restID() || r.Model != gemini.model {
-				t.Fatalf("rest: %+v, want a rate limit's rest of the model %s, not the account", r, gemini.restID())
-			}
-			if d := time.Until(r.Until); d <= 0 || d > fallbackCooldown {
-				t.Fatalf("Gemini rests %v, want a rate limit's short rest", d)
-			}
-			if _, ok := restingOf(gemini); !ok {
-				t.Fatal("Gemini, rate limited, doesn't rest")
-			}
-			if r, ok := restingOf(claude); ok {
-				t.Fatalf("Claude rests with Gemini's pool: %+v", r)
-			}
-		})
-	}
-	fresh(t)
-	key := candidate{p: provider.PluginForTest("relay", "relay"), model: "gemini-3.5-flash", rest: "relay"}
-	body := []byte(`{"error":{"type":"rate_limit_error","message":"Antigravity rate limited (RESOURCE_EXHAUSTED, no reset given)"}}`)
-	if r := (&Server{}).restAfter(&key, http.StatusTooManyRequests, http.Header{}, body); r.Key != key.restKey() {
-		t.Fatalf("a key's own unframed words rested %+v, want the key", r)
-	}
-}
-
-// The same through the gateway and the plugin host, with two agy-tui
-// accounts, the 首选账号 first: its Gemini model answers agy's 429 (a
-// quota's framing, or the bare 429's rate limit, #10633), the
-// request goes on to the second account at once and is answered, the next
-// Gemini request goes to the second account without asking the first
-// again, and a Claude request is still served by the 首选账号.
 func TestAgyTUIGeminiPoolOutKeepsClaudeOnTheAccount(t *testing.T) {
 	for _, said := range []string{agyTUIExhausted, agyTUIBareRate} {
 		t.Run(said[9:44], func(t *testing.T) { geminiPoolOutKeepsClaude(t, said) })
@@ -548,20 +310,17 @@ data: {"type":"message_stop"}`))
 
 	since := took()
 	code, body := postAs(t, s, "", `{"model":"`+pid+`/fake-1","messages":[{"role":"user","content":"hi"}]}`)
-	if code != 200 || !strings.Contains(body, "gemini from k2") {
-		t.Fatalf("Gemini with the 首选账号's pool out: %d %s (asked %v)", code, body, reset())
-	}
-	// the fake answers at once: the next account is asked as soon as the
-	// 429 is in, long before any client gives up
+	checkReply(t, code, body, 429, said)
 	if d := since(); d > 20*time.Second {
-		t.Fatalf("Gemini went on to the next account after %v", d)
+		t.Fatalf("refusal took %v", d)
 	}
-	if got := strings.Join(reset(), ","); got != "k1 gemini,k2 gemini" {
-		t.Fatalf("asked %s, want the 首选账号 then the second", got)
+	if got := strings.Join(reset(), ","); got != "k1 gemini" {
+		t.Fatalf("first request: %s", got)
 	}
 	code, body = postAs(t, s, "", `{"model":"`+pid+`/fake-1","messages":[{"role":"user","content":"hi"}]}`)
-	if got := strings.Join(reset(), ","); code != 200 || got != "k2 gemini" {
-		t.Fatalf("Gemini again: %d %s, asked %s; want the second account alone", code, body, got)
+	checkReply(t, code, body, 429, said)
+	if got := strings.Join(reset(), ","); got != "k1 gemini" {
+		t.Fatalf("second request: %s", got)
 	}
 	code, body = postAs(t, s, "", `{"model":"`+pid+`/fake-claude","messages":[{"role":"user","content":"hi"}]}`)
 	if got := strings.Join(reset(), ","); code != 200 || !strings.Contains(body, "claude from k1") || got != "k1 claude" {

@@ -107,9 +107,9 @@ func TestPassHeadersReachTheProvider(t *testing.T) {
 }
 
 // A listed header, and its fixed value, go to the provider that lists it
-// alone: a fallback that lists nothing is sent neither, and a group's
-// member that lists it is sent it. What the call log shows of a passed
-// header is masked as any header is.
+// alone. A provider fallback is not asked, and a group's refused member
+// does not hand the request to the next. What the call log shows of a
+// passed header is masked as any header is.
 func TestPassHeadersOnlyToTheirProvider(t *testing.T) {
 	fresh(t)
 	noRests()
@@ -122,14 +122,14 @@ func TestPassHeadersOnlyToTheirProvider(t *testing.T) {
 	s := New()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, passRequest("/v1/messages", `{"model":"ag/sol","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}`))
-	if rec.Code != 200 {
+	if rec.Code != 429 || !strings.Contains(rec.Body.String(), "bad request, x") {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
 	if got := first.last().Get("X-Tenant"); got != "tenant-from-client" {
 		t.Errorf("the listing provider was sent X-Tenant %q", got)
 	}
-	if h := spare.last(); h == nil || h.Get("X-Tenant") != "" || h.Get("X-Trace-Token") != "" {
-		t.Errorf("the fallback that lists nothing was sent %v", h)
+	if h := spare.last(); h != nil {
+		t.Errorf("the fallback was asked: %v", h)
 	}
 	data, _ := json.Marshal(s.Recent()[0].Headers())
 	if strings.Contains(string(data), "trace-secret-0123456789") {
@@ -139,8 +139,7 @@ func TestPassHeadersOnlyToTheirProvider(t *testing.T) {
 		t.Errorf("the passed header isn't in the call's upstream headers:\n%s", data)
 	}
 
-	// a group: its first member lists nothing and is refused, the next
-	// lists it
+	// a group: its first member lists nothing and is refused
 	fresh(t)
 	noRests()
 	other, member := &sentTo{}, &sentTo{}
@@ -148,16 +147,23 @@ func TestPassHeadersOnlyToTheirProvider(t *testing.T) {
 		provider.Chat, other.answer(provider.Chat, 429))
 	rhVendor(t, provider.Provider{ID: "mem", Name: "Mem", Key: "k", Models: []string{"sol"}, PassHeaders: []string{"X-Tenant"}},
 		provider.Chat, member.answer(provider.Chat, 200))
-	if err := provider.SaveGroup(provider.Group{Name: "Grp", Members: []string{"oth/sol", "mem/sol"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "sol", "oth/sol", "mem/sol")
 	rec = httptest.NewRecorder()
-	New().Handler().ServeHTTP(rec, passRequest("/v1/chat/completions", `{"model":"group/grp","messages":[{"role":"user","content":"hi"}]}`))
-	if rec.Code != 200 {
+	New().Handler().ServeHTTP(rec, passRequest("/v1/chat/completions", `{"model":"auto/sol","messages":[{"role":"user","content":"hi"}]}`))
+	if rec.Code != 429 {
 		t.Fatalf("group: %d %s", rec.Code, rec.Body)
 	}
 	if h := other.last(); h == nil || h.Get("X-Tenant") != "" {
 		t.Errorf("the member that lists nothing was sent %v", h)
+	}
+	if h := member.last(); h != nil {
+		t.Errorf("the next member was asked: %v", h)
+	}
+
+	rec = httptest.NewRecorder()
+	New().Handler().ServeHTTP(rec, passRequest("/v1/chat/completions", `{"model":"mem/sol","messages":[{"role":"user","content":"hi"}]}`))
+	if rec.Code != 200 {
+		t.Fatalf("listing member: %d %s", rec.Code, rec.Body)
 	}
 	if h := member.last(); h == nil || h.Get("X-Tenant") != "tenant-from-client" {
 		t.Errorf("the member that lists it was sent %v", h)

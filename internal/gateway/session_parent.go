@@ -31,8 +31,6 @@ func isDescriptionKind(kind string) bool { return slices.Contains(codexDescripti
 
 func isSummaryKind(kind string) bool { return slices.Contains(codexSummaryKinds, kind) }
 
-func isPredictionKind(kind string) bool { return slices.Contains(codexPredictionKinds, kind) }
-
 // Codex projects turn metadata into headers, but its canonical transport is
 // client_metadata in the Responses body. Read only identity fields; never keep
 // prompts or the rest of the metadata in the trace.

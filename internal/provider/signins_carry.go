@@ -372,9 +372,6 @@ func readLoginsFile() ([]savedLogin, error) {
 // that can't be read is an error: carried as no sign-ins, a sync would
 // take them away elsewhere.
 func CollectSignIns() (*SignIns, error) {
-	if discoveryOff() {
-		return nil, errAccountDiscoveryOff
-	}
 	ls, err := readLoginsFile()
 	if err != nil {
 		return nil, err
@@ -719,9 +716,6 @@ func ApplySignIns(p SignInPlan) (SignInsResult, error) {
 	res.Stay = slices.Clone(p.Stay)
 	if p.Empty() {
 		return res, nil
-	}
-	if discoveryOff() {
-		return res, errAccountDiscoveryOff
 	}
 	gone := map[string]bool{}
 	for _, id := range p.remove {

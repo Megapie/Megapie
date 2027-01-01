@@ -9,8 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // A ChatGPT API account's tokens name neither the ChatGPT account nor its
@@ -97,12 +95,8 @@ func siwcTwinIn(id string) (string, bool) {
 
 // codexTwinCands are the Codex sign-ins magpie knows: Logins("codex"), and
 // the one Codex is signed in to when it isn't among them (the Codex
-// provider removed, so magpie keeps no copy). None with account discovery
-// off.
+// provider removed, so magpie keeps no copy).
 func codexTwinCands() []codexTwinCand {
-	if settings.AccountDiscoveryOff() {
-		return nil
-	}
 	saved := map[string]json.RawMessage{}
 	for _, l := range sharedLogins() {
 		if l.Agent == "codex" {
@@ -163,7 +157,6 @@ type chatpassApps struct {
 
 // siwcAppsOf reads s's app list.
 func siwcAppsOf(ctx context.Context, s codexTwinCand) (map[string]int, error) {
-	ctx = ViaLogin(ctx, "codex", s.user)
 	tok, acct, err := s.token(ctx)
 	if err != nil {
 		return nil, err
@@ -189,7 +182,7 @@ func siwcAppsOf(ctx context.Context, s codexTwinCand) (map[string]int, error) {
 // client id. A read that fails is tried again on the next look.
 func siwcTwin(ctx context.Context, c siwcCreds) (codexTwinCand, bool) {
 	id := siwcAppID(c)
-	if id == "" || settings.AccountDiscoveryOff() {
+	if id == "" {
 		return codexTwinCand{}, false
 	}
 	select {
@@ -284,7 +277,6 @@ func siwcQuota(ctx context.Context, l Login) SubscriptionQuota {
 	if codexRow(twin.key()) {
 		return none
 	}
-	ctx = ViaLogin(ctx, "codex", twin.user)
 	tok, acct, err := twin.token(ctx)
 	if err != nil {
 		return SubscriptionQuota{Provider: l.Agent, Plan: l.Plan, Windows: []QuotaWindow{}, Error: err.Error()}

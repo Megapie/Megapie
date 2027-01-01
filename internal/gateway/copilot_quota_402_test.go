@@ -1,13 +1,13 @@
 package gateway
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -54,31 +54,7 @@ func copilotQuotaFake(t *testing.T, header http.Header) (posts, handshakes *atom
 	return posts, handshakes, func() string { return at.Load().(string) }
 }
 
-// copilotRest is the rest the Copilot account is under, by its key.
-func copilotRest(t *testing.T) Rest {
-	t.Helper()
-	restingUntil.Lock()
-	defer restingUntil.Unlock()
-	for k, r := range restingUntil.note {
-		if strings.HasPrefix(k, "copilot") && restingUntil.m[k].After(time.Now()) {
-			r.Until = restingUntil.m[k]
-			return r
-		}
-	}
-	t.Fatalf("the Copilot account isn't resting: %v", restingUntil.note)
-	return Rest{}
-}
-
-// AlanOpsLab (plugins#2123): a Copilot account GitHub answers 402
-// "payment required", its allowance used up, was asked again on every
-// request, each refused after 6 to 12 seconds, as the 402 rested it as
-// out of credit, and an account resting so is never held. GitHub's own
-// client reads every 402 from Copilot as its quota exceeded: it rests out
-// of quota, and is held from its first refusal, a Codex turn (Responses,
-// over the WebSocket first) and a chat turn alike: one refusal asked of
-// GitHub, the agent's next requests answered without asking, with the
-// vendor's words.
-func TestCopilot402IsHeldAsQuota(t *testing.T) {
+func TestCopilot402DoesNotResendOrHold(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, body string
 		socket           bool
@@ -96,161 +72,76 @@ func TestCopilot402IsHeldAsQuota(t *testing.T) {
 					t.Fatalf("request %d answered %d %s", i, rec.Code, rec.Body)
 				}
 			}
-			if posts.Load() != 1 {
-				t.Fatalf("GitHub asked %d times over HTTP, %d handshakes; want the one refusal", posts.Load(), handshakes.Load())
+			if got := posts.Load() + handshakes.Load(); got != 3 || tc.socket && posts.Load() != 0 || !tc.socket && handshakes.Load() != 0 {
+				t.Fatalf("three requests: HTTP %d, handshakes %d", posts.Load(), handshakes.Load())
 			}
-			if want := map[bool]int32{true: 1, false: 0}[tc.socket]; handshakes.Load() != want {
-				t.Fatalf("%d handshakes, want %d", handshakes.Load(), want)
+			restsNobody(t, "copilot")
+			if len(s.Recent()) != 3 {
+				t.Fatalf("got %d calls", len(s.Recent()))
 			}
-			r := copilotRest(t)
-			if r.Why != failQuota || r.By != "quota" || r.Failures != 1 || r.first || !r.askAt.IsZero() {
-				t.Fatalf("rests %+v", r)
-			}
-			if d := time.Until(r.Until); d < quotaRest-time.Minute || d > quotaRest {
-				t.Fatalf("rests %s", d)
-			}
-			var held int
 			for _, c := range s.Recent() {
-				if strings.Count(c.Error, "Copilot:") != 1 {
-					t.Errorf("the call's record: %q", c.Error)
+				if c.Status != 402 || strings.Count(c.Error, "Copilot:") != 1 || !strings.Contains(c.Error, copilotRefusal) || strings.Contains(c.Error, "not asked again before") {
+					t.Errorf("record %d %q", c.Status, c.Error)
 				}
-				if strings.Contains(c.Error, "out of its allowance: not asked again before") {
-					held++
-				}
-			}
-			if held != 2 {
-				t.Fatalf("%d held answers recorded, want 2: %+v", held, s.Recent())
 			}
 		})
 	}
 }
 
-// The 402 on the WebSocket's handshake is the account's, as a 401 or 429
-// is: the host isn't left to HTTP for every account there. Shunned, the
-// spent account's socket was asked again as each shun ended, about every
-// quarter of an hour in the reporter's log, and another Copilot account
-// lost its socket meanwhile.
-func TestCopilot402HandshakeLeavesTheHost(t *testing.T) {
-	_, handshakes, host := copilotQuotaFake(t, nil)
+func TestCopilot402HandshakeReturns402(t *testing.T) {
+	posts, handshakes, _ := copilotQuotaFake(t, nil)
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses",
 		strings.NewReader(`{"model":"copilot/gpt-5.5","stream":true,"instructions":"be brief","input":[`+userPing+`]}`)))
 	if handshakes.Load() != 1 {
 		t.Fatalf("%d handshakes", handshakes.Load())
 	}
-	if codexShunned(host()) {
-		t.Fatalf("a 402 left %s to HTTP for every account", host())
+	if posts.Load() != 0 || rec.Code != 402 {
+		t.Fatalf("status %d after %d posts", rec.Code, posts.Load())
 	}
 }
 
-// GitHub naming when the account is back (Retry-After, as its client
-// reads it) holds it till then, not the ladder's guess (up to the hour a
-// header is trusted for, as any vendor's).
 func TestCopilot402RetryAfterNamesTheTime(t *testing.T) {
-	copilotQuotaFake(t, http.Header{"Retry-After": {"1800"}})
+	posts, handshakes, _ := copilotQuotaFake(t, http.Header{"Retry-After": {"1800"}})
 	s := New()
-	code, _ := postAs(t, s, "", `{"model":"copilot/gpt-5.3-codex","messages":[{"role":"user","content":"hi"}]}`)
-	if code != http.StatusPaymentRequired {
-		t.Fatalf("answered %d", code)
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"copilot/gpt-5.3-codex","messages":[{"role":"user","content":"hi"}]}`)))
+	checkReply(t, rec.Code, rec.Body.String(), 402, copilotRefusal)
+	if rec.Header().Get("Retry-After") != "1800" || posts.Load() != 1 || handshakes.Load() != 0 {
+		t.Errorf("headers %v HTTP %d handshakes %d", rec.Header(), posts.Load(), handshakes.Load())
 	}
-	r := copilotRest(t)
-	if r.Why != failQuota || r.By != "retry-after" {
-		t.Fatalf("rests %+v", r)
-	}
-	if d := time.Until(r.Until); d < 30*time.Minute-time.Minute || d > 30*time.Minute {
-		t.Fatalf("rests %s", d)
-	}
+	restsNobody(t, "copilot")
 }
 
-// Each 402 after a rest ended rests the Copilot account a rung longer,
-// up to a day; a 402 while it still rests (the lone account asked all
-// the same) stays on its rung.
-func TestCopilot402Climbs(t *testing.T) {
-	fresh(t)
-	c := candidate{p: provider.Provider{ID: "copilot", Name: "Copilot", Account: &provider.Account{Agent: "copilot", User: "student"}}, model: "gpt-4.1"}
-	s := New()
-	now := time.Now()
-	var got []time.Duration
-	for i := range len(monthlyQuotaLadder) + 2 {
-		r := s.restAfter(&c, http.StatusPaymentRequired, http.Header{}, []byte(copilotRefusal))
-		if r.Why != failQuota || r.By != "quota" {
-			t.Fatalf("refusal %d rests %+v", i, r)
-		}
-		got = append(got, r.Until.Sub(now).Round(time.Minute))
-		if i == 0 {
-			// refused again while it rests: the same rung
-			if again := s.restAfter(&c, http.StatusPaymentRequired, http.Header{}, []byte(copilotRefusal)); again.Failures != r.Failures {
-				t.Fatalf("refused while resting: rung %d, then %d", r.Failures, again.Failures)
-			}
-		}
-		// the rest ends
-		restingUntil.Lock()
-		restingUntil.m[r.Key] = now.Add(-time.Second)
-		restingUntil.Unlock()
+func TestCopilot402GroupReturnsPaymentRequired(t *testing.T) {
+	posts, handshakes, _ := copilotQuotaFake(t, nil)
+	p, err := provider.Find("copilot")
+	if err != nil {
+		t.Fatal(err)
 	}
-	want := append(append([]time.Duration(nil), monthlyQuotaLadder...), monthlyQuotaLadder[len(monthlyQuotaLadder)-1], monthlyQuotaLadder[len(monthlyQuotaLadder)-1])
-	for i := range want {
-		if got[i] < want[i]-time.Minute || got[i] > want[i]+time.Minute {
-			t.Fatalf("rests %v, want %v", got, want)
-		}
+	if _, err := p.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// Another vendor's 402 is its own: a key's, a ChatGPT account's and a
-// Grok account's read as before (out of credit, or Grok's own words).
-func TestOther402sStayTheirOwn(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		p    provider.Provider
-		body string
-		want string
-	}{
-		{"a key", provider.Provider{ID: "relay", Key: "k"}, copilotRefusal, failCredit},
-		{"a ChatGPT account", provider.Provider{ID: "codex", Account: &provider.Account{Agent: "codex", User: "u"}}, copilotRefusal, failCredit},
-		{"Copilot's own", provider.Provider{ID: "copilot", Account: &provider.Account{Agent: "copilot", User: "u"}}, copilotRefusal, failQuota},
-		{"Copilot's in JSON", provider.Provider{ID: "copilot", Account: &provider.Account{Agent: "copilot", User: "u"}}, `{"error":{"message":"You have exceeded your monthly quota","code":"quota_exceeded"}}`, failQuota},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			text := readError([]byte(tc.body))
-			if got := text.failureOf(&candidate{p: tc.p, model: "m"}, http.StatusPaymentRequired); got != tc.want {
-				t.Fatalf("read as %s, want %s", got, tc.want)
-			}
-		})
-	}
-	// and a key out of credit is still asked again after its first
-	// refusal, as before (holdsFor's first)
-	c := candidate{p: provider.Provider{ID: "relay", Key: "k"}, model: "m"}
-	fresh(t)
-	r := New().restAfter(&c, http.StatusPaymentRequired, http.Header{}, []byte(copilotRefusal))
-	if r.Why != failCredit || !r.first {
-		t.Fatalf("a key's 402 rests %+v", r)
-	}
-}
-
-// A group with the spent Copilot account in it goes on to the next
-// member, and its later requests aren't asked of Copilot while it rests.
-func TestCopilot402GroupSkipsIt(t *testing.T) {
-	posts, _, _ := copilotQuotaFake(t, nil)
+	var next atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.Add(1)
 		io.Copy(io.Discard, r.Body)
 		w.Header().Set("Content-Type", "application/json")
-		io.WriteString(w, `{"id":"c1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"from the next"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+		io.WriteString(w, `{"id":"c1","model":"gpt-5.3-codex","choices":[{"index":0,"message":{"role":"assistant","content":"from the next"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
 	}))
 	t.Cleanup(other.Close)
-	if err := provider.Save(provider.Provider{ID: "next", Name: "Next", Key: "k", Chat: other.URL + "/v1", Models: []string{"m"}}); err != nil {
+	if err := provider.Save(provider.Provider{ID: "next", Name: "Next", Key: "k", Chat: other.URL + "/v1", Models: []string{"gpt-5.3-codex"}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := provider.SaveGroup(provider.Group{ID: "g", Name: "G", Members: []string{"copilot/gpt-5.3-codex", "next/m"}}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "gpt-5.3-codex", "copilot/gpt-5.3-codex", "next/gpt-5.3-codex")
 	s := New()
 	for i := range 3 {
-		code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "from the next") {
+		code, body := postAs(t, s, "", `{"model":"auto/gpt-5.3-codex","messages":[{"role":"user","content":"hi"}]}`)
+		if code != http.StatusPaymentRequired || !strings.Contains(body, copilotRefusal) {
 			t.Fatalf("request %d answered %d %s", i, code, body)
 		}
 	}
-	if posts.Load() != 1 {
-		t.Fatalf("Copilot asked %d times", posts.Load())
+	if posts.Load() != 3 || handshakes.Load() != 0 || next.Load() != 0 {
+		t.Fatalf("Copilot posts %d handshakes %d next %d", posts.Load(), handshakes.Load(), next.Load())
 	}
 }

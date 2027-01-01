@@ -106,14 +106,14 @@ func idsBackend(t *testing.T) *idsHeard {
 }
 
 // twoOfMagpies signs in two accounts magpie signs for, acct-2 asked before
-// acct-3, with Codex's own sign-in off and a group "mine" of the model on
+// acct-3, with Codex's own sign-in off and a group "auto/gpt-5.5" of the model on
 // them.
 func twoOfMagpies(t *testing.T) {
 	t.Helper()
 	codexSignedIn(t, "spare@example.com", "third@example.com")
-	if err := provider.SaveGroup(provider.Group{ID: "mine", Name: "Mine", Members: []string{"codex/gpt-5.5"}}); err != nil {
-		t.Fatal(err)
-	}
+	serveOn(t, "off", "key-off", []string{"gpt-5.5"}, http.NotFoundHandler())
+	typeCodexModels(t, "gpt-5.5")
+	orderedTestGroup(t, "gpt-5.5", "codex/gpt-5.5")
 	if err := provider.SetRouting("codex", provider.Ordered); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func twoOfMagpies(t *testing.T) {
 // named its parent's thread, and a review's a session of its key's name.
 func TestCodexTurnKeepsItsIDsOnEveryAccount(t *testing.T) {
 	for _, over := range []string{"POST", "socket"} {
-		for _, model := range []string{"gpt-5.5", "mine"} {
+		for _, model := range []string{"gpt-5.5", "auto/gpt-5.5"} {
 			for _, k := range codexKinds {
 				t.Run(over+"/"+model+"/"+k.name, func(t *testing.T) {
 					twoOfMagpies(t)
@@ -141,11 +141,17 @@ func TestCodexTurnKeepsItsIDsOnEveryAccount(t *testing.T) {
 					req.Header = codexKindHeaders(k.subagent, k.thread)
 					rec := httptest.NewRecorder()
 					New().Handler().ServeHTTP(rec, req)
-					if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
-						t.Fatalf("%d %s", rec.Code, rec.Body.String())
-					}
 					ids := " th-parent " + k.thread
-					if got, want := heard.got(), over+" acct-2"+ids+", "+over+" acct-3"+ids; got != want {
+					want := over + " acct-2" + ids
+					if model == "auto/gpt-5.5" {
+						want += ", " + over + " acct-3" + ids
+						if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+							t.Fatalf("%d %s", rec.Code, rec.Body)
+						}
+					} else if rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage_limit_reached") {
+						t.Fatalf("%d %s", rec.Code, rec.Body)
+					}
+					if got := heard.got(); got != want {
 						t.Errorf("asked %s\nwant  %s", got, want)
 					}
 				})
@@ -172,10 +178,10 @@ func TestCodexSocketAndCompactKeepTheIDs(t *testing.T) {
 				t.Fatal(err)
 			}
 			frame := `{"type":"response.create",` + codexKindBody("gpt-5.5", "th-child", "th-parent")[1:]
-			if got := c.turn(frame); last(got).Get("type").String() != "response.completed" {
+			if got := c.turn(frame); last(got).Get("type").String() != "error" || last(got).Get("status").Int() != 429 || last(got).Get("error.type").String() != "usage_limit_reached" {
 				t.Fatalf("%v", got)
 			}
-			if got, want := heard.got(), over+" acct-2 th-parent th-child, "+over+" acct-3 th-parent th-child"; got != want {
+			if got, want := heard.got(), over+" acct-2 th-parent th-child"; got != want {
 				t.Errorf("asked %s\nwant  %s", got, want)
 			}
 		})
@@ -210,7 +216,7 @@ func TestOtherAgentsTurnNamedByItsKey(t *testing.T) {
 	req.Header.Set("thread-id", "its-thread")
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, req)
-	if got, want := heard.got(), "POST acct-2 its-key its-key, POST acct-3 its-key its-key"; rec.Code != 200 || got != want {
+	if got, want := heard.got(), "POST acct-2 its-key its-key"; rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage_limit_reached") || got != want {
 		t.Errorf("%d, asked %s\nwant %s", rec.Code, got, want)
 	}
 }

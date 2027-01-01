@@ -1,40 +1,56 @@
 package gateway
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
+
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
 
-// The retry rules HeavenZhi asked for (#10287, on X): a count of asks
-// again, codes to retry and codes handed to the agent at once, in
-// Settings and over them a provider's own.
-
-// retryRulesSet sets Settings' retry rules for the test, count -1 for none.
-func retryRulesSet(t *testing.T, count int, retry, pass string) {
+// Write the JSON an older build saved. It must not change the forwarding path.
+func legacyOptions(t *testing.T, options map[string]any) {
 	t.Helper()
-	s := settings.Load()
-	s.RetryCount = nil
-	if count >= 0 {
-		s.RetryCount = &count
+	b, err := json.Marshal(settings.Load())
+	if err != nil {
+		t.Fatal(err)
 	}
-	s.RetryCodes, s.PassCodes = retry, pass
-	if err := settings.Save(s); err != nil {
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range options {
+		m[k] = v
+	}
+	b, err = json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := settings.Path()
+	if err := os.MkdirAll(filepath.Dir(f), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f, b, 0600); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// fastPauses makes each pause between asks a millisecond.
-func fastPauses(t *testing.T) {
-	pause := retryPause
-	retryPause = time.Millisecond
-	t.Cleanup(func() { retryPause = pause })
+func retryRulesSet(t *testing.T, count int, retry, pass string) {
+	t.Helper()
+	m := map[string]any{"retryCodes": retry, "passCodes": pass}
+	if count >= 0 {
+		m["retryCount"] = count
+	}
+	legacyOptions(t, m)
 }
 
 // loneWith saves a as scriptedLone does, with edit applied first.
@@ -59,14 +75,13 @@ const (
 
 // The count is how many times the request is asked again: more than
 // magpie's two, or none.
-func TestRetryCountIsHonoured(t *testing.T) {
-	for _, x := range []struct{ count, asks int }{{5, 6}, {1, 2}, {0, 1}} {
+func TestRetryCountIsIgnored(t *testing.T) {
+	for _, x := range []struct{ count, asks int }{{5, 1}, {1, 1}, {0, 1}} {
 		fresh(t)
-		fastPauses(t)
 		retryRulesSet(t, x.count, "", "")
 		a := &scripted{replies: []reply{{502, "", busy502}}}
 		scriptedLone(t, a)
-		if code, out := postAs(t, New(), "", hiChat); code != 502 || a.n != x.asks {
+		if code, out := postAs(t, New(), "", hiChat); code != 502 || a.n != x.asks || out != busy502 {
 			t.Errorf("count %d: %d after %d asks, want 502 after %d: %s", x.count, code, a.n, x.asks, out)
 		}
 	}
@@ -82,7 +97,7 @@ func TestPassCodesStopTheRoute(t *testing.T) {
 	}{
 		{"same account", "400", reply{400, "", `{"error":{"message":"max_tokens must be greater than or equal to 16"}}`}, reply{200, "", chatOK}, 400, "max_tokens", 0},
 		{"next provider", "413", reply{413, "", `{"error":{"message":"too big for a"}}`}, reply{200, "", chatOK}, 413, "too big for a", 0},
-		{"earlier error", "429", reply{502, "", busy502}, reply{429, "", `{"error":{"message":"insufficient quota on b"}}`}, 429, "insufficient quota on b", 1},
+		{"earlier error", "429", reply{502, "", busy502}, reply{429, "", `{"error":{"message":"insufficient quota on b"}}`}, 502, "upstream busy", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fresh(t)
@@ -102,11 +117,11 @@ func TestPassCodesStopTheRoute(t *testing.T) {
 
 func TestPassCodesStopSideRoutes(t *testing.T) {
 	for _, tt := range []struct{ path, op, model, body string }{
-		{"/v1/embeddings", "embeddings", "embed-1", `{"model":"group/pair","input":"hi"}`},
-		{"/v1/rerank", "rerank", "rerank-1", `{"model":"group/pair","query":"q","documents":["a","b"]}`},
-		{"/v1/systemone", "", "jev-latest", `{"model":"group/pair","state":{"message":"hi"},"questions":{"intent":{"type":"choice"}}}`},
-		{"/v1/images/generations", "generate_content", "gpt-image-1", `{"model":"group/pair","prompt":"a MegaPie"}`},
-		{"/v1/videos", "generate_content", "sora-2", `{"model":"group/pair","prompt":"a MegaPie"}`},
+		{"/v1/embeddings", "embeddings", "embed-1", `{"model":"auto/embed-1","input":"hi"}`},
+		{"/v1/rerank", "rerank", "rerank-1", `{"model":"auto/rerank-1","query":"q","documents":["a","b"]}`},
+		{"/v1/systemone", "", "jev-latest", `{"model":"auto/jev-latest","state":{"message":"hi"},"questions":{"intent":{"type":"choice"}}}`},
+		{"/v1/images/generations", "generate_content", "gpt-image-1", `{"model":"auto/gpt-image-1","prompt":"a MegaPie"}`},
+		{"/v1/videos", "generate_content", "sora-2", `{"model":"auto/sora-2","prompt":"a MegaPie"}`},
 	} {
 		t.Run(tt.path, func(t *testing.T) {
 			fresh(t)
@@ -137,9 +152,7 @@ func TestPassCodesStopSideRoutes(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := provider.SaveGroup(provider.Group{ID: "pair", Name: "pair", Members: []string{"left/" + tt.model, "right/" + tt.model}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, tt.model, "left/"+tt.model, "right/"+tt.model)
 			s := New()
 			rec := keysCall(s.Handler(), "POST", tt.path, fromHere, "", tt.body)
 			tr, row := oneSideRoute(t, s, tt.op)
@@ -152,11 +165,7 @@ func TestPassCodesStopSideRoutes(t *testing.T) {
 
 func setPassDuringRequest(t *testing.T, codes string) {
 	t.Helper()
-	s := settings.Load()
-	s.PassCodes = codes
-	if err := settings.Save(s); err != nil {
-		t.Error(err)
-	}
+	legacyOptions(t, map[string]any{"passCodes": codes})
 }
 
 func TestEmbeddingRetryRules(t *testing.T) {
@@ -164,12 +173,11 @@ func TestEmbeddingRetryRules(t *testing.T) {
 		name                string
 		status              int
 		retry, pass, during string
-		want, calls         int
 	}{
-		{"bad input", 400, "", "", "", 400, 0},
-		{"provider lists it", 418, "418", "", "", 200, 1},
-		{"provider overrides global pass", 503, "", "429", "", 200, 1},
-		{"pass added during request", 502, "", "", "502", 200, 1},
+		{"bad input", 400, "", "", ""},
+		{"provider lists it", 418, "418", "", ""},
+		{"provider overrides global pass", 503, "", "429", ""},
+		{"pass added during request", 502, "", "", "502"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s, lib := shelved(t)
@@ -186,12 +194,10 @@ func TestEmbeddingRetryRules(t *testing.T) {
 			if err := provider.Save(provider.Provider{ID: "first", Name: "First", Chat: up.URL + "/v1", Key: "test-key", Models: []string{"embed-1"}, RetryCodes: tt.retry, PassCodes: tt.pass}); err != nil {
 				t.Fatal(err)
 			}
-			if err := provider.SaveGroup(provider.Group{ID: "pair", Name: "Pair", Members: []string{"first/embed-1", "lib/embed-1"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "embed-1", "first/embed-1", "lib/embed-1")
 			const path = "/v1/embeddings"
-			code, body := postRetrieval(t, s, path, `{"model":"group/pair","input":"hi"}`)
-			if second := lib.got(path); code != tt.want || len(second) != tt.calls {
+			code, body := postRetrieval(t, s, path, `{"model":"auto/embed-1","input":"hi"}`)
+			if second := lib.got(path); code != tt.status || body != vendor4x || len(second) != 0 {
 				t.Fatalf("got %d %s, second vendor saw %d calls", code, body, len(second))
 			}
 		})
@@ -226,7 +232,7 @@ func TestPassCodesAfterRefit(t *testing.T) {
 	a := &scripted{replies: []reply{{422, "", mimoSchemaRefusal}, {400, "", objectRefused}, {200, "", chatOK}}}
 	scriptedLone(t, a)
 	code, out := postAs(t, New(), "", strings.Replace(sdkChatParse, "%s", "a/m", 1))
-	if code != 400 || a.n != 2 || out != objectRefused {
+	if code != 422 || a.n != 1 || out != mimoSchemaRefusal {
 		t.Fatalf("got %d after %d sends: %s", code, a.n, out)
 	}
 }
@@ -237,7 +243,7 @@ func TestPassCodesBetweenRefits(t *testing.T) {
 	a := &scripted{replies: []reply{{422, "", arkOnly("temperature", "0.6")}, {400, "", openAIRefusal}, {200, "", chatOK}}}
 	scriptedLone(t, a)
 	code, out := postAs(t, New(), "", `{"model":"a/m","temperature":0.2,"max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 400 || a.n != 2 || out != openAIRefusal {
+	if code != 422 || a.n != 1 || out != arkOnly("temperature", "0.6") {
 		t.Fatalf("got %d after %d sends: %s", code, a.n, out)
 	}
 }
@@ -249,7 +255,7 @@ func TestPassCodesBetweenAuthAttempts(t *testing.T) {
 	a := &scripted{replies: []reply{{401, "", both}, {403, "", vendor4x}, {200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Anthropic, a)
 	code, out := post(t, "/v1/messages", `{"model":"a/m","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 403 || a.n != 2 || out != vendor4x {
+	if code != 401 || a.n != 1 || out != both {
 		t.Fatalf("got %d after %d sends: %s", code, a.n, out)
 	}
 }
@@ -281,7 +287,6 @@ func TestPassCodesBeforeRelayAuth(t *testing.T) {
 // again, nor handed to a group's next member.
 func TestPassCodesReachTheAgentAtOnce(t *testing.T) {
 	fresh(t)
-	fastPauses(t)
 	retryRulesSet(t, 5, "", "502, 520-529")
 	a := &scripted{replies: []reply{{502, "", busy502}, {200, "", chatOK}}}
 	scriptedLone(t, a)
@@ -290,16 +295,13 @@ func TestPassCodesReachTheAgentAtOnce(t *testing.T) {
 	}
 
 	fresh(t)
-	fastPauses(t)
 	retryRulesSet(t, -1, "", "502")
 	a = &scripted{replies: []reply{{502, "", busy502}}}
 	b := &scripted{replies: []reply{{200, "", chatOK}}}
 	scriptedOn(t, "a", provider.Chat, a)
 	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	if code, out := postAs(t, New(), "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`); code != 502 || a.n != 1 || b.n != 0 {
+	orderedTestGroup(t, "m", "a/m", "b/m")
+	if code, out := postAs(t, New(), "", `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`); code != 502 || a.n != 1 || b.n != 0 {
 		t.Errorf("a group's 502 to pass: %d (a %d, b %d): %s", code, a.n, b.n, out)
 	}
 	restingUntil.Lock()
@@ -309,157 +311,24 @@ func TestPassCodesReachTheAgentAtOnce(t *testing.T) {
 	restingUntil.Unlock()
 }
 
-// A provider's own rules are over Settings'.
-func TestProviderRetryRulesOverSettings(t *testing.T) {
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, 5, "", "")
-	one := 1
-	a := &scripted{replies: []reply{{502, "", busy502}}}
-	loneWith(t, a, func(p *provider.Provider) { p.RetryCount = &one })
-	if code, _ := postAs(t, New(), "", hiChat); code != 502 || a.n != 2 {
-		t.Errorf("the provider's count 1 under Settings' 5: %d after %d asks, want 2", code, a.n)
-	}
-
-	// Settings retry only 429s; the provider all of 500-599
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, -1, "429", "")
-	a = &scripted{replies: []reply{{502, "", busy502}, {200, "", chatOK}}}
-	scriptedLone(t, a)
-	if code, _ := postAs(t, New(), "", hiChat); code != 502 || a.n != 1 {
-		t.Errorf("Settings' 429 only: a 502 answered %d after %d asks, want it not asked again", code, a.n)
-	}
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, -1, "429", "")
-	a = &scripted{replies: []reply{{502, "", busy502}, {200, "", chatOK}}}
-	loneWith(t, a, func(p *provider.Provider) { p.RetryCodes = "500-599" })
-	if code, out := postAs(t, New(), "", hiChat); code != 200 || a.n != 2 {
-		t.Errorf("the provider's 500-599 over Settings' 429: %d after %d asks: %s", code, a.n, out)
-	}
-
-	// and its pass codes over Settings' count
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, 5, "", "")
-	a = &scripted{replies: []reply{{503, "", busy502}}}
-	loneWith(t, a, func(p *provider.Provider) { p.PassCodes = "503" })
-	if code, _ := postAs(t, New(), "", hiChat); code != 503 || a.n != 1 {
-		t.Errorf("the provider's 503 to pass: %d after %d asks", code, a.n)
-	}
-}
-
-// While retries remain the agent sees none of the errors: only the last
-// ask's comes back.
-func TestOnlyTheLastErrorReachesTheAgent(t *testing.T) {
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, 4, "", "")
-	a := &scripted{replies: []reply{
-		{500, "", `{"error":{"message":"first"}}`},
-		{502, "", `{"error":{"message":"second"}}`},
-		{503, "", `{"error":{"message":"third"}}`},
-		{504, "", `{"error":{"message":"fourth"}}`},
-		{500, "", `{"error":{"message":"fifth"}}`},
-	}}
-	scriptedLone(t, a)
-	code, out := postAs(t, New(), "", hiChat)
-	if code != 500 || a.n != 5 || !strings.Contains(out, "fifth") {
-		t.Fatalf("%d after %d asks, want the fifth's 500: %s", code, a.n, out)
-	}
-	for _, w := range []string{"first", "second", "third", "fourth"} {
-		if strings.Contains(out, w) {
-			t.Errorf("the agent was told the %s error: %s", w, out)
-		}
-	}
-}
-
-// A code the user lists is asked again though magpie would hand it on;
-// never a refusal of what the request says, nor of the account, and
-// nobody rests for it.
-func TestListedCodesAskAgainButNoRefusal(t *testing.T) {
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, -1, "400, 401, 500-599", "")
-	a := &scripted{replies: []reply{{400, "", vendor4x}, {200, "", chatOK}}}
-	scriptedLone(t, a)
-	if code, out := postAs(t, New(), "", hiChat); code != 200 || a.n != 2 {
-		t.Errorf("a listed 400: %d after %d asks: %s", code, a.n, out)
-	}
-
-	for _, x := range []reply{
-		{400, "", `{"error":{"code":"content_filter","message":"The response was filtered due to the prompt triggering content management policy"}}`},
-		{400, "", `{"error":{"message":"This model's maximum context length is 128000 tokens. However, your messages resulted in 200000 tokens"}}`},
-		{401, "", `{"error":{"message":"invalid api key"}}`},
-	} {
+func TestLegacyProviderRulesDoNotRepeat(t *testing.T) {
+	for _, status := range []int{400, 401, 404, 409, 429, 500, 502, 503, 529} {
 		fresh(t)
-		fastPauses(t)
-		retryRulesSet(t, 5, "400, 401, 500-599", "")
-		a := &scripted{replies: []reply{x, {200, "", chatOK}}}
-		scriptedLone(t, a)
-		if code, out := postAs(t, New(), "", hiChat); code == 200 || a.n != 1 {
-			t.Errorf("%d %s asked again: %d after %d asks: %s", x.code, x.body, code, a.n, out)
+		retryRulesSet(t, 5, "400-599", "")
+		first := `{"error":{"code":"upstream","message":"first"}}`
+		if status == 404 {
+			first = `{"error":{"message":"The model m does not exist"}}`
 		}
-	}
-
-	// in a group, the next member answers a listed 400, and the first
-	// doesn't rest for it
-	fresh(t)
-	fastPauses(t)
-	retryRulesSet(t, -1, "400", "")
-	a = &scripted{replies: []reply{{400, "", vendor4x}}}
-	b := &scripted{replies: []reply{{200, "", chatOK}}}
-	scriptedOn(t, "a", provider.Chat, a)
-	scriptedOn(t, "b", provider.Chat, b)
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	if code, out := postAs(t, New(), "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`); code != 200 || a.n != 1 || b.n != 1 {
-		t.Errorf("a group's listed 400: %d (a %d, b %d): %s", code, a.n, b.n, out)
-	}
-	restingUntil.Lock()
-	for k := range restingUntil.note {
-		t.Errorf("%s rests for a listed 400", k)
-	}
-	restingUntil.Unlock()
-}
-
-// The count changes how often, never how fast: a 429 asked again past
-// magpie's own waits no less than magpie's longest pause would, a
-// Retry-After is waited, and one longer than magpie waits in place isn't
-// asked again here.
-func TestRetryCountKeepsMagpiesPauses(t *testing.T) {
-	r := retryRules{count: 6}
-	limited := readError([]byte(`{"error":{"message":"rate limit exceeded, please slow down"}}`))
-	var prev time.Duration
-	for again := range 6 {
-		own := func(n int) (time.Duration, bool) { return limited.passing(429, http.Header{}, n) }
-		wait, ok := r.asksAgain(429, http.Header{}, limited, again, own)
-		if !ok {
-			t.Fatalf("ask %d of a 429 not asked again under count 6", again)
+		a := &scripted{replies: []reply{{status, "application/json", first}, {200, "", chatOK}}}
+		loneWith(t, a, func(p *provider.Provider) {
+			n := 3
+			p.RetryCount = &n
+			p.RetryCodes = "400-599"
+		})
+		code, out := postAs(t, New(), "", hiChat)
+		if code != status || out != first || a.n != 1 {
+			t.Errorf("%d: %d requests, got %d %s", status, a.n, code, out)
 		}
-		if mw, mok := own(again); mok && wait < mw {
-			t.Errorf("ask %d waits %s, MegaPie's own %s", again, wait, mw)
-		}
-		if wait < prev {
-			t.Errorf("ask %d waits %s, shorter than the ask before's %s", again, wait, prev)
-		}
-		prev = wait
-	}
-	h := http.Header{"Retry-After": {"5"}}
-	if wait, ok := r.asksAgain(429, h, limited, 4, func(n int) (time.Duration, bool) { return limited.passing(429, h, n) }); !ok || wait < 4*time.Second {
-		t.Errorf("a 429's Retry-After of 5s past MegaPie's asks: %s %v", wait, ok)
-	}
-	h = http.Header{"Retry-After": {"60"}}
-	busy := readError([]byte(busy502))
-	if _, ok := r.asksAgain(503, h, busy, 0, func(n int) (time.Duration, bool) { return busy.passing(503, h, n) }); ok {
-		t.Error("a minute's Retry-After asked again in place")
-	}
-	// a plan used up is no 429 to ask again, whatever the count
-	spent := readError([]byte(`{"error":{"message":"You exceeded your current quota, please check your plan and billing details."}}`))
-	if _, ok := r.asksAgain(429, http.Header{}, spent, 0, func(n int) (time.Duration, bool) { return spent.passing(429, http.Header{}, n) }); ok {
-		t.Error("a used-up quota's 429 asked again")
 	}
 }
 
@@ -513,6 +382,81 @@ func TestCountTokensPassesErrors(t *testing.T) {
 	}
 }
 
+func TestSlowHTTPErrorPreservesClientHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name, code, after, ms string
+		proto                 provider.Protocol
+	}{
+		{"quota", "insufficient_quota", "", "", provider.Responses},
+		{"rate", "rate_limit_exceeded", "11", "10500", provider.Responses},
+		{"capped", "rate_limit_exceeded", "11", "10500", provider.Responses},
+		{"translated", "insufficient_quota", "11", "10500", provider.Chat},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fresh(t)
+			quietFast(t)
+			retryRulesSet(t, 3, "429", "429")
+			if tc.name == "capped" {
+				capRetryAfterOn(t, 2)
+			}
+			var calls atomic.Int32
+			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				time.Sleep(5 * watchEvery)
+				if tc.after != "" {
+					w.Header().Set("Retry-After", tc.after)
+					w.Header().Set("Retry-After-Ms", "10500")
+					w.Header().Set("X-Request-ID", "req-held")
+					w.Header().Set("X-Should-Retry", "false")
+				}
+				w.Header().Set("Set-Cookie", "private-data")
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(429)
+				w.Write([]byte(`{"error":{"type":"account_error","code":"` + tc.code + `","message":"Too Many Requests","headers":{"Authorization":"private-data"}}}`))
+			}))
+			t.Cleanup(up.Close)
+			p := provider.Provider{ID: "a", Name: "A", Key: "k", Models: []string{"m"}}
+			if tc.proto == provider.Responses {
+				p.Responses = up.URL
+			} else {
+				p.Chat = up.URL + "/v1"
+			}
+			if err := provider.Save(p); err != nil {
+				t.Fatal(err)
+			}
+			s := New()
+			code, headers, body := askCodexStream(t, s, "a/m", codexUA)
+			if code != 429 || !strings.HasPrefix(headers.Get("Content-Type"), "application/json") || strings.Contains(body, "private-data") || headers.Get("Set-Cookie") != "" || headers.Get("Authorization") != "" {
+				t.Fatalf("got %d %v %s", code, headers, body)
+			}
+			failure := gjson.Get(body, "error")
+			if failure.Get("code").String() != tc.code || failure.Get("type").String() != "account_error" || failure.Get("message").String() != "Too Many Requests" {
+				t.Errorf("passed error changed: %s", failure)
+			}
+			if headers.Get("Retry-After") != tc.after || headers.Get("Retry-After-Ms") != tc.ms || failure.Get("headers.Authorization").Exists() {
+				t.Errorf("retry advice changed: %v %s", headers, failure)
+			}
+			if tc.after != "" && (headers.Get("X-Request-Id") != "req-held" || headers.Get("X-Should-Retry") != "false") {
+				t.Errorf("client lost error headers: %v", headers)
+			}
+			if calls.Load() != 1 || lastRoute(s).Status != 429 || restedAny("a") {
+				t.Errorf("got %d requests, route %v", calls.Load(), lastRoute(s))
+			}
+		})
+	}
+}
+
+func TestPassedRetryHeaders(t *testing.T) {
+	fresh(t)
+	retryRulesSet(t, 1, "429", "429")
+	a := &scripted{replies: []reply{{429, "", `{"error":{"code":"rate_limit_exceeded","message":"slow down"}}`}}, limited: http.Header{"Retry-After": {"11"}, "Retry-After-Ms": {"10500"}}}
+	scriptedOn(t, "a", provider.Responses, a)
+	w := keysCall(New().Handler(), "POST", "/v1/responses", fromHere, "", `{"model":"a/m","input":"hi"}`)
+	if w.Code != 429 || w.Header().Get("Retry-After") != "11" || w.Header().Get("Retry-After-Ms") != "10500" || a.n != 1 {
+		t.Fatalf("got %d %s, sent %d", w.Code, w.Header(), a.n)
+	}
+}
+
 func TestPassCodesInStream(t *testing.T) {
 	const frame = `data: {"error":{"type":"upstream_error","message":"busy now","status":429}}`
 	part := "data: " + chatText("kimi-k3", "partial")
@@ -539,7 +483,11 @@ func TestPassCodesInStream(t *testing.T) {
 			const body = `{"model":"a/kimi-k3","max_tokens":32000,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
 			w := keysCall(s.Handler(), "POST", tc.path, fromHere, "", body)
 			out := w.Body.String()
-			if w.Code != 200 || a.n != len(tc.replies) || !strings.Contains(out, "busy now") || strings.Contains(out, "partial") != tc.partial {
+			msg, status := "busy now", 429
+			if tc.name == "continuation" {
+				msg, status = "connection lost", 200
+			}
+			if w.Code != 200 || a.n != 1 || !strings.Contains(out, msg) || strings.Contains(out, "partial") != tc.partial {
 				t.Errorf("got %d %s after %d sends", w.Code, w.Body, a.n)
 			}
 			if restedAny("a") {
@@ -550,8 +498,8 @@ func TestPassCodesInStream(t *testing.T) {
 				t.Fatalf("got %d routes, want 1", len(routes))
 			}
 			route := routes[0]
-			if route.Status != 429 || len(route.Tries) != 1 || route.Tries[0].Status != 429 || route.Tries[0].Rest != nil {
-				t.Errorf("expected one 429 with no rest, got %d with tries %+v", route.Status, route.Tries)
+			if route.Status != status || len(route.Tries) != 1 || route.Tries[0].Status != status || route.Tries[0].Rest != nil {
+				t.Errorf("expected one error with no rest, got %d with tries %+v", route.Status, route.Tries)
 			}
 		})
 	}
@@ -588,7 +536,7 @@ func TestRetryRulesDuringRequest(t *testing.T) {
 				t.Fatalf("in flight: got %d %s after %d sends", first.Code, first.Body, a.n)
 			}
 			next := keysCall(h, "POST", tc.path, fromHere, "", tc.ask)
-			if next.Code != 200 || !strings.Contains(next.Body.String(), "hello") || a.n != 3 {
+			if next.Code != tc.refused.code || next.Body.String() != tc.refused.body || a.n != 2 {
 				t.Fatalf("next request: got %d %s after %d sends total", next.Code, next.Body, a.n)
 			}
 		})

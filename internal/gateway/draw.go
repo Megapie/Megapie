@@ -582,6 +582,19 @@ func (d *drawing) extraOf(k string, v any) {
 	d.Extra[k] = v
 }
 
+// layerRefusal is why who, whose API has no field for an edit's mask or
+// markup layer, can't make d when it has one: the picture would be drawn
+// anew all over. nil for a drawing with neither.
+func (d drawing) layerRefusal(who string) error {
+	switch {
+	case d.Mask != nil:
+		return errors.New(who + " takes no mask: say in the prompt which part of the image to change")
+	case d.Markup != nil:
+		return errors.New(who + " takes no markup layer: say in the prompt what to change")
+	}
+	return nil
+}
+
 // drawn is what a vendor gave back.
 type drawn struct {
 	Images  []picture
@@ -1069,95 +1082,22 @@ func answersInImages(p provider.Provider, model string) bool {
 	return false
 }
 
-// A vendor's moderation refusal can move to another member, but
-// there's no reason to send the same prompt to its other accounts.
 func (s *Server) askDraw(ctx context.Context, c *candidate, d drawing) sideReply[drawn] {
+	own := provider.UpstreamName(c.p, c.model)
 	out, code, err := s.draw(ctx, c.p, c.model, d)
 	err = mediaError(&c.p, err)
 	if err == nil && len(out.Images) == 0 {
 		code, err = http.StatusBadGateway, errors.New(c.model+" drew nothing"+vendorSaid(c.p.MaskError(out.Text)))
 	}
-	got := sideReply[drawn]{value: out, status: code, err: err}
+	got := sideReply[drawn]{value: out, sentModel: own, status: code, err: err}
 	if err == nil {
 		servedSideKey(c)
-
-		return got
-	}
-	if ctx.Err() != nil {
-		return got
-	}
-	failure := c.sideFailure(code, []byte(err.Error()))
-	if failure == nil {
-		return got
-	}
-	if mediaRefused(code, err) {
-		got.retry, got.drop, got.fail = true, c.sameModelAs, failRefused
-		return got
-	}
-	restDrawer(c, code, failure.errorText)
-	s.restSuspendedSide(c, code, err.Error())
-	if drawingQueued(c.p, code, err) {
-		got.drop = func(other *candidate) bool { return sameQueue(other, c) }
-	}
-	got.retry = accountRefusedDrawing(code) || keyLacksModel(code, err) ||
-		keyRefused(code, failure.sample) || c.p.AccountOverdue(code, failure.words)
-	if !got.retry && failure.retryable {
-		got.retry, got.drop = true, c.sameModelAs
 	}
 	return got
 }
 
-// restDrawer rests the image model on c's account when the account is out
-// of its quota for it, until the reset the refusal names (Antigravity's
-// "Your quota will reset after 3h19m30s.", resetsAt), or a ChatGPT
-// account's image window's as its headers told it (imageHeardOf), else
-// quotaRest; a 429 the headers said came with that window full is out of
-// quota whatever its words. Only the model rests (restID), never the
-// account: its text models draw on allowances of their own. The next
-// drawing then asks the accounts that still have it first (restLast in
-// candidates), and a chat on that image model goes past it too, where
-// before every drawing asked the spent account first again (01huadalang
-// on Discord). A failure of any other kind rests nothing, as before: a
-// key, a request refused, a vendor down; nor does any on a provider set
-// never to rest for a limit (LimitRestOff). An Azure key's 401 after it
-// answered is the key's subscription suspended, rested apart
-// (restSuspendedSide).
-func restDrawer(c *candidate, code int, text errorText) {
-	if c.p.Account == nil || c.p.LimitRestOff || c.model == "" || c.off {
-		return
-	}
-	now := time.Now()
-	agent, user := c.p.Account.UsageAgent(), c.p.Account.User
-	// the image window a ChatGPT account's reply told (#6412)
-	heard, told := imageHeardOf(agent, user, now)
-	told = told && strings.HasPrefix(c.model, codexDrawerFamily)
-	if text.failure(code) != failQuota && (code != http.StatusTooManyRequests || !told || heard.Used < 100) {
-		// a 429 whose words read as a short rate limit ("image limit
-		// reached") is the allowance's when the headers said it is full
-		return
-	}
-	r := Rest{Why: failQuota, Status: code, By: "quota", Key: c.restID(), Model: c.model,
-		agent: agent, user: user, said: string(text.raw)}
-	d := quotaRest
-	if w := text.resetsAt(now); w > 0 {
-		d, r.By = min(w, longestQuota), "resets"
-	} else if told {
-		// a ChatGPT image refusal whose body names no reset: its window's,
-		// as the reply's headers told it, not quotaRest's guess
-		d, r.By = min(heard.Resets.Sub(now), longestQuota), "resets"
-	}
-	if most := c.p.LimitRestMost(); most > 0 {
-		d = min(d, most) // the most the user set a limit rests it (#1421)
-	}
-	r.Until = onWall(now.Add(d))
-	restingUntil.Lock()
-	restingUntil.m[r.Key] = r.Until
-	restingUntil.note[r.Key] = r
-	restingUntil.Unlock()
-}
-
-// saidStatus is the status an error said inside a drawing's 200 stands
-// for, which askDraw goes by: Antigravity tells a model's quota used
+// saidStatus is the status an error said inside a drawing's or a video's 200
+// stands for, which failedMedia goes by: Antigravity tells a model's quota used
 // up as the stream's error event as well as a 429 ("You have exhausted
 // your capacity on this model. Your quota will reset after 3h19m30s."),
 // and told as a 502 it ended the drawing on the spent account while the
@@ -1211,17 +1151,6 @@ func mediaRefused(code int, err error) bool {
 	return errors.As(err, &r) || moderationSaid(err.Error())
 }
 
-// accountRefusedDrawing says a failure to draw was the account's — its
-// sign-in, its plan, its allowance — not the request's, so another
-// account of the subscription may draw it.
-func accountRefusedDrawing(code int) bool {
-	switch code {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
-		return true
-	}
-	return false
-}
-
 func (s *Server) draw(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
 	// the headers the user gave the image model
 	ctx = provider.WithModel(ctx, p.ID, model)
@@ -1248,42 +1177,7 @@ func (s *Server) draw(ctx context.Context, p provider.Provider, model string, d 
 	if p.Base(provider.Chat) == "" && p.Base(provider.Responses) == "" {
 		return drawn{}, 400, fmt.Errorf("%s can't draw: MegaPie draws only through an OpenAI-compatible API, and %s has none", p.Name, p.Name)
 	}
-	via := viaFor(p, model)
-	out, code, err := s.drawOn(ctx, p, model, d, via)
-	if err == nil || via == viaGemini || p.PassesStatus(code) {
-		return out, code, err
-	}
-	redirect := pointsAway(via, code, err)
-	missing := (code == 404 || code == 405) && !(via == viaImages && (isOpenRouter(p) || p.IsCloudflareAI()))
-	if missing || redirect {
-		other := viaChat
-		if via == viaChat {
-			other = viaImages
-		}
-		// the vendor named the other API: its answer there is the one to
-		// tell, not the refusal that sent the request on
-		if o, c, e := s.drawOn(ctx, p, model, d, other); e == nil || redirect || p.PassesStatus(c) {
-			return o, c, e
-		}
-	}
-	return out, code, err
-}
-
-// pointsAway is whether a vendor turned a drawing away on one API with
-// words that send it to the other: a 400 on chat completions saying "Use
-// /v1/images/generations" (Agnes, #1837), a relay's 403 whose keys reach
-// the images API alone and says so (#8958), or one on the images API
-// naming chat completions. The model is then asked there, as when the API
-// it was asked on isn't served at all (404, 405). A 403 that names no
-// other API stays the answer.
-func pointsAway(via drawVia, code int, err error) bool {
-	if code != http.StatusBadRequest && code != http.StatusUnprocessableEntity && code != http.StatusForbidden {
-		return false
-	}
-	if via == viaChat {
-		return catalog.PointsToImagesAPI(err.Error())
-	}
-	return catalog.PointsToChat(err.Error())
+	return s.drawOn(ctx, p, model, d, viaFor(p, model))
 }
 
 func (s *Server) drawOn(ctx context.Context, p provider.Provider, model string, d drawing, via drawVia) (drawn, int, error) {
@@ -1482,6 +1376,9 @@ func (s *Server) drawImages(ctx context.Context, p provider.Provider, model stri
 	sent := provider.UpstreamName(p, model)
 	if drawsGrok(p) {
 		// Grok's Imagine API takes an aspect ratio, not a size or a quality
+		if err := d.layerRefusal(model); err != nil {
+			return drawn{}, http.StatusBadRequest, err
+		}
 		req := grokImagesReq(model, d)
 		req["model"] = sent
 		if len(d.Images) > 0 {
@@ -1619,13 +1516,18 @@ func senseNovaDrawer(model string) bool {
 // X: the watermark switch did nothing).
 var senseNovaOwn = []string{"watermark", "prompt_extend"}
 
+// openAIOwn are the options of OpenAI's images API that say how to make the
+// picture and that magpie doesn't read itself (openai-node's
+// src/resources/images.ts lists them all).
+var openAIOwn = []string{"moderation", "output_compression", "style", "input_fidelity", "frame_count", "frame_duration_ms"}
+
 // Only send image options from Extra. A multipart form represents every
 // option as text, even a zero seed or watermark=false (#11907).
 func (d drawing) imageOptions(p *provider.Provider, model string) map[string]any {
 	if len(d.Extra) == 0 {
 		return nil
 	}
-	fields := []string{"aspect_ratio", "negative_prompt", "seed", "watermark"}
+	fields := append([]string{"aspect_ratio", "negative_prompt", "seed", "watermark"}, openAIOwn...)
 	if senseNovaDrawer(model) {
 		fields = senseNovaOwn
 	} else if p.Account != nil {
@@ -1970,6 +1872,9 @@ func drawPrompt(d drawing) string {
 // drawChat asks a chat model to answer with an image, once for each image
 // asked for.
 func (s *Server) drawChat(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
+	if err := d.layerRefusal(model); err != nil {
+		return drawn{}, http.StatusBadRequest, err
+	}
 	content := []map[string]any{{"type": "text", "text": drawPrompt(d)}}
 	for _, pic := range d.Images {
 		content = append(content, map[string]any{"type": "image_url", "image_url": map[string]string{"url": pic.dataURL()}})
@@ -2062,6 +1967,9 @@ func (s *Server) drawChat(ctx context.Context, p provider.Provider, model string
 // drawGemini asks Gemini at Google on its own API, which answers with
 // images where its OpenAI-compatible one doesn't.
 func (s *Server) drawGemini(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
+	if err := d.layerRefusal(model); err != nil {
+		return drawn{}, http.StatusBadRequest, err
+	}
 	parts := []map[string]any{{"text": drawPrompt(d)}}
 	for _, pic := range d.Images {
 		if pic.URL != "" {
@@ -2148,6 +2056,9 @@ func pluginDrawsGemini(p provider.Provider, model string) bool {
 // images beside text for an image model (buildCodeAssistSent); what it
 // draws comes back as the pictures of its reply.
 func (s *Server) drawCodeAssist(ctx context.Context, p provider.Provider, model string, d drawing) (drawn, int, error) {
+	if err := d.layerRefusal(model); err != nil {
+		return drawn{}, http.StatusBadRequest, err
+	}
 	parts := []Part{{Kind: Text, Text: drawPrompt(d)}}
 	for _, pic := range d.Images {
 		if pic.URL != "" {
@@ -2169,10 +2080,11 @@ func (s *Server) drawCodeAssist(ctx context.Context, p provider.Provider, model 
 	}
 	return s.eachDrawing(ctx, d.N, func(ctx context.Context) (drawn, int, error) {
 		// one each: the drawings are asked for at once
-		ask := s.askTranslated(p, provider.CodeAssist, model, http.Header{}, http.Header{})
-		events, code, msg := ask(ctx, req)
-		if events == nil {
-			return drawn{}, code, errors.New(msg)
+		ask := s.askTranslated(p, provider.CodeAssist, model, http.Header{})
+		events, failure := ask(ctx, req)
+		if failure != nil {
+			status, err := failure.explain(p)
+			return drawn{}, status, err
 		}
 		var out drawn
 		var failed string

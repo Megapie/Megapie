@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -103,9 +102,6 @@ func (f *grokFake) since() string {
 // same accounts.
 func (f *grokFake) again() {
 	noRests()
-	xaiRefusals.Lock()
-	xaiRefusals.convs, xaiRefusals.rows = map[string]*xaiConv{}, map[string]*xaiRow{}
-	xaiRefusals.Unlock()
 	f.since()
 	f.other.n = 0
 }
@@ -149,12 +145,14 @@ func pluginGroup(t *testing.T, plug string, accounts int, other bool) *grokFake 
 	f.other = &scripted{replies: []reply{{200, "text/event-stream", anthropicAnswer}}}
 	members := []string{f.pid + "/grok-4.7"}
 	if other {
-		scriptedOn(t, "o", provider.Anthropic, f.other)
-		members = append(members, "o/m")
+		up := httptest.NewServer(f.other)
+		t.Cleanup(up.Close)
+		if err := provider.Save(provider.Provider{ID: "o", Name: "Other", Anthropic: up.URL, Models: []string{"grok-4.7"}, Key: "other-key"}); err != nil {
+			t.Fatal(err)
+		}
+		members = append(members, "o/grok-4.7")
 	}
-	if err := provider.SaveGroup(provider.Group{Name: "G", Members: members, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "grok-4.7", members...)
 	return f
 }
 
@@ -196,129 +194,6 @@ func grokRest(t *testing.T, f *grokFake, k string) (Rest, bool) {
 	return r, true
 }
 
-// IAn2018cs on X (Grok plugin 0.2.18): a conversation xAI refused with a
-// 403 was sent to it again on every turn, seconds apart, each handed on to
-// another provider, until xAI suspended the account, and then went on
-// being sent. Both of a subscription's accounts refusing it alike took
-// back each other's rest; one account's own was lifted by whatever other
-// conversation it answered.
-func TestGrokRefusedConversationIsHeld(t *testing.T) {
-	t.Run("two accounts", func(t *testing.T) {
-		f := grokGroup(t, 2, true)
-		s := New()
-		got, _ := f.turns(t, s, "conv-1", 5, 200)
-		wantAsked(t, "refused alike by both", got, "k1 k2", "", "", "", "")
-		if r := lastRoute(s); !slices.ContainsFunc(r.Left, func(w Weighed) bool { return w.Refused }) {
-			t.Errorf("the turn's route left out %+v, want Grok's accounts, refused", r.Left)
-		}
-		// the accounts themselves are fit to answer another conversation
-		f.says(func(string, string) string { return "" })
-		got, out := f.turns(t, s, "conv-2", 1, 200)
-		if got[0] == "" || !strings.Contains(out, "Found by grok") {
-			t.Errorf("another conversation asked %q and got %s, want Grok's answer", got[0], out)
-		}
-	})
-	t.Run("one account, answering another conversation", func(t *testing.T) {
-		f := grokGroup(t, 1, true)
-		f.says(func(_, body string) string {
-			if strings.Contains(body, "conv-1") {
-				return xaiOdd
-			}
-			return ""
-		})
-		s := New()
-		var got []string
-		var said, fine []string
-		for i := range 5 {
-			said = append(said, fmt.Sprintf("conv-1 turn %d", i))
-			if code, out := askConv(s, "conv-1", said...); code != 200 {
-				t.Fatalf("turn %d: %d %s", i, code, out)
-			}
-			got = append(got, f.since())
-			fine = append(fine, fmt.Sprintf("please %d", i))
-			if code, out := askConv(s, "conv-2", fine...); code != 200 {
-				t.Fatalf("the other conversation's turn %d: %d %s", i, code, out)
-			}
-			if i > 0 && f.since() != "k1" {
-				t.Errorf("the other conversation's turn %d wasn't answered by Grok", i)
-			}
-			f.since()
-			// what the other conversation's success did: ended the rest
-			// the refusal took, as an answer under way through it does
-			if r, ok := grokRest(t, f, "k1"); ok {
-				clearRest(r.Key)
-			}
-		}
-		wantAsked(t, "refused by the one account", got, "k1", "", "", "", "")
-	})
-}
-
-// A suspended account is out until it is checked again, whatever else its
-// words say ("suspended" is credit's most often, creditWords), and with
-// Rests: Never, which is about limits. Two of them saying so alike don't
-// take back each other's rest.
-func TestGrokSuspendedAccountStaysOut(t *testing.T) {
-	f := grokGroup(t, 2, true)
-	set, err := provider.Find(f.pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, never := range []bool{false, true} {
-		t.Run(fmt.Sprintf("rests never %v", never), func(t *testing.T) {
-			set.LimitRestOff = never
-			if err := provider.Save(*set); err != nil {
-				t.Fatal(err)
-			}
-			f.again()
-			f.says(func(string, string) string { return xaiOut })
-			s := New()
-			got, _ := f.turns(t, s, "conv-1", 4, 200)
-			wantAsked(t, "both suspended", got, "k1 k2", "", "", "")
-			got, _ = f.turns(t, s, "conv-2", 2, 200)
-			wantAsked(t, "both suspended, another conversation", got, "", "")
-			for _, k := range []string{"k1", "k2"} {
-				r, ok := grokRest(t, f, k)
-				if !ok || r.Why != failRestricted || r.By != "disabled" || r.Vendor != "xAI" || time.Until(r.Until) < 29*24*time.Hour {
-					t.Errorf("%s rests %v %+v, want out as disabled by xAI", k, ok, r)
-				}
-			}
-			// checked again by the user, it is asked again
-			r, _ := grokRest(t, f, "k1")
-			New().Unrest(r.Key)
-			f.says(func(string, string) string { return "" })
-			got, _ = f.turns(t, s, "conv-3", 1, 200)
-			wantAsked(t, "checked again", got, "k1")
-		})
-	}
-	set.LimitRestOff = false
-	if err := provider.Save(*set); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Run("kept over a restart", func(t *testing.T) {
-		f.again()
-		f.says(func(string, string) string { return xaiOut })
-		f.turns(t, New(), "conv-1", 1, 200)
-		saveRests()
-		restingUntil.Lock()
-		clear(restingUntil.m)
-		clear(restingUntil.note)
-		restingUntil.Unlock()
-		restsLoaded.Lock()
-		restsLoaded.from = map[string]bool{}
-		restsLoaded.Unlock()
-		loadRests()
-		if r, ok := grokRest(t, f, "k1"); !ok || r.By != "disabled" || r.Vendor != "xAI" {
-			t.Errorf("after a restart k1 rests %v %+v, want still disabled by xAI", ok, r)
-		}
-	})
-}
-
-// Kiro and AutoClaw say it of an account of theirs in their own words, each
-// as its plugin passes them on. Kiro's "suspended" read as credit used up,
-// asked again every half hour, and on every request with "Rests: Never";
-// AutoClaw's ban read as any 403, which two accounts saying it alike took
-// back.
 func TestSuspendedByTheirOwnWords(t *testing.T) {
 	for _, c := range []struct{ plug, vendor, body string }{
 		{"kiro", "Kiro", `{"type":"error","error":{"type":"permission_error","message":"Your User ID (d-1234567890.00000000-0000-0000-0000-000000000000) temporarily is suspended. We detected unusual user activity and locked it as a security precaution. To restore your access, please contact our support team to verify your identity: https://support.aws.amazon.com/#/contacts/kiro (TEMPORARILY_SUSPENDED)"}}`},
@@ -326,251 +201,17 @@ func TestSuspendedByTheirOwnWords(t *testing.T) {
 	} {
 		t.Run(c.plug, func(t *testing.T) {
 			f := pluginGroup(t, c.plug, 2, true)
-			set, err := provider.Find(f.pid)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, never := range []bool{false, true} {
-				set.LimitRestOff = never
-				if err := provider.Save(*set); err != nil {
-					t.Fatal(err)
-				}
-				f.again()
-				f.says(func(string, string) string { return c.body })
-				s := New()
-				got, _ := f.turns(t, s, "conv-1", 4, 200)
-				wantAsked(t, fmt.Sprintf("both suspended, rests never %v", never), got, "k1 k2", "", "", "")
-				for _, k := range []string{"k1", "k2"} {
-					if r, ok := grokRest(t, f, k); !ok || r.Why != failRestricted || r.By != "disabled" || r.Vendor != c.vendor {
-						t.Errorf("%s rests %v %+v, want out as disabled by %s", k, ok, r, c.vendor)
-					}
-				}
-				r, _ := grokRest(t, f, "k1")
-				s.Unrest(r.Key)
-				f.says(func(string, string) string { return "" })
-				got, _ = f.turns(t, s, "conv-3", 1, 200)
-				wantAsked(t, "checked again", got, "k1")
+			f.says(func(string, string) string { return c.body })
+			s := New()
+			got, _ := f.turns(t, s, "conv-1", 3, 403)
+			wantAsked(t, c.vendor, got, "k1", "k1", "k1")
+			if f.other.n != 0 || len(RestsUnder(f.pid+"@")) != 0 {
+				t.Fatalf("switched or rested after %s rejected the request", c.vendor)
 			}
 		})
 	}
 }
 
-// With nobody else to ask, the agent is told why without xAI asked again:
-// the conversation refused, until when and what to do, or the account
-// suspended.
-func TestGrokRefusedAloneIsToldHere(t *testing.T) {
-	f := grokGroup(t, 1, false)
-	scriptedOn(t, "o", provider.Anthropic, f.other)
-	s := New()
-	model := "group/g"
-	header := func(conv, turn string) (int, http.Header, string) {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":`+quote(model)+`,"max_tokens":10,"stream":true,"messages":[{"role":"user","content":`+quote(turn)+`}]}`))
-		req.Header.Set("x-claude-code-session-id", conv)
-		s.Handler().ServeHTTP(rec, req)
-		return rec.Code, rec.Header(), rec.Body.String()
-	}
-	for _, c := range []struct {
-		body, reason, words string
-	}{
-		{xaiOdd, "(permission-denied)", "This request is not permitted."},
-		{xaiCant, "(safety filter: permission-denied)", "I'm sorry, I can't help with that request."},
-	} {
-		f.again()
-		f.says(func(string, string) string { return c.body })
-		who := "to this xAI account again"
-		if c.body == xaiCant {
-			who = "to xAI again"
-		}
-		code, _, out := header("conv-1", "hello")
-		if code != 400 || !strings.Contains(out, "xAI refused this conversation "+c.reason+" via") && c.body == xaiOdd ||
-			!strings.Contains(out, c.words) || !strings.Contains(out, "This conversation isn't sent "+who+" before ") {
-			t.Errorf("the refusal is told %d %s", code, out)
-		}
-		if strings.Contains(out, "safety filter") != (c.body == xaiCant) {
-			t.Errorf("told of a safety filter it didn't name, or not of the one it did: %s", out)
-		}
-		f.since()
-		code, h, out := header("conv-1", "hello again")
-		if asked := f.since(); asked != "" {
-			t.Errorf("the refused conversation went to %s again", asked)
-		}
-		if code != 400 || h.Get("Retry-After") == "" || !strings.Contains(out, c.words) ||
-			!strings.Contains(out, "xAI refused this conversation "+c.reason+" via") ||
-			!strings.Contains(out, "earlier, so this request wasn't sent") || !strings.Contains(out, "start a new conversation, use another provider's model, or press Try now in MegaPie's Providers page") {
-			t.Errorf("held, it is told %d Retry-After %q %s", code, h.Get("Retry-After"), out)
-		}
-		if r := lastRoute(s); len(r.Tries) == 0 || r.Tries[len(r.Tries)-1].Status != 400 {
-			t.Errorf("the held turn's tries: %+v", r.Tries)
-		}
-		// each way out it names works: another provider's model answers
-		// the same conversation, a new conversation is asked, and so is
-		// this one after Try now
-		model = "o/m"
-		if code, _, out := header("conv-1", "hello again"); code != 200 || f.since() != "" {
-			t.Errorf("another provider's model told the held conversation %d %s", code, out)
-		}
-		model = "group/g"
-		if code, _, out := header("conv-1", "hello again"); code != 400 || f.since() != "" {
-			t.Errorf("back on Grok's it is told %d %s, want it held still", code, out)
-		}
-		f.says(func(string, string) string { return "" })
-		if code, _, out := header("conv-2", "hello"); code != 200 || f.since() != "k1" {
-			t.Errorf("a new conversation is told %d %s", code, out)
-		}
-		s.Unrest(f.pid + "@" + f.ids["k1"])
-		if code, _, out := header("conv-1", "hello again"); code != 200 || f.since() != "k1" {
-			t.Errorf("after Try now it is told %d %s", code, out)
-		}
-	}
-
-	f.again()
-	f.says(func(string, string) string { return xaiOut })
-	header("conv-1", "hello")
-	f.since()
-	code, _, out := header("conv-2", "hello")
-	if asked := f.since(); asked != "" || code != 403 || !strings.Contains(out, "xAI has suspended this account") || strings.Contains(out, "conversation") {
-		t.Errorf("a suspended account left alone asked %q and told %d %s", asked, code, out)
-	}
-}
-
-// A sentence magpie doesn't know may be about the account: one more of
-// xAI's is asked, and what it says tells which.
-func TestGrokUnknownRefusalAsksOneMore(t *testing.T) {
-	f := grokGroup(t, 3, true)
-	s := New()
-
-	// answered by another: the account's, which rests; the conversation
-	// stays with xAI
-	f.says(func(key, _ string) string {
-		if key == "k1" {
-			return xaiOdd
-		}
-		return ""
-	})
-	got, out := f.turns(t, s, "conv-1", 2, 200)
-	if got[0] != "k1 k2" || !strings.Contains(out, "Found by grok") || strings.Contains(got[1], "k1") || got[1] == "" {
-		t.Errorf("answered by another account: asked %q, last %s", got, out)
-	}
-	if r, ok := grokRest(t, f, "k1"); !ok || r.By != byTurnedAway || r.Vendor != "xAI" || r.Status != 403 || time.Until(r.Until) < 14*time.Minute || time.Until(r.Until) > 15*time.Minute {
-		t.Errorf("k1 rests %v %+v, want turned away for 15 min", ok, r)
-	}
-
-	// refused alike by the second: the conversation's, and no third is
-	// asked
-	f.again()
-	f.says(func(string, string) string { return xaiOdd })
-	got, _ = f.turns(t, s, "conv-2", 3, 200)
-	wantAsked(t, "refused alike by two", got, "k1 k2", "", "")
-
-	// a sentence about the content asks no other of xAI's
-	for i, body := range []string{xaiCant, xaiGuide, xaiBio} {
-		f.again()
-		f.says(func(string, string) string { return body })
-		got, _ = f.turns(t, s, fmt.Sprintf("conv-c%d", i), 3, 200)
-		wantAsked(t, body, got, "k1", "", "")
-	}
-
-	// denied the chat endpoint, the account rests, and its mates are asked
-	// for the same conversation
-	f.again()
-	f.says(func(key, _ string) string {
-		if key == "k1" {
-			return xaiAway
-		}
-		return ""
-	})
-	got, _ = f.turns(t, s, "conv-3", 2, 200)
-	if got[0] != "k1 k2" || got[1] == "" || strings.Contains(got[1], "k1") {
-		t.Errorf("k1 denied its chat endpoint: asked %q", got)
-	}
-	if r, ok := grokRest(t, f, "k1"); !ok || r.By != byTurnedAway || r.Why != failRestricted || time.Until(r.Until) < 14*time.Minute || time.Until(r.Until) > 15*time.Minute {
-		t.Errorf("k1 rests %v %+v, want turned away for 15 min", ok, r)
-	}
-
-	// two denied alike both stay out: neither takes back the other's rest
-	f.again()
-	f.says(func(string, string) string { return xaiAway })
-	got, _ = f.turns(t, s, "conv-4", 3, 200)
-	wantAsked(t, "all denied the chat endpoint", got, "k1 k2 k3", "", "")
-}
-
-// An account or key that refused a conversation still held from it is given
-// by its rest key, for its row in the GUI: none before, none once Try now
-// lifted it, and none for one that never refused.
-func TestGrokHeldConversationsAreShown(t *testing.T) {
-	f := grokGroup(t, 2, true)
-	s := New()
-	key := func(k string) string { return f.pid + "@" + f.ids[k] }
-	if got := ConversationHoldsUnder(f.pid + "@"); len(got) != 0 {
-		t.Fatalf("before any refusal: %+v", got)
-	}
-
-	f.says(func(string, string) string { return xaiCant })
-	f.turns(t, s, "conv-1", 2, 200)
-	got := ConversationHoldsUnder(f.pid + "@")
-	if len(got) != 1 {
-		t.Fatalf("refused by k1 alone: %+v", got)
-	}
-	if r := got[0]; r.Key != key("k1") || r.By != "conversation" || r.Conversations != 1 || r.Vendor != "xAI" || r.Status != 403 || r.Why == "" || r.Error != "I'm sorry, I can't help with that request." || time.Until(r.Until) < 29*time.Minute || time.Until(r.Until) > 30*time.Minute {
-		t.Errorf("k1's: %+v", r)
-	}
-	if _, ok := grokRest(t, f, "k1"); ok {
-		t.Error("k1 rests too")
-	}
-	if r, ok := ConversationHoldOf(key("k1")); !ok || !reflect.DeepEqual(r, got[0]) {
-		t.Errorf("k1 by its key: %v %+v", ok, r)
-	}
-	if r, ok := ConversationHoldOf(key("k2")); ok {
-		t.Errorf("k2 refused nothing: %+v", r)
-	}
-	// a key's own prefix is no match for another's
-	if r, ok := ConversationHoldOf(strings.TrimSuffix(key("k1"), "y")); ok {
-		t.Errorf("half a key: %+v", r)
-	}
-
-	// of two, the one that ends first says till when
-	f.turns(t, s, "conv-2", 1, 200)
-	if again := ConversationHoldsUnder(f.pid + "@"); len(again) != 1 || again[0].Conversations != 2 || !again[0].Until.Equal(got[0].Until) {
-		t.Errorf("a second conversation: %+v, want two until %s", again, got[0].Until)
-	}
-
-	s.Unrest(key("k1"))
-	if got := ConversationHoldsUnder(f.pid + "@"); len(got) != 0 {
-		t.Errorf("after Try now: %+v", got)
-	}
-	f.since()
-	f.turns(t, s, "conv-1", 1, 200)
-	if got := ConversationHoldsUnder(f.pid + "@"); len(got) != 1 {
-		t.Errorf("asked and refused again: %+v", got)
-	}
-}
-
-// Three refusals in a row, of different conversations, rest the account.
-func TestGrokRefusedInARowRests(t *testing.T) {
-	f := grokGroup(t, 1, true)
-	s := New()
-	var got []string
-	for i := range 5 {
-		one, _ := f.turns(t, s, fmt.Sprintf("conv-%d", i), 1, 200)
-		got = append(got, one[0])
-	}
-	wantAsked(t, "five conversations refused", got, "k1", "k1", "k1", "", "")
-	r, ok := grokRest(t, f, "k1")
-	if !ok || r.By != byTurnedAway || r.Failures != 3 {
-		t.Fatalf("k1 rests %v %+v, want after 3 in a row", ok, r)
-	}
-	// lifted by hand, its count and the conversations it refused go
-	New().Unrest(r.Key)
-	f.says(func(string, string) string { return "" })
-	one, out := f.turns(t, s, "conv-0", 1, 200)
-	if one[0] != "k1" || !strings.Contains(out, "Found by grok") {
-		t.Errorf("after Try now the refused conversation asked %q: %s", one[0], out)
-	}
-}
-
-// xAI's error said in its stream, before any of the reply or part way
-// through it, is read as its status' is.
 func TestGrokRefusedInItsStream(t *testing.T) {
 	f := grokGroup(t, 1, true)
 	event := func(name string, v any) string {
@@ -595,59 +236,31 @@ func TestGrokRefusedInItsStream(t *testing.T) {
 	begun := event("response.created", map[string]any{"type": "response.created", "response": map[string]any{"id": "r1", "status": "in_progress"}}) +
 		event("response.output_text.delta", map[string]any{"type": "response.output_text.delta", "item_id": "msg_1", "output_index": 0, "content_index": 0, "delta": "Well, "})
 	s := New()
-	n := 0
-	for _, c := range []struct {
-		what, events string
-		held         bool // the conversation, else the account rests
-	}{
-		{"failed, unknown", failed(xaiOdd), true},
-		{"failed, content", failed(xaiCant), true},
-		{"error event, unknown", bare(xaiOdd), true},
-		{"error event, content", bare(xaiGuide), true},
-		{"suspended", failed(xaiOut), false},
-		{"denied", bare(xaiAway), false},
-		{"part way, content", begun + failed(xaiCant), true},
-		{"part way, unknown", begun + failed(xaiOdd), true},
-		{"part way, suspended", begun + failed(xaiOut), false},
+	for _, c := range []struct{ name, events, words string }{
+		{"failed", failed(xaiOdd), "not permitted"},
+		{"content", failed(xaiCant), "help with that"},
+		{"error", bare(xaiGuide), "usage guidelines"},
+		{"suspended", failed(xaiOut), "suspended"},
+		{"denied", bare(xaiAway), "denied"},
+		{"after text", begun + failed(xaiCant), "help with that"},
 	} {
-		for _, how := range []struct{ path, body string }{
-			{"/v1/messages", `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":%s}]}`},
-			{"/v1/messages", `{"model":"group/g","max_tokens":10,"stream":false,"messages":[{"role":"user","content":%s}]}`},
-			{"/v1/responses", `{"model":"group/g","stream":true,"input":%s}`},
-			{"/v1/responses", `{"model":"group/g","stream":false,"input":%s}`},
-		} {
-			t.Run(fmt.Sprintf("%s %s %v", c.what, how.path, strings.Contains(how.body, `"stream":true`)), func(t *testing.T) {
-				f.again()
-				f.says(func(string, string) string { return c.events })
-				n++
-				conv := fmt.Sprintf("conv-s%d", n)
-				ask := func(text string) {
-					rec := httptest.NewRecorder()
-					req := httptest.NewRequest("POST", how.path, strings.NewReader(fmt.Sprintf(how.body, quote(text))))
-					req.Header.Set("x-claude-code-session-id", conv)
-					s.Handler().ServeHTTP(rec, req)
+		t.Run(c.name, func(t *testing.T) {
+			f.says(func(string, string) string { return c.events })
+			for range 2 {
+				rec := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"auto/grok-4.7","stream":true,"input":"test"}`)))
+				if got := f.since(); rec.Code != 200 || !strings.Contains(rec.Body.String(), c.words) || got != "k1" || f.other.n != 0 || len(RestsUnder(f.pid+"@")) != 0 {
+					t.Fatalf("%d %s, asked %q, alternate %d", rec.Code, rec.Body, got, f.other.n)
 				}
-				ask("one")
-				if got := f.since(); got != "k1" {
-					t.Fatalf("the first turn asked %q", got)
-				}
-				r, rests := grokRest(t, f, "k1")
-				if held := refusedByXAI("refused|"+conv, time.Now()); held != c.held || rests == c.held {
-					t.Errorf("the conversation held %v, the account resting %v %+v; want held %v", held, rests, r, c.held)
-				}
-				ask("two")
-				if got := f.since(); got != "" {
-					t.Errorf("the next turn asked %q", got)
-				}
-			})
-		}
+			}
+		})
 	}
 }
 
 // xAI's refusals, told apart: what is about the conversation, and what
 // stays as it was read.
 func TestXAIRefusalTellsApart(t *testing.T) {
-	f := grokGroup(t, 1, false)
+	f := grokGroup(t, 2, false)
 	grok, err := provider.Find(f.pid)
 	if err != nil {
 		t.Fatal(err)
@@ -658,200 +271,60 @@ func TestXAIRefusalTellsApart(t *testing.T) {
 	noResources := readError([]byte(xaiNothing))
 	stale := readError([]byte(xaiStale))
 	for _, c := range []struct {
-		what          string
-		p             provider.Provider
-		status        int
-		body          string
-		held, content bool
-		fail          string
+		what   string
+		p      provider.Provider
+		status int
+		body   string
+
+		fail string
 	}{
-		{"can't help", *grok, 403, xaiCant, true, true, failOther},
-		{"guidelines", *grok, 403, xaiGuide, true, true, failOther},
-		{"its own code", *grok, 403, xaiBio, true, true, failOther},
-		{"unknown", *grok, 403, xaiOdd, true, false, failOther},
-		{"unknown, naming its code again", *grok, 403, `{"code":"permission-denied","error":"Not allowed. [WKE=permission-denied]"}`, true, false, failOther},
-		{"code alone", *grok, 403, `{"code":"permission-denied"}`, true, false, failOther},
-		{"suspended", *grok, 403, xaiOut, false, false, failRestricted},
-		{"chat endpoint", *grok, 403, xaiAway, false, false, failRestricted},
-		{"spending limit", *grok, 403, xaiSpent, false, false, failCredit},
-		{"no resources", *grok, 403, xaiNothing, false, false, noResources.failureOf(&candidate{p: relay}, 403)},
-		{"stale token", *grok, 403, xaiStale, false, false, stale.failureOf(&candidate{p: relay}, 403)},
-		{"empty", *grok, 403, "", false, false, failOther},
-		{"401", *grok, 401, `{"code":"unauthenticated","error":"No credentials"}`, false, false, failOther},
+		{"can't help", *grok, 403, xaiCant, failOther},
+		{"guidelines", *grok, 403, xaiGuide, failOther},
+		{"its own code", *grok, 403, xaiBio, failOther},
+		{"unknown", *grok, 403, xaiOdd, failOther},
+		{"unknown, naming its code again", *grok, 403, `{"code":"permission-denied","error":"Not allowed. [WKE=permission-denied]"}`, failOther},
+		{"code alone", *grok, 403, `{"code":"permission-denied"}`, failOther},
+		{"suspended", *grok, 403, xaiOut, failRestricted},
+		{"chat endpoint", *grok, 403, xaiAway, failRestricted},
+		{"spending limit", *grok, 403, xaiSpent, failCredit},
+		{"no resources", *grok, 403, xaiNothing, noResources.failureOf(&candidate{p: relay}, 403)},
+		{"stale token", *grok, 403, xaiStale, stale.failureOf(&candidate{p: relay}, 403)},
+		{"empty", *grok, 403, "", failOther},
+		{"401", *grok, 401, `{"code":"unauthenticated","error":"No credentials"}`, failOther},
 		// a key on api.x.ai: its permission-denied is most often what the
 		// key may do, so only a sentence about the content is read
-		{"a key, content", key, 403, xaiGuide, true, true, failOther},
-		{"a key, unknown", key, 403, xaiOdd, false, false, failOther},
-		{"a key, suspended", key, 403, xaiOut, false, false, failRestricted},
+		{"a key, content", key, 403, xaiGuide, failOther},
+		{"a key, unknown", key, 403, xaiOdd, failOther},
+		{"a key, suspended", key, 403, xaiOut, failRestricted},
 		// another vendor's words are its own
-		{"a relay, content", relay, 403, xaiCant, false, false, failOther},
-		{"a relay, unknown", relay, 403, xaiOdd, false, false, failOther},
-		{"a relay, suspended", relay, 403, xaiOut, false, false, failCredit},
-		{"a relay, chat endpoint", relay, 403, xaiAway, false, false, failOther},
-		{"a remote, unknown", remote, 403, xaiOdd, false, false, failOther},
+		{"a relay, content", relay, 403, xaiCant, failOther},
+		{"a relay, unknown", relay, 403, xaiOdd, failOther},
+		{"a relay, suspended", relay, 403, xaiOut, failCredit},
+		{"a relay, chat endpoint", relay, 403, xaiAway, failOther},
+		{"a remote, unknown", remote, 403, xaiOdd, failOther},
 	} {
 		text := readError([]byte(c.body))
-		said := text.xaiRefusal(c.p, c.status)
-		if said.refused() != c.held || said.content != c.content {
-			t.Errorf("%s: xaiRefusal = %+v, want held %v content %v", c.what, said, c.held, c.content)
-		}
 		if got := text.failureOf(&candidate{p: c.p}, c.status); got != c.fail {
 			t.Errorf("%s: failureOf = %q, want %q", c.what, got, c.fail)
 		}
 	}
 }
 
-// How long a conversation is held, and an account rests.
-func TestXAIHoldsClimb(t *testing.T) {
-	fresh(t)
-	now := time.Now()
-	at := func(user string) candidate {
-		return candidate{p: provider.Provider{ID: "g", Name: "Grok", Account: &provider.Account{User: user}}, model: "grok-4.7"}
-	}
-	a, b := at("a@x.com"), at("b@x.com")
-	odd := xaiSaid{code: "permission-denied", words: "This request is not permitted."}
-	content := xaiSaid{content: true, code: "permission-denied", words: "I can't help with that request."}
-	hold := func(conv string) (all, own time.Duration) {
-		xaiRefusals.Lock()
-		defer xaiRefusals.Unlock()
-		v := xaiRefusals.convs[conv]
-		if v == nil {
-			return 0, 0
-		}
-		return v.all.until.Sub(now), v.by[a.restKey()].until.Sub(now)
-	}
-
-	for i, want := range []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
-		if _, _, all := noteXAIRefused("c1", &a, 403, content, now); !all {
-			t.Fatal("a sentence about the content isn't held from all of xAI")
-		}
-		// another request that was under way is the same refusal
-		noteXAIRefused("c1", &a, 403, content, now.Add(time.Second))
-		if all, _ := hold("c1"); all != want {
-			t.Errorf("hold %d: %v, want %v", i+1, all, want)
-		}
-		xaiServed(a.restKey())
-		now = now.Add(want + time.Second)
-	}
-	// long after its last hold, it begins anew
-	now = now.Add(xaiForget + time.Second)
-	noteXAIRefused("c1", &a, 403, content, now)
-	if all, _ := hold("c1"); all != 30*time.Minute {
-		t.Errorf("held %v after being forgotten, want 30m", all)
-	}
-	xaiServed(a.restKey())
-
-	if _, _, all := noteXAIRefused("c2", &a, 403, odd, now); all {
-		t.Error("a sentence MegaPie doesn't know is held from all of xAI at once")
-	}
-	if _, _, all := noteXAIRefused("c2", &b, 403, xaiSaid{code: odd.code, words: "Another thing."}, now); all {
-		t.Error("two accounts saying two things are read as alike")
-	}
-	if _, _, all := noteXAIRefused("c3", &a, 403, xaiSaid{code: odd.code, words: "Denied (request 3f2a9c1e-0b7d-4c55-9a11-1c2d3e4f5a6b)."}, now); all {
-		t.Error("held from all of xAI at once")
-	}
-	if _, _, all := noteXAIRefused("c3", &b, 403, xaiSaid{code: odd.code, words: "Denied (request 77aa9c1e-1b7d-4c55-8a11-1c2d3e4f5a99)."}, now); !all {
-		t.Error("the same sentence with another request's id isn't alike")
-	}
-
-	// in a row, only those within six hours
-	xaiServed(a.restKey())
-	noRests()
-	for i := range 3 {
-		if _, rested, _ := noteXAIRefused("", &a, 403, odd, now.Add(time.Duration(i)*7*time.Hour)); rested {
-			t.Errorf("refusal %d, seven hours after the one before, rests the account", i+1)
+func TestGrokRefusedConversationGoesToSameAccount(t *testing.T) {
+	f := grokGroup(t, 2, true)
+	s := New()
+	for _, body := range []string{xaiCant, xaiOdd, xaiOut, xaiAway, xaiGuide, xaiBio, xaiSpent, xaiNothing, xaiStale} {
+		f.says(func(string, string) string { return body })
+		got, _ := f.turns(t, s, "conversation", 2, 403)
+		wantAsked(t, body, got, "k1", "k1")
+		if f.other.n != 0 || len(RestsUnder(f.pid+"@")) != 0 {
+			t.Fatal("switched or held a rejected request")
 		}
 	}
-	now = now.Add(48 * time.Hour)
-	for i, want := range []time.Duration{0, 0, 15 * time.Minute, 30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
-		noRests()
-		r, rested, _ := noteXAIRefused("", &a, 403, odd, now)
-		if rested != (want > 0) || rested && r.Until.Sub(now).Round(time.Second) != want {
-			t.Errorf("refusal %d in a row: rests %v %v, want %v", i+1, rested, r.Until.Sub(now), want)
-		}
-		now = now.Add(max(want, time.Minute) + time.Second)
-	}
-	// it answered: the row begins anew
-	xaiServed(a.restKey())
-	if _, rested, _ := noteXAIRefused("", &a, 403, odd, now); rested {
-		t.Error("the first refusal after an answer rests the account")
-	}
-
-	// a request nothing tells from another's has no conversation to hold
-	for key, want := range map[string]string{"refused|": "", "refused||agent:x": "", "refused|c": "refused|c", "refused|c|agent:x": "refused|c|agent:x"} {
-		if got := xaiConvKey(key); got != want {
-			t.Errorf("xaiConvKey(%q) = %q, want %q", key, got, want)
-		}
-	}
-}
-
-// Another magpie's line is read as a refusal of the request there, for its
-// content or not, whatever account answered it.
-func TestXAIRefusalReadFromARemote(t *testing.T) {
-	c := candidate{p: provider.Provider{ID: "g", Name: "Grok"}, model: "grok-4.7"}
-	now := time.Now()
-	for _, said := range []xaiSaid{
-		{code: "permission-denied", words: "This request is not permitted."},
-		{content: true, code: "permission-denied", words: "I'm sorry, I can't help with that request."},
-	} {
-		held := xaiHeldError(&c, xaiMark{until: now.Add(time.Hour), said: said}, true, now)
-		first := refusalTold(c.p, c.model, 403, "", said.note(), true)
-		for _, told := range []string{held, first} {
-			for _, body := range []string{
-				`{"error":{"message":` + quote(told) + `,"type":"invalid_request_error"}}`,
-				`{"type":"error","error":{"type":"invalid_request_error","message":` + quote(told) + `}}`,
-			} {
-				note, ok := policyRefusal([]byte(body))
-				if !ok || !strings.Contains(note, said.words) || strings.Contains(note, "magpie:") || (refusalFail(note) == failRefused) != said.content {
-					t.Errorf("read %v %q from %s", ok, note, body)
-				}
-			}
-		}
-	}
-}
-
-// Through another computer's magpie, the one that has the Grok account
-// holds the conversation: this one asks it, is told so, and xAI isn't sent
-// it. Nothing is held here, where whose account answers isn't known.
-func TestGrokRefusedThroughARemoteMagpie(t *testing.T) {
-	for _, c := range []struct {
-		what, body, said string
-		own              bool // the refusal is the conversation's
-	}{
-		{"unknown", xaiOdd, "xAI refused this conversation (permission-denied", true},
-		{"content", xaiCant, "safety filter: permission-denied", true},
-		{"unknown, in its stream", "event: response.failed\ndata: " + `{"type":"response.failed","response":{"id":"r1","object":"response","status":"failed","error":{"code":"permission-denied","message":"This request is not permitted."}}}` + "\n\n", "permission-denied", true},
-		{"suspended", xaiOut, provider.SuspendedHint("xAI"), false},
-	} {
-		t.Run(c.what, func(t *testing.T) {
-			f := grokGroup(t, 1, false)
-			there := httptest.NewServer(New().Handler())
-			t.Cleanup(there.Close)
-			if err := provider.Save(provider.Provider{ID: "office", Name: "Office", Preset: provider.RemoteMagpiePreset, Key: "k",
-				Chat: there.URL + "/v1", Anthropic: there.URL, Models: []string{f.pid + "/grok-4.7"}}); err != nil {
-				t.Fatal(err)
-			}
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"office/" + f.pid + "/grok-4.7"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
-			f.says(func(string, string) string { return c.body })
-			s := New()
-			var asked []string
-			for i, words := range [][]string{{"first"}, {"first", "second"}, {"first", "second", "third"}} {
-				code, out := askConv(s, "conv-1", words...)
-				if code < 400 || !strings.Contains(out, c.said) {
-					t.Errorf("turn %d: %d %s, want it refused with %q", i, code, out, c.said)
-				}
-				asked = append(asked, f.since())
-			}
-			wantAsked(t, "through the other MegaPie", asked, "k1", "", "")
-			if _, all, ok := xaiHeld(xaiConvKey("refused|office"), &candidate{p: provider.Provider{ID: "office", Preset: provider.RemoteMagpiePreset}}, time.Now()); ok || all {
-				t.Error("held here too")
-			}
-			f.says(func(string, string) string { return "" })
-			if code, out := askConv(s, "conv-2", "hello"); c.own && (code != 200 || f.since() != "k1") {
-				t.Errorf("another conversation: %d %s, want Grok's answer", code, out)
-			}
-		})
+	f.says(func(string, string) string { return "" })
+	got, out := f.turns(t, s, "conversation", 1, 200)
+	wantAsked(t, "after refusal", got, "k1")
+	if !strings.Contains(out, "Found by grok") {
+		t.Fatalf("missing successful reply: %s", out)
 	}
 }

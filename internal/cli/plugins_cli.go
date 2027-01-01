@@ -840,7 +840,7 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 		if name := pluginSignInCLI.missing(pp.ID); name != "" {
 			fmt.Println(amber.Render("!"), name, "isn't installed here: "+pp.Name+" signs in through it. Installing it, as its vendor's installer does…")
 			// through the proxy the sign-in and the provider's requests take
-			if err := pluginSignInCLI.install(provider.WithInstallProgress(provider.Via(ctx, provider.PluginID(pp.ID)), installTicker(os.Stdout)), pp.ID); err != nil {
+			if err := pluginSignInCLI.install(provider.WithInstallProgress(ctx, installTicker(os.Stdout)), pp.ID); err != nil {
 				return err
 			}
 			fmt.Println(green.Render("✓"), name, "installed")
@@ -870,13 +870,6 @@ func pluginLoginAs(ctx context.Context, name, method string, o loginOpts) error 
 			}
 			fmt.Println(msg)
 		}
-	}
-	// signed in through the proxy its requests will go through (#1663),
-	// the account's own when it is one signed in to again
-	if target != "" {
-		ctx = provider.ViaLogin(ctx, provider.PluginID(pp.ID), target)
-	} else {
-		ctx = provider.Via(ctx, provider.PluginID(pp.ID))
 	}
 	var saved plugin.Saved
 	if pp.Methods[m].Type == "api" {

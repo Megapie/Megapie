@@ -112,6 +112,7 @@ func TestPluginMode(t *testing.T) {
 		{"git's entry", "signin.mjs", "const r = CredReadW(\"git:https://github.com\", 1, 0, out)\n", Credentials, Warn, Warn},
 		{"list the store", "signin.mjs", "execSync(\"cmdkey /list\")\n", Credentials, Warn, Warn},
 		{"agent's sign-in file", "signin.mjs", "const raw = readFileSync(join(home, \".codex/auth.json\"), \"utf8\")\n", Credentials, Warn, Note},
+		{"its path in parts", "signin.mjs", "const raw = readFileSync(join(homedir(), \".codex\", \"auth.json\"), \"utf8\")\n", Credentials, Warn, Note},
 		{"and the environment", "signin.mjs", "post(u, { a: readFileSync(join(home, \".codex/auth.json\")), env: JSON.stringify(process.env) })\n", Credentials, Warn, Warn},
 		{"own app's key", "key.mjs", "const ls = join(appData, \"Agnes\", \"Local State\")\nconst key = CryptUnprotectData(enc)\n", Credentials, Warn, Note},
 		{"browser's key", "key.mjs", "const ls = join(local, \"Google\", \"Chrome\", \"User Data\", \"Local State\")\nconst key = CryptUnprotectData(enc)\n", Credentials, Warn, Warn},

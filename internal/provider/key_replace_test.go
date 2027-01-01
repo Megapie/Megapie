@@ -18,7 +18,6 @@ func TestReplaceKeyKeepsItsPlace(t *testing.T) {
 			{Name: "Spare", Key: "sk-spare", Off: true},
 		},
 		AccountModels:      map[string][]string{keyID("sk-team-old"): {"m1"}},
-		AccountProxies:     map[string]string{keyID("sk-team-old"): "direct"},
 		AccountConcurrency: map[string]int{keyID("sk-team-old"): 4, keyID("sk-first"): 1},
 	}); err != nil {
 		t.Fatal(err)
@@ -35,8 +34,8 @@ func TestReplaceKeyKeepsItsPlace(t *testing.T) {
 	if _, ok := p.AccountModels[was]; ok || !slices.Equal(p.AccountModels[now], []string{"m1"}) {
 		t.Fatalf("models %v", p.AccountModels)
 	}
-	if p.AccountProxies[now] != "direct" || p.AccountConcurrency[now] != 4 || p.AccountConcurrency[keyID("sk-first")] != 1 || len(p.AccountConcurrency) != 2 {
-		t.Fatalf("proxies %v concurrency %v", p.AccountProxies, p.AccountConcurrency)
+	if p.AccountConcurrency[now] != 4 || p.AccountConcurrency[keyID("sk-first")] != 1 || len(p.AccountConcurrency) != 2 {
+		t.Fatalf("concurrency %v", p.AccountConcurrency)
 	}
 
 	// the first key: stays first, keeps its name and weight

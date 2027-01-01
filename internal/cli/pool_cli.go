@@ -16,16 +16,13 @@ import (
 	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
-const poolUsage = "megapie provider pool <id> [--accounts a,b,… [--for 7d]] [--cap percent|off] [--stop on|off] [--careful on|off]"
+const poolUsage = "megapie provider pool <id> [--accounts a,b,… [--for 7d]] [--cap percent|off] [--careful on|off]"
 
 // poolCmd shows a subscription's pool, after setting what the flags say:
 // --accounts puts those accounts in use in that order, the rest out of
 // it (for a while with --for: 1h, 1d, 7d, 30d, then in use again by
 // itself); --cap caps each account in use (the listed ones, with --accounts);
-// --stop answers 429 while every account is at its cap rather than going
-// on to the fallbacks (provider.Provider.CapStop); --careful reads usage
-// again near a cap and holds an account whose usage can't be told
-// (provider.Provider.CapCareful).
+// --careful checks usage again near the cap.
 func poolCmd(rest []string) error {
 	usage := fmt.Errorf("%s", poolUsage)
 	var id string
@@ -33,7 +30,7 @@ func poolCmd(rest []string) error {
 	accountsSet, capSet := false, false
 	capN := 0.0
 	var offFor time.Duration
-	var stop, careful *bool
+	var careful *bool
 	onOff := func(v string) (*bool, error) {
 		switch strings.ToLower(strings.TrimSpace(v)) {
 		case "on", "true", "yes":
@@ -81,8 +78,6 @@ func poolCmd(rest []string) error {
 			if capN, err = provider.ParseCap(val); err != nil {
 				return err
 			}
-		case "--stop":
-			stop, err = onOff(val)
 		case "--careful":
 			careful, err = onOff(val)
 		default:
@@ -174,17 +169,12 @@ func poolCmd(rest []string) error {
 			}
 		}
 	}
-	if stop != nil {
-		if err := provider.SetCapStop(p.ID, *stop); err != nil {
-			return err
-		}
-	}
 	if careful != nil {
 		if err := provider.SetCapCareful(p.ID, *careful); err != nil {
 			return err
 		}
 	}
-	if accountsSet || capSet || stop != nil || careful != nil {
+	if accountsSet || capSet || careful != nil {
 		fmt.Println(green.Render("✓"), "saved", p.Name, muted.Render("("+p.ID+")"))
 		if p, err = provider.Find(p.ID); err != nil {
 			return err
@@ -239,18 +229,10 @@ func printPool(p provider.Provider, ls []provider.Login) {
 		}
 		fmt.Printf("%d. %s %s · %s\n", i+1, mark, l.User, capText)
 	}
-	stop := "on: a request is answered 429 while every account in use is at its cap"
-	if !p.CapStop {
-		stop = "off: at the caps, a request goes on to the fallbacks"
-		if len(p.Fallback) == 0 {
-			stop = "off: at the caps, a request goes on to the fallbacks (none set, so it is answered 429)"
-		}
-	}
 	careful := "on: near a cap (within 5 points) usage is read again if older than 15s, any reading older than 5m too, and an account whose usage can't be read is held"
 	if !p.CapCareful {
 		careful = "off: routing goes by the last reading, read again each minute"
 	}
-	fmt.Println("stop at caps ·", stop)
 	fmt.Println("check usage near the cap ·", careful)
 	if uncapped > 0 {
 		fmt.Println(muted.Render(fmt.Sprintf("%d account(s) in use have no cap, so nothing holds them before the vendor does: megapie provider pool %s --cap 90", uncapped, p.ID)))

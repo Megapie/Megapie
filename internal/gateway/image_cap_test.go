@@ -41,8 +41,11 @@ func imageChat(model string, n, latest int) string {
 
 // overTen refuses a request of more than ten images, as Copilot's
 // Gemini does, counting the refusals.
-func overTen(refused *atomic.Int32) func(string, []byte) bool {
+func overTen(refused *atomic.Int32, last *atomic.Value) func(string, []byte) bool {
 	return func(_ string, b []byte) bool {
+		if last != nil {
+			last.Store(string(b))
+		}
 		if strings.Count(string(b), `"type":"image_url"`) > 10 {
 			refused.Add(1)
 			return true
@@ -58,33 +61,32 @@ func postCapChat(t *testing.T, s *Server, body string) *httptest.ResponseRecorde
 	return rec
 }
 
-// A Copilot Gemini conversation of twelve images was refused on every
-// turn (yuushabu_buyinn on X). Now the turn goes with its two oldest
-// images left out for a text saying so, the latest user message whole,
-// and the next turn goes fitted at once: the cap is learned.
-func TestCopilotGeminiImagesOverCap(t *testing.T) {
+func TestCopilotGeminiImagesOverCapReturnRefusal(t *testing.T) {
 	var sent []string
 	var refused atomic.Int32
+	var last atomic.Value
 	copilotTurnFake(t, map[string]string{"gemini-4-carbon": `["/chat/completions"]`}, nil,
-		overTen(&refused), copilotImageCap, http.StatusBadRequest, &sent)
+		overTen(&refused, &last), copilotImageCap, http.StatusBadRequest, &sent)
 	s := New()
 	rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1))
-	if rec.Code != 200 {
-		t.Fatalf("the turn failed: %d %s", rec.Code, rec.Body.String())
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), copilotImageCap) {
+		t.Fatalf("missing refusal: %d %s", rec.Code, rec.Body.String())
 	}
-	if len(sent) != 1 || refused.Load() != 1 {
+	if len(sent) != 0 || refused.Load() != 1 {
 		t.Fatalf("Copilot answered %d requests, refused %d", len(sent), refused.Load())
 	}
 	check := func(got string) {
 		t.Helper()
-		if n := strings.Count(got, `"type":"image_url"`); n != 10 {
-			t.Errorf("sent %d images, not 10", n)
+		if n := strings.Count(got, `"type":"image_url"`); n != 12 {
+			t.Errorf("sent %d images, not 12", n)
 		}
-		if strings.Contains(got, "SHOT00") || strings.Contains(got, "SHOT01") || !strings.Contains(got, "SHOT02") {
-			t.Error("not the two oldest images left out")
+		for i := range 11 {
+			if !strings.Contains(got, shot(i)) {
+				t.Errorf("lost %s", shot(i))
+			}
 		}
-		if strings.Count(got, imageOverCap) != 2 {
-			t.Errorf("the left-out images aren't said: %.300s", got)
+		if strings.Contains(got, imageOverCap) {
+			t.Errorf("image omitted: %.300s", got)
 		}
 		if !strings.Contains(got, "SHOT90") || !strings.Contains(got, "the latest ask") {
 			t.Error("the latest user message was changed")
@@ -95,14 +97,13 @@ func TestCopilotGeminiImagesOverCap(t *testing.T) {
 			}
 		}
 	}
-	check(sent[0])
+	check(last.Load().(string))
 
-	// the next turn: asked once, fitted before it is sent
 	rec = postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1))
-	if rec.Code != 200 || len(sent) != 2 || refused.Load() != 1 {
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), copilotImageCap) || len(sent) != 0 || refused.Load() != 2 {
 		t.Fatalf("the next turn: %d, %d answered, %d refused", rec.Code, len(sent), refused.Load())
 	}
-	check(sent[1])
+	check(last.Load().(string))
 }
 
 // A request at the cap goes byte for byte as it came, the cap known or
@@ -112,9 +113,9 @@ func TestCopilotGeminiImagesUnderCapUntouched(t *testing.T) {
 	var sent []string
 	var refused atomic.Int32
 	copilotTurnFake(t, map[string]string{"gemini-4-carbon": `["/chat/completions"]`}, nil,
-		overTen(&refused), copilotImageCap, http.StatusBadRequest, &sent)
+		overTen(&refused, nil), copilotImageCap, http.StatusBadRequest, &sent)
 	s := New()
-	if rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1)); rec.Code != 200 {
+	if rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1)); rec.Code != 400 || !strings.Contains(rec.Body.String(), copilotImageCap) || refused.Load() != 1 || len(sent) != 0 {
 		t.Fatalf("%d %s", rec.Code, rec.Body.String())
 	}
 	at := imageChat("copilot/gemini-4-carbon", 9, 1)
@@ -238,36 +239,32 @@ func TestMaxImagesUnderCapUntouched(t *testing.T) {
 	}
 }
 
-// The user's number and the cap Copilot's refusal taught the same
-// provider's model both hold: the smaller one is sent at.
-func TestMaxImagesStandsOverTheLearnedCap(t *testing.T) {
+func TestMaxImagesRemainsTheConfiguredCap(t *testing.T) {
 	var sent []string
 	var refused atomic.Int32
+	var last atomic.Value
 	copilotTurnFake(t, map[string]string{"gemini-4-carbon": `["/chat/completions"]`}, nil,
-		overTen(&refused), copilotImageCap, http.StatusBadRequest, &sent)
+		overTen(&refused, &last), copilotImageCap, http.StatusBadRequest, &sent)
 	s := New()
-	// Copilot's own refusal teaches 10 first
-	if rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1)); rec.Code != 200 {
-		t.Fatalf("the turn failed: %d %s", rec.Code, rec.Body.String())
+	if rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1)); rec.Code != 400 || len(sent) != 0 || refused.Load() != 1 {
+		t.Fatalf("missing refusal: %d %s", rec.Code, rec.Body.String())
 	}
 	p, err := provider.Find("copilot")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct{ own, want int }{{4, 4}, {20, 10}} {
+	for _, c := range []struct{ own, want, status int }{{4, 4, 200}, {20, 12, 400}} {
 		p.MaxImages = map[string]int{"*": c.own}
 		if err := provider.Save(*p); err != nil {
 			t.Fatal(err)
 		}
-		before := len(sent)
-		if rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1)); rec.Code != 200 {
-			t.Fatalf("the turn failed: %d %s", rec.Code, rec.Body.String())
+		before := len(sent) + int(refused.Load())
+		rec := postCapChat(t, s, imageChat("copilot/gemini-4-carbon", 11, 1))
+		if rec.Code != c.status || rec.Code == 400 && !strings.Contains(rec.Body.String(), copilotImageCap) || len(sent)+int(refused.Load()) != before+1 {
+			t.Fatalf("own %d: %d %s, %d answered %d refused", c.own, rec.Code, rec.Body, len(sent), refused.Load())
 		}
-		if len(sent) != before+1 {
-			t.Fatalf("own %d: asked %d requests, want 1", c.own, len(sent)-before)
-		}
-		if n := strings.Count(sent[len(sent)-1], `"type":"image_url"`); n != c.want {
-			t.Errorf("own %d: sent %d images, not %d", c.own, n, c.want)
+		if n := capImages(last.Load().(string)); n != c.want {
+			t.Errorf("configured %d: got %d images, want %d", c.own, n, c.want)
 		}
 	}
 }

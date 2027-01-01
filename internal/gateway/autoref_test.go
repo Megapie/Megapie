@@ -19,6 +19,9 @@ func TestFoundGroupServedByBothIDs(t *testing.T) {
 	a, b := &keyed{}, &keyed{}
 	serveOn(t, "a", "ka", []string{"glm-5.3"}, a)
 	serveOn(t, "b", "kb", []string{"glm-5.3"}, b)
+	if err := selectTestGroups(true); err != nil {
+		t.Fatal(err)
+	}
 	s := New()
 
 	rec := httptest.NewRecorder()
@@ -88,23 +91,18 @@ func TestKeyHeldToAFoundGroupByEitherID(t *testing.T) {
 	}
 }
 
-// A group listed as a name of the user's own (煮酒 on Discord) is listed
-// by it in /v1/models and served by it in any case, by its own id too,
-// as one group: routed, limited by a key and logged by its id, as a found
-// group's auto/<model> is.
+// A restored group listed as a name of the user's own (煮酒 on Discord) is
+// listed by it in /v1/models and served by it in any case, by its own id
+// too, as one group: routed, limited by a key and logged by its id.
 func TestListedGroupServedByItsName(t *testing.T) {
 	fresh(t)
-	serveOn(t, "a", "ka", []string{"x"}, &keyed{})
-	if err := selectTestGroups(false); err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.SaveGroup(provider.Group{ID: "glm-5.3-flash", Name: "Flash", Members: []string{"a/x"}, Routing: provider.Ordered, ListedAs: "GLM-5.3-Flash"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.SaveGroup(provider.Group{ID: "other", Name: "Other", Members: []string{"a/x"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
-	if err := provider.SaveGroup(provider.Group{ID: "fast", Name: "Fast", Members: []string{"a/x"}, Routing: provider.Ordered, ListedAs: "Zippy"}); err != nil {
+	serveOn(t, "a", "ka", []string{"glm-5.3", "x"}, &keyed{})
+	serveOn(t, "b", "kb", []string{"glm-5.3", "x"}, &keyed{})
+	if err := provider.RestoreGroups([]provider.Group{
+		{ID: "glm-5.3-flash", Name: "Flash", Members: []string{"a/glm-5.3", "b/glm-5.3"}, Routing: provider.Ordered, ListedAs: "GLM-5.3-Flash"},
+		{ID: "other", Name: "Other", Members: []string{"a/x", "b/x"}, Routing: provider.Ordered},
+		{ID: "fast", Name: "Fast", Members: []string{"a/x", "b/x"}, Routing: provider.Ordered, ListedAs: "Zippy"},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	s := New()
@@ -160,7 +158,6 @@ func TestListedGroupServedByItsName(t *testing.T) {
 			}
 		}
 	}
-	// listed as a name that isn't its id in another case
 	for _, held := range [][]string{{"group/Zippy"}, {"group/zippy"}, {"group/fast"}} {
 		if _, err := access.Update("models-key", access.Change{Key: keys[0].ID, Models: held}); err != nil {
 			t.Fatal(err)

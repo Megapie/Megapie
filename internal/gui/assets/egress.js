@@ -7,7 +7,7 @@
 
 // egressLine: an amber dot, where the way out is and why that matters,
 // whether magpie is holding Claude's requests for it, and Check again,
-// which looks it up through each proxy now. An Unknown never comes here.
+// which looks it up through the current network. An Unknown never comes here.
 let egressBusy = false;
 window.egressLine = function () {
   const p = providers.providers.find((p) => p.egress?.state === "unsupported");
@@ -40,7 +40,7 @@ window.egressLine = function () {
 
 // wayOutRow: where Claude's requests go out to the internet, as the last
 // lookup found it (internal/egress): the address and its region, and
-// Check, which looks again through each proxy now (mamba on Discord: a
+// Check, which looks again through the current network (mamba on Discord: a
 // node switched inside a proxy app). A lookup that failed says so, not
 // "Not looked up yet".
 let wayOutBusy = false;

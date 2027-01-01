@@ -3,9 +3,6 @@ package gateway
 import (
 	"net/http"
 	"testing"
-	"time"
-
-	"github.com/yetone/magpie/internal/provider"
 )
 
 // The AutoClaw plugin's 403 for a refusal whose sign-in holds on the
@@ -94,7 +91,7 @@ func TestOutOfCreditStillOutOfCredit(t *testing.T) {
 // told failure as overloaded; it is no plain 403 to be taken for the
 // request's; and the account rests its model a moment, counting nothing,
 // not half an hour as out of credit.
-func TestHighDemandRestsAMoment(t *testing.T) {
+func TestHighDemandIsReturned(t *testing.T) {
 	if got := streamStatus(autoclawHighDemandSaid); got == http.StatusPaymentRequired || got != 529 {
 		t.Fatalf("in a stream it stands for %d, want 529", got)
 	}
@@ -102,38 +99,18 @@ func TestHighDemandRestsAMoment(t *testing.T) {
 	if got := demand.carriedStatus(200); got != 529 {
 		t.Fatalf("carried under a 200 it is %d, want 529", got)
 	}
-	if got := toldFail(&Try{Status: 403, Error: "AutoClaw (Zhipu): " + autoclawHighDemandSaid}); got != failOverloaded {
+	label := readError([]byte("AutoClaw (Zhipu): " + autoclawHighDemandSaid))
+	if got := label.failureLabel(&candidate{}, 403, ""); got != failOverloaded {
 		t.Fatalf("told as %s, want %s", got, failOverloaded)
 	}
 	if !demand.vendorOverloaded(403) {
 		t.Fatal("not read as the vendor busy")
 	}
-	if !demand.busy(403) {
-		t.Fatal("not asked again in a patience's rounds")
-	}
+	checkErrorOutput(t, 403, []byte(autoclawHighDemand))
 	bare := readError([]byte(autoclawKeptBare))
-	if bare.busy(403) || bare.vendorOverloaded(403) {
+	if bare.vendorOverloaded(403) {
 		t.Fatal("a plain 403 read as the vendor busy")
 	}
 
-	fresh(t)
-	s := New()
-	c := candidate{p: provider.Provider{ID: "autoclaw", Account: &provider.Account{Agent: "plugin:autoclaw", User: "a@example.com"}}, model: "GLM-5.3-Flash", rest: "autoclaw@a@example.com"}
-	if demand.plainForbidden(&c, 403) {
-		t.Fatal("read as a plain 403, the request's when two accounts say it")
-	}
-	for i := range 4 {
-		restingUntil.Lock()
-		for k := range restingUntil.m {
-			restingUntil.m[k] = time.Now().Add(-time.Second)
-		}
-		restingUntil.Unlock()
-		r := s.restAfter(&c, 403, http.Header{}, []byte(autoclawHighDemand))
-		if r.Why == failCredit || r.Why != failOther || r.By != "overloaded" || r.Failures != i+1 || r.Key != c.restID() || time.Until(r.Until) > time.Duration(float64(overloadRest()<<i)*1.2) {
-			t.Fatalf("refusal %d: rests %s as %s by %s for %v, %d failures", i+1, r.Key, r.Why, r.By, time.Until(r.Until).Round(time.Second), r.Failures)
-		}
-		if got := restFail(r, 403, demand); got != failOverloaded {
-			t.Fatalf("its row says %s, want %s", got, failOverloaded)
-		}
-	}
+	assertGroupError(t, 403, autoclawHighDemand, false)
 }

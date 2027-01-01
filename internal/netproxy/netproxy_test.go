@@ -1,14 +1,13 @@
 package netproxy
 
 import (
-	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"path/filepath"
+
 	"slices"
 	"strings"
 	"sync"
@@ -100,20 +99,16 @@ func TestFor(t *testing.T) {
 		t.Fatalf("loopback: %v", p)
 	}
 
-	// magpie's own setting wins; "direct" turns it off
-	settings.Save(settings.Settings{Proxy: "socks5://127.0.0.1:1080"})
-	if p, _ := For(u); p == nil || p.String() != "socks5://127.0.0.1:1080" {
-		t.Fatalf("setting: %v", p)
+	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
+		t.Fatal(err)
 	}
-	settings.Save(settings.Settings{Proxy: "direct"})
 	if p, _ := For(u); p != nil {
 		t.Fatalf("direct: %v", p)
 	}
-	if err := settings.Save(settings.Settings{Proxy: "ftp://x"}); err == nil {
-		t.Fatal("ftp proxy accepted")
-	}
-	if settings.Save(settings.Settings{Proxy: "127.0.0.1:7890"}) != nil || filepath.Dir(settings.Path()) != filepath.Join(dir, "megapie") {
-		t.Fatal("host:port proxy refused")
+	for _, raw := range []string{"ftp://x", "127.0.0.1:7890", "socks5://127.0.0.1:1080"} {
+		if err := settings.Save(settings.Settings{Proxy: raw}); err == nil {
+			t.Fatalf("proxy address accepted: %q", raw)
+		}
 	}
 }
 
@@ -142,15 +137,9 @@ func TestEnv(t *testing.T) {
 	if len(env) != 2 || get(env, "https_proxy") != "http://10.0.0.1:1" {
 		t.Fatalf("environment: %v", env)
 	}
-	// magpie's own replaces the environment's
-	settings.Save(settings.Settings{Proxy: "127.0.0.1:6152"})
-	env = Env([]string{"HTTPS_PROXY=http://10.0.0.1:1", "PATH=/bin"})
-	if get(env, "HTTPS_PROXY") != "http://127.0.0.1:6152" || get(env, "http_proxy") != "http://127.0.0.1:6152" ||
-		get(env, "NO_PROXY") != "localhost,127.0.0.1,::1" || len(env) != 9 {
-		t.Fatalf("setting: %v", env)
+	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
+		t.Fatal(err)
 	}
-	// and "direct" leaves none
-	settings.Save(settings.Settings{Proxy: "direct"})
 	if env = Env([]string{"HTTPS_PROXY=http://10.0.0.1:1", "PATH=/bin"}); len(env) != 1 {
 		t.Fatalf("direct: %v", env)
 	}
@@ -159,78 +148,12 @@ func TestEnv(t *testing.T) {
 var farFuture = time.Now().Add(time.Hour)
 var zero time.Time
 
-// A provider's own proxy (#237) wins over the global one, "direct" over
-// both, and each proxy is given one transport of its own, kept.
-func TestWith(t *testing.T) {
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	settings.Save(settings.Settings{Proxy: "127.0.0.1:6152"})
-	u := &url.URL{Scheme: "https", Host: "api.openai.com"}
-	req := func(choice string) *http.Request {
-		return (&http.Request{URL: u}).WithContext(With(context.Background(), choice))
-	}
-	if p, _ := Func(req("")); p == nil || p.String() != "http://127.0.0.1:6152" {
-		t.Fatalf("follow: %v", p)
-	}
-	if p, _ := Func(req("socks5://127.0.0.1:1080")); p == nil || p.String() != "socks5://127.0.0.1:1080" {
-		t.Fatalf("own: %v", p)
-	}
-	if p, _ := Func(req("direct")); p != nil {
-		t.Fatalf("direct: %v", p)
-	}
-	// a request for a provider that follows the global proxy, made while
-	// serving one set to its own or to none, follows the global one
-	// (#1522: Codex's search inside a turn of a provider set to direct)
-	for _, outer := range []string{"direct", "socks5://127.0.0.1:1080"} {
-		inner := (&http.Request{URL: u}).WithContext(With(With(context.Background(), outer), ""))
-		if p, _ := Func(inner); p == nil || p.String() != "http://127.0.0.1:6152" {
-			t.Fatalf("follow inside %s: %v", outer, p)
-		}
-		if c := Choice(inner.Context()); c != "" {
-			t.Fatalf("follow inside %s: choice %q", outer, c)
-		}
-	}
-	local := (&http.Request{URL: &url.URL{Scheme: "http", Host: "127.0.0.1:3425"}}).WithContext(With(context.Background(), "127.0.0.1:1"))
-	if p, _ := Func(local); p != nil {
-		t.Fatalf("loopback: %v", p)
-	}
-
-	d := Dispatch(&http.Transport{Proxy: Func}).(*dispatch)
-	a, b := d.transport(route{choice: "127.0.0.1:1"}), d.transport(route{choice: "direct"})
-	if a == b || d.transport(route{choice: "127.0.0.1:1"}) != a || len(d.own) != 2 {
-		t.Fatalf("transports: %d kept", len(d.own))
-	}
-	if p, _ := a.Proxy(req("")); p == nil || p.Host != "127.0.0.1:1" {
-		t.Fatalf("own transport: %v", p)
-	}
-	if p, _ := b.Proxy(req("")); p != nil {
-		t.Fatalf("direct transport: %v", p)
-	}
-
-	get := func(env []string, k string) string {
-		for _, e := range env {
-			if key, val, _ := strings.Cut(e, "="); key == k {
-				return val
-			}
-		}
-		return ""
-	}
-	if env := EnvWith("socks5://127.0.0.1:1080", []string{"PATH=/bin"}); get(env, "HTTPS_PROXY") != "socks5://127.0.0.1:1080" {
-		t.Fatalf("own env: %v", env)
-	}
-	if env := EnvWith("direct", []string{"HTTPS_PROXY=http://x:1", "PATH=/bin"}); len(env) != 1 {
-		t.Fatalf("direct env: %v", env)
-	}
-	if env := EnvWith("", []string{"PATH=/bin"}); get(env, "HTTPS_PROXY") != "http://127.0.0.1:6152" {
-		t.Fatalf("follow env: %v", env)
-	}
-}
-
 // A request HTTP1 names goes over HTTP/1.1, its TLS hello offering no h2,
 // though its transport has already spoken HTTP/2 to that server (which
 // leaves h2 in the TLS config a clone copies: a server that took it would
-// be sent HTTP/1.1 on an HTTP/2 connection), and with a provider's own
-// proxy too. Every other request still gets HTTP/2.
+// be sent HTTP/1.1 on an HTTP/2 connection), also after switching to direct. Every other request still gets HTTP/2.
 func TestDispatchHTTP1(t *testing.T) {
+	clearProxyEnv(t)
 	var mu sync.Mutex
 	offered := map[string]bool{} // the client's address → its hello offered h2
 	var got []string
@@ -255,14 +178,16 @@ func TestDispatchHTTP1(t *testing.T) {
 	was := HTTP1
 	HTTP1 = func(u *url.URL) bool { return strings.HasPrefix(u.Path, "/h1") }
 	t.Cleanup(func() { HTTP1 = was })
-	for _, c := range []struct {
-		path   string
-		choice string
-	}{{"/h2", ""}, {"/h1", ""}, {"/h1/own", "direct"}, {"/h2/own", "direct"}} {
-		req, _ := http.NewRequestWithContext(With(context.Background(), c.choice), http.MethodGet, srv.URL+c.path, nil)
+	for _, path := range []string{"/h2", "/h1", "/h1/own", "/h2/own"} {
+		if path == "/h1/own" {
+			if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+path, nil)
 		res, err := d.RoundTrip(req)
 		if err != nil {
-			t.Fatalf("%s: %v", c.path, err)
+			t.Fatalf("%s: %v", path, err)
 		}
 		io.Copy(io.Discard, res.Body)
 		res.Body.Close()
@@ -309,14 +234,14 @@ func TestGlobalSwitchDropsTheOldProxyConnections(t *testing.T) {
 			t.Fatalf("the request went over %s, want HTTP/2", res.Proto)
 		}
 	}
-	if err := settings.Save(settings.Settings{Proxy: a.String()}); err != nil {
-		t.Fatal(err)
-	}
+	sysCache.p = Proxy{URL: a.String()}
 	get()
 	if na.Load() != 1 || nb.Load() != 0 {
 		t.Fatalf("the first request: %d connections through A, %d through B", na.Load(), nb.Load())
 	}
-	if err := settings.Save(settings.Settings{Proxy: b.String()}); err != nil {
+	sysCache.p = Proxy{URL: b.String()}
+	get()
+	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
 		t.Fatal(err)
 	}
 	get()
@@ -330,11 +255,15 @@ func TestGlobalSwitchDropsTheOldProxyConnections(t *testing.T) {
 func TestWatchSeesTheGlobalProxyMove(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	w := Watch()
-	settings.Save(settings.Settings{Proxy: "socks5://127.0.0.1:1080"})
+	if err := settings.Save(settings.Settings{}); err != nil {
+		t.Fatal(err)
+	}
 	if w() {
 		t.Fatal("the first call sees a move")
 	}
-	settings.Save(settings.Settings{Proxy: "direct"})
+	if err := settings.Save(settings.Settings{Proxy: "direct"}); err != nil {
+		t.Fatal(err)
+	}
 	if !w() {
 		t.Fatal("the move went unseen")
 	}

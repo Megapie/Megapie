@@ -90,7 +90,7 @@ const words = {
 const keys = [
   "Use wallet balance", "Use wallet balance:", "past the plan, so a task goes on", "no — held when a window runs out",
   "On: once one of this account's windows is used up, its provider bills further requests to the account's wallet balance, so a task goes on. Click to turn it off.",
-  "Off: once one of this account's windows is used up, by MegaPie's latest reading (refreshed about every minute), MegaPie holds it till the window renews, and requests go to your other accounts, groups and fallbacks rather than spending its wallet balance. With none of them left, a request is refused with why.",
+  "When a usage window runs out, MegaPie pauses this account until the window resets. Its wallet balance stays untouched.",
   "{who} no longer spends its wallet balance: held when a window runs out", "{who} spends its wallet balance when its windows run out",
   "held: its allowance used up, not let spend its wallet balance",
   "{who} is left out: a usage window is used up, and the account isn't let spend its wallet balance past the plan, so it counts as used up until that window renews.",

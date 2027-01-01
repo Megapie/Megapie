@@ -529,19 +529,6 @@ func forcesToolUse(body []byte) bool {
 	return false
 }
 
-// levelsLeft are the levels p's model may be asked at: those its vendor
-// said it takes when it turned one away (noteEffortsTaken), else its own,
-// less those it turned away by themselves (turnedAway).
-func (s *Server) levelsLeft(p provider.Provider, model string, proto provider.Protocol) []string {
-	s.mu.Lock()
-	levels := s.effortsTaken[effortsTakenKey(p.ID, model)]
-	s.mu.Unlock()
-	if len(levels) == 0 {
-		levels = p.Efforts(model)
-	}
-	return slices.DeleteFunc(slices.Clone(levels), func(l string) bool { return s.turnedAway(p, model, l, proto) })
-}
-
 // keyLevels are the levels the request in ctx may ask for: its key's. A
 // call magpie makes for it on a model of its own settings (magpieChose: a
 // title, a search, an image read) is held to the highest alone: the lowest is
@@ -564,7 +551,7 @@ func (s *Server) withinKeyLevels(ctx context.Context, proto provider.Protocol, b
 		return body
 	}
 	base, inID := p.LevelInID(model)
-	levels := s.levelsLeft(p, cmp.Or(base, model), proto)
+	levels := p.Efforts(cmp.Or(base, model))
 	name := provider.UpstreamName(p, model)
 	to := p // p's copy for unasked to keep: a key held to no level makes none
 	f := levelFit{
@@ -598,7 +585,7 @@ func (s *Server) namedWithinKeyLevels(ctx context.Context, body []byte, p provid
 	}
 	return levelFit{
 		held: held, proto: provider.Chat, model: provider.UpstreamName(p, model),
-		levels: s.levelsLeft(p, model, provider.Chat), thinks: true, bare: true,
+		levels: p.Efforts(model), thinks: true, bare: true,
 	}.within(body)
 }
 
@@ -623,7 +610,7 @@ func (s *Server) toppedForKey(ctx context.Context, p provider.Provider, to provi
 		return body
 	}
 	model := cmp.Or(p.ModelIn(ctx), wire)
-	return levelFit{held: held, proto: to, model: provider.UpstreamName(p, model), levels: s.levelsLeft(p, model, to), topOnly: true}.within(body)
+	return levelFit{held: held, proto: to, model: provider.UpstreamName(p, model), levels: p.Efforts(model), topOnly: true}.within(body)
 }
 
 // keyLevelUnasked is req naming the highest level its key may use, where it
@@ -644,7 +631,7 @@ func (s *Server) keyLevelUnasked(ctx context.Context, req *Request, p provider.P
 			return req
 		}
 	}
-	levels := s.levelsLeft(p, model, to)
+	levels := p.Efforts(model)
 	d := unaskedLevel(p, model, req.Thinking && !req.ThinkOff, levels)
 	if d == "" || !held.Above(d) {
 		return req

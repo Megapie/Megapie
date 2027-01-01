@@ -11,6 +11,12 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
+// searching is a Gemini client's request offering a web search, which magpie
+// runs for the relays here, so that it builds the request again.
+func searching(ask string) string {
+	return strings.TrimSuffix(ask, "}") + `,"tools":[{"googleSearch":{}}]}`
+}
+
 // genAsks are generationConfigs a Gemini client sends, each with the keys a
 // Gemini upstream should be sent beside what magpie rebuilds, and the keys
 // it must not be sent that the client didn't ask for.
@@ -77,12 +83,11 @@ func genUpstream(t *testing.T, model string) (*asksKept, error) {
 	return rec, nil
 }
 
-// A Gemini client's generationConfig fields magpie doesn't read — topK,
-// seed, the penalties, responseModalities, mediaResolution,
-// speechConfig, responseFormat — reach a Gemini API as they were sent
-// (#3937, yinwu01): a request asked for one body is translated, and was
-// built again without everything else the client asked. What magpie reads
-// or writes itself goes as magpie builds it.
+// A Gemini client's generationConfig reaches a Gemini API as it was sent,
+// asked for one body or streamed. In a request magpie builds again the
+// fields it doesn't read — topK, seed, the penalties, responseModalities,
+// mediaResolution, speechConfig, responseFormat — do too (#3937, yinwu01),
+// and what it reads or writes itself goes as magpie builds it.
 func TestGeminiGenConfigReachesTheGeminiAPI(t *testing.T) {
 	const model = "gemini-3-pro"
 	fresh(t)
@@ -93,6 +98,11 @@ func TestGeminiGenConfigReachesTheGeminiAPI(t *testing.T) {
 	asked := 0
 	for _, ask := range genAsks {
 		code, body := post(t, "/v1beta/models/relay/"+model+":generateContent", imageAsk(ask.gen))
+		if got, _ := rec.last(); code != 200 || !sameConfig(gjson.GetBytes(got.body, "generationConfig").Raw, gjson.GetBytes(geminiCamel([]byte(imageAsk(ask.gen))), "generationConfig").Raw) {
+			t.Errorf("%s: asked %s: %d, sent %s", ask.name, ask.gen, code, got.body)
+		}
+		_, asked = rec.last()
+		code, body = post(t, "/v1beta/models/relay/"+model+":generateContent", searching(imageAsk(ask.gen)))
 		if code != 200 || !strings.Contains(body, "hello") {
 			t.Fatalf("%s: asked %s: %d %s", ask.name, ask.gen, code, body)
 		}
@@ -114,10 +124,10 @@ func TestGeminiGenConfigReachesTheGeminiAPI(t *testing.T) {
 	}
 }
 
-// A model whose id says it draws is sent magpie's own responseModalities
-// even when the client asked for its own: magpie's word for a draw model
-// stands (buildCodeAssistSent), and the rest of what the client asked goes
-// beside it.
+// In a request magpie builds again a model whose id says it draws is sent
+// magpie's own responseModalities even when the client asked for its own:
+// magpie's word for a draw model stands (buildCodeAssistSent), and the rest
+// of what the client asked goes beside it.
 func TestGeminiGenConfigDrawModelKeepsMagpiesModalities(t *testing.T) {
 	const model = "gemini-3-pro-image-preview"
 	fresh(t)
@@ -131,7 +141,7 @@ func TestGeminiGenConfigDrawModelKeepsMagpiesModalities(t *testing.T) {
 	if err := provider.Save(provider.Provider{ID: "relay", Name: "Relay", Key: "k", Models: []string{model}, Gemini: up.URL + "/v1beta"}); err != nil {
 		t.Fatal(err)
 	}
-	code, body := post(t, "/v1beta/models/relay/"+model+":generateContent", imageAsk(`{"responseModalities":["TEXT"],"topK":40}`))
+	code, body := post(t, "/v1beta/models/relay/"+model+":generateContent", searching(imageAsk(`{"responseModalities":["TEXT"],"topK":40}`)))
 	if code != 200 || !strings.Contains(body, "aGVsbG8=") {
 		t.Fatalf("asked: %d %s", code, body)
 	}

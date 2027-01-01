@@ -14,7 +14,6 @@ typedef struct {
 	int iconLen;
 	int mono;
 	int plain; // no logo: the rows alone, a thin line before
-	const char *id;
 	const char *letter;
 	const char *rows; // one or more, a newline between
 } mpTrayCell;
@@ -81,7 +80,6 @@ static NSArray *mpCells(mpTrayCell *cells, int n) {
 			}
 			[im release];
 		}
-		c[@"id"] = [NSString stringWithUTF8String:cells[i].id ? cells[i].id : ""];
 		c[@"mono"] = @(cells[i].mono != 0);
 		c[@"plain"] = @(cells[i].plain != 0);
 		c[@"letter"] = [NSString stringWithUTF8String:cells[i].letter ? cells[i].letter : ""];
@@ -316,40 +314,6 @@ static NSImage *mpImage(NSArray *cells, NSImage *bird, CGFloat h) {
 	return im;
 }
 
-// mpStarts writes each cell's start in image points, following mpDraw's layout.
-// Plain cells start at their separator; others start at their logo.
-static void mpStarts(NSArray *cells, CGFloat in, CGFloat *out) {
-	CGFloat pos = in;
-	BOOL first = YES;
-	int i = 0;
-	for (NSDictionary *c in cells) {
-		if ([c[@"plain"] boolValue]) {
-			out[i] = first ? pos : pos + mpSepGap;
-			pos += mpLead(c, first);
-		} else {
-			pos += mpLead(c, first) - mpLogo - mpLogoGap;
-			out[i] = pos;
-			pos += mpLogo + mpLogoGap;
-		}
-		pos += mpColumn(c);
-		i++;
-		first = NO;
-	}
-}
-
-// mpCellAt returns the cell at x, including its trailing gap.
-// The bird and points outside the image return -1.
-static int mpCellAt(NSArray *cells, CGFloat in, CGFloat x, CGFloat w) {
-	if (cells.count == 0 || x < in || x >= w) return -1;
-	int n = (int)cells.count;
-	CGFloat starts[n];
-	mpStarts(cells, in, starts);
-	for (int i = 0; i < n; i++) {
-		if (x < (i + 1 < n ? starts[i + 1] : w)) return i;
-	}
-	return -1;
-}
-
 static NSStatusBarButton *mpFind(NSView *v) {
 	if ([v isKindOfClass:[NSStatusBarButton class]]) return (NSStatusBarButton *)v;
 	for (NSView *s in v.subviews) {
@@ -372,26 +336,6 @@ static NSStatusBarButton *mpButton(void) {
 static NSArray *mpShown;
 static NSImage *mpBird;
 
-// mpCellClicked copies the drawn card's identity to Go before it can be replaced.
-extern void mpCellClicked(char *id);
-
-static CGFloat mpHitW = 0;
-
-// Used by the single status-item monitor and native tests. Modified clicks
-// retain the button's normal action; an unmodified quota click uses its ID.
-// Shown without the bird, the cards are the whole item, and a click on them
-// is the item's own: it opens the panel on the tab left last, as a click on
-// the bird does (the owner: with the bird off, every click opened Allowances,
-// since there was nowhere left to click that didn't).
-static BOOL mpClickCell(NSArray *cells, BOOL bird, CGFloat in, CGFloat x, CGFloat w, NSEventModifierFlags flags) {
-	if (!bird) return NO;
-	if (flags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagShift)) return NO;
-	int i = mpCellAt(cells, in, x, w);
-	if (i < 0) return NO;
-	mpCellClicked((char *)[cells[i][@"id"] UTF8String]);
-	return YES;
-}
-
 static void mpApply(void) {
 	NSStatusBarButton *b = mpButton();
 	if (b == nil || mpShown == nil) return;
@@ -399,7 +343,6 @@ static void mpApply(void) {
 	NSImage *im = mpImage(mpShown, mpBird, [[NSStatusBar systemStatusBar] thickness]);
 	b.image = im;
 	b.imagePosition = NSImageOnly;
-	mpHitW = im.size.width;
 }
 
 // read anywhere), so a frame has nothing to change.
@@ -510,20 +453,6 @@ static void mpHide(void) {
 	[mpBird release];
 	mpShown = nil;
 	mpBird = nil;
-	mpHitW = 0;
-}
-
-static void mpOwnClicks(void) {
-	[NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
-		if (mpShown == nil || e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) return e;
-		NSStatusBarButton *b = mpButton();
-		if (b == nil || e.window != b.window) return e;
-		NSPoint p = [b convertPoint:e.locationInWindow fromView:nil];
-		if (!NSPointInRect(p, b.bounds)) return e;
-		CGFloat x = p.x - (b.bounds.size.width - mpHitW) / 2;
-		if (mpClickCell(mpShown, mpBird != nil, mpIn(mpBird, [[NSStatusBar systemStatusBar] thickness]), x, mpHitW, e.modifierFlags)) return nil;
-		return e;
-	}];
 }
 
 // mpPNG draws the image as the menu bar would at scale, light or dark, on
@@ -565,33 +494,6 @@ static void *mpPNG(mpTrayCell *cells, int n, const void *bird, int len, CGFloat 
 	return out;
 }
 
-// Native hit-testing helpers for Go tests, using the actual image layout.
-static int mpCellAtCells(mpTrayCell *cells, int n, CGFloat h, CGFloat x) {
-	@autoreleasepool {
-		NSArray *cs = mpCells(cells, n);
-		return mpCellAt(cs, h + mpBirdGap, x, mpWidth(cs, h, h + mpBirdGap));
-	}
-}
-
-static CGFloat mpCellStartAt(mpTrayCell *cells, int n, CGFloat h, int i) {
-	@autoreleasepool {
-		NSArray *cs = mpCells(cells, n);
-		if (i < 0 || i >= n) return -1;
-		CGFloat starts[n];
-		mpStarts(cs, h + mpBirdGap, starts);
-		return starts[i];
-	}
-}
-
-// Exercise the same identity lookup and C-to-Go callback without a live status item.
-static int mpClickCellsAt(mpTrayCell *cells, int n, int bird, CGFloat h, CGFloat x, unsigned long flags) {
-	@autoreleasepool {
-		NSArray *cs = mpCells(cells, n);
-		CGFloat in = bird ? h + mpBirdGap : 0;
-		return mpClickCell(cs, bird, in, x, mpWidth(cs, h, in), flags);
-	}
-}
-
 */
 import "C"
 
@@ -610,8 +512,8 @@ func withCells(cells []gui.TrayCell, f func(*C.mpTrayCell, C.int)) {
 	cs := (*[1 << 16]C.mpTrayCell)(C.malloc(C.size_t(len(cells)) * C.size_t(unsafe.Sizeof(C.mpTrayCell{}))))[:len(cells):len(cells)]
 	var owned []unsafe.Pointer
 	for i, c := range cells {
-		cs[i] = C.mpTrayCell{id: C.CString(c.ID), letter: C.CString(c.Letter), rows: C.CString(strings.Join(c.Rows, "\n"))}
-		owned = append(owned, unsafe.Pointer(cs[i].id), unsafe.Pointer(cs[i].letter), unsafe.Pointer(cs[i].rows))
+		cs[i] = C.mpTrayCell{letter: C.CString(c.Letter), rows: C.CString(strings.Join(c.Rows, "\n"))}
+		owned = append(owned, unsafe.Pointer(cs[i].letter), unsafe.Pointer(cs[i].rows))
 		if len(c.Icon) > 0 {
 			cs[i].icon, cs[i].iconLen = C.CBytes(c.Icon), C.int(len(c.Icon))
 			owned = append(owned, cs[i].icon)
@@ -669,8 +571,6 @@ func trayBirdHeld(bird []byte, icon bool, h float64) (uintptr, func()) {
 // trayImageHide takes the cells down; the icon set next is the bird alone.
 func trayImageHide() { C.mpHide() }
 
-func trayOwnClicks() { C.mpOwnClicks() }
-
 // trayImagePNG is the image as the menu bar h points high draws it at
 // scale (2 for a Retina screen), light or dark, on the bar's colour when
 // bg; with its size in pixels.
@@ -704,36 +604,4 @@ func cBool(b bool) C.int {
 		return 1
 	}
 	return 0
-}
-
-// These native test wrappers stay here because Go does not support cgo
-// imports in _test.go files. They do not install monitors or create windows.
-// trayImageCellAt tests the native hit map; -1 means no quota cell.
-func trayImageCellAt(cells []gui.TrayCell, h, x float64) int {
-	at := -1
-	withCells(cells, func(cs *C.mpTrayCell, count C.int) {
-		at = int(C.mpCellAtCells(cs, count, C.CGFloat(h), C.CGFloat(x)))
-	})
-	return at
-}
-
-// trayImageCellStart returns cell i's start in image points, or -1 if absent.
-func trayImageCellStart(cells []gui.TrayCell, h float64, i int) float64 {
-	s := -1.0
-	withCells(cells, func(cs *C.mpTrayCell, count C.int) {
-		s = float64(C.mpCellStartAt(cs, count, C.CGFloat(h), C.int(i)))
-	})
-	return s
-}
-
-func trayImageClickAt(cells []gui.TrayCell, bird bool, h, x float64, modifiers uint64) bool {
-	hit := false
-	b := C.int(0)
-	if bird {
-		b = 1
-	}
-	withCells(cells, func(cs *C.mpTrayCell, count C.int) {
-		hit = C.mpClickCellsAt(cs, count, b, C.CGFloat(h), C.CGFloat(x), C.ulong(modifiers)) != 0
-	})
-	return hit
 }

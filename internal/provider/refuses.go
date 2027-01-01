@@ -6,7 +6,6 @@ import (
 
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/plugin"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // Refuses reports whether the gateway is known to refuse agent the model
@@ -102,11 +101,7 @@ func refusesID(agent, id string, deep int) bool {
 	case p.KeptToAgent(), p.SelfLeftOut(), p.ServesNone():
 		return true
 	case agent != "" && !p.ServesAgent(agent):
-		// unless a fallback magpie can't see right now would take it; a
-		// fallback's own are not followed
-		return !slices.ContainsFunc(p.Fallback, func(id string) bool {
-			return deep < refusesDeep && !refusesID(agent, id, refusesDeep)
-		})
+		return true
 	case !p.Ready():
 		return false // its key is missing, not its model
 	case slices.Contains(p.Delisted, model):
@@ -163,15 +158,14 @@ func providerGone(pid string) bool {
 	if mv.State == MoveMoving {
 		return false
 	}
-	noAccounts := settings.AccountDiscoveryOffIn(heldSettings())
 	if slices.Contains(builtinOrder, pid) && mv.State != MovePlugin && mv.State != MoveRemoved {
-		// signed out, its sign-in unread, or waiting for its plugin
-		return noAccounts && !BuiltinRetired(pid)
+		// signed out or waiting for its plugin
+		return false
 	}
 	if Preset(pid) != nil && !PluginServes(pid) {
 		return true // no plugin's provider has a preset's id (PluginID)
 	}
-	return !pluginMayServe(pid, noAccounts)
+	return !pluginMayServe(pid)
 }
 
 // foundMayReturn reports whether gid, a group magpie finds, that isn't there
@@ -230,7 +224,7 @@ func foundMayReturn(gid string) bool {
 
 // pluginMayServe reports whether the provider pid may be one of a plugin
 // that is on: signed out of, or the plugins haven't said what they serve.
-func pluginMayServe(pid string, noAccounts bool) bool {
+func pluginMayServe(pid string) bool {
 	on, err := pluginsOn()
 	if err != nil {
 		return true
@@ -241,7 +235,7 @@ func pluginMayServe(pid string, noAccounts bool) bool {
 	listed, known := plugin.Listed()
 	for _, pp := range listed {
 		if PluginID(pp.ID) == pid && on[pp.Spec] {
-			return !noAccounts || publicPlugin(pp)
+			return true
 		}
 	}
 	// no list has it

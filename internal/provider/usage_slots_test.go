@@ -261,7 +261,7 @@ func TestQueueDeadline(t *testing.T) {
 	t.Run("values and cancel", func(t *testing.T) {
 		type k struct{}
 		ctx, cancel := withQueueDeadline(context.WithValue(context.Background(), k{}, "v"), time.Minute, time.Minute)
-		child, stop := context.WithCancel(netproxy.With(ctx, ""))
+		child, stop := context.WithCancel(netproxy.WithoutProvider(ctx))
 		defer stop()
 		if child.Value(k{}) != "v" || child.Value(queueDeadlineKey{}) == nil {
 			t.Fatal("values lost")

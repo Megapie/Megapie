@@ -156,9 +156,7 @@ func TestAdvisorDesktopTierAndStandInRespectKeyModels(t *testing.T) {
 	if err := SetDesktopTier("opus", "adv/adv-pro"); err != nil {
 		t.Fatal(err)
 	}
-	if err := selectTestGroups(false); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "adv-pro", "adv/adv-pro", "adv2/adv-pro")
 	for _, advisor := range []string{"claude-opus-5-5", "auto/adv-pro"} {
 		for _, allowed := range []bool{false, true} {
 			models := []string{"v/*"}

@@ -8,8 +8,8 @@ import (
 )
 
 // The Providers page shows each model's window and reply limit as the
-// user set them and as they are listed. WindowsIn and ReplyLimitsIn give
-// each pair from one look at the catalog, and each half is what WindowIn,
+// user set them and as they are listed. Windows and ReplyLimitsIn give
+// each pair from one look at the catalog, and each half is what WindowOf,
 // ListedWindow and ReplyLimitIn (under s, and under no settings) give.
 func TestLimitPairsAreTheSingleLooks(t *testing.T) {
 	models := []catalog.Model{
@@ -27,16 +27,15 @@ func TestLimitPairsAreTheSingleLooks(t *testing.T) {
 	}
 	sets := []settings.Settings{
 		{},
-		{ContextCap: 200_000},
-		{ContextCap: 200_000, ContextCapAll: true, ModelOutputs: map[string]int{"relay/acme-1": 250_000, CommandCodePlanID + "/*": 500_000}},
+		{ModelOutputs: map[string]int{"relay/acme-1": 250_000, CommandCodePlanID + "/*": 500_000}},
 		{ModelOutputs: map[string]int{"relay/*": 4_000}},
 	}
 	for _, p := range provs {
 		for _, m := range models {
 			for _, s := range sets {
-				w, lw := p.WindowsIn(m, &s)
-				if ww, wl := p.WindowIn(m, &s), ListedWindow(m); w != ww || lw != wl {
-					t.Errorf("%s %v %+v: WindowsIn = %d, %d, want %d, %d", p.ID, p.Contexts, m, w, lw, ww, wl)
+				w, lw := p.Windows(m)
+				if ww, wl := p.WindowOf(m), ListedWindow(m); w != ww || lw != wl {
+					t.Errorf("%s %v %+v: Windows = %d, %d, want %d, %d", p.ID, p.Contexts, m, w, lw, ww, wl)
 				}
 				o, lo := p.ReplyLimitsIn(m, &s)
 				if wo, wlo := p.ReplyLimitIn(m, &s), p.ReplyLimitIn(m, &settings.Settings{}); o != wo || lo != wlo {

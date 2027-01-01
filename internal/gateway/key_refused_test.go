@@ -8,8 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/yetone/magpie/internal/provider"
 )
 
 // googleBadKey is the Gemini API's answer to a key it doesn't know, sent
@@ -70,13 +68,9 @@ func (v *refusesKeys) asked() []string {
 	return slices.Clone(v.tried)
 }
 
-const sayHi = `{"model":"group/chain","messages":[{"role":"user","content":"hi"}]}`
+const sayHi = `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`
 
-// TestKeyRefusedAs400FallsOver is st's chain on Discord: the first member's
-// monthly allowance is used up, the second is a Gemini provider whose key
-// is dead, which Google says with a 400, and the third answers. The group
-// stopped at the 400.
-func TestKeyRefusedAs400FallsOver(t *testing.T) {
+func TestKeyRefusedAs400StopsTheGroup(t *testing.T) {
 	for name, body := range map[string]string{
 		"google":                googleBadKey,
 		"google's list":         googleBadKeyList,
@@ -92,33 +86,26 @@ func TestKeyRefusedAs400FallsOver(t *testing.T) {
 			serveOn(t, "a", "ka", []string{"m"}, spent)
 			serveOn(t, "b", "kb", []string{"m"}, dead)
 			serveOn(t, "c", "kc", []string{"m"}, good)
-			if err := provider.SaveGroup(provider.Group{Name: "Chain", Members: []string{"a/m", "b/m", "c/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "b/m", "a/m", "c/m")
 			s := New()
-			if code, got := postAs(t, s, "", sayHi); code != http.StatusOK || !strings.Contains(got, "from kc") {
-				t.Fatalf("the member after the dead key wasn't asked: %d %s", code, got)
+			for range 2 {
+				if code, got := postAs(t, s, "", sayHi); code != 400 || got != body {
+					t.Fatalf("%d %s", code, got)
+				}
 			}
-			// the dead key rests, as one refused 401 does
-			if code, got := postAs(t, s, "", sayHi); code != http.StatusOK || !strings.Contains(got, "from kc") {
-				t.Fatalf("again: %d %s", code, got)
-			}
-			if got := dead.asked(); !slices.Equal(got, []string{"kb"}) {
-				t.Fatalf("the dead key was asked %v, want once", got)
+			if !slices.Equal(dead.asked(), []string{"kb", "kb"}) || len(spent.asked()) != 0 || len(good.asked()) != 0 {
+				t.Fatalf("asked %v %v %v", dead.asked(), spent.asked(), good.asked())
 			}
 		})
 	}
 }
 
-// TestKeyRefusedAs400AsksTheNextKey: a provider's other key is asked, in a
-// chat and for a drawing; with none left the agent gets the vendor's answer
-// as it came.
-func TestKeyRefusedAs400AsksTheNextKey(t *testing.T) {
+func TestKeyRefusedAs400StaysOnKey(t *testing.T) {
 	fresh(t)
 	v := &refusesKeys{status: 400, says: map[string]string{"k1": googleBadKey}}
 	serveOn(t, "g", "k1", []string{"m", "gpt-image-2"}, v, "k2")
 	s := New()
-	if code, got := postAs(t, s, "", `{"model":"g/m","messages":[{"role":"user","content":"hi"}]}`); code != http.StatusOK || !strings.Contains(got, "from k2") {
+	if code, got := postAs(t, s, "", `{"model":"g/m","messages":[{"role":"user","content":"hi"}]}`); code != 400 || got != googleBadKey || !slices.Equal(v.asked(), []string{"k1"}) {
 		t.Fatalf("chat: %d %s, asked %v", code, got, v.asked())
 	}
 
@@ -126,11 +113,11 @@ func TestKeyRefusedAs400AsksTheNextKey(t *testing.T) {
 	v = &refusesKeys{status: 400, says: map[string]string{"k1": googleBadKey}}
 	serveOn(t, "g", "k1", []string{"m", "gpt-image-2"}, v, "k2")
 	s = New()
-	if code, got := postJSON(t, s, "/v1/images/generations", `{"model":"g/gpt-image-2","prompt":"a cat","size":"1024x1024","n":1}`); code != http.StatusOK {
+	if code, got := postJSON(t, s, "/v1/images/generations", `{"model":"g/gpt-image-2","prompt":"a cat","size":"1024x1024","n":1}`); code != 400 || got != googleBadKey {
 		t.Fatalf("drawing: %d %s, asked %v", code, got, v.asked())
 	}
-	if got := v.asked(); got[0] != "k1" || got[len(got)-1] != "k2" {
-		t.Fatalf("drawing: asked %v, want k1, then k2", got)
+	if got := v.asked(); !slices.Equal(got, []string{"k1"}) {
+		t.Fatalf("drawing asked %v", got)
 	}
 
 	fresh(t)
@@ -149,9 +136,7 @@ func TestBadRequestStaysTheRequests(t *testing.T) {
 	next := &refusesKeys{}
 	serveOn(t, "a", "ka", []string{"m"}, bad)
 	serveOn(t, "b", "kb", []string{"m"}, next)
-	if err := provider.SaveGroup(provider.Group{Name: "Chain", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-		t.Fatal(err)
-	}
+	orderedTestGroup(t, "m", "a/m", "b/m")
 	s := New()
 	for range 2 {
 		if code, got := postAs(t, s, "", sayHi); code != http.StatusBadRequest {
@@ -188,12 +173,7 @@ func TestKeyRefused(t *testing.T) {
 		if got := keyRefused(c.status, []byte(c.body)); got != c.want {
 			t.Errorf("%d %s: %v, want %v", c.status, c.body, got, c.want)
 		}
-		if c.want && readError([]byte(c.body)).userMayRetry(c.status) {
-			t.Errorf("%d %s: asked again at the user's word", c.status, c.body)
-		}
+		checkErrorOutput(t, c.status, []byte(c.body))
 	}
-	// what the request got wrong is still asked again at the user's word
-	if !readError([]byte(`{"error":{"message":"Invalid 'messages[3].content': expected a string"}}`)).userMayRetry(400) {
-		t.Error("an ordinary 400 is no longer asked again at the user's word")
-	}
+	checkErrorOutput(t, 400, []byte(`{"error":{"message":"Invalid 'messages[3].content': expected a string"}}`))
 }

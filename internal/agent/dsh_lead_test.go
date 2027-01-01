@@ -15,8 +15,8 @@ import (
 // on hy4free while web, headless and open-design still started on
 // deepseek-v4.1-flash. magpie read web's start alone: the Agents page showed
 // a model the desktop app's sessions don't start on, and its log said
-// "wrote dsh's route again" each time the round moved magpie's web search
-// entry after dsh's save, which read as magpie writing over the pick.
+// "wrote dsh's route again" after dsh's save, which read as magpie writing
+// over the pick.
 //
 // The desktop profile's bytes here are what dsh 0.2.1-rc.2's own save
 // (dsh-agent-default-model saveSelection through the yaml 2.9.1 library)
@@ -93,15 +93,7 @@ func TestDshShowsTheStartOfTheProfileInUse(t *testing.T) {
 			t.Fatalf("the %s profile's start moved:\n%s", p, read(p))
 		}
 	}
-	// the one write: magpie's web search entry follows the desktop's start
-	if !strings.Contains(read("desktop"), "    model: \"deepseek/flash\"\n") {
-		t.Fatalf("MegaPie's web search entry didn't follow the start:\n%s", read("desktop"))
-	}
-	said := buf.String()
-	if strings.Count(said, "dsh's web search in "+files["desktop"]+" follows the model it starts on now") != 1 {
-		t.Fatalf("the round's log doesn't say its one write was the search entry:\n%s", said)
-	}
-	if strings.Contains(said, "wrote dsh's route again") {
+	if said := buf.String(); strings.Contains(said, "wrote dsh's route again") {
 		t.Fatalf("the round says it wrote dsh's route again, with the route as it was:\n%s", said)
 	}
 }

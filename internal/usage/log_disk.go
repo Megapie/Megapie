@@ -23,7 +23,7 @@ import (
 // start reads the blocks from it and parses only the lines after them, as
 // a parse continues the snapshot before it.
 
-const logRowsVersion = "magpie-log-v3"
+const logRowsVersion = "magpie-log-v4"
 const logDiskKey = logRowsVersion + "\n" + packedRowsVersion
 
 func logDiskPath() string {

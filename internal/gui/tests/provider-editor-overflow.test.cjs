@@ -179,7 +179,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(await past(page), { scrolls: 0, out: [] }, "with the answers shown");
       await page.locator(".editor.new details").evaluateAll((all) => { for (const d of all) d.open = true; });
       await page.locator(".editor.new textarea.words").first().waitFor();
-      await page.locator(".editor.new .pass-errors").waitFor();
+      await page.locator(".editor.new .stream-mode").waitFor();
       await screenshot(page, `${engine}-${web ? "phone" : "window"}-${width}-${lang}-custom-form`);
       assert.deepEqual(await past(page), { scrolls: 0, out: [] }, "with Advanced open");
       assert.deepEqual(errors, []);

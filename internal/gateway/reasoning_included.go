@@ -232,7 +232,7 @@ func (h *holdWriter) saidHeader(k string) bool {
 
 // claimReasoning puts the header on a Codex try's reply when the
 // candidate's model said, the last time, that its usage counts every
-// turn's reasoning: as a note, which goes with an early keepalive too.
+// turn's reasoning.
 func claimReasoning(hw *holdWriter, r *http.Request, agent string, from provider.Protocol, c *candidate) {
 	if !reasonedFor(r, agent, from, c.p) {
 		return

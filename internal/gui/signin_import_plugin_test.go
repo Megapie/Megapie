@@ -32,11 +32,9 @@ func TestPluginFileImportProxy(t *testing.T) {
 	t.Cleanup(catalog.Reset)
 	t.Setenv("MAGPIE_BUN", bun)
 	t.Cleanup(plugin.Settle)
-	const saved = "http://127.0.0.1:8101"
-	const own = "http://127.0.0.1:8102"
-	if err := settings.Save(settings.Settings{Proxies: []settings.NamedProxy{{ID: "px", Name: "saved", URL: saved}}}); err != nil {
-		t.Fatal(err)
-	}
+	const system = "http://127.0.0.1:8101"
+	t.Setenv("HTTPS_PROXY", system)
+	t.Setenv("https_proxy", system)
 	dir := t.TempDir()
 	js := `import { execFileSync } from "node:child_process"
 export default async () => ({
@@ -75,17 +73,13 @@ export default async () => ({
 			}
 		}
 	}
-	post(`,"proxy":"@px"`, saved, 200)
-	if err := provider.Save(provider.Provider{ID: "importer", Proxy: own}); err != nil {
+	post("", system, 200)
+	post(`,"proxy":"http://127.0.0.1:8103"`, system, 200)
+	post(`,"target":{"email":"ann","workspace":"ws"}`, "", 400)
+	s := settings.Load()
+	s.Proxy = "direct"
+	if err := settings.Save(s); err != nil {
 		t.Fatal(err)
 	}
-	post(`,"proxy":" direct "`, "direct", 200)
-	post(`,"proxy":"http://127.0.0.1:8103"`, "http://127.0.0.1:8103", 200)
-	post(`,"proxy":"ftp://bad"`, "", 400)
-	post(`,"proxy":"@missing"`, "", 400)
-	post(`,"proxy":"direct","target":{"email":"ann","workspace":"ws"}`, "", 400)
-	post("", own, 200)
-	if provider.ProxyOfLogin("importer", "ann") != own {
-		t.Fatal("an import changed the account's proxy")
-	}
+	post("", "direct", 200)
 }

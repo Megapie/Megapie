@@ -185,10 +185,6 @@ func TestCodeAssistReasoningOffAtLow(t *testing.T) {
 	}
 }
 
-// A call Antigravity's model writes out in its reply's text,
-// call:default_api:<tool>{...}, is the call it meant, however the stream
-// cuts it up, and a call named with Gemini's namespace is the client's
-// tool (#636). Text that only looks like one stays text.
 func TestCodeAssistTextCalls(t *testing.T) {
 	chunk := func(parts string, finish string) string {
 		f := ""
@@ -207,20 +203,18 @@ func TestCodeAssistTextCalls(t *testing.T) {
 		stop   string
 	}{
 		{"whole", []string{chunk(text("Let's see what `shims/three.ts` imports!call:default_api:bash{command:cat /tmp/w/shims/three.ts}"), "STOP")},
-			"Let's see what `shims/three.ts` imports!", []call{{"bash", `{"command":"cat /tmp/w/shims/three.ts"}`}}, "tool"},
+			"Let's see what `shims/three.ts` imports!call:default_api:bash{command:cat /tmp/w/shims/three.ts}", nil, "stop"},
 		{"cut up", []string{chunk(text("And lines 240-270:cal"), ""), chunk(text("l:default_api:ba"), ""),
 			chunk(text(`sh{command:sed -n '241,275p' a.ts}`), ""), chunk(text(""), "STOP")},
-			"And lines 240-270:", []call{{"bash", `{"command":"sed -n '241,275p' a.ts"}`}}, "tool"},
+			"And lines 240-270:call:default_api:bash{command:sed -n '241,275p' a.ts}", nil, "stop"},
 		{"quoted", []string{chunk(text(`call:default_api:edit{path:<ctrl46>a.go<ctrl46>,new:<ctrl46>func f() {<ctrl46>,n:2}`), "STOP")},
-			"", []call{{"edit", `{"path":"a.go","new":"func f() {","n":2}`}}, "tool"},
+			"call:default_api:edit{path:<ctrl46>a.go<ctrl46>,new:<ctrl46>func f() {<ctrl46>,n:2}", nil, "stop"},
 		{"json", []string{chunk(text(`ok.call:default_api:read{"path":"a","limit":3}`), "STOP")},
-			"ok.", []call{{"read", `{"path":"a","limit":3}`}}, "tool"},
+			"ok.call:default_api:read{\"path\":\"a\",\"limit\":3}", nil, "stop"},
 		{"named", []string{chunk(`{"functionCall":{"name":"default_api:bash","args":{"command":"ls"}}}`, "STOP")},
 			"", []call{{"bash", `{"command":"ls"}`}}, "tool"},
 		{"unfinished", []string{chunk(text("look call:default_api:bash{command:ls"), "MAX_TOKENS")},
 			"look call:default_api:bash{command:ls", nil, "length"},
-		{"malformed", []string{`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"x","thought":true}]},"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"Malformed function call: call:default_api:bash{command:ls -la}"}]}}`},
-			"", []call{{"bash", `{"command":"ls -la"}`}}, "tool"},
 		{"not a call", []string{chunk(text("say call:default_api: or recall"), ""), chunk(text(" ca"), "STOP")},
 			"say call:default_api: or recall ca", nil, "stop"},
 	} {
@@ -327,5 +321,17 @@ func TestCodeAssistToolImagesAfterEveryResponse(t *testing.T) {
 	}
 	if got := shape("gemini-3-flash", "gemini"); !reflect.DeepEqual(got, gem) {
 		t.Errorf("Gemini:\n got %q\nwant %q", got, gem)
+	}
+}
+
+func TestMalformedFunctionCallIsAnError(t *testing.T) {
+	for _, reason := range []string{"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"} {
+		const msg = "Malformed function call: call:default_api:bash{command:ls}"
+		var col collector
+		d := &codeAssistDecoder{}
+		err := d.decode(`{"response":{"candidates":[{"content":{"role":"model"},"finishReason":"`+reason+`","finishMessage":"`+msg+`"}]}}`, col.add)
+		if err != nil || !strings.Contains(col.err, msg) || len(col.finish().Parts) != 0 {
+			t.Fatalf("%s: error %v %q, parts %v", reason, err, col.err, col.finish().Parts)
+		}
 	}
 }

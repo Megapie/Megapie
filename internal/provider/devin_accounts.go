@@ -44,17 +44,11 @@ func devinCredentialsAt(home string) string {
 }
 
 // devinCommand runs the devin CLI for an account: the CLI's own for home
-// "", else with magpie's home as its data folder. It goes through the
-// proxy ctx names (a sign-in's), else the account's own (devinProxy), as
-// the account's requests do, never always the global one (#1663).
+// "", else with its own isolated data folder.
 func devinCommand(ctx context.Context, home, path string, args ...string) *exec.Cmd {
 	cmd := proc.CommandContext(ctx, path, args...)
-	proxy := netproxy.Choice(ctx)
-	if proxy == "" {
-		proxy = devinProxy(home)
-	}
 	if home == "" {
-		cmd.Env = netproxy.EnvWith(proxy, nil)
+		cmd.Env = netproxy.Env(nil)
 		return cmd
 	}
 	var env []string
@@ -66,21 +60,8 @@ func devinCommand(ctx context.Context, home, path string, args ...string) *exec.
 		}
 		env = append(env, e)
 	}
-	cmd.Env = netproxy.EnvWith(proxy, append(env, "XDG_DATA_HOME="+home, "APPDATA="+home))
+	cmd.Env = netproxy.Env(append(env, "XDG_DATA_HOME="+home, "APPDATA="+home))
 	return cmd
-}
-
-// devinProxy is the proxy of the account signed in in home (the CLI's own
-// for ""), as logins.json names it: that account's (ProxyOfLogin), or the
-// subscription's for a home no account is kept for yet. It reads
-// logins.json without loginsMu, which a caller may hold.
-func devinProxy(home string) string {
-	for _, l := range readLogins() {
-		if l.Agent == "devin" && l.Home == home && (home != "" || l.own()) {
-			return ProxyOfLogin("devin", l.User)
-		}
-	}
-	return ProxyOf("devin")
 }
 
 // devinLogin is a Devin account and the home it is signed in in, "" for

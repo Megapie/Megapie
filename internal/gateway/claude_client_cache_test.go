@@ -5,13 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
@@ -424,37 +424,29 @@ done
 }
 
 func TestClaudeClientCacheStreamingHeaders(t *testing.T) {
-	for _, mode := range []string{"selected", "timeout", "ordinary"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, selection := range []bool{false, true} {
+		t.Run(fmt.Sprintf("selection_%t", selection), func(t *testing.T) {
 			w := httptest.NewRecorder()
-			hw := newHoldWriter(w, true)
-			hw.alive = &keptAlive{proto: provider.Anthropic, at: time.Now().Add(-time.Hour)}
-			if mode != "ordinary" {
-				hw.alive.cacheReportUntil = time.Now().Add(time.Minute)
-			}
-			r := clientCacheRequest(t, `"tools":[{"name":"read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],`, `[{"role":"user","content":"hi"}]`)
-			if mode != "ordinary" {
-				cacheDropped(hw, r)
-				hw.keepAlive()
-				if w.Flushed {
-					t.Fatal("headers sent before run selection")
-				}
-				if mode == "selected" {
-					cacheReportReady(hw, r)
-				} else {
-					hw.alive.cacheReportUntil = time.Now().Add(-time.Second)
-				}
+			hw := newHoldWriter(w)
+			hw.proto = provider.Anthropic
+			req := clientCacheRequest(t, `"tools":[{"name":"read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],`, `[{"role":"user","content":"hi"}]`)
+			if selection {
+				cacheReportTry(hw, req)
+				cacheDropped(hw, req)
 			}
 			hw.keepAlive()
-			if !w.Flushed || w.Body.String() != ": keepalive\n" {
-				t.Fatalf("keepalive blocked: %q", w.Body.String())
+			if w.Flushed || w.Body.Len() != 0 || len(w.Header()) != 0 {
+				t.Fatal("sent headers while waiting for the response")
 			}
+			hw.Header().Set("Content-Type", "text/event-stream")
+			hw.WriteHeader(http.StatusOK)
+			hw.Write([]byte("event: message_start\n"))
 			want := ""
-			if mode == "selected" {
+			if selection {
 				want = "tools:1"
 			}
-			if got := w.Result().Header.Get("X-Magpie-Cache-Marks-Dropped"); got != want {
-				t.Fatalf("header %q, want %q", got, want)
+			if got := w.Result().Header.Get("X-Magpie-Cache-Marks-Dropped"); got != want || w.Body.String() != "event: message_start\n" {
+				t.Fatalf("header %q, want %q, body %q", got, want, w.Body)
 			}
 		})
 	}
@@ -476,35 +468,23 @@ func TestClaudeClientCacheServerValidationBeforeStreaming(t *testing.T) {
 	}
 }
 
-func TestClaudeClientCacheTryKeepalive(t *testing.T) {
-	for _, fallback := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fallback_%t", fallback), func(t *testing.T) {
-			w := httptest.NewRecorder()
-			alive := &keptAlive{proto: provider.Anthropic}
-			if fallback {
-				prior := newHoldWriter(w, true)
-				prior.alive = alive
-				req := clientCacheRequest(t, `"tools":[{"name":"read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],`, `[{"role":"user","content":"hi"}]`)
-				cacheReportTry(prior, req)
-				prior.keepAlive()
-				if w.Flushed {
-					t.Fatal("Claude selection did not hold keepalives")
-				}
-				// A failed try can leave a note on the shared writer before
-				// headers go out. The next candidate must remove it too.
-				w.Header().Set("X-Magpie-Cache-Marks-Dropped", "tools:1")
-			}
-			hw := newHoldWriter(w, true)
-			hw.alive = alive
-			cacheReportTry(hw, nil)
-			hw.keepAlive()
-			if !w.Flushed || w.Body.String() != ": keepalive\n" {
-				t.Fatalf("API-key keepalive held for Claude selection: %q", w.Body.String())
-			}
-			if got := w.Result().Header.Get("X-Magpie-Cache-Marks-Dropped"); got != "" {
-				t.Fatalf("API-key keepalive leaked a Claude report: %q", got)
-			}
-		})
+func TestClaudeClientCacheOnlyReportsSelectedAccount(t *testing.T) {
+	w := httptest.NewRecorder()
+	prior := newHoldWriter(w)
+	prior.proto = provider.Anthropic
+	req := clientCacheRequest(t, `"tools":[{"name":"read","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral"}}],`, `[{"role":"user","content":"hi"}]`)
+	cacheReportTry(prior, req)
+	prior.keepAlive()
+	if w.Flushed || len(w.Header()) != 0 {
+		t.Fatal("sent headers before account selection")
+	}
+	hw := newHoldWriter(w)
+	hw.proto = provider.Anthropic
+	cacheReportTry(hw, nil)
+	hw.Header().Set("Content-Type", "text/event-stream")
+	hw.WriteHeader(http.StatusOK)
+	if got := w.Result().Header.Get("X-Magpie-Cache-Marks-Dropped"); got != "" {
+		t.Fatalf("stale cache header %q", got)
 	}
 }
 

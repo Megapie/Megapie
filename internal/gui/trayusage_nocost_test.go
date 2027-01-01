@@ -40,9 +40,9 @@ func TestTrayNoCost(t *testing.T) {
 	if label != "Σ47M | Σ6.3M" {
 		t.Errorf("cost off: label %q, want the tokens alone", label)
 	}
-	for _, c := range cells {
+	for i, c := range cells {
 		if len(c.Rows) != 1 {
-			t.Errorf("cost off: cell %s rows %q, want the tokens alone", c.ID, c.Rows)
+			t.Errorf("cost off: cell %d rows %q, want the tokens alone", i, c.Rows)
 		}
 	}
 	if want := "Last 7 days in MegaPie\n47M tokens (41M in · 6.2M out)\n2310 requests\n\n" +

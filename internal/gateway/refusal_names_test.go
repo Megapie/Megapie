@@ -146,9 +146,7 @@ func TestRefusalAtCapacityKeepsAccountPrivate(t *testing.T) {
 				p.NoQueue = limit != "queued stream"
 				if !p.NoQueue {
 					p.QueueWait = 1
-					k, w := keepHeldAfter, watchEvery
-					keepHeldAfter, watchEvery = 80*time.Millisecond, 10*time.Millisecond
-					t.Cleanup(func() { keepHeldAfter, watchEvery = k, w })
+					watchFast(t)
 				}
 			}
 			saveVendor(t, p)
@@ -178,7 +176,7 @@ func TestRefusalAtCapacityKeepsAccountPrivate(t *testing.T) {
 			if limit == "queued stream" {
 				w := nativeDo(h, "POST", "/v1/chat/completions", here, `{"model":"fake/m1","stream":true,"messages":[{"role":"user","content":"queued"}]}`, SessionHeader, "queued", "Authorization", "Bearer "+secrets[0])
 				got := w.Body.String()
-				if w.Code != 200 || !strings.Contains(got, ": keepalive") || !strings.Contains(got, `"error"`) || !strings.Contains(got, "requests at once") || strings.Contains(got, "desk-") {
+				if w.Code != 429 || w.Header().Get("Retry-After") == "" || strings.Contains(got, ": keepalive") || !strings.Contains(got, `"error"`) || !strings.Contains(got, "requests at once") || strings.Contains(got, "desk-") {
 					t.Errorf("stream: %d %s", w.Code, got)
 				}
 				return

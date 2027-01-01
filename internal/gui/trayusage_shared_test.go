@@ -47,7 +47,7 @@ func TestTrayAntigravityPools(t *testing.T) {
 	now := time.Date(2026, 10, 31, 3, 0, 0, 0, time.UTC)
 	q := antigravityStarter()
 	cells, label, tip := TrayCardsView("en", []provider.SubscriptionQuota{q}, now, nil)
-	if len(cells) != 1 || !slices.Equal(cells[0].Rows, []string{"6%", "100%"}) || cells[0].ID != "antigravity|someone@gmail.com" {
+	if len(cells) != 1 || !slices.Equal(cells[0].Rows, []string{"6%", "100%"}) || provider.QuotaCardID(q) != "antigravity|someone@gmail.com" {
 		t.Fatalf("cells %+v", cells)
 	}
 	if label != "6% · 100%" {

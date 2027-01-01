@@ -157,11 +157,7 @@ func TestKimiIsSentNoDeferredToolBlocks(t *testing.T) {
 	}
 }
 
-// DeepSeek's Anthropic endpoint takes a tool_addition naming a tool but
-// refuses a tool_removal (422 "unknown variant `tool_removal`"): it is
-// asked again at once without the blocks, and from then on sent none. A
-// provider that takes them is sent them as Claude Code wrote them.
-func TestDeferredToolBlocksRefusedOnceLeftOut(t *testing.T) {
+func TestDeferredToolRefusalDoesNotChangeNextRequest(t *testing.T) {
 	fresh(t)
 	ds := &deferredVendor{deepseek: true}
 	dsSrv := httptest.NewServer(ds)
@@ -178,27 +174,25 @@ func TestDeferredToolBlocksRefusedOnceLeftOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := New().Handler()
-	post := func(body string) {
+	post := func(body string, want int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)))
-		if rec.Code != 200 {
+		if rec.Code != want || want == 422 && !strings.Contains(rec.Body.String(), "unknown variant `tool_removal"+string(rune(96))) {
 			t.Fatalf("status %d: %s", rec.Code, rec.Body)
 		}
 	}
-	post(deferredBody("deepseek/deepseek-chat", ccRemove))
+	post(deferredBody("deepseek/deepseek-chat", ccRemove), 422)
 	sent := ds.sent()
-	if len(sent) != 2 || !strings.Contains(sent[0], `"tool_removal"`) || strings.Contains(sent[1], `"tool_removal"`) {
-		t.Fatalf("DeepSeek was asked %d times, want the removal once and then without it: %q", len(sent), sent)
+	if len(sent) != 1 || !strings.Contains(sent[0], `"tool_removal"`) {
+		t.Fatalf("DeepSeek was asked %d times, want the removal once: %q", len(sent), sent)
 	}
-	// learned: the next request goes without them from the start, an
-	// addition DeepSeek would take included
-	post(deferredBody("deepseek/deepseek-chat", ccAddRef))
-	if sent = ds.sent(); len(sent) != 3 || strings.Contains(sent[2], `"tool_addition"`) {
-		t.Fatalf("after the refusal DeepSeek was sent %q", sent[2:])
+	post(deferredBody("deepseek/deepseek-chat", ccAddRef), 200)
+	if sent = ds.sent(); len(sent) != 2 || !strings.Contains(sent[1], `"tool_addition"`) {
+		t.Fatalf("after the refusal DeepSeek was sent %q", sent)
 	}
 	// a provider that took them keeps getting them
-	post(deferredBody("other/deepseek-chat", ccAddRef))
+	post(deferredBody("other/deepseek-chat", ccAddRef), 200)
 	if got := takes.sent(); len(got) != 1 || !strings.Contains(got[0], `"tool_addition"`) {
 		t.Fatalf("a provider that takes tool_addition was sent %q", got)
 	}
@@ -281,14 +275,7 @@ const nestedDefBody = `{"model":"relay/deepseek-chat","max_tokens":32,"stream":f
 	`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"tool_definition","definition":{"name":"Read","description":"read a file","input_schema":{"type":"object"}}}]}]},` +
 	`{"role":"user","content":"go"}` + `]}`
 
-// #5404: a ToolSearch answer's tool_definition survives a learned retry.
-// The endpoint refuses it with 422 "unknown variant `tool_definition`,
-// expected `tool_reference`"; the learned retry stripped the top-level
-// blocks alone (none here), so the same variant failed again. Now the
-// definition joins the tools and the answer goes as the reference the
-// endpoint takes — the reference only once the tool is declared, which is
-// what the hoisting is for.
-func TestToolResultDefinitionRefusedOnceBecomesReference(t *testing.T) {
+func TestToolResultDefinitionRefusalKeepsOriginalPair(t *testing.T) {
 	fresh(t)
 	up := &resultDefVendor{}
 	srv := httptest.NewServer(up)
@@ -300,27 +287,18 @@ func TestToolResultDefinitionRefusedOnceBecomesReference(t *testing.T) {
 	h := New().Handler()
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(nestedDefBody)))
-	if rec.Code != 200 {
+	if rec.Code != 422 || !strings.Contains(rec.Body.String(), "unknown variant `tool_definition`, expected `tool_reference`") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body)
 	}
 	sent := up.sent()
-	if len(sent) != 2 {
-		t.Fatalf("the relay was asked %d times, want the refusal once and then a body it takes: %d", len(sent), len(sent))
+	if len(sent) != 1 {
+		t.Fatalf("asked %d times, want one refusal", len(sent))
 	}
 	if !strings.Contains(sent[0], `"tool_definition"`) {
 		t.Fatalf("the first ask came already reshaped: %s", sent[0])
 	}
-	if strings.Contains(sent[1], `"tool_definition"`) {
-		t.Fatalf("the retry still carried the definition: %s", sent[1])
-	}
-	if !strings.Contains(sent[1], `"tool_name":"Read"`) {
-		t.Fatalf("the retry lost the ToolSearch answer's reference: %s", sent[1])
-	}
-	if !strings.Contains(sent[1], `"name":"Read","description":"read a file"`) {
-		t.Fatalf("the definition did not join the retry's tools: %s", sent[1])
-	}
-	if !strings.Contains(sent[1], `"tool_use_id":"toolu_01"`) {
-		t.Fatalf("the retry lost the answer's pairing: %s", sent[1])
+	if !strings.Contains(sent[0], `"name":"Read","description":"read a file"`) || !strings.Contains(sent[0], `"tool_use_id":"toolu_01"`) {
+		t.Fatalf("lost original definition or pairing: %s", sent[0])
 	}
 }
 
@@ -628,24 +606,17 @@ func TestDashScopeIsSentNoDeferredToolBlocks(t *testing.T) {
 		})
 	}
 
-	// A provider that isn't Bailian is sent the blocks as they came, and
-	// only after it answers in Bailian's words, asked again without them.
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(deferredBody("other/claude-sonnet-4-5", ccAddRef))))
-	if rec.Code != 200 {
-		t.Fatalf("unrelated provider status %d, want 200 once asked again: %s", rec.Code, rec.Body)
+	if rec.Code != 400 || !strings.Contains(rec.Body.String(), "Request body format invalid") {
+		t.Fatalf("unrelated provider status %d, want original 400: %s", rec.Code, rec.Body)
 	}
-	if got := other.sent(); len(got) != 2 || !strings.Contains(got[0], `"tool_addition"`) || strings.Contains(got[1], `"tool_addition"`) {
-		t.Fatalf("unrelated provider should get the tool_addition first and then none: %q", got)
+	if got := other.sent(); len(got) != 1 || !strings.Contains(got[0], `"tool_addition"`) {
+		t.Fatalf("unrelated provider should get the tool_addition once: %q", got)
 	}
 }
 
-// a relay that passes a model on to Bailian answers in Bailian's words,
-// which name nothing (#7776): it is asked again at once without the
-// blocks, with a tool defined in one among the request's tools, and that
-// model is sent none from then on. Another model there is still sent
-// them, and the words over a request with no such block are the client's.
-func TestRelayOfBailianToolBlocksLeftOut(t *testing.T) {
+func TestRelayOfBailianPreservesToolBlocks(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: anthropicWholeOK, refuse: func(body []byte) (int, string) {
 		if strings.Contains(string(body), `"m1"`) && strings.Contains(string(body), `"tool_addition"`) || strings.Contains(string(body), "bad shape") {
 			return 400, `{"type":"error","error":{"type":"InvalidParameter","message":"Request body format invalid"}}`
@@ -657,14 +628,14 @@ func TestRelayOfBailianToolBlocksLeftOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New()
-	for i, calls := range []int{2, 1} {
+	for i, calls := range []int{1, 1} {
 		f.calls = 0
 		code, out := postTo(t, s, "/v1/messages", deferredBody("relay/m1", ccAddDef))
-		if code != 200 || f.calls != calls {
-			t.Fatalf("request %d: %d after %d calls, want 200 after %d: %s", i, code, f.calls, calls, out)
+		if code != 400 || !strings.Contains(out, "Request body format invalid") || f.calls != calls {
+			t.Fatalf("request %d: %d after %d calls, want 400 after %d: %s", i, code, f.calls, calls, out)
 		}
-		if got := string(f.got); strings.Contains(got, `"tool_addition"`) || !strings.Contains(got, `"text":"t"`) {
-			t.Errorf("request %d sent %s, want no tool_addition and the system text kept", i, got)
+		if got := string(f.got); !strings.Contains(got, `"tool_addition"`) || !strings.Contains(got, `"text":"t"`) {
+			t.Errorf("request %d sent %s, want tool_addition and the system text kept", i, got)
 		}
 	}
 	if code, out := postTo(t, s, "/v1/messages", deferredBody("relay/m2", ccAddDef)); code != 200 || !strings.Contains(string(f.got), `"tool_addition"`) {

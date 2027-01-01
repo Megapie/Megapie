@@ -1,20 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// The Settings page in parts (#471: one long scroll of nine sections and
-// some 45 rows, the rarely used ones screens away): a tab list at the top —
-// General, Allowances, Network and sharing, Models, Privacy, Observability, Sync
-// and backup, About — each tab showing its part's rows alone, so any section
-// is one click away once Settings is open. The part picked is kept in the
-// address (?view=settings&tab=…), so a reload lands on it, and remembered,
-// so the window opened again on Settings does too; a link with a tab opens
-// on it. The tabs are a tab list (role, aria-selected, one in the Tab
-// order, the arrows, Home and End move along them); a click or a key on one
-// never scrolls the page; a part's controls still post what they did. The
-// tabs fit — on a line more when they must — in the smallest window (560 x
-// 420) at 100, 110 and 125% text size; in magpie web on a phone they are one
-// menu at the top (phonetabs.js, efdc4c158; phone-sub-menu.test.cjs), whose
-// list has every part; nothing runs off to the side. English and Chinese;
-// no backend, the API is faked here. ARTIFACT_DIR gets a screenshot of each
-// size.
+// Settings sections in the sidebar and the phone menu (#471).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -63,16 +48,16 @@ function server(lang, posts, { web = false, size = 100 } = {}) {
   };
 }
 
-const TABS = ["general", "usage", "network", "models", "privacy", "otel", "sync", "about"];
+const TABS = ["general", "usage", "network", "privacy", "sync", "about"];
 const L = {
-  en: ["General", "Allowances", "Network and sharing", "Models", "Privacy & Security", "Observability", "Sync and backup", "About"],
-  zh: ["常规", "额度", "网络与共享", "模型", "隐私与安全", "可观测性", "同步与备份", "关于"],
+  en: ["General", "Usage", "Network and sharing", "Privacy & Security", "Backups", "About"],
+  zh: ["常规", "用量", "网络与共享", "隐私与安全", "备份", "关于"],
 };
 const LABEL = { en: "Settings", zh: "设置" };
 // what each part shows: an element of its own rows, drawn by the page
 const MARK = {
-  general: "#themeSegs .opt", usage: "#currencySegs .opt", network: "#proxySegs", models: "#imagesList .row",
-  privacy: "#redactList .row", otel: "#otelList .row", sync: "#syncList .row", about: "#about .row",
+  general: "#themeSegs .opt", usage: "#currencySegs .opt", network: "#proxySegs",
+  privacy: "#privacyList .row", sync: "#syncList .row", about: "#about .row",
 };
 
 // the tab picked, the parts shown, the tab focused, and the address's tab
@@ -81,7 +66,7 @@ async function shown(page) {
     const on = [...document.querySelectorAll("#setTabs [role=tab]")].filter((b) => b.getAttribute("aria-selected") === "true").map((b) => b.dataset.set);
     const parts = [...document.querySelectorAll("#view-settings > [role=tabpanel]")].filter((p) => p.getClientRects().length).map((p) => p.id.replace("setPage-", ""));
     const q = new URLSearchParams(location.search);
-    return { on, parts, focus: document.activeElement?.dataset?.set || "", url: q.get("view") + "/" + q.get("tab") };
+    return { on, parts, focus: document.activeElement?.dataset?.of?.replace("setTab-", "") || "", url: q.get("view") + "/" + q.get("tab") };
   });
 }
 const top = (page) => page.locator("#view-settings").evaluate((v) => v.scrollTop);
@@ -93,7 +78,7 @@ const overflow = (page) => page.evaluate(() => {
   if (de.scrollWidth > de.clientWidth) out.push("page " + de.scrollWidth + ">" + de.clientWidth);
   if (v.scrollWidth > v.clientWidth) out.push("view " + v.scrollWidth + ">" + v.clientWidth);
   const r = v.getBoundingClientRect();
-  for (const b of document.querySelectorAll("#setTabs [role=tab], #view-settings .sub-menu")) {
+  for (const b of document.querySelectorAll("#view-settings .sub-menu")) {
     const br = b.getBoundingClientRect();
     if (!br.width && !br.height) continue; // not shown: a phone's strip is the menu
     if (br.left < r.left - 0.5 || br.right > r.right + 0.5) out.push((b.matches(".sub-menu") ? "menu " : "tab ") + b.textContent);
@@ -132,10 +117,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.locator("#prefs").click();
         await page.locator(MARK.general).first().waitFor();
 
-        // a tab list at the top of the page, before any part
+        const tabs = page.locator("#side .nav-sub[data-view=settings]");
+        await tabs.waitFor();
+        assert.equal(await tabs.getAttribute("role"), "tablist");
+        const tab = (id) => tabs.locator(".nav-s[data-of=setTab-" + id + "]");
         assert.equal(await page.locator("#setTabs").getAttribute("role"), "tablist");
         assert.equal(await page.locator("#setTabs").getAttribute("aria-label"), LABEL[lang]);
-        assert.deepEqual((await page.locator("#setTabs [role=tab]:visible").allTextContents()).map((s) => s.trim()), L[lang]);
+        assert.deepEqual((await tabs.locator(".nav-s span").allTextContents()).map((s) => s.trim()), L[lang]);
         assert.equal(await page.evaluate(() => document.querySelector("#view-settings").firstElementChild.contains(document.querySelector("#setTabs"))), true, "the tabs come first");
         assert.deepEqual(await shown(page), { on: ["general"], parts: ["general"], focus: "", url: "settings/general" });
         for (const id of TABS) {
@@ -148,10 +136,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(stripes, 0, "no left-border accents");
 
         // each tab shows its part alone, posts nothing, and moves nothing
-        const tabY = (id) => page.locator("#setTab-" + id).evaluate((b) => b.getBoundingClientRect().top);
+        const tabY = (id) => tab(id).evaluate((b) => b.getBoundingClientRect().top);
         for (const id of TABS) {
           const y0 = await tabY(id), posted = posts.length;
-          await page.locator("#setTab-" + id).click();
+          await tab(id).click();
           await page.waitForTimeout(200);
           const s = await shown(page);
           assert.deepEqual([s.on, s.parts, s.url], [[id], [id], "settings/" + id], id);
@@ -176,23 +164,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         for (let i = 0; i < 50 && posts.at(-1)?.currency !== "cny"; i++) await page.waitForTimeout(40);
         assert.equal(posts.at(-1).currency, "cny", "the currency still saves");
 
-        // the keyboard: one tab in the Tab order, the arrows, Home and End
         await openPart(page, "privacy");
-        assert.deepEqual(await page.locator("#setTabs [role=tab]").evaluateAll((bs) => bs.filter((b) => b.tabIndex === 0).map((b) => b.dataset.set)), ["privacy"]);
-        await page.locator(":is(#setTab-privacy, .nav-s[data-of=setTab-privacy]):visible").focus();
-        await page.keyboard.press("ArrowRight");
-        assert.deepEqual((await shown(page)).parts, ["otel"]);
-        assert.equal((await shown(page)).focus, "otel");
-        await page.keyboard.press("End");
-        assert.deepEqual((await shown(page)).parts, ["about"]);
-        await page.keyboard.press("ArrowRight");
-        assert.deepEqual((await shown(page)).parts, ["general"]);
-        await page.keyboard.press("ArrowLeft");
-        assert.deepEqual((await shown(page)).parts, ["about"]);
-        await page.keyboard.press("Home");
-        assert.deepEqual((await shown(page)).parts, ["general"]);
-        await page.keyboard.press("ArrowLeft");
-        await page.keyboard.press("ArrowLeft");
+        await tab("privacy").and(tabs.locator("[aria-selected=true]")).waitFor();
+        assert.deepEqual(await tabs.locator(".nav-s").evaluateAll((bs) => bs.filter((b) => b.tabIndex === 0).map((b) => b.dataset.of)), ["setTab-privacy"]);
+        await tab("privacy").focus();
+        for (const [key, id] of [["ArrowDown", "sync"], ["End", "about"], ["ArrowDown", "general"], ["ArrowUp", "about"], ["Home", "general"], ["ArrowUp", "about"], ["ArrowUp", "sync"]]) {
+          await page.keyboard.press(key);
+          assert.equal((await shown(page)).focus, id);
+        }
+        await page.keyboard.press("Enter");
         assert.deepEqual((await shown(page)).on, ["sync"]);
         assert.equal(await top(page), 0, "the keys move nothing");
 
@@ -214,13 +194,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await again.locator(MARK.sync).first().waitFor();
         assert.deepEqual((await shown(again)).parts, ["sync"]);
         // a link to a part opens on it, and it is remembered
-        const link = await open(lang, [], { url: "/?view=settings&tab=otel", ctx: page.context() });
-        await link.locator(MARK.otel).first().waitFor();
-        assert.deepEqual((await shown(link)).parts, ["otel"]);
+        const link = await open(lang, [], { url: "/?view=settings&tab=privacy", ctx: page.context() });
+        await link.locator(MARK.privacy).first().waitFor();
+        assert.deepEqual((await shown(link)).parts, ["privacy"]);
         // one not known: the part remembered
         const bad = await open(lang, [], { url: "/?view=settings&tab=nope", ctx: page.context() });
-        await bad.locator(MARK.otel).first().waitFor();
-        assert.deepEqual((await shown(bad)).parts, ["otel"]);
+        await bad.locator(MARK.privacy).first().waitFor();
+        assert.deepEqual((await shown(bad)).parts, ["privacy"]);
         assert.deepEqual([...page.errors, ...again.errors, ...link.errors, ...bad.errors], []);
       });
 
@@ -247,13 +227,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             await page.locator("#setPage-about").waitFor({ state: "visible" });
             await settled(page);
           } else {
-            assert.equal(await page.locator("#setTabs [role=tab]:visible").count(), TABS.length, what + ": every tab shown");
-            // the tabs take a few lines at most, and the part starts under them
-            const h = await page.locator("#setTabs").evaluate((e) => e.getBoundingClientRect().height);
-            assert(h <= 3 * 26, what + `: the tabs ${h}px tall`);
-            const under = await page.evaluate(() => document.querySelector("#setPage-general").getBoundingClientRect().top - document.querySelector("#setTabs").getBoundingClientRect().bottom);
-            assert(under >= 0, what + ": the part under the tabs");
-            // the last tab, on the last line, reached with one click, moving nothing
+            const items = page.locator("#side .nav-sub[data-view=settings] .nav-s");
+            await items.first().waitFor();
+            assert.deepEqual(await items.locator("span").allTextContents(), L[lang], what + ": every tab shown");
+            assert(await items.evaluateAll((bs) => bs.every((b) => b.scrollWidth <= b.clientWidth + 1)), what + ": tab names fit");
             await openPart(page, "about");
             await page.waitForTimeout(150);
           }

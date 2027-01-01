@@ -43,6 +43,13 @@ func TestCodexAccountSendsItsLoadBalancerCookies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			codexSignedIn(t, tc.spares...)
 			clearCodexJars(t)
+			model := "gpt-5.5"
+			if tc.spares != nil {
+				serveOn(t, "off", "key-off", []string{model}, http.NotFoundHandler())
+				typeCodexModels(t, model)
+				orderedTestGroup(t, model, "codex/"+model)
+				model = "auto/" + model
+			}
 			var mu sync.Mutex
 			var heads []http.Header
 			refuse1 := false
@@ -60,7 +67,7 @@ func TestCodexAccountSendsItsLoadBalancerCookies(t *testing.T) {
 				http.SetCookie(w, &http.Cookie{Name: "__Secure-next-auth.session-token", Value: "secret", Path: "/"})
 				if no {
 					w.WriteHeader(429)
-					io.WriteString(w, `{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached","resets_in_seconds":7200}}`)
+					io.WriteString(w, backendOut)
 					return
 				}
 				io.WriteString(w, sse(
@@ -81,7 +88,7 @@ func TestCodexAccountSendsItsLoadBalancerCookies(t *testing.T) {
 				mu.Unlock()
 				rec := httptest.NewRecorder()
 				req := httptest.NewRequest("POST", CodexPath+"/responses",
-					strings.NewReader(`{"model":"gpt-5.5","stream":true,"input":"ping"}`))
+					strings.NewReader(`{"model":"`+model+`","stream":true,"input":"ping"}`))
 				req.Header.Set("Authorization", "Bearer chatgpt-token")
 				req.Header.Set("chatgpt-account-id", "acct-1")
 				req.Header.Set("User-Agent", "codex_cli_rs/0.173.0")

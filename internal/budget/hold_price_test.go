@@ -58,11 +58,11 @@ func TestReserveHoldsCostOfBareModel(t *testing.T) {
 
 	// 400 KB, ~100k tokens: ~$100 each against a $1 cap
 	who := access.Identity{KeyID: "k-bare-cap", KeyName: "BareCap", Limit: &access.Limit{Period: "day", Cost: 1}}
-	rel1, _, refused := Reserve(who, 400_000, "m1", now)
+	rel1, _, refused := Reserve(who, 400_000, 0, "m1", now)
 	if refused != nil {
 		t.Fatalf("first bare-model call refused: %v", refused)
 	}
-	if rel2, _, refused := Reserve(who, 400_000, "m1", now); refused == nil {
+	if rel2, _, refused := Reserve(who, 400_000, 0, "m1", now); refused == nil {
 		rel2()
 		st := Of(access.Key{ID: who.KeyID, Name: who.KeyName, Limit: who.Limit}, now)
 		t.Fatalf("second bare-model call at once was let in (ReservedCost=%.4f, cap=$1.00)", st.ReservedCost)
@@ -79,13 +79,13 @@ func TestReserveHoldsCostOfBareModel(t *testing.T) {
 		}
 	}()
 	for i := range 7 {
-		r, _, refused := Reserve(small, 600, "m1", now)
+		r, _, refused := Reserve(small, 600, 0, "m1", now)
 		if refused != nil {
 			t.Fatalf("small bare-model call %d refused under the cap: %v", i+1, refused)
 		}
 		rels = append(rels, r)
 	}
-	if r, _, refused := Reserve(small, 600, "m1", now); refused == nil {
+	if r, _, refused := Reserve(small, 600, 0, "m1", now); refused == nil {
 		r()
 		t.Fatal("an eighth $0.15 call was let in beside $1.05 held on a $1 cap")
 	}
@@ -119,7 +119,7 @@ func TestReserveBareModelBurstStopsAtTheCap(t *testing.T) {
 			for range 32 {
 				wg.Go(func() {
 					<-start
-					r, _, refused := Reserve(who, tc.body, tc.model, now)
+					r, _, refused := Reserve(who, tc.body, 0, tc.model, now)
 					if refused != nil {
 						return
 					}
@@ -181,7 +181,7 @@ func TestHoldPriceOfEveryName(t *testing.T) {
 		{"nobody/serves-this", dear},
 		{"", dear},
 	} {
-		if got := holdPrice(tc.model, 1000, now); math.Abs(got-tc.want) > 1e-12 {
+		if got := holdPrice(tc.model, 1000, now).in; math.Abs(got-tc.want) > 1e-12 {
 			t.Errorf("holdPrice(%q) = %g a token, want %g", tc.model, got, tc.want)
 		}
 	}
@@ -196,7 +196,7 @@ func TestHoldPriceWithNothingPriced(t *testing.T) {
 	}
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
 	for _, model := range []string{"m1", "relay/m1", "", "nobody/serves-this"} {
-		if got := holdPrice(model, 1000, now); got != unknownInputPrice/1e6 {
+		if got := holdPrice(model, 1000, now).in; got != unknownInputPrice/1e6 {
 			t.Errorf("holdPrice(%q) with nothing priced = %g a token, want %g", model, got, unknownInputPrice/1e6)
 		}
 	}
@@ -207,10 +207,10 @@ func TestHoldPriceWithNothingPriced(t *testing.T) {
 func TestHoldPriceAtTheTier(t *testing.T) {
 	pr := catalog.Price{Input: 2, Tiers: []catalog.Tier{{Above: 200_000, Input: 4}}}
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
-	if got := inputAt(pr, 100_000, now); got != 2.0/1e6 {
+	if got := rateAt(pr, 100_000, now).in; got != 2.0/1e6 {
 		t.Fatalf("under the tier: %g a token, want 2e-06", got)
 	}
-	if got := inputAt(pr, 300_000, now); got != 4.0/1e6 {
+	if got := rateAt(pr, 300_000, now).in; got != 4.0/1e6 {
 		t.Fatalf("over the tier: %g a token, want 4e-06", got)
 	}
 }
@@ -223,7 +223,7 @@ func TestBareModelHoldSettlesAtTheCallsCost(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.Local)
 	lim := &access.Limit{Period: "day", Cost: 1}
 	who := access.Identity{KeyID: "k-settle", KeyName: "Settle", Limit: lim}
-	rel, _, refused := Reserve(who, 400_000, "m1", now) // held at ~$100
+	rel, _, refused := Reserve(who, 400_000, 0, "m1", now) // held at ~$100
 	if refused != nil {
 		t.Fatal(refused)
 	}
@@ -238,13 +238,13 @@ func TestBareModelHoldSettlesAtTheCallsCost(t *testing.T) {
 		t.Fatalf("after settling: held %.4f, spent %.4f; want 0 and 0.60", st.ReservedCost, st.Cost)
 	}
 	// under the cap, the next is let in, held at the window's own rate now
-	rel, _, refused = Reserve(who, 400, "m1", now)
+	rel, _, refused = Reserve(who, 400, 0, "m1", now)
 	if refused != nil {
 		t.Fatalf("a call under the cap after settling refused: %v", refused)
 	}
 	rel()
 	Append(usage.Record{Time: now.Add(-time.Second), Provider: "relay", Model: "m1", Input: 600, Status: 200, CallerKeyID: who.KeyID})
-	if _, _, refused := Reserve(who, 400, "m1", now); refused == nil {
+	if _, _, refused := Reserve(who, 400, 0, "m1", now); refused == nil {
 		t.Fatal("a key that spent $1.20 of $1 let in")
 	}
 }

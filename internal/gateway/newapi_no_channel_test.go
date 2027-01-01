@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -88,12 +87,7 @@ func (f *newAPI) count(k string) int {
 	return f.calls[k]
 }
 
-// A relay with Chat, Responses and Anthropic URLs, whose Anthropic channel
-// serves Claude only: Claude Code's Messages turn for a GPT is asked on
-// Anthropic first, the relay's 503 "no available channel" sends it on to
-// Chat, the GPT is remembered off Anthropic, and a Claude model still goes
-// to Anthropic.
-func TestNoChannelOnOneAPIGoesToTheNext(t *testing.T) {
+func TestNoChannelOnOneAPIDoesNotSwitch(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	f := &newAPI{}
@@ -112,12 +106,12 @@ func TestNoChannelOnOneAPIGoesToTheNext(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		rec := ask("gpt-6.1-sol")
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "gpt ok") {
+		if rec.Code != 503 || rec.Body.String() != newAPINoChannelClaude {
 			t.Fatalf("gpt call %d: status %d: %s", i, rec.Code, rec.Body.String())
 		}
 	}
-	if n := f.count("/v1/messages gpt"); n != 1 {
-		t.Errorf("the GPT was asked on Anthropic %d times, want once (remembered)", n)
+	if f.count("/v1/messages gpt") != 2 || f.count("/v1/chat/completions gpt") != 0 || f.count("/v1/responses gpt") != 0 {
+		t.Fatalf("expected one Messages request per GPT turn: %v", f.calls)
 	}
 	rec := ask("claude-sonnet-4-5")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "claude ok") {
@@ -145,9 +139,6 @@ func TestNoChannelWithNothingElseIsTheError(t *testing.T) {
 	if rec.Code != 503 || !strings.Contains(rec.Body.String(), "No available channel") {
 		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
 	}
-	if !srv.fits("relay", "gpt-6.1-sol", provider.Anthropic) {
-		t.Error("the only API was marked unfit")
-	}
 }
 
 // wandAPINoSource is WandAPI's 404 to Claude Code's /v1/messages for
@@ -156,24 +147,19 @@ func TestNoChannelWithNothingElseIsTheError(t *testing.T) {
 // than gpt-6.1-sol's "不支持当前入口协议".
 const wandAPINoSource = `{"type":"error","error":{"type":"not_found_error","message":"当前没有能承接该入口协议的货源，请联系管理员为端点补充入口格式或配置协议适配。"}}`
 
-// WandAPI answers 404 where New API answers 503 (equinox0253 on X). The
-// fallback follows the body's shape (New API's model_not_found code, its
-// message naming the group), not the status alone: a 404 of any other kind
-// is the relay's word, and nothing is remembered.
 func TestNoChannelAs404FromAFork(t *testing.T) {
 	for _, c := range []struct {
 		name, body string
-		falls      bool
 	}{
-		{"fork no channel", `{"error":{"message":"分组 default 下模型 gpt-6.1-sol 暂无渠道","type":"new_api_error","code":"model_not_found"}}`, true},
+		{"fork no channel", `{"error":{"message":"分组 default 下模型 gpt-6.1-sol 暂无渠道","type":"new_api_error","code":"model_not_found"}}`},
 		// WandAPI's own words (equinox0253 on X, 11-13): the protocol
 		// named, no channel; a wrong endpoint (wrongEndpoint) as the
 		// tweet's screenshot reads it
-		{"entry protocol", `{"error":{"message":"模型 gpt-6.1-sol 不支持当前入口协议","type":"new_api_error","code":"model_not_found"}}`, true},
-		{"entry protocol, Anthropic's shape", `{"type":"error","error":{"type":"invalid_request_error","message":"模型 gpt-6.1-sol 不支持当前入口协议"}}`, true},
-		{"entry protocol, no source (gpt-6.1-terra)", wandAPINoSource, true},
-		{"missing model", `{"error":{"message":"The model gpt-6.1-sol does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`, false},
-		{"wrong base URL", `404 page not found`, false},
+		{"entry protocol", `{"error":{"message":"模型 gpt-6.1-sol 不支持当前入口协议","type":"new_api_error","code":"model_not_found"}}`},
+		{"entry protocol, Anthropic's shape", `{"type":"error","error":{"type":"invalid_request_error","message":"模型 gpt-6.1-sol 不支持当前入口协议"}}`},
+		{"entry protocol, no source (gpt-6.1-terra)", wandAPINoSource},
+		{"missing model", `{"error":{"message":"The model gpt-6.1-sol does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}`},
+		{"wrong base URL", `404 page not found`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -188,27 +174,14 @@ func TestNoChannelAs404FromAFork(t *testing.T) {
 			srv := New()
 			rec := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"relay/gpt-6.1-sol","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`)))
-			if c.falls {
-				if rec.Code != 200 || !strings.Contains(rec.Body.String(), "gpt ok") || srv.fits("relay", "gpt-6.1-sol", provider.Anthropic) {
-					t.Fatalf("no fallback: %d %s", rec.Code, rec.Body.String())
-				}
-				return
-			}
-			if rec.Code != 404 || !srv.fits("relay", "gpt-6.1-sol", provider.Anthropic) || f.count("/v1/chat/completions gpt") != 0 {
+			if rec.Code != 404 || rec.Body.String() != c.body || f.count("/v1/chat/completions gpt") != 0 || f.count("/v1/messages gpt") != 1 || f.count("/v1/responses gpt") != 0 {
 				t.Fatalf("a real 404 was turned into a protocol switch: %d %s %v", rec.Code, rec.Body.String(), f.calls)
 			}
 		})
 	}
 }
 
-// #9076's relay, word for word: for a minute it had no channel for
-// claude-opus-5-5 on its Anthropic URL. The turns then go to another API
-// it has, and once the mark's time is up Anthropic is asked again, where
-// the model is served once more; on the old code every Opus turn stayed on
-// the other API until magpie restarted (12 hours of 500 "not implemented"
-// from its Gemini URL). A Messages client's turn is relayed there
-// (passthrough), a Chat client's translated to it (forwardTranslated).
-func TestNoChannelForNowIsAskedAgainLater(t *testing.T) {
+func TestNoChannelDoesNotChangeTheNextRequest(t *testing.T) {
 	for _, c := range []struct{ name, path, body string }{
 		{"messages", "/v1/messages", `{"model":"relay/claude-opus-5-5","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
 		{"chat", "/v1/chat/completions", `{"model":"relay/claude-opus-5-5","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hi"}]}`},
@@ -260,62 +233,24 @@ func noChannelForNow(t *testing.T, path, body string) {
 	}
 	s := New()
 	handler := s.Handler()
-	ask := func(want string) {
+	ask := func(status int, want string) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) {
+		if rec.Code != status || !strings.Contains(rec.Body.String(), want) {
 			t.Fatalf("want %q: status %d: %s", want, rec.Code, rec.Body.String())
 		}
 	}
-	messages := func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return calls["/v1/messages"]
-	}
-	ask("chat ok") // no channel on Anthropic: on to Chat
+	ask(http.StatusServiceUnavailable, "暂无可用渠道")
 	mu.Lock()
 	out = false
 	mu.Unlock()
-	ask("chat ok") // the mark holds for a while
-	if n := messages(); n != 1 {
-		t.Fatalf("Anthropic asked %d times while marked, want 1", n)
+	for range 2 {
+		ask(200, "messages ok")
 	}
-	noChannelTimeUp(s)
-	ask("messages ok")
-	if n := messages(); n != 2 {
-		t.Fatalf("Anthropic asked %d times, want 2", n)
-	}
-}
-
-// noChannelTimeUp ends every no-channel mark of s now, as noChannelKeep
-// passing would.
-func noChannelTimeUp(s *Server) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for k := range s.unfitUntil {
-		s.unfitUntil[k] = time.Now().Add(-time.Second)
-	}
-}
-
-// A model an API turned away for good (a wrong endpoint) stays off it when
-// a no-channel answer comes too: only the no-channel mark ends.
-func TestNoChannelLeavesAWrongEndpointMark(t *testing.T) {
-	s := New()
-	s.markUnfit("relay", "m", provider.Anthropic)
-	s.markNoChannel("relay", "m", provider.Anthropic)
-	s.markNoChannel("relay", "n", provider.Anthropic)
-	noChannelTimeUp(s)
-	if s.fits("relay", "m", provider.Anthropic) {
-		t.Error("a wrong endpoint's mark ended with a no-channel one")
-	}
-	if !s.fits("relay", "n", provider.Anthropic) {
-		t.Error("a no-channel mark outlived its time")
-	}
-	s.markNoChannel("relay", "n", provider.Anthropic)
-	s.markUnfit("relay", "n", provider.Anthropic)
-	noChannelTimeUp(s)
-	if s.fits("relay", "n", provider.Anthropic) {
-		t.Error("a wrong endpoint's mark after a no-channel one ended with it")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) != 1 || calls["/v1/messages"] != 3 {
+		t.Fatalf("expected only three Messages calls: %v", calls)
 	}
 }

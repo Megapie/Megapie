@@ -119,6 +119,7 @@ func (s *Server) hubEvents(w http.ResponseWriter, r *http.Request) {
 	if !send(": MegaPie\n\n") {
 		return
 	}
+	still := newStreamCheck(r)
 	beat := time.NewTicker(hubBeat)
 	defer beat.Stop()
 	for {
@@ -132,6 +133,10 @@ func (s *Server) hubEvents(w http.ResponseWriter, r *http.Request) {
 			text = hubListChanged
 		case <-beat.C:
 			text = ": \n\n"
+		}
+		who, ok := still.current()
+		if !ok || who.ReadOnly || who.MCPOff() || still.remote && !remoteHubAllowed(r, who) {
+			return
 		}
 		if !send(text) {
 			return

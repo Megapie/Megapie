@@ -51,9 +51,9 @@ func TestClaudeSignInNotToldItsSignInFailed(t *testing.T) {
 		reply, said      string
 		want, recorded   int
 	}{
-		{"401", "/v1/messages", signIn, 401, badKey, "Fake refused MegaPie's credential (HTTP 401): invalid API key", 502, 401},
-		{"401 without v1", "/messages", signIn, 401, badKey, "Fake refused MegaPie's credential (HTTP 401): invalid API key", 502, 401},
-		{"revoked", "/v1/messages", signIn, 403, revoked, "Fake refused MegaPie's credential (HTTP 403): OAuth token has been revoked", 502, 403},
+		{"401", "/v1/messages", signIn, 401, badKey, "fake refused MegaPie's credential (HTTP 401): invalid API key", 502, 401},
+		{"401 without v1", "/messages", signIn, 401, badKey, "fake refused MegaPie's credential (HTTP 401): invalid API key", 502, 401},
+		{"revoked", "/v1/messages", signIn, 403, revoked, "fake refused MegaPie's credential (HTTP 403): OAuth token has been revoked", 502, 403},
 		{"another 403", "/v1/messages", signIn, 403, denied, "has been disabled", 403, 403},
 		{"403 naming the key", "/v1/messages", signIn, 403, keyDenied, "invalid API key", 403, 403},
 		{"400 naming the key", "/v1/messages", signIn, 400, noKey, "API key header is required", 400, 400},

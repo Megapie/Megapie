@@ -35,9 +35,7 @@ func TestContextWindowFullIsAnOverflow(t *testing.T) {
 			if !overflowed(status, wordsOf([]byte(b))) {
 				t.Errorf("%d %s isn't an overflow", status, b)
 			}
-			if retryable(status, []byte(b)) {
-				t.Errorf("%d %s is asked of another account", status, b)
-			}
+			checkErrorOutput(t, status, []byte(b))
 			if f := failure(status, []byte(b)); f != failOther {
 				t.Errorf("%d %s is a %s failure", status, b, f)
 			}
@@ -47,9 +45,6 @@ func TestContextWindowFullIsAnOverflow(t *testing.T) {
 	// passing 502 that rests the account and is asked again
 	if got := streamStatus(said); got != 400 {
 		t.Errorf("a stream's %q stands for %d", said, got)
-	}
-	if lateRests(said) {
-		t.Errorf("a reply cut by %q rests the account", said)
 	}
 	for _, msg := range []string{
 		`{"error":{"message":"invalid model: kiro-opus-9 (request id: 20261101)","type":"invalid_request_error"}}`,
@@ -62,11 +57,7 @@ func TestContextWindowFullIsAnOverflow(t *testing.T) {
 	}
 }
 
-// In a group the member saying its context window is full is passed for
-// the next, asked once and not rested, both as an error status and as an
-// error event of a stream begun with 200; alone, the status tells the
-// agent context_length_exceeded, so it compacts.
-func TestContextWindowFullGoesToAMemberWithRoom(t *testing.T) {
+func TestContextWindowFullReachesClient(t *testing.T) {
 	said := contextFull + " (request id: 2026110112345678901234567)"
 	for _, full := range []reply{
 		{400, "application/json", `{"error":{"message":"` + said + `","type":"invalid_request_error","param":"","code":null}}`},
@@ -77,28 +68,27 @@ func TestContextWindowFullGoesToAMemberWithRoom(t *testing.T) {
 		other := &scripted{replies: []reply{{200, "", chatOK}}}
 		scriptedOn(t, "r", provider.Chat, relay)
 		scriptedOn(t, "d", provider.Chat, other)
-		if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"r/m", "d/m"}, Routing: provider.Ordered}); err != nil {
-			t.Fatal(err)
-		}
+		orderedTestGroup(t, "m", "r/m", "d/m")
 		s := New()
-		code, body := postAs(t, s, "", `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 200 || !strings.Contains(body, "hello") || relay.n != 1 || other.n != 1 {
+		query := `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`
+		if full.ctype == "text/event-stream" {
+			query = `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		}
+		code, body := postAs(t, s, "", query)
+		if code != full.code || body != full.body || strings.Contains(body, "hello") || relay.n != 1 || other.n != 0 {
 			t.Fatalf("%d %s\ngroup: %d %s (relay %d, other %d)", full.code, full.ctype, code, body, relay.n, other.n)
 		}
 		r := s.trace.routes[len(s.trace.routes)-1]
-		if len(r.Tries) != 2 || r.Tries[0].Fail != failOverflow || r.Tries[0].Rest != nil {
+		if len(r.Tries) != 1 || r.Tries[0].Fail != failOther || r.Tries[0].Status != full.code || !strings.Contains(r.Tries[0].Error, said) || lastUsage(t).Status != full.code || r.Tries[0].Rest != nil {
 			t.Fatalf("%d %s\ntries %+v", full.code, full.ctype, r.Tries)
 		}
 
-		// alone, the agent is told it overflowed, asked once. (A stream's
-		// error event from the one candidate left reaches the agent as the
-		// relay sent it; that is #4675.)
 		if full.code != 400 {
 			continue
 		}
 		relay.n = 0
 		code, body = postAs(t, s, "", `{"model":"r/m","messages":[{"role":"user","content":"hi"}]}`)
-		if code != 400 || !strings.Contains(body, "context_length_exceeded") || relay.n != 1 {
+		if code != 400 || body != full.body || relay.n != 1 {
 			t.Fatalf("%d %s\nalone: %d %s (relay %d)", full.code, full.ctype, code, body, relay.n)
 		}
 	}

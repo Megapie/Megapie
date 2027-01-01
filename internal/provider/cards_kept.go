@@ -50,8 +50,7 @@ func accountCard(agent string) cardFace {
 }
 
 // KnownFace is the name and icon magpie knows the provider id by while it
-// isn't set up: a built-in subscription signed out of, or with account
-// discovery off ("claude" is Claude Code), or a preset's removed since.
+// isn't set up: a built-in subscription signed out of ("claude" is Claude Code), or a preset's removed since.
 // The usage log keeps the id of every provider a call went to, and the
 // Usage page names those by this rather than by the bare id (@ByronVon1
 // on X: "claude" in the Provider filter). "" for an id magpie doesn't

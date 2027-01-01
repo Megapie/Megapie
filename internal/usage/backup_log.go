@@ -199,6 +199,11 @@ func endsInNewline(path string, size int64) bool {
 		return true
 	}
 	defer f.Close()
+	return newlineEnds(f, size)
+}
+
+// newlineEnds is endsInNewline of the log open as f.
+func newlineEnds(f *os.File, size int64) bool {
 	b := make([]byte, 1)
 	if _, err := f.ReadAt(b, size-1); err != nil {
 		return true

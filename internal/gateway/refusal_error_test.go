@@ -286,7 +286,7 @@ func TestHighRiskErrorSplitAfterContent(t *testing.T) {
 		t.Run(x.name, func(t *testing.T) {
 			for split := 0; split <= len(x.frame); split++ {
 				rec := httptest.NewRecorder()
-				h := newHoldWriter(rec, true)
+				h := newHoldWriter(rec)
 				h.Header().Set("Content-Type", "text/event-stream")
 				stopped := false
 				h.stop = func() { stopped = true }

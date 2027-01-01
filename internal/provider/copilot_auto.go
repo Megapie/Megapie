@@ -464,31 +464,62 @@ func CopilotInteractionsModel(model string) bool {
 	return copilotSeenIx[model]
 }
 
-// CopilotInteractions says a's Copilot list names model on Copilot's
-// Interactions API (CopilotInteractionsModel), the list asked first when
-// it hasn't been read since magpie started; false for any other account,
-// and when the list can't be read.
-func (a *Account) CopilotInteractions(ctx context.Context, model string) bool {
-	return a != nil && a.interactions != nil && a.interactions(ctx, model)
-}
-
-// ServesInteractions says the gateway asks model at p on Copilot's own
-// Interactions API when an Interactions request comes for it (gateway's
-// copilotIxServes), as far as the list magpie keeps says: a Copilot
-// account's model whose list named "/interactions"
-// (catalog.Model.Interactions), with no API or extra fields of the
-// user's own for it. What the gateway has been refused there since isn't
-// known here; such a request then goes on chat completions, as any
-// Interactions request magpie translates does. A list kept before
-// Interactions was read from it says nothing until it is read again.
-func (p *Provider) ServesInteractions(model string) bool {
+func (p *Provider) mayServeInteractions(model string) bool {
 	if p.Account == nil || p.Account.Agent != "copilot" || p.IsPlugin() || len(p.ExtraBody) > 0 {
 		return false
 	}
-	if _, set := p.ModelAPI(model); set {
+	_, set := p.ModelAPI(model)
+	return !set
+}
+
+func (p *Provider) ServesInteractions(model string) bool {
+	return p.mayServeInteractions(model) && slices.ContainsFunc(p.liveByID(model), func(m catalog.Model) bool { return m.Interactions })
+}
+
+type CopilotInteractions struct {
+	mu      sync.Mutex
+	refused map[[2]string]time.Time
+}
+
+func (c *CopilotInteractions) Serves(ctx context.Context, p Provider, model, upstream string) bool {
+	if !p.mayServeInteractions(model) || p.Account.interactions == nil {
 		return false
 	}
-	return slices.ContainsFunc(p.liveByID(model), func(m catalog.Model) bool { return m.Interactions })
+	key := [2]string{p.ID, model}
+	c.mu.Lock()
+	until, refused := c.refused[key]
+	if refused && !until.IsZero() && !time.Now().Before(until) {
+		delete(c.refused, key)
+		refused = false
+	}
+	c.mu.Unlock()
+	return !refused && p.Account.interactions(ctx, upstream)
+}
+
+func (c *CopilotInteractions) UseChat(id, model string, status int, body []byte) bool {
+	if status < 400 || status == http.StatusTooManyRequests || status >= 500 && status != http.StatusNotImplemented {
+		return false
+	}
+	if status == http.StatusUnauthorized {
+		return true
+	}
+	key := [2]string{id, model}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.refused == nil {
+		c.refused = make(map[[2]string]time.Time)
+	}
+	switch status {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnsupportedMediaType, http.StatusNotImplemented:
+		c.refused[key] = time.Time{}
+	default:
+		if catalog.WrongEndpoint(status, body) {
+			c.refused[key] = time.Time{}
+		} else if until, ok := c.refused[key]; !ok || !until.IsZero() {
+			c.refused[key] = time.Now().Add(5 * time.Minute)
+		}
+	}
+	return true
 }
 
 func copilotSeenAPIs(model string) []Protocol {

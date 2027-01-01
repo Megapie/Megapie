@@ -103,6 +103,31 @@ func TestScrubKeepsContextAndOrdinaryText(t *testing.T) {
 	}
 }
 
+// OAuth's code signs in who has it, and comes as a parameter of a URL or a
+// form. Any other code is an error's.
+func TestScrubTellsAnErrorsCodeFromOAuths(t *testing.T) {
+	for input, want := range map[string]string{
+		`Get "http://localhost:1455/auth/callback?code=ac_Zx9.Qk-1&state=s1": connection refused`: `Get "http://localhost:1455/auth/callback?code=[REDACTED]&state=s1": connection refused`,
+		"https://x.example/cb?state=s1&Code=4%2F0AX4XfWh":                                         "https://x.example/cb?state=s1&Code=[REDACTED]",
+		"client_id=app&code=ac_Zx9.Qk-1&grant_type=authorization_code":                            "client_id=app&code=[REDACTED]&grant_type=authorization_code",
+	} {
+		if got := Scrub(input); got != want {
+			t.Errorf("scrub: %q, want %q", got, want)
+		}
+	}
+	for _, said := range []string{
+		"error code: 1015",
+		"bad request, code=invalid_model",
+		"Error code: 400 - {'error': {'message': 'temperature must be 1', 'code': 'bad_param'}}",
+		"rpc error: code = ResourceExhausted desc = quota",
+		`{"error":{"code":"model_not_found","message":"cut sho`,
+	} {
+		if got := string(ScrubJSON([]byte(said))); got != said {
+			t.Errorf("scrub: %q, want it as it was, %q", got, said)
+		}
+	}
+}
+
 func TestReport(t *testing.T) {
 	for _, tc := range []struct{ text, want string }{
 		{"ops+logs@kelvarn.io", Scrubbed},

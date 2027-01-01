@@ -152,7 +152,7 @@ func TestProviderNotMovedToTheHeap(t *testing.T) {
 		"keyAllows":       func() { keyAllows(r, p) },
 		"keyAllowsAll":    func() { keyAllows(all, p) },
 		"withinKeyLevels": func() { s.withinKeyLevels(context.Background(), provider.Chat, body, p, "m") },
-		"budgetTake":      func() { budgetTake(p, "m", 10, time.Now()) },
+		"budgetTake":      func() { budgetTake(p, "m", "", 10, 0, time.Now()) },
 		"countsApart":     func() { s.countsApart(p.ID, "m") },
 		"KeyAllowance":    func() { provider.KeyAllowance(p) },
 		"PlanServing":     func() { p.PlanServing("m") },
@@ -260,9 +260,6 @@ func TestBehindOthersLeavesTheListAsItIs(t *testing.T) {
 		}
 		if given := &got[0] == &cs[0]; given != c.given {
 			t.Errorf("%v: the list given back is the one given: %v, want %v", c.used, given, c.given)
-		}
-		if sunk := sinkLast(got); labels(cs) != "m0 m1 m2 m3 " || len(sunk) != 4 {
-			t.Errorf("%v: sunk, the list given is now %q", c.used, labels(cs))
 		}
 	}
 }

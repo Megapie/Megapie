@@ -380,10 +380,7 @@ func (s *Server) advise(ctx context.Context, q *Request, said []Part, model stri
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code >= 300 || out.Error != nil {
-		// A group tries its next member when one ends empty. If every member
-		// spends its whole output on reasoning, the last cut-void comes back
-		// as an error even though Anthropic's advisor contract treats reaching
-		// the output limit as a normal truncated result.
+		// Anthropic's advisor contract treats reaching the output limit as a truncated result.
 		if w.Code >= 300 && strings.Contains(string(w.Body.Bytes()), cutVoidWords) {
 			adviseLog(model, "truncated", time.Since(began), fmt.Sprintf("it reached its output limit before returning advice (%s)", cutVoidWords))
 			return adviceTruncated, nil

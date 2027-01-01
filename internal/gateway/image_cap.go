@@ -2,107 +2,20 @@ package gateway
 
 import (
 	"bytes"
-	"context"
+
 	"crypto/sha256"
 	"log"
-	"net/http"
-	"strconv"
-	"strings"
 
-	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
-
-// A model's cap on the images of one request.
-//
-// Copilot's Gemini models take at most 10 images in a request, the whole
-// conversation's counted: past them every turn is refused 400 "too many
-// images: maximum allowed for model gemini-4-carbon is 10, got 12", and a
-// conversation that has shown the model ten screenshots can't go on
-// (yuushabu_buyinn on X). Copilot's /models lists a max_prompt_images
-// for every model, but only Gemini's is held to (probed live: gpt-4.1,
-// listed at 1, took 3; claude-sonnet-5, listed at 5, took 7), so the cap
-// is learned from the refusal, which names it, by account and model.
-//
-// The refused request is sent again with its oldest images each replaced
-// by a short text, as many as bring it to the cap (an image it carries
-// again further on goes first, where it came earlier), and the account's
-// later requests to that model are fitted the same way before they are
-// sent (forwardOnce). The latest user message is kept whole; when its own
-// images are over the cap, nothing is left out and the refusal goes on.
-//
-// Other vendors hold a request to a cap of their own and say so in their
-// own words (#6849): 100milionseek "At most 8 images per request
-// (MAX_IMAGES)." and Coarena "A request may carry at most 8 images.", the
-// vendor's name first. Those are learned the same way, by provider and
-// model, whatever id the user gave the provider: the words name the
-// vendor. A cap the user sets on a provider (Provider.MaxImages, for all
-// its models or for one) needs no refusal to know, and is fitted before
-// the first request is sent; a refusal naming a smaller one still lowers
-// it, since a request over it can't be served.
-//
-// A request under the cap, and one to a provider with none set or
-// learned, goes as it came.
-
-// imageCapRefusal is a vendor's words for a request over a model's image
-// cap, with the cap; copilot is whether only a Copilot account's are
-// read, its words naming no vendor.
-type imageCapRefusal struct {
-	words   *lazyre.RE
-	copilot bool
-}
-
-// imageCapWords are the refusals a cap is learned from, as each vendor
-// says them (the bytes are quoted above).
-var imageCapWords = []imageCapRefusal{
-	{lazyre.New(`(?i)too many images: maximum allowed for model \S+ is (\d+)`), true},
-	{lazyre.New(`100milionseek: At most (\d+) images per request \(MAX_IMAGES\)`), false},
-	{lazyre.New(`Coarena: A request may carry at most (\d+) images\.`), false},
-}
 
 // imageOverCap stands where an image over the cap was left out. It goes
 // to the vendor, so it names neither magpie nor the vendor.
 const imageOverCap = "[An earlier image was omitted here to keep this request within the model's image limit.]"
 
-// copilotAccount is whether p is a Copilot account, whose refusal of too
-// many images names no vendor.
 func copilotAccount(p provider.Provider) bool {
 	return p.Account != nil && p.Account.Agent == "copilot"
-}
-
-// learnedImageCap is the cap res's body b names for a request over it, as
-// p's vendor words it, 0 for none.
-func learnedImageCap(p provider.Provider, b []byte) int {
-	words := string(wordsOf(b))
-	for _, r := range imageCapWords {
-		if r.copilot && !copilotAccount(p) {
-			continue
-		}
-		if m := r.words.FindStringSubmatch(words); m != nil {
-			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
-				return n
-			}
-		}
-	}
-	return 0
-}
-
-// under is whether a cap is kept under a key that starts with prefix.
-func (c *bodyCaps) under(prefix string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for k := range c.m {
-		if strings.HasPrefix(k, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// imageCapKey is where the cap of p's model is kept.
-func imageCapKey(p provider.Provider, model string) string {
-	return p.ID + "\x00" + model
 }
 
 // userImageCap looks up the vendor's model name in the user's limits,
@@ -123,27 +36,11 @@ func userImageCap(p provider.Provider, model string) int {
 	return p.MaxImages["*"]
 }
 
-// imageCap is the most images one request to p may carry: the smaller of
-// the user's own MaxImages and the cap a refusal taught that model, 0
-// for neither.
-func (s *Server) imageCap(p provider.Provider, model string) int {
-	if len(p.MaxImages) == 0 && !s.imageCaps.under(p.ID+"\x00") {
-		return 0
-	}
-	own, learned := userImageCap(p, model), s.imageCaps.of(imageCapKey(p, model))
-	if own > 0 && (learned <= 0 || own < learned) {
-		return own
-	}
-	return learned
-}
-
-// withinImageCap is body as it goes to p: its oldest images left out down
-// to the cap p's model takes, when one is known and body is over it.
-func (s *Server) withinImageCap(p provider.Provider, to provider.Protocol, path, model string, body []byte) []byte {
+func withinImageCap(p provider.Provider, to provider.Protocol, path, model string, body []byte) []byte {
 	if countsTokens(path) {
 		return body
 	}
-	n := s.imageCap(p, model)
+	n := userImageCap(p, model)
 	if n <= 0 {
 		return body
 	}
@@ -169,16 +66,16 @@ const imageShownLater = "[This image is omitted here; the same image appears aga
 // ok is false, and body as it came, when leaving every earlier one out
 // doesn't bring it there.
 func withoutImagesOver(to provider.Protocol, body []byte, most int) (out []byte, left int, ok bool) {
-	all := bodyImages(to, body, 0, true, imageOverCap)
+	all := bodyImages(to, body, true, imageOverCap)
 	if len(all) <= most {
 		return body, 0, true
 	}
 	history, gone := map[int]bool{}, map[int]string{}
-	for _, im := range bodyImages(to, body, 0, false, imageOverCap) {
+	for _, im := range bodyImages(to, body, false, imageOverCap) {
 		history[im.at], gone[im.at] = true, im.with
 	}
 	later := map[int]string{}
-	for _, im := range bodyImages(to, body, 0, true, imageShownLater) {
+	for _, im := range bodyImages(to, body, true, imageShownLater) {
 		later[im.at] = im.with
 	}
 	// each image once, by its bytes, at the last place it is shown: an
@@ -240,35 +137,4 @@ func withoutImagesOver(to provider.Protocol, body []byte, most int) (out []byte,
 	}
 	b.Write(body[last:])
 	return b.Bytes(), len(with), true
-}
-
-// refitImageCap is forward's answer to res, a refusal of body for too
-// many images that names the cap (imageCapWords): the cap learned, and
-// the request sent again with its oldest images left out, when that
-// brings it under the cap it was sent at.
-func (q *requestRefit) refitImageCap(ctx context.Context, res *http.Response) (*http.Response, error) {
-	s, p, body := q.s, q.p, q.body
-	if res.StatusCode != http.StatusBadRequest || countsTokens(q.path) {
-		return res, nil
-	}
-	b := peekError(res)
-	n := learnedImageCap(p, b)
-	if n <= 0 {
-		return res, nil
-	}
-	model := modelOf(body)
-	was := s.imageCap(p, model)
-	s.imageCaps.learn(imageCapKey(p, model), n)
-	if n = s.imageCap(p, model); n == was {
-		// sent fitted to it already: the refusal is about the latest
-		// message's own images, and asking again changes nothing
-		return res, nil
-	}
-	if _, left, ok := withoutImagesOver(q.to, body, n); !ok || left == 0 {
-		return res, nil
-	}
-	log.Printf("%s refused a request to %s for its images (HTTP %d: %s); asking again with no more than %d", p.Name, model, res.StatusCode, p.MaskError(provider.APIError(b, "")), n)
-	res.Body.Close()
-	// forwardOnce fits it to the cap just learned
-	return q.send(ctx, body)
 }

@@ -167,12 +167,14 @@ func (l *lanes) signal() {
 	l.mu.Unlock()
 }
 
-// lane is one key's or account's: how many are out, and who waits, first
+// lane is one key's or account's: how many slots are taken, by how many
+// that still wait for their minute (rpm.go), and who waits for one, first
 // first.
 type lane struct {
-	limit int
-	busy  int
-	queue []chan struct{}
+	limit  int
+	busy   int
+	minute int
+	queue  []chan struct{}
 }
 
 func (ln *lane) free(limit int) bool {
@@ -294,7 +296,7 @@ func (l *lanes) takeSlot(ctx context.Context, who string, limit, queue int, wait
 		defer t.Stop()
 		timeout = t.C
 	}
-	err = awaitRoom(ctx, l, ch, timeout, move)
+	err = awaitRoom(ctx, l, ch, timeout, nil, move)
 	if err == nil {
 		return ln, time.Since(queued), nil
 	}
@@ -315,7 +317,7 @@ func (l *lanes) takeSlot(ctx context.Context, who string, limit, queue int, wait
 }
 
 // A slot grant and a minute timer both wait on the same member changes.
-func awaitRoom[T any](ctx context.Context, l *lanes, ch <-chan T, timeout <-chan time.Time, move func() (bool, time.Time)) error {
+func awaitRoom[T any](ctx context.Context, l *lanes, ch <-chan T, timeout <-chan time.Time, earlier <-chan struct{}, move func() (bool, time.Time)) error {
 	for {
 		var freed chan struct{}
 		var again <-chan time.Time
@@ -354,6 +356,11 @@ func awaitRoom[T any](ctx context.Context, l *lanes, ch <-chan T, timeout <-chan
 				t.Stop()
 			}
 			return ctx.Err()
+		case <-earlier:
+			if t != nil {
+				t.Stop()
+			}
+			return errEarlier
 		case <-timeout:
 			if t != nil {
 				t.Stop()
@@ -415,19 +422,23 @@ func restedUntil(c *candidate) (time.Time, bool) {
 
 // waitMate is, for a request waiting in the full lane of cands[i], the
 // first other candidate in routing's order that would take it now, with
-// its slot taken for it (release): another key or account of cands[i]'s
+// its whole seat taken for it (there): another key or account of cands[i]'s
 // provider, or with group any member (as laneMate), not tried yet by this
 // request, not one that gave way (gave), not resting nor signed out, with
 // a slot free and room in its minute, and not held back as a reserve as
 // its provider's accounts stand now (keepAtOnce over them as the rests are now, so a
 // reserve that took a seat while the first rested gives it back once they
-// are back), nor one refused lately that another request is asking whether
-// it is back (back, whose ask it is once given). Those after i come first,
-// then those of planned that probeOne left out for resting, back now. mate
-// is nil when none would; next is then when the soonest of those left out
+// are back). Those after i come first, then the remaining planned
+// candidates. When none qualifies, next is when the first one waiting
 // for a rest or a full minute can be asked again (zero for none).
-// A fallback provider is never one, as with laneMate.
-func (s *Server) waitMate(owned []memberCap, cands []candidate, i int, group bool, gave map[string]bool, planned []candidate, back *backAsker) (mate *candidate, release seatRelease, next time.Time) {
+// A fallback provider is never one, as with laneMate. turns is whether the
+// request takes an account's one turn near its cap, as a chat does.
+func (s *Server) waitMate(owned []memberCap, cands []candidate, i int, group bool, gave map[string]bool, planned []candidate, turns bool) (mate *candidate, there attemptSeat, next time.Time) {
+	again := func(at time.Time) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
 	c := &cands[i]
 	who := c.laneSeat()
 	type route struct{ id, model string }
@@ -449,14 +460,8 @@ func (s *Server) waitMate(owned []memberCap, cands []candidate, i int, group boo
 				continue
 			}
 			seen[key] = true
-			until, resting := restedUntil(m)
-			if !resting {
-				until = s.rpms.opensAt(m.who(), m.p.RPMLimit())
-			}
-			if resting || !until.IsZero() {
-				if next.IsZero() || until.Before(next) {
-					next = until
-				}
+			if until, resting := restedUntil(m); resting {
+				again(until)
 				continue
 			}
 			if signedOut.Out(&m.p) {
@@ -469,25 +474,44 @@ func (s *Server) waitMate(owned []memberCap, cands []candidate, i int, group boo
 				reserves[groupKey] = held
 			}
 			account := m.who()
-			if held[account] || back.asked(m) {
+			if held[account] {
 				continue
 			}
-			need := capsExcept(m.caps, owned)
-			slot, err := s.lanes.takeAvailable(need, account, m.p.LaneLimit())
+			var near, capped bool
+			if turns {
+				near, capped = s.nearMate(m, time.Now())
+			}
+			if capped {
+				continue
+			}
+			var opens time.Time
+			slot, err := s.lanes.takeAvailable(m.caps, owned, account, m.p.LaneLimit(), func() (ok bool) {
+				if !near {
+					there.minute, opens = s.rpms.bookNow(m)
+					return opens.IsZero()
+				}
+				// its usage is read again before it goes, and no other
+				// turn goes there meanwhile: it books its minute then
+				opens = s.rpms.opensAt(account, m.p.RPMLimit())
+				if !opens.IsZero() || s.lanes.turnsLocked(account).out > 0 {
+					return false
+				}
+				there.turn, ok = s.nearCap.tryTake(account, s.lanes.signal)
+				return ok
+			})
 			if err != nil {
+				if !opens.IsZero() {
+					again(opens)
+				}
 				continue
 			}
-			if back.take(m) != nil {
-				// another waiting request was quicker to ask it
-				s.lanes.undo(account, slot, need)
-				continue
-			}
+			there.release = s.lanes.releaser(account, slot, m.caps)
 			chosen := *m
 			chosen.reserve = 0
-			return &chosen, s.lanes.releaser(account, slot, chosen.caps), time.Time{}
+			return &chosen, there, time.Time{}
 		}
 	}
-	return nil, nil, next
+	return nil, attemptSeat{}, next
 }
 
 func reservesNow(m *candidate, cands, planned []candidate) map[string]bool {
@@ -553,6 +577,9 @@ func (s *Server) ready(c *candidate) bool {
 // laneMessage tells the agent why its request was turned away by c's
 // queue: full, or waited out.
 func laneMessage(ctx context.Context, c *candidate, err error, queued int64) string {
+	if e := (*errGroupSpent)(nil); errors.As(err, &e) {
+		return e.Error()
+	}
 	label := c.replyLabel(ctx)
 	if e := (*errRPM)(nil); errors.As(err, &e) {
 		return fmt.Sprintf("%s: %s; try again then", label, e.Error())
@@ -652,12 +679,11 @@ func (l *lanes) turnsLocked(who string) laneTurns {
 	return laneTurns{out: out, back: h.back, read: h.read, ended: h.ended}
 }
 
-// idle waits till no more than own of who's slots are taken (the
-// caller's own), or ctx ends.
-func (l *lanes) idle(ctx context.Context, who string, own int) error {
+// idle waits till no turn is out on who or about to be, or ctx ends.
+func (l *lanes) idle(ctx context.Context, who string) error {
 	for {
 		l.mu.Lock()
-		if l.turnsLocked(who).out <= own {
+		if l.turnsLocked(who).out == 0 {
 			l.mu.Unlock()
 			return nil
 		}
@@ -696,6 +722,18 @@ func (ln *lane) grant() {
 		close(ln.queue[0])
 		ln.queue = ln.queue[1:]
 	}
+}
+
+// awaitsMinute counts one that has who's slot among those waiting, not out,
+// till the func it gives back is called: its minute has yet to come.
+func (l *lanes) awaitsMinute(who string) (done func()) {
+	count := func(n int) {
+		l.mu.Lock()
+		l.m[who].minute += n
+		l.mu.Unlock()
+	}
+	count(1)
+	return func() { count(-1) }
 }
 
 // drop forgets a lane nobody holds or waits on.
@@ -754,7 +792,7 @@ func (s *Server) Lanes() map[string]Lane {
 		if strings.HasPrefix(who, provider.GroupPrefix) {
 			continue
 		}
-		out[who] = Lane{Busy: ln.busy, Waiting: len(ln.queue), Limit: ln.limit}
+		out[who] = Lane{Busy: ln.busy - ln.minute, Waiting: ln.minute + len(ln.queue), Limit: ln.limit}
 	}
 	return out
 }

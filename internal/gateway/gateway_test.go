@@ -12,11 +12,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/testenv"
@@ -34,14 +36,24 @@ type fake struct {
 	// refuse, when set, answers a request it gives a code for with it
 	refuse func(body []byte) (code int, reply string)
 	calls  int
+	sent   string
+}
+
+func (f *fake) checkRefusal(t testing.TB, code int, body string, want int) {
+	t.Helper()
+	if code != want || f.calls != 1 || f.sent == "" || body != f.sent {
+		t.Fatalf("status %d, calls %d, body %q, want the single upstream %d %q", code, f.calls, body, want, f.sent)
+	}
 }
 
 func (f *fake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.got, _ = io.ReadAll(r.Body)
 	f.path, f.head = r.URL.Path, r.Header
 	f.calls++
+	f.sent = f.reply
 	if f.refuse != nil {
 		if code, reply := f.refuse(f.got); code != 0 {
+			f.sent = reply
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(code)
 			io.WriteString(w, reply)
@@ -110,14 +122,7 @@ func noRests() {
 	restingUntil.note = map[string]Rest{}
 	restingUntil.lifted = map[string]time.Time{}
 	restingUntil.renewAsked = nil
-	restingUntil.askedResting = nil
 	restingUntil.Unlock()
-	lacking.Lock()
-	lacking.m = nil
-	lacking.Unlock()
-	codexHolds.Lock()
-	codexHolds.m, codexHolds.over = nil, nil
-	codexHolds.Unlock()
 	limitNotices.Lock()
 	limitNotices.m = map[string]LimitNotice{}
 	limitNotices.Unlock()
@@ -179,7 +184,7 @@ func (f *fallbackFake) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func TestAnthropicClientFallsBackFromChatToResponses(t *testing.T) {
+func TestAnthropicClientKeepsChatRefusal(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	f := &fallbackFake{}
@@ -197,47 +202,19 @@ func TestAnthropicClientFallsBackFromChatToResponses(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		return rec.Code, rec.Body.String()
 	}
-	code, body := call(`{"model":"m1","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`)
-	if code != 200 {
-		t.Fatalf("status %d: %s", code, body)
-	}
-	if f.chatCalls != 1 || f.responseCalls != 1 {
-		t.Fatalf("calls: chat=%d responses=%d", f.chatCalls, f.responseCalls)
-	}
-	var chat, responses map[string]any
-	if json.Unmarshal(f.chatBody, &chat) != nil || json.Unmarshal(f.responsesBody, &responses) != nil {
-		t.Fatalf("bad translated requests: chat=%s responses=%s", f.chatBody, f.responsesBody)
-	}
-	// asked whole on both, as the client asked (wholeAsAsked)
-	if chat["stream"] != false || responses["stream"] != false || responses["model"] != "m1" {
-		t.Errorf("requests: chat=%v responses=%v", chat, responses)
-	}
-	var out struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		Usage aUsage `json:"usage"`
-	}
-	if err := json.Unmarshal([]byte(body), &out); err != nil {
-		t.Fatal(err)
-	}
-	if len(out.Content) != 1 || out.Content[0].Text != "fallback ok" || out.Usage.InputTokens != 4 || out.Usage.OutputTokens != 2 {
-		t.Errorf("reply: %s", body)
-	}
-	code, body = call(`{"model":"m1","max_tokens":100,"messages":[{"role":"user","content":"again"}]}`)
-	if code != 200 {
-		t.Fatalf("second status %d: %s", code, body)
-	}
-	if f.chatCalls != 1 || f.responseCalls != 2 {
-		t.Fatalf("cached calls: chat=%d responses=%d", f.chatCalls, f.responseCalls)
+	for want := 1; want <= 2; want++ {
+		code, body := call(`{"model":"m1","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`)
+		if code != 400 || !strings.Contains(body, "Use v1/responses.") || f.chatCalls != want || f.responseCalls != 0 {
+			t.Fatalf("chat=%d responses=%d status %d: %s", f.chatCalls, f.responseCalls, code, body)
+		}
+		var chat map[string]any
+		if json.Unmarshal(f.chatBody, &chat) != nil || chat["stream"] != false || chat["model"] != "m1" {
+			t.Fatalf("translated request: %s", f.chatBody)
+		}
 	}
 }
 
-// A model its provider serves only on /responses, asked for by a Chat
-// Completions client (Pi through Copilot): the relay is turned away, the
-// request is spoken as Responses instead, and later turns go there at once.
-func TestChatClientFallsBackToResponses(t *testing.T) {
+func TestChatClientKeepsChatRefusal(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	f := &fallbackFake{}
@@ -255,10 +232,10 @@ func TestChatClientFallsBackToResponses(t *testing.T) {
 	}
 	for i, want := range []int{1, 2} {
 		code, body := call(`{"model":"m1","messages":[{"role":"user","content":"hello"}]}`)
-		if code != 200 || !strings.Contains(body, "fallback ok") {
+		if code != 400 || !strings.Contains(body, "Use v1/responses.") {
 			t.Fatalf("call %d: status %d: %s", i, code, body)
 		}
-		if f.chatCalls != 1 || f.responseCalls != want {
+		if f.chatCalls != want || f.responseCalls != 0 {
 			t.Fatalf("call %d: chat=%d responses=%d", i, f.chatCalls, f.responseCalls)
 		}
 	}
@@ -277,11 +254,7 @@ var (
 	agentRouterEscaped = `{"error":{"message":` + strconv.QuoteToASCII(agentRouterSaid) + `,"type":"invalid_request_error"}}`
 )
 
-// #3766 (char1eslu): AgentRouter turns its Responses-only models away on
-// /v1/chat/completions in Chinese, which wrongEndpoint didn't read, so a
-// provider with both URLs answered a Chat or a Messages client 400 though
-// /v1/responses serves the model. Both now get its reply from there.
-func TestChineseRefusalFallsBackToResponses(t *testing.T) {
+func TestKeepChineseEndpointRefusal(t *testing.T) {
 	for _, c := range []struct{ name, path, body, refusal string }{
 		{"chat", "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hello"}]}`, agentRouterRefusal},
 		{"messages", "/v1/messages", `{"model":"m1","max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`, agentRouterRefusal},
@@ -300,19 +273,17 @@ func TestChineseRefusalFallsBackToResponses(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", c.path, strings.NewReader(c.body)))
-			if rec.Code != 200 || !strings.Contains(rec.Body.String(), "fallback ok") {
+			if rec.Code != 400 || topGet(rec.Body.Bytes(), "error").Get("message").String() != agentRouterSaid {
 				t.Fatalf("status %d: %s", rec.Code, rec.Body)
 			}
-			if f.chatCalls != 1 || f.responseCalls != 1 {
+			if f.chatCalls != 1 || f.responseCalls != 0 {
 				t.Fatalf("calls: chat=%d responses=%d", f.chatCalls, f.responseCalls)
 			}
 		})
 	}
 }
 
-// The other way round: a model served only on /chat/completions (Copilot's
-// Claude models), asked for by a Responses client (Codex).
-func TestResponsesClientFallsBackToChat(t *testing.T) {
+func TestResponsesClientKeepsEndpointRefusal(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	var chatCalls, responseCalls int
@@ -343,19 +314,16 @@ func TestResponsesClientFallsBackToChat(t *testing.T) {
 	for i, want := range []int{1, 2} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/responses", strings.NewReader(`{"model":"claude-x","input":"hi","stream":true}`)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "chat ok") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "unsupported_api_for_model") {
 			t.Fatalf("call %d: status %d: %s", i, rec.Code, rec.Body.String())
 		}
-		if responseCalls != 1 || chatCalls != want {
+		if responseCalls != want || chatCalls != 0 {
 			t.Fatalf("call %d: responses=%d chat=%d", i, responseCalls, chatCalls)
 		}
 	}
 }
 
-// OpenCode Go serves its Grok models on /responses only, and says so on
-// /messages and /chat/completions alike: Claude Code's request goes on
-// past both, and the next is sent straight to /responses.
-func TestAnthropicClientFallsBackPastOpenCodeFormats(t *testing.T) {
+func TestAnthropicClientKeepsOpenCodeRefusal(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	calls := map[string]int{}
@@ -387,21 +355,16 @@ func TestAnthropicClientFallsBackPastOpenCodeFormats(t *testing.T) {
 	for i, want := range []int{1, 2} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"grok-x","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}`)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "grok ok") {
+		if rec.Code != 400 || !strings.Contains(rec.Body.String(), "not supported for format anthropic") {
 			t.Fatalf("call %d: status %d: %s", i, rec.Code, rec.Body.String())
 		}
-		if calls["/v1/messages"] != 1 || calls["/v1/chat/completions"] != 1 || calls["/v1/responses"] != want {
+		if len(calls) != 1 || calls["/v1/messages"] != want {
 			t.Fatalf("call %d: %v", i, calls)
 		}
 	}
 }
 
-// Copilot's /v1/messages turns away a model it serves on chat completions
-// alone (GPT-4o, GPT-4.1) in plain text, "no model endpoints available
-// given user constraints": Claude Code's request goes on to chat
-// completions, where it is answered, not back to the user as a refusal of
-// their plan (#754).
-func TestAnthropicClientFallsBackPastCopilotNoEndpoints(t *testing.T) {
+func TestAnthropicClientKeepsCopilotRefusal(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	calls := map[string]int{}
@@ -432,10 +395,10 @@ func TestAnthropicClientFallsBackPastCopilotNoEndpoints(t *testing.T) {
 	for i, want := range []int{1, 2} {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(`{"model":"gpt-4o","max_tokens":5,"messages":[{"role":"user","content":"."}]}`)))
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "chat ok") {
+		if rec.Code != 400 || rec.Body.String() != "no model endpoints available given user constraints\n" {
 			t.Fatalf("call %d: status %d: %s", i, rec.Code, rec.Body.String())
 		}
-		if calls["/v1/messages"] != 1 || calls["/v1/chat/completions"] != want {
+		if len(calls) != 1 || calls["/v1/messages"] != want {
 			t.Fatalf("call %d: %v", i, calls)
 		}
 	}
@@ -478,7 +441,7 @@ func TestWrongEndpoint(t *testing.T) {
 		{500, `use v1/responses`, false},
 		{200, `use v1/responses`, false},
 	} {
-		if got := wrongEndpoint(tc.status, []byte(tc.body)); got != tc.want {
+		if got := catalog.WrongEndpoint(tc.status, []byte(tc.body)); got != tc.want {
 			t.Errorf("wrongEndpoint(%d, %q) = %v, want %v", tc.status, tc.body, got, tc.want)
 		}
 	}
@@ -724,9 +687,6 @@ func TestAnthropicPassthroughTurnsThinkingOffUnlessAsked(t *testing.T) {
 	}
 }
 
-// GLM-5.3 always thinks and refuses thinking turned off (Z.ai's 1210):
-// the request magpie turned it off for is asked again with it left to the
-// model, once
 func TestAnthropicPassthroughModelThatAlwaysThinks(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: `{"id":"msg","type":"message","content":[]}`}
 	f.refuse = func(b []byte) (int, string) {
@@ -737,7 +697,8 @@ func TestAnthropicPassthroughModelThatAlwaysThinks(t *testing.T) {
 	}
 	setup(t, provider.Anthropic, f)
 	code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"title?"}]}`)
-	if code != 200 || f.calls != 2 || bytes.Contains(f.got, []byte("thinking")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
+	f.checkRefusal(t, code, body, 400)
+	if !bytes.Contains(f.got, []byte("disabled")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
 		t.Fatalf("%d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 	}
 	// another 400 is the agent's to see, not asked again
@@ -748,10 +709,6 @@ func TestAnthropicPassthroughModelThatAlwaysThinks(t *testing.T) {
 	}
 }
 
-// DashScope's glm-5.3 cannot think with it off either, in its own words
-// ("The value of the enable_thinking parameter is restricted to True."):
-// the request magpie turned it off for is asked again with it left to the
-// model, once
 func TestAnthropicPassthroughDashScopeThinkingRestricted(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: `{"id":"msg","type":"message","content":[]}`}
 	f.refuse = func(b []byte) (int, string) {
@@ -762,7 +719,8 @@ func TestAnthropicPassthroughDashScopeThinkingRestricted(t *testing.T) {
 	}
 	setup(t, provider.Anthropic, f)
 	code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"title?"}]}`)
-	if code != 200 || f.calls != 2 || bytes.Contains(f.got, []byte("thinking")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
+	f.checkRefusal(t, code, body, 400)
+	if !bytes.Contains(f.got, []byte("disabled")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
 		t.Fatalf("%d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 	}
 	// another 400 is the agent's to see, not asked again
@@ -773,9 +731,6 @@ func TestAnthropicPassthroughDashScopeThinkingRestricted(t *testing.T) {
 	}
 }
 
-// #699: ZCode's GLM-5.3-Flash refuses thinking turned off in Chinese
-// ("该模型始终支持思考，不可关闭"), which Pi's off sent and the agent got as
-// a 400: asked again with thinking left to the model, once
 func TestAnthropicPassthroughAlwaysThinksInChinese(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: `{"id":"msg","type":"message","content":[]}`}
 	f.refuse = func(b []byte) (int, string) {
@@ -786,17 +741,12 @@ func TestAnthropicPassthroughAlwaysThinksInChinese(t *testing.T) {
 	}
 	setup(t, provider.Anthropic, f)
 	code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"title?"}],"thinking":{"type":"disabled"}}`)
-	if code != 200 || f.calls != 2 || bytes.Contains(f.got, []byte("thinking")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
+	f.checkRefusal(t, code, body, 400)
+	if !bytes.Contains(f.got, []byte("disabled")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
 		t.Fatalf("%d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 	}
 }
 
-// #1141: MiniMax and Volcengine Ark refuse thinking turned off in their
-// own words, the reporters' literal messages. The request magpie turned it
-// off for (Claude Desktop's model_validation probe, its health probe and
-// titles send none) is asked again with thinking left to the model, once;
-// thinking the caller asked for goes as it came, and another 400 on the
-// same request, or a near wording, is the caller's to see.
 func TestAnthropicPassthroughMiniMaxArkThinkingOffRefused(t *testing.T) {
 	for _, c := range []struct{ vendor, refusal string }{
 		{"MiniMax", `{"type":"error","error":{"type":"invalid_request_error","message":"invalid params, model \"MiniMax-M3.1-Flash-Preview\" requires adaptive thinking; thinking.type=\"disabled\" (including reasoning.effort=none) is not allowed (2013)"}}`},
@@ -812,7 +762,8 @@ func TestAnthropicPassthroughMiniMaxArkThinkingOffRefused(t *testing.T) {
 			}
 			setup(t, provider.Anthropic, f)
 			code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}`)
-			if code != 200 || f.calls != 2 || bytes.Contains(f.got, []byte("thinking")) || !bytes.Contains(f.got, []byte(`"Hi"`)) {
+			f.checkRefusal(t, code, body, 400)
+			if !bytes.Contains(f.got, []byte("disabled")) || !bytes.Contains(f.got, []byte(`"Hi"`)) {
 				t.Fatalf("omitted: %d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 			}
 			f.calls = 0
@@ -833,12 +784,6 @@ func TestAnthropicPassthroughMiniMaxArkThinkingOffRefused(t *testing.T) {
 	}
 }
 
-// #3739: Kimi Code (China)'s K3.1 models refuse thinking turned off in
-// their own words, the reporter's literal message. The request magpie
-// turned it off for (ZCode sends none; it asks for a level as
-// output_config.effort) is asked again with thinking left to the model,
-// once; thinking the caller asked for goes as it came, and another 400 on
-// the same request, or a near wording, is the caller's to see.
 func TestAnthropicPassthroughKimiThinkingOffRefused(t *testing.T) {
 	const refusal = `{"type":"error","error":{"type":"invalid_request_error","message":"Kimi Code (China): K3.1 Pro does not support disabled thinking mode. Please enable thinking and try again, or choose another model."}}`
 	f := &fake{t: t, ctype: "application/json", reply: `{"id":"msg","type":"message","content":[]}`}
@@ -850,7 +795,8 @@ func TestAnthropicPassthroughKimiThinkingOffRefused(t *testing.T) {
 	}
 	setup(t, provider.Anthropic, f)
 	code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","text":"Hi","cache_control":{"type":"ephemeral"}}]}]}`)
-	if code != 200 || f.calls != 2 || bytes.Contains(f.got, []byte("thinking")) || !bytes.Contains(f.got, []byte(`"Hi"`)) {
+	f.checkRefusal(t, code, body, 400)
+	if !bytes.Contains(f.got, []byte("disabled")) || !bytes.Contains(f.got, []byte(`"Hi"`)) {
 		t.Fatalf("omitted: %d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 	}
 	f.calls = 0
@@ -869,8 +815,6 @@ func TestAnthropicPassthroughKimiThinkingOffRefused(t *testing.T) {
 	}
 }
 
-// The same refusal, escaped as \uXXXX the way a relay whose encoder
-// escapes what isn't ASCII sends it (#1669): asked again all the same.
 func TestAnthropicPassthroughAlwaysThinksInEscapedChinese(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: `{"id":"msg","type":"message","content":[]}`}
 	f.refuse = func(b []byte) (int, string) {
@@ -881,37 +825,30 @@ func TestAnthropicPassthroughAlwaysThinksInEscapedChinese(t *testing.T) {
 	}
 	setup(t, provider.Anthropic, f)
 	code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"title?"}],"thinking":{"type":"disabled"}}`)
-	if code != 200 || f.calls != 2 || bytes.Contains(f.got, []byte("thinking")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
+	f.checkRefusal(t, code, body, 400)
+	if !bytes.Contains(f.got, []byte("disabled")) || !bytes.Contains(f.got, []byte(`"title?"`)) {
 		t.Fatalf("%d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 	}
 }
 
-func TestOpenRouterMandatoryReasoningRetries(t *testing.T) {
+func TestOpenRouterMandatoryReasoningRefusal(t *testing.T) {
 	const refusal = `{"error":{"message":"OpenRouter: Reasoning is mandatory for this endpoint and cannot be disabled.","type":"invalid_request_error"},"type":"error"}`
 	for _, tc := range []struct {
 		name  string
 		proto provider.Protocol
 		path  string
 		body  string
-		calls int
 	}{
-		{"chat effort none", provider.Chat, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"}`, 2},
-		{"chat enabled false", provider.Chat, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hi"}],"reasoning":{"enabled":false,"summary":"auto"}}`, 2},
-		{"chat reasoning effort none", provider.Chat, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"none"}}`, 2},
-		{"anthropic explicit disabled", provider.Anthropic, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}`, 2},
-		{"anthropic omitted", provider.Anthropic, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}`, 2},
+		{"chat effort none", provider.Chat, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"}`},
+		{"chat enabled false", provider.Chat, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hi"}],"reasoning":{"enabled":false,"summary":"auto"}}`},
+		{"chat reasoning effort none", provider.Chat, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"hi"}],"reasoning":{"effort":"none"}}`},
+		{"anthropic explicit disabled", provider.Anthropic, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}`},
+		{"anthropic omitted", provider.Anthropic, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fake{t: t, ctype: "application/json", reply: `{"id":"ok","choices":[],"content":[]}`}
 			f.refuse = func(b []byte) (int, string) {
-				var q map[string]json.RawMessage
-				if json.Unmarshal(b, &q) != nil {
-					t.Fatalf("invalid upstream body: %s", b)
-				}
-				if tc.proto == provider.Chat && hasReasoningDisabled(b) || tc.proto == provider.Anthropic && bytes.Contains(q["thinking"], []byte(`"disabled"`)) {
-					return 400, refusal
-				}
-				return 0, ""
+				return 400, refusal
 			}
 			setup(t, tc.proto, f)
 			p, err := provider.Find("fake")
@@ -923,22 +860,20 @@ func TestOpenRouterMandatoryReasoningRetries(t *testing.T) {
 				t.Fatal(err)
 			}
 			code, body := post(t, tc.path, tc.body)
-			if code != 200 || f.calls != tc.calls {
-				t.Fatalf("%d %s after %d calls, last sent %s", code, body, f.calls, f.got)
-			}
-			if tc.proto == provider.Chat && hasReasoningDisabled(f.got) || tc.proto == provider.Anthropic && bytes.Contains(f.got, []byte(`"disabled"`)) {
-				t.Fatalf("retry still disables reasoning: %s", f.got)
-			}
-			if tc.name == "chat enabled false" && !bytes.Contains(f.got, []byte(`"summary":"auto"`)) {
-				t.Fatalf("retry dropped unrelated reasoning setting: %s", f.got)
+			f.checkRefusal(t, code, body, 400)
+			if tc.proto == provider.Chat {
+				for _, k := range []string{"reasoning_effort", "reasoning"} {
+					if got, want := gjson.GetBytes(f.got, k).Value(), gjson.Get(tc.body, k).Value(); !reflect.DeepEqual(got, want) {
+						t.Fatalf("changed %s: %s", k, f.got)
+					}
+				}
+			} else if gjson.GetBytes(f.got, "thinking.type").Str != "disabled" {
+				t.Fatalf("changed thinking: %s", f.got)
 			}
 		})
 	}
 }
 
-// Qoder asks "none" for its permission checks, which Command Code turns
-// away with the levels it takes: asked again at the lowest, and at the
-// lowest from then on
 func TestPassthroughEffortNoneRefused(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", reply: `{"id":"c1","choices":[]}`}
 	f.refuse = func(b []byte) (int, string) {
@@ -949,17 +884,16 @@ func TestPassthroughEffortNoneRefused(t *testing.T) {
 	}
 	setup(t, provider.Chat, f)
 	srv := New()
-	for turn, calls := range []int{2, 1} {
+	for turn := range 2 {
 		f.calls = 0
 		code, body := postTo(t, srv, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"ok?"}],"reasoning_effort":"none"}`)
-		if code != 200 || f.calls != calls || !bytes.Contains(f.got, []byte(`"reasoning_effort":"low"`)) || !bytes.Contains(f.got, []byte(`"ok?"`)) {
+		f.checkRefusal(t, code, body, 400)
+		if !bytes.Contains(f.got, []byte(`"reasoning_effort":"none"`)) || !bytes.Contains(f.got, []byte(`"ok?"`)) {
 			t.Fatalf("turn %d: %d %s after %d calls, last sent %s", turn+1, code, body, f.calls, f.got)
 		}
 	}
-	// the levels named mark reasoning off as a whole: minimal, never
-	// refused itself, goes at low too
 	f.calls = 0
-	if code, body := postTo(t, srv, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"ok?"}],"reasoning_effort":"minimal"}`); code != 200 || f.calls != 1 || !bytes.Contains(f.got, []byte(`"reasoning_effort":"low"`)) {
+	if code, body := postTo(t, srv, "/v1/chat/completions", `{"model":"m1","messages":[{"role":"user","content":"ok?"}],"reasoning_effort":"minimal"}`); code != 200 || f.calls != 1 || !bytes.Contains(f.got, []byte(`"reasoning_effort":"minimal"`)) {
 		t.Fatalf("minimal: %d %s after %d calls, last sent %s", code, body, f.calls, f.got)
 	}
 	// another 400 is the agent's to see
@@ -970,10 +904,6 @@ func TestPassthroughEffortNoneRefused(t *testing.T) {
 	}
 }
 
-// minimal refused with none among the levels taken, as OpenAI does for
-// gpt-5.1: minimal goes at low from then on, and none still goes as sent.
-// The error is OpenAI's wording as published for gpt-5.1, reconstructed,
-// not captured.
 func TestPassthroughMinimalRefusedNoneTaken(t *testing.T) {
 	for _, c := range []struct {
 		proto      provider.Protocol
@@ -991,33 +921,18 @@ func TestPassthroughMinimalRefusedNoneTaken(t *testing.T) {
 		}
 		setup(t, c.proto, f)
 		srv := New()
-		for i, turn := range []struct {
-			effort, sent string
-			calls        int
-		}{{"minimal", "low", 2}, {"minimal", "low", 1}, {"none", "none", 1}} {
+		for i, effort := range []string{"minimal", "minimal", "none"} {
 			f.calls = 0
-			code, body := postTo(t, srv, c.path, fmt.Sprintf(c.body, turn.effort))
-			if code != 200 || f.calls != turn.calls || bodyEffort(c.proto, f.got) != turn.sent {
-				t.Fatalf("%s turn %d at %s: %d %s after %d calls, last sent %s", c.proto, i+1, turn.effort, code, body, f.calls, f.got)
-			}
-		}
-	}
-}
+			code, body := postTo(t, srv, c.path, fmt.Sprintf(c.body, effort))
 
-// the other level of reasoning off counts as taken only where an error
-// lists it quoted, in JSON's escaped quotes too, not as a word in a sentence
-func TestOtherOffNamed(t *testing.T) {
-	for _, c := range []struct {
-		effort, body string
-		want         bool
-	}{
-		{"minimal", `{"error":{"message":"Unsupported value: 'minimal' is not supported with the 'gpt-5.1' model. Supported values are: 'none', 'low', 'medium', and 'high'."}}`, true},
-		{"none", `{"error":{"message":"Invalid option: expected one of \"minimal\"|\"low\"|\"high\""}}`, true},
-		{"minimal", `{"error":{"message":"Invalid option: expected one of \"none\"|\"low\"|\"high\""}}`, true},
-		{"minimal", `{"error":{"message":"Invalid option: expected one of \"low\"|\"medium\"|\"high\". None of these is minimal."}}`, false},
-	} {
-		if got := otherOffNamed[c.effort].MatchString(c.body); got != c.want {
-			t.Errorf("otherOffNamed[%s] on %s = %v", c.effort, c.body, got)
+			if effort == "minimal" {
+				f.checkRefusal(t, code, body, 400)
+			} else if code != 200 || f.calls != 1 {
+				t.Fatalf("none: %d %s (%d)", code, body, f.calls)
+			}
+			if bodyEffort(c.proto, f.got) != effort {
+				t.Fatalf("%s turn %d at %s: %d %s after %d calls, last sent %s", c.proto, i+1, effort, code, body, f.calls, f.got)
+			}
 		}
 	}
 }
@@ -1044,7 +959,7 @@ func TestErrorsAndUnknownModel(t *testing.T) {
 	f := &fake{t: t, ctype: "application/json", code: 402, reply: `{"error":{"message":"Insufficient Balance","type":"x"}}`}
 	setup(t, provider.Chat, f)
 	code, body := post(t, "/v1/messages", `{"model":"m1","max_tokens":5,"messages":[{"role":"user","content":"hi"}]}`)
-	if code != 402 || !strings.Contains(body, `"type":"error"`) || !strings.Contains(body, "Fake: Insufficient Balance") {
+	if code != 402 || f.calls != 1 || topGet([]byte(body), "type").String() != "error" || topGet([]byte(body), "error").Get("message").String() != "Insufficient Balance" || topGet([]byte(body), "error").Get("type").String() != "x" {
 		t.Errorf("%d %s", code, body)
 	}
 	code, body = post(t, "/v1/chat/completions", `{"model":"nope","messages":[]}`)
@@ -1062,13 +977,14 @@ func TestModelsList(t *testing.T) {
 	}
 }
 
-// a group's context reaches /v1/models, for clients that read the window
-// there
 func TestModelsListContext(t *testing.T) {
-	setup(t, provider.Chat, &fake{t: t})
-	if err := provider.SaveGroup(provider.Group{ID: "big", Name: "Big", Members: []string{"fake/m1"}, Context: 1000000}); err != nil {
-		t.Fatal(err)
+	fresh(t)
+	for id, window := range map[string]int{"a": 1000000, "b": 1200000} {
+		if err := provider.Save(provider.Provider{ID: id, Name: id, Key: "k", Chat: "http://127.0.0.1:1/v1", Models: []string{"m1"}, Contexts: map[string]int{"m1": window}}); err != nil {
+			t.Fatal(err)
+		}
 	}
+	orderedTestGroup(t, "m1", "a/m1", "b/m1")
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
 	var out struct {
@@ -1076,20 +992,17 @@ func TestModelsListContext(t *testing.T) {
 	}
 	json.Unmarshal(rec.Body.Bytes(), &out)
 	for _, m := range out.Data {
-		if m["id"] == "group/big" {
+		if m["id"] == "auto/m1" {
 			if m["context_window"] != float64(1000000) || m["context_length"] != float64(1000000) {
 				t.Fatalf("%v", m)
 			}
 			return
 		}
 	}
-	t.Fatalf("no group/big: %s", rec.Body.String())
+	t.Fatalf("no auto/m1: %s", rec.Body.String())
 }
 
-// One longest context for every model (WJaunita45604 on X): /v1/models
-// says no window above it for a model the user set none for, and a model's
-// own value stays.
-func TestModelsListContextCap(t *testing.T) {
+func TestModelsListKeepsCatalogAndModelWindows(t *testing.T) {
 	setup(t, provider.Chat, &fake{t: t})
 	p, err := provider.Find("fake")
 	if err != nil {
@@ -1129,22 +1042,8 @@ func TestModelsListContextCap(t *testing.T) {
 		}
 		return got
 	}
-	if got := windows(); got["fake/m1"] != 1000000 || got["fake/m2"] != 900000 {
-		t.Fatalf("before the cap: %v", got)
-	}
-	if err := provider.SetContextCap(200000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { provider.SetContextCap(0) })
-	if got := windows(); got["fake/m1"] != 200000 || got["fake/m2"] != 900000 {
-		t.Fatalf("under a 200K cap: %v, want m1 200000 and m2's own 900000", got)
-	}
-	if err := provider.SetContextCapAll(true); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { provider.SetContextCapAll(false) })
-	if got := windows(); got["fake/m1"] != 200000 || got["fake/m2"] != 200000 {
-		t.Fatalf("under a 200K cap on every model: %v, want both 200000", got)
+	if got := windows(); got["fake/m1"] != 1_000_000 || got["fake/m2"] != 900_000 {
+		t.Fatalf("model list windows: %v", got)
 	}
 }
 
@@ -1170,6 +1069,8 @@ func TestModelsListReasoning(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	orderedTestGroup(t, "sol", "a/sol", "b/sol")
+	orderedTestGroup(t, "mixed", "a/mixed", "b/mixed")
 	rec := httptest.NewRecorder()
 	New().Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
 	if rec.Code != http.StatusOK {
@@ -1190,15 +1091,8 @@ func TestModelsListReasoning(t *testing.T) {
 	}
 	want := map[string]string{
 		"a/sol": "low,medium,high,max", "b/sol": "medium,high", "auto/sol": "medium,high",
-		"a/mixed": "low,high", "b/mixed": "", "auto/mixed": "low,high", "a/plain": "",
+		"a/mixed": "low,high", "b/mixed": "", "auto/mixed": "", "a/plain": "",
 	}
-	// a group reasons when any member does: b/mixed has no levels and a
-	// list that says nothing of reasoning, but a/mixed does, so the group
-	// is told to reason (#756's rule for images, applied to reasoning),
-	// at a/mixed's levels: b/mixed is sent no reasoning ask (quiet.go), so
-	// it doesn't take them away (#2127: Codex showed no effort control for
-	// a group with none, and ran it at medium)
-	reasoning := map[string]bool{"auto/mixed": true}
 	for _, m := range response.Data {
 		expected, ok := want[m.ID]
 		if !ok {
@@ -1209,7 +1103,7 @@ func TestModelsListReasoning(t *testing.T) {
 		for _, level := range m.Levels {
 			levels = append(levels, level.Effort)
 		}
-		if m.Reasoning == nil || *m.Reasoning != (expected != "" || reasoning[m.ID]) || strings.Join(levels, ",") != expected {
+		if m.Reasoning == nil || *m.Reasoning != (expected != "") || strings.Join(levels, ",") != expected {
 			t.Errorf("%s: reasoning %v, levels %v; want %q", m.ID, m.Reasoning, levels, expected)
 		}
 		// the same levels as plain names, in the same order, for clients
@@ -1536,10 +1430,9 @@ func TestOpenCodeGetsConversationSession(t *testing.T) {
 }
 
 // A translation goes to Chat Completions first, but an OpenAI model on
-// OpenAI's or Copilot's API goes to Responses first; either falls back.
+// OpenAI's or Copilot's API goes to Responses first.
 func TestUsableOrder(t *testing.T) {
 	fresh(t) // not this machine's cached model lists, which say where each model is served
-	s := New()
 	openai := provider.Provider{ID: "openai", Chat: "https://api.openai.com/v1", Responses: "https://api.openai.com/v1"}
 	copilot := provider.Provider{ID: "copilot", Chat: "https://api.githubcopilot.com", Responses: "https://api.githubcopilot.com"}
 	other := provider.Provider{ID: "groq", Chat: "https://api.groq.com/openai/v1", Responses: "https://api.groq.com/openai/v1"}
@@ -1555,17 +1448,14 @@ func TestUsableOrder(t *testing.T) {
 		{other, "openai/gpt-oss-120b", "chat responses"},
 	} {
 		var got []string
-		for _, p := range s.usable(tc.p, tc.model) {
+		for _, p := range modelProtocols(tc.p, tc.model) {
 			got = append(got, string(p))
 		}
 		if strings.Join(got, " ") != tc.want {
 			t.Errorf("usable(%s, %s) = %v, want %s", tc.p.ID, tc.model, got, tc.want)
 		}
 	}
-	s.markUnfit("copilot", "gpt-6-sol", provider.Responses)
-	if got := s.usable(copilot, "gpt-6-sol"); len(got) != 1 || got[0] != provider.Chat {
-		t.Errorf("after /responses turned it away: %v", got)
-	}
+
 }
 
 // A provider whose model list says which APIs each model is served on
@@ -1762,9 +1652,13 @@ func TestRequestValidationPreservesPayload(t *testing.T) {
 	if code != 200 || f.calls != 1 || modelOf(f.got) != "vendor/new-model" || !strings.Contains(string(f.got), "9007199254740993") {
 		t.Fatalf("%d %s; upstream %s, calls %d", code, body, f.got, f.calls)
 	}
-	// Valid unknown models can still use the existing local token estimate.
 	code, body = post(t, "/v1/messages/count_tokens", `{"model":"unknown","messages":[{"role":"user","content":"hello"}]}`)
-	if code != 200 || !strings.Contains(body, `"input_tokens"`) || f.calls != 1 {
-		t.Fatalf("token estimate: %d %s, calls %d", code, body, f.calls)
+	if code != 404 || !strings.Contains(body, "knows no model") || strings.Contains(body, `"input_tokens"`) || f.calls != 1 {
+		t.Fatalf("unknown model: %d %s, calls %d", code, body, f.calls)
 	}
+}
+
+func (s *Server) resting(id string) bool {
+	_, ok := restOf(id)
+	return ok
 }

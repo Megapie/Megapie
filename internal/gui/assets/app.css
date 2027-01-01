@@ -2936,16 +2936,6 @@ body.window #view-providers .pv-sel { top: calc(var(--head-h, 0px) + var(--find-
 @media (hover: hover) and (pointer: fine) { .acct-fold-btn:hover { color: var(--fg); } .acct-fold-btn:hover::after { background: var(--fg-2); } }
 .acct-fold-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 @media (prefers-reduced-motion: reduce) { .acct-fold-btn, .acct-fold-btn::after { transition: none; } }
-/* the per-account proxies' head: the fold, then Select at its end; while
-   selecting, a bar with Select all and Done over one line for the ticked,
-   and a tick before each account's name */
-.acct-proxy-head { display: flex; align-items: center; gap: 8px; min-height: 22px; }
-.acct-proxy-head > .acct-proxy-start { margin-left: auto; }
-.acct-proxy-bulk { display: grid; gap: 6px; padding-bottom: 8px; border-bottom: 1px solid var(--line-2); }
-.acct-proxy-bulk-top { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-2); }
-.acct-proxy-bulk-top > .grow { flex: 1; }
-.acct-proxy-apply { flex: none; }
-.acct-proxy-tick { margin: 0 6px 0 0; vertical-align: -2px; accent-color: var(--fg); }
 .editor .accts .agy-on { display: flex; align-items: flex-start; gap: 7px; padding: 8px 11px; font-size: 12px; line-height: 18px; border-top: 1px solid var(--line-2); overflow-wrap: anywhere; }
 .editor .accts .agy-on::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--amber); margin-top: 6px; }
 .editor .accts .switch-only, .editor .accts .restart-app, .editor .accts .codex-continue, .editor .accts .pool-ends { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 34px; padding: 6px 11px; font-size: 12px; border-top: 1px solid var(--line-2); }
@@ -3509,12 +3499,8 @@ body:not(.web) #gatewayKeys .acc .rename { flex-shrink: .0001; max-width: max(30
 .signing.choose > .text { margin: 0; max-width: 100%; white-space: normal; height: auto; min-height: 26px; line-height: 1.3; }
 .signing .acts { display: flex; flex-wrap: wrap; gap: 2px; margin: 2px 0 0 -4px; min-width: 0; }
 .signing .acts .link { color: var(--fg-2); }
-/* Download Claude Code automatically, under Claude's sign-in proxy */
 .signing .claude-dl label.tick { display: flex; align-items: center; gap: 6px; margin-top: 4px; color: var(--fg-2); font-size: 11.5px; cursor: pointer; }
 .signing .claude-dl label.tick input { margin: 0; }
-/* the proxy the sign-in goes through (#1663): a long address ends in an
-   ellipsis inside the sheet */
-.signing .acts .via { max-width: 100%; min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
 .signing .devcode { display: flex; align-items: center; gap: 6px; margin: 6px 0 2px; }
 .signing .devcode code { font: var(--code-style, normal) calc(600 + var(--code-shift, 0)) 17px/1.2 var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); letter-spacing: .12em; padding: 4px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); user-select: all; }
 /* the sign-in link, one line, selected whole with a click */
@@ -3769,65 +3755,14 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 .editor .ehead .note { font-size: 12px; color: var(--muted); }
 .editor label { font-size: 12px; color: var(--fg-2); text-align: right; }
 .editor .hint { font-size: 11px; color: var(--fg-2); margin-top: 4px; }
-/* a provider's own proxy (#237): the address beside the options, and no
-   room at all while Custom isn't picked (an empty strip under the options
-   looked broken, the owner, 11-12) */
-.editor .proxy-row { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.editor .proxy-row .proxy-mode { flex: none; }
-.editor .proxy-row input.proxy-url { flex: 1 1 auto; width: auto; min-width: 0; }
-.editor .proxy-row input.proxy-url.off { display: none; }
-.editor .proxy-row .gone { display: none; }
-.editor .proxy-row .proxy-saved { flex: 1 1 auto; min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; text-align: left; }
-/* the address or saved proxy and their Test: none for Global proxy or Direct */
-.editor .proxy-row .proxy-at { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
-.editor .proxy-row .proxy-at:has(> input.proxy-url.off + .proxy-saved[hidden]) { display: none; }
-.editor .proxy-row .proxy-test { flex: none; }
-.editor .proxy-pick .hint.err { color: var(--red); }
-.editor .acct-proxy .proxy-out { font-size: 12px; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
-.editor .acct-proxy .proxy-out[hidden] { display: none; }
-.editor .acct-proxy .proxy-out.err { color: var(--red); }
-.saved-proxy .sub { overflow-wrap: anywhere; }
-.proxy-form { flex-wrap: wrap; }
-.proxy-form .proxy-controls { justify-content: flex-end; flex: 1 1 100%; }
-.proxy-form .proxy-credential { flex: 1 1 10rem; min-width: 0; }
-.proxy-form .sub.err { flex: 1 1 100%; }
-/* an SSH server's form: Proxy | SSH over its fields, and its key and host
-   key folded under Advanced */
-.proxy-form { gap: 8px; }
-.proxy-form .proxy-kind { flex: none; }
-.proxy-form .proxy-advanced { flex: 1 1 100%; min-width: 0; }
-.proxy-advanced .inner { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
-.proxy-advanced textarea.proxy-key { width: 100%; max-width: 100%; box-sizing: border-box; min-height: 64px; padding: 6px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: inherit; font: var(--code-style, normal) var(--code-weight, 400) 11.5px/1.45 var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); resize: vertical; outline: none; }
-.proxy-advanced textarea.proxy-key:focus { border-color: var(--accent); }
-.proxy-hostkey { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.proxy-hostkey .sub { min-width: 0; overflow-wrap: anywhere; font: var(--code-style, normal) var(--code-weight, 400) 11.5px/1.45 var(--code-font, var(--code)); font-stretch: var(--code-stretch, 100%); }
-/* a failover group's form: its proxies in the order they are tried, each
-   taken by its grip (drawn with the pointer on it) */
-.proxy-form .proxy-members { flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; }
-.proxy-member { display: flex; align-items: center; gap: 10px; min-height: 32px; padding: 0 4px 0 10px; border-radius: 8px; cursor: var(--grab); user-select: none; -webkit-user-select: none; }
-.proxy-member .grip { flex: none; width: 6px; height: 11px; margin-right: -4px; background: radial-gradient(circle, var(--muted) .9px, transparent 1.2px) 0 0 / 3px 3.75px; opacity: 0; transition: opacity .15s ease; }
-.proxy-member:is(:hover, .dragging, :focus-visible) .grip { opacity: 1; }
-@media (hover: none) { .proxy-member .grip { opacity: 1; } }
-.proxy-member .ix { flex: none; min-width: 16px; font-size: 11.5px; color: var(--faint); font-variant-numeric: tabular-nums; text-align: right; }
-.proxy-member .n { flex: 1 1 auto; min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
-.proxy-members.sorting .proxy-member { transition: transform .22s cubic-bezier(.23, 1, .32, 1); cursor: var(--grabbing); }
-.proxy-members .proxy-member.dragging { position: relative; z-index: 2; transition: none; background: var(--pop-bg); box-shadow: 0 6px 18px rgba(20, 22, 30, .12), 0 0 0 1px var(--line); }
-.proxy-form .proxy-group-add { flex: none; }
-@media (prefers-reduced-motion: reduce) { .proxy-members.sorting .proxy-member { transition: none; } }
 .editor :is(input.concurrency, input.queue-limit, input.queue-wait, input.first-token)[type] { width: 12em; max-width: 100%; }
 .editor input[type="number"] { -moz-appearance: textfield; }
 .editor input[type="number"]::-webkit-inner-spin-button, .editor input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
-/* each of a subscription's accounts with a proxy of its own: its name
-   over the same row as the provider's, in a quiet card, no stripes */
-.editor .acct-proxies { display: grid; gap: 8px; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
-.editor .acct-proxy { display: grid; gap: 4px; min-width: 0; }
 /* a plugin's own switches (#2038): its words, then Off/On */
 .editor .plugin-options { gap: 10px; }
 .editor .plugin-option { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .editor .plugin-option-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .editor .plugin-option .segs { flex: none; }
-.editor .acct-proxy .who { font-size: 12px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--fg-2); min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
-.editor .acct-proxies > .hint { margin-top: 0; }
 /* the agents that may use it (CyberCaius on Discord), and the account each
    agent uses (nb5p on Discord): the agent, then its account */
 .editor .agent-accts, .editor .agents-allowed { display: grid; gap: 6px; justify-items: start; min-width: 0; }
@@ -3837,7 +3772,7 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 /* a key's own price rate (@tnt12231 on X): its name, then the rate */
 .editor .key-rates, .editor .ep-rates { display: grid; gap: 8px; margin-top: 4px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); }
 .editor .key-rates > .hint { margin-top: 0; }
-.editor .key-rates > .acct-proxy-more { justify-self: start; }
+.editor .key-rates > .key-rates-more { justify-self: start; }
 .editor .key-rate, .editor .ep-rate { display: grid; grid-template-columns: minmax(0, 1fr) 96px; align-items: center; gap: 8px; min-width: 0; }
 .editor .key-rate .who, .editor .ep-rate .who { font-size: 12px; font-weight: calc(500 + var(--ui-shift, 0)); color: var(--fg-2); min-width: 0; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
 .editor .key-rate input, .editor .ep-rate input { min-width: 0; width: 100%; }
@@ -3858,18 +3793,10 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
   .editor .fx .key-rate-head span:last-child { text-align: right; }
 }
 /* past eight keys their lines fold behind All N keys, opened with a filter */
-.editor .acct-proxy-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.editor .acct-proxy-tools .acct-proxy-filter { flex: 1 1 auto; min-width: 0; }
-.editor .acct-proxy-tools .text { flex: none; }
-.editor .acct-proxies > .acct-proxy-more { justify-self: start; }
-.editor .acct-proxy-rows { display: grid; gap: 8px; padding: 2px; }
-/* the login of a SOCKS proxy in the rows outside Settings (#3382): the
-   fields Settings' own row has, stacked under, so an account line is no
-   wider; off takes no room, as the address beside the options doesn't */
-.editor .proxy-auth.proxy-login { justify-content: flex-start; }
-.editor .proxy-auth.proxy-login input.proxy-credential { width: 140px; max-width: 100%; min-width: 0; }
-.editor .proxy-auth.proxy-login.off { display: none; }
-.signing .callback-form .proxy-login { flex-basis: 100%; }
+.editor .key-rates-tools { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.editor .key-rates-tools .key-rates-filter { flex: 1 1 auto; min-width: 0; }
+.editor .key-rates-tools .text { flex: none; }
+.editor .key-rates-rows { display: grid; gap: 8px; padding: 2px; }
 /* what a balance token's URL wants instead, and a balance checked in the form */
 .editor .bal-fix { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 6px; font-size: 12px; line-height: 1.45; color: var(--muted); }
 .editor .bal-fix:empty { display: none; }
@@ -3933,8 +3860,6 @@ body.window :is(#pvHead, #addSheet > .row-head) { top: -2px; }
 .editor .sess-pick.limit-rests span { white-space: normal; text-align: left; line-height: 1.35; }
 .editor .socket-box { min-width: 0; }
 .editor .socket-pick { max-width: 100%; }
-.editor .socket-fallback { margin-top: 4px; font-size: 11.5px; line-height: 1.4; color: var(--amber); overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
-.editor .socket-fallback[hidden] { display: none; }
 .editor .qgs > .qg-add { align-self: flex-start; }
 @media (max-width: 760px) { .editor .qg-in { grid-template-columns: minmax(0, 1fr); gap: 4px; } .editor .qg-in > label { text-align: left; } }
 .editor .bal-found { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 12px; line-height: 1.45; color: var(--muted); }
@@ -4593,14 +4518,9 @@ img.nav-ic { border-radius: 3px; object-fit: contain; }
   #setPage-usage .row.pref .segs { max-width: 100%; flex-wrap: wrap; }
   #setPage-usage .segs > .opt { flex: 1 1 auto; white-space: normal; height: auto; min-height: 22px; }
 }
-.proxy-segs { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; margin-left: auto; min-width: 0; max-width: 100%; }
-.proxy-controls, .proxy-auth { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; min-width: 0; max-width: 100%; }
-.proxy-auth[hidden] { display: none; }
-.proxy-segs input.proxy, .proxy-segs input.proxy-credential, input.words, textarea.words { width: 180px; max-width: 100%; min-width: 0; height: 27px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); font-size: 12.5px; outline: none; transition: border-color .12s, box-shadow .12s; }
-.proxy-segs input.proxy-credential { width: 140px; }
-.proxy-auth .text { flex: none; }
-.proxy-segs input:focus, input.words:focus, textarea.words:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
-.proxy-segs input::placeholder, input.words::placeholder, textarea.words::placeholder { color: var(--faint); }
+input.words, textarea.words { width: 180px; max-width: 100%; min-width: 0; height: 27px; padding: 0 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); font-size: 12.5px; outline: none; transition: border-color .12s, box-shadow .12s; }
+input.words:focus, textarea.words:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
+input.words::placeholder, textarea.words::placeholder { color: var(--faint); }
 input.words { width: 240px; max-width: 100%; }
 /* the same field, a few lines of it: its first line sits where a field's does */
 textarea.words { height: auto; padding: 4px 9px; line-height: 1.45; resize: vertical; }
@@ -4627,13 +4547,6 @@ input.words.window-in { width: 96px; font-variant-numeric: tabular-nums; }
 .row.pref.rule-row { flex-wrap: wrap; row-gap: 8px; }
 .row.pref.rule-row .who { flex: 1 1 100%; }
 .row.pref.rule-row .sub { white-space: normal; }
-/* Busy models last: six choices don't fit beside their words in a phone-wide
-   window, where they squeezed the words to a word a line (2.3k px tall), so
-   they go under them, wrapping where even that is too narrow */
-#busyLoadRow { flex-wrap: wrap; row-gap: 8px; }
-#busyLoadRow .who { flex: 1 1 220px; }
-#busyLoadSegs { margin-left: auto; max-width: 100%; }
-#busyLoadSegs > .segs { max-width: 100%; flex-wrap: wrap; }
 :where(#syncList) .row.pref:not(.auto-backup) { flex-wrap: wrap; row-gap: 8px; }
 :where(#syncList) .row.pref:not(.auto-backup) > .who { flex: 1 1 180px; }
 :where(#syncList) .row.pref:not(.auto-backup) > .val { max-width: 100%; margin-left: auto; }
@@ -4656,7 +4569,7 @@ input.words.window-in { width: 96px; font-variant-numeric: tabular-nums; }
    sends, who the allow list lets in), a line with a button or link in
    it. A touch screen, with no hover, keeps them all. */
 @media (hover: hover) {
-  :is(#view-settings:not(.set-searching), .editor.roomy .prov-prefs) .row.pref > .who > .sub:not(.err, .bad, .say, .proxy-check, .lib-way, .image-gen-hidden, .model-ends, .sync-sign-in, .sync-sign-in-stay, .sync-parked, .no-names, .pv-hits, .feat-why, .vision-not-marked, .video-gen-how, .font-note, .acts, [role="status"], #proxySub, :has(> .warn)):not(#otelSessionsRow *, #allowList *) {
+  :is(#view-settings:not(.set-searching), .editor.roomy .prov-prefs) .row.pref > .who > .sub:not(.err, .bad, .say, .lib-way, .image-gen-hidden, .model-ends, .sync-sign-in, .sync-sign-in-stay, .sync-parked, .no-names, .pv-hits, .feat-why, .vision-not-marked, .video-gen-how, .font-note, .acts, [role="status"], #proxySub, :has(> .warn)):not(#otelSessionsRow *, #allowList *) {
     --hint: 1; position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap;
   }
   /* the line held out of sight stays in its row's box: placed against the
@@ -4786,7 +4699,6 @@ input.words.search-key, input.words.search-url { flex: 1 1 120px; width: auto; m
 /* the field's clock and picker in the page's own palette */
 :root[data-theme="dark"] .warm-at input.at { color-scheme: dark; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .warm-at input.at { color-scheme: dark; } }
-@media (max-width: 520px) { .proxy-segs { flex-wrap: wrap; justify-content: flex-end; } }
 /* Plugins page: what a plugin signs in to, or why it didn't load, said whole */
 .row.pref.plugin-row .sub, .row.pref.plugin-add .sub { white-space: normal; }
 .row.pref.plugin-row.off .name { color: var(--muted); }
@@ -5081,8 +4993,6 @@ body.window .modal { padding: max(16px, var(--modal-top)) 24px 24px; }
   body.web .prefs .val.rule-add > .segs ~ .rule-match { flex-basis: 120px; }
   body.web .prefs .row.pref > .val.pm-val { margin-left: 0; justify-content: flex-start; }
   body.web .row.pref .warm-at.times { max-width: 100%; }
-  body.web .proxy-segs { margin-left: 0; align-items: flex-start; }
-  body.web .proxy-controls, body.web .proxy-auth { justify-content: flex-start; }
   body.web .usage-head { height: auto; min-height: 44px; flex-wrap: wrap; gap: 8px; }
   body.web .usage-head > .segs { max-width: 100%; flex-wrap: wrap; }
   body.web .usage-head > .grow, body.web .sess-tools > .grow { display: none; }
@@ -5151,11 +5061,6 @@ body.window .modal { padding: max(16px, var(--modal-top)) 24px 24px; }
   body.web :is(.editor, .modal .editor.framed > .ebody, .editor .more .inner) > label:where(:not(.tick)) { padding-top: 8px; }
   body.web .editor .segs { max-width: 100%; flex-wrap: wrap; }
   body.web .editor .route-pick .opt { max-width: 100%; white-space: normal; overflow-wrap: anywhere; height: auto; min-height: 28px; }
-  body.web .editor .proxy-row { flex-wrap: wrap; }
-  body.web .editor .proxy-row input.proxy-url { flex-basis: 100%; }
-  /* a Custom address or saved proxy keeps its Test beside it, on a line of their own */
-  body.web .editor .proxy-row .proxy-at:has(> input.proxy-url:not(.off), > .proxy-saved:not([hidden])) { flex-basis: 100%; }
-  body.web .editor .proxy-row .proxy-at > input.proxy-url { flex-basis: auto; }
   body.web .editor .bar { flex-wrap: wrap; }
   /* what goes to a second line stays at the right (weixinzhuyi on Discord: Save alone at the left) */
   body.web .editor .bar > .grow ~ :last-child { margin-left: auto; }
@@ -5222,13 +5127,11 @@ body.window .modal { padding: max(16px, var(--modal-top)) 24px 24px; }
 /* the longest strips on a phone's own width: the whole line, each choice
    sitting closer to the next, which keeps most of them on one */
 @media (max-width: 440px) {
-  body.web .prefs :is(#textSizeSegs, #busyLoadSegs) { flex: 1 1 100%; }
-  body.web .prefs :is(#textSizeSegs, #busyLoadSegs) > .segs { display: flex; }
-  body.web .prefs :is(#textSizeSegs, #busyLoadSegs, #imageTimeoutRow, #fullContextSegs) .segs > .opt { padding: 0 7px; }
+  body.web .prefs #textSizeSegs { flex: 1 1 100%; }
+  body.web .prefs #textSizeSegs > .segs { display: flex; }
+  body.web .prefs :is(#textSizeSegs, #imageTimeoutRow, #fullContextSegs) .segs > .opt { padding: 0 7px; }
   /* sizes are all one length: even parts */
   body.web .prefs .row.pref #textSizeSegs > .segs > .opt { flex-basis: 0; min-width: 0; padding: 0; }
-  /* too long for one line in most languages: three and three, four and three */
-  body.web .prefs .row.pref #busyLoadSegs > .segs > .opt { flex-basis: 26%; }
 }
 
 /* Import from other apps: a checklist per app */
@@ -5870,10 +5773,6 @@ input[type="checkbox"]:disabled { opacity: .45; }
 
 /* Settings › Models › Images: the way to the Magpie Image tool, under its words (#2091) */
 .lib-way .link { padding-left: 0; padding-right: 0; white-space: normal; text-align: start; }
-/* Settings › Proxy's Test result (#2076): under the row's text */
-.row.pref .sub.proxy-check { margin-top: 3px; white-space: normal; overflow-wrap: anywhere; }
-.proxy-check[hidden] { display: none; }
-.row.pref .sub.proxy-check.err { color: var(--red); }
 
 /* an agent's own settings (AGENT_PREFS): Settings' rows, in the agent's
    opened row or its sheet (openAgentPrefs), one column, their lines

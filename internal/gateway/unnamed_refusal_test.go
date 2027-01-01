@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"cmp"
-	"crypto/sha256"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -224,12 +223,6 @@ func magpieRestarted() {
 	sticks.Lock()
 	sticks.m, sticks.from, sticks.mod = map[string]stick{}, "", time.Time{}
 	sticks.Unlock()
-	sealedWho.Lock()
-	sealedWho.m = map[[sha256.Size]byte]sealing{}
-	sealedWho.Unlock()
-	refusedSeals.Lock()
-	refusedSeals.m = map[string]sealsRefused{}
-	refusedSeals.Unlock()
 }
 
 // Who sealed what is kept in memory: magpie started again (each update
@@ -319,36 +312,6 @@ func TestUnnamedRefusalOfCarriedReasoning(t *testing.T) {
 		ask(id)
 		if got := f.sent(); len(got) != 1 || strings.Contains(got[0], sealed) {
 			t.Errorf("%s: b was then sent %q", from, got)
-		}
-	}
-}
-
-// Only a 400 that says nothing of its cause is unnamed, whatever else says
-// so and in whatever shape.
-func TestUnnamedRefusalWords(t *testing.T) {
-	for b, want := range map[string]bool{
-		``:                                    true,
-		`{}`:                                  true,
-		`Bad Request`:                         true,
-		`{"error":{"message":"Bad Request"}}`: true,
-		`{"error":{"message":"Invalid request.","type":"invalid_request_error","code":"invalid_request_error"}}`:            true,
-		`{"error":{"message":"The provider rejected this request.","param":"input[3].encrypted_content"}}`:                  true,
-		`{"error":{"message":"my-relay: Command Code: The provider rejected this request (HTTP 400)"}}`:                     true,
-		`{"error":{"message":"another-relay: Bad request"}}`:                                                                false,
-		`{"error":{"message":"messages.3.content: Invalid request"}}`:                                                       false,
-		`{"error":{"message":"The provider rejected this request.","param":"input[3].content"}}`:                            false,
-		`{"error":{"message":"The provider rejected this request.","param":"tools"}}`:                                       false,
-		`{"error":{"message":"The provider rejected this request.","code":"context_length_exceeded"}}`:                      false,
-		`{"error":{"message":"The provider rejected this request.","type":"image_error"}}`:                                  false,
-		`{"error":{"message":"The provider rejected this request. (type: image_error)"}}`:                                   false,
-		`{"error":{"message":"The provider rejected this request because the model isn't available"}}`:                      false,
-		`{"error":{"message":"Invalid request: temperature must be 1"}}`:                                                    false,
-		`{"error":{"message":"Your account isn't allowed to use this model","type":"invalid_request_error"}}`:               false,
-		`{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum","type":"invalid_request_error"}}`:         false,
-		`{"error":{"message":"No tool output found for function call c1.","type":"invalid_request_error","param":"input"}}`: false,
-	} {
-		if got := unnamedRefusal("my-relay", []byte(b)); got != want {
-			t.Errorf("%s: %v", b, got)
 		}
 	}
 }

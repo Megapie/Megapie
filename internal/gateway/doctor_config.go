@@ -95,7 +95,7 @@ func (clients *Agents) doctorConfig(on []provider.Provider, entries []provider.E
 		if p.Account != nil {
 			seats = len(p.AccountsOn())
 		}
-		ps = append(ps, map[string]any{"id": p.ID, "preset": p.Preset, "addresses": bare(at), "seats": seats, "fallback": bare(p.Fallback),
+		ps = append(ps, map[string]any{"id": p.ID, "preset": p.Preset, "addresses": bare(at), "seats": seats,
 			"routing": p.Routing, "sink": p.Sink, "useFirst": p.UseFirst, "noStandIn": p.NoStandIn, "affinity": p.Affinity, "onlyAgents": bare(p.OnlyAgents)})
 	}
 	for _, g := range provider.Groups() {

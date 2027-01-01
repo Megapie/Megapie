@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/netproxy"
-	"github.com/yetone/magpie/internal/settings"
 )
 
 // h2Vendor is a TLS server offering HTTP/2 that notes, for each request,
@@ -121,8 +120,7 @@ func (p *tunnel) serve(c net.Conn, addr string) {
 // What magpie asks the ChatGPT backend on its own (the models list, the
 // warm-up, the allowance, its resets and spending one) goes over HTTP/1.1,
 // as the gateway's turns there do and Codex itself does, and its TLS hello
-// offers no h2: directly, through Settings' proxy and through the
-// account's own. Another vendor's allowance is still asked over HTTP/2.
+// offers no h2: directly, through the system proxy and after it changes. Another vendor's allowance is still asked over HTTP/2.
 // (reporter-provided: Codex's POST to /backend-api/codex/responses failed
 // with PROTOCOL_ERROR through a local proxy until HTTP/2 was turned off.)
 func TestCodexBackendOwnRequestsOverHTTP1(t *testing.T) {
@@ -198,16 +196,7 @@ func TestCodexBackendOwnRequestsOverHTTP1(t *testing.T) {
 	// (loopback is never proxied): example.com is in the test certificate
 	CodexBase = "https://example.com/backend-api/codex"
 	global := newTunnel(t, chatgpt.Listener.Addr().String())
-	st := settings.Load()
-	st.Proxy = global.URL()
-	if err := settings.Save(st); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		st := settings.Load()
-		st.Proxy = ""
-		settings.Save(st)
-	})
+	useSystemProxy(t, global.URL())
 	ask(context.Background())
 	check("through Settings' proxy")
 	if got := global.connects(); len(got) == 0 || slices.ContainsFunc(got, func(h string) bool { return h != "example.com:443" }) {
@@ -215,14 +204,10 @@ func TestCodexBackendOwnRequestsOverHTTP1(t *testing.T) {
 	}
 
 	own := newTunnel(t, chatgpt.Listener.Addr().String())
-	st = settings.Load()
-	st.Proxy = "direct"
-	if err := settings.Save(st); err != nil {
-		t.Fatal(err)
-	}
-	ask(netproxy.With(context.Background(), own.URL()))
-	check("through the account's own proxy")
+	useSystemProxy(t, own.URL())
+	ask(context.Background())
+	check("after system proxy change")
 	if got := own.connects(); len(got) == 0 {
-		t.Errorf("the account's own proxy was never asked")
+		t.Errorf("the new system proxy was never asked")
 	}
 }

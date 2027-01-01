@@ -894,7 +894,6 @@ func ReplaceKey(id, keyRef, key string) (was, now string, err error) {
 	moveKeyed(p.AccountModelsAll, keyRef, now)
 	moveKeyed(p.AccountModelsSeen, keyRef, now)
 	moveKeyed(p.AccountAdded, keyRef, now)
-	moveKeyed(p.AccountProxies, keyRef, now)
 	moveKeyed(p.AccountConcurrency, keyRef, now)
 	moveKeyed(p.KeySpendCaps, keyRef, now)
 	moveKeyed(p.AccountCaps, keyRef, now)

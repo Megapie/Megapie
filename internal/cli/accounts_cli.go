@@ -34,9 +34,6 @@ import (
 // — the subscriptions magpie remembers, how much of each one's allowance is
 // used, and switching the agent between them.
 func accountsCmd(args []string) error {
-	if len(args) > 1 && args[1] == "discovery" {
-		return accountsDiscoveryCmd(args[2:])
-	}
 	const usage = "usage: megapie accounts [claude|codex|grok|copilot|gemini|antigravity|zed|factory|mimo|<plugin>] [--json] | megapie accounts add <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> | megapie accounts add copilot [--host <name>.ghe.com] | megapie accounts import <codex|claude|antigravity|factory|<plugin>> <file>... [--yes] | megapie accounts import codex <file>... --access-only [--yes] | megapie accounts access-only codex <email> [on|off] | megapie accounts refresh [--json] | megapie accounts switch|forget <claude|codex|gemini|antigravity|zed|factory|mimo|<plugin>> <email> | megapie accounts switch <claude|codex> next | megapie accounts switch|forget copilot <login>[@<name>.ghe.com] [--host <name>.ghe.com] | megapie accounts project <gemini|antigravity> <email> <gcp-project-id> | megapie accounts alias <agent|<plugin>> <email> [<name>|--clear] | megapie accounts switch-only <codex|claude|agy-cli> [on|off] | megapie accounts auto-switch <codex|claude|agy-cli> [on|off] | megapie accounts auto-continue codex [on|off|<word>] | megapie accounts apart claude [on|off] | megapie accounts signin <workbuddy|workbuddy-ai> [switch|forget <name>]"
 	agentID := func(s string) (string, error) {
 		switch strings.ToLower(s) {
@@ -774,7 +771,7 @@ func addAccount(agentID string) error {
 }
 
 // importUsage is how `magpie accounts import` is run.
-const importUsage = "usage: megapie accounts import <codex|claude|antigravity|factory|<plugin>> <file>... [--yes] | megapie accounts import codex <file>... --access-only [--yes] | megapie accounts import <codex|claude> <file>... [--proxy <proxy>] [--email <email> --workspace <workspace>] [--yes]"
+const importUsage = "usage: megapie accounts import <codex|claude|antigravity|factory|<plugin>> <file>... [--yes] | megapie accounts import codex <file>... --access-only [--yes] | megapie accounts import <codex|claude> <file>... [--email <email> --workspace <workspace>] [--yes]"
 
 // importAccounts: `magpie accounts import <agent> <file>... [--yes]` brings
 // in accounts from other tools' files, as the window's "Import accounts from
@@ -789,16 +786,12 @@ const importUsage = "usage: megapie accounts import <codex|claude|antigravity|fa
 func importAccounts(args []string) error {
 	yes, accessOnly := false, false
 	var rest []string
-	// --proxy: this import's alone (xjdata on X); --email and
-	// --workspace: the one account it may update
-	var proxy, email, workspace *string
+	var email, workspace *string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		flag, val, inline := strings.Cut(a, "=")
 		var to **string
 		switch flag {
-		case "--proxy":
-			to = &proxy
 		case "--email":
 			to = &email
 		case "--workspace":
@@ -856,8 +849,8 @@ func importAccounts(args []string) error {
 	if accessOnly && id != "codex" {
 		return fmt.Errorf("only ChatGPT accounts can be kept access token only\n%s", importUsage)
 	}
-	if (proxy != nil || target != nil) && id != "codex" && id != "claude" {
-		return fmt.Errorf("--proxy, --email and --workspace are for codex and claude only\n%s", importUsage)
+	if target != nil && id != "codex" && id != "claude" {
+		return fmt.Errorf("--email and --workspace are for codex and claude only\n%s", importUsage)
 	}
 	paths := rest[1:]
 	files := make([]string, len(paths))
@@ -920,7 +913,7 @@ func importAccounts(args []string) error {
 	var err error
 	switch id {
 	case "codex", "claude":
-		res, err = provider.ImportLoginsWith(ctx, id, files, provider.ImportOptions{AccessOnly: accessOnly, Proxy: proxy, Target: target})
+		res, err = provider.ImportLoginsWith(ctx, id, files, provider.ImportOptions{AccessOnly: accessOnly, Target: target})
 	case "antigravity":
 		res, err = provider.ImportGoogleAccounts(ctx, id, files)
 	default:

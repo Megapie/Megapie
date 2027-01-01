@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/yetone/magpie/internal/agent"
+	"github.com/yetone/magpie/internal/library/sections"
+	"github.com/yetone/magpie/internal/pluginrt"
 )
 
 // nativeOn turns the plugins' delivery on for a test, with each agent's
@@ -381,4 +383,95 @@ func TestPluginWholeInClaudeDesktop(t *testing.T) {
 func jsonEsc(s string) string {
 	b, _ := json.Marshal(s)
 	return strings.Trim(string(b), `"`)
+}
+
+// A plugin installed whole in Claude Code and Codex goes out of them with
+// the section that holds it, or a part of it, or the whole Library, by
+// their own commands, and is back when that is open again.
+func TestClosedSectionsTakeWholePluginsOut(t *testing.T) {
+	const id = "acme-kit@" + nativeMarket
+	for _, tc := range []struct {
+		name, config string
+		loose        bool // its skills are given one by one meanwhile
+	}{
+		{"Plugins", "    config:\n      disabled: plugins\n", false},
+		{"the Library", "    enabled: false\n", false},
+		{"MCP, which one of its parts is in", "    config:\n      disabled: mcp\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := sandbox(t)
+			pluginAgents(t, h)
+			src := filepath.Join(t.TempDir(), "acme")
+			writeNativePlugin(t, src)
+			nativeOn(t, nativeAgents(t, h))
+			ok(t)(InstallPlugins(src, nil, []string{"claude", "codex"}))
+			set := func(config string) {
+				write(t, pluginrt.Path(), "plugins:\n  - id: library\n"+config)
+				if err := ApplySections(sections.Current()); err != nil {
+					t.Fatal(err)
+				}
+				if ps := Settled(); len(ps) > 0 {
+					t.Fatalf("problems: %+v", ps)
+				}
+			}
+			whole := func(want bool) {
+				t.Helper()
+				for _, p := range []string{".claude/settings.json", ".codex/config.toml"} {
+					if got := strings.Contains(read(t, filepath.Join(h, p)), id); got != want {
+						t.Errorf("%s has the plugin: %v, want %v", p, got, want)
+					}
+				}
+			}
+			loose := func(want bool) {
+				t.Helper()
+				for _, p := range []string{".claude/skills/tdd", ".codex/skills/tdd"} {
+					if got := exists(filepath.Join(h, p)); got != want {
+						t.Errorf("%s is there: %v, want %v", p, got, want)
+					}
+				}
+			}
+			if ps := Settled(); len(ps) > 0 {
+				t.Fatalf("problems: %+v", ps)
+			}
+			whole(true)
+			loose(false)
+
+			set(tc.config)
+			whole(false)
+			loose(tc.loose)
+			for _, p := range []string{".claude.json", ".codex/config.toml"} {
+				if b, _ := os.ReadFile(filepath.Join(h, p)); strings.Contains(string(b), "acme-db") {
+					t.Errorf("%s has the closed section's server", p)
+				}
+			}
+
+			set("    enabled: true\n")
+			whole(true)
+			loose(false)
+		})
+	}
+}
+
+// Switches that can't be read are unknown, not closed: a sync begun
+// before they broke takes nothing out.
+func TestUnreadableSwitchesTakeNothingOut(t *testing.T) {
+	h := sandbox(t)
+	pluginAgents(t, h)
+	src := filepath.Join(t.TempDir(), "acme")
+	writeNativePlugin(t, src)
+	nativeOn(t, nativeAgents(t, h))
+	ok(t)(InstallPlugins(src, nil, []string{"claude", "codex"}))
+	ok(t)(CreateSkill("mine", "A skill", []string{"claude"}))
+	Settled()
+	write(t, pluginrt.Path(), "plugins: [")
+	resync("a plugin change")
+	if ps := Settled(); len(ps) == 0 {
+		t.Error("nothing says the switches can't be read")
+	}
+	for _, p := range []string{".claude/settings.json", ".codex/config.toml"} {
+		if !strings.Contains(read(t, filepath.Join(h, p)), "acme-kit@"+nativeMarket) {
+			t.Errorf("%s has lost the plugin", p)
+		}
+	}
+	there(t, filepath.Join(h, ".claude/skills/mine"))
 }

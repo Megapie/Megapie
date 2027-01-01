@@ -75,7 +75,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], saved = [], checks = [];
       recordNavigationErrors(page, engine, errors); // a goto in WebKit can cut off a fetch (#1350)
       const egress = { now: { state: "ok", loc: "JP", ip: "203.0.113.9", via: "direct" } };
-      const settings = { lang, theme: "light", keepAwake: true, claudeRegionHold: true };
+      const settings = { lang, theme: "light", signInLinkOnly: true, claudeRegionHold: true };
       await page.route("**/*", serve(lang, egress, settings, saved, checks));
 
       await openProvPrefs(page, "claude");
@@ -103,7 +103,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(saved.length, 1, "saved once");
       assert.deepEqual(saved[0].claudeWaysOut, ["us", "198.51.100.0/24"]);
       assert.equal(saved[0].claudeRegionHold, true, "the hold kept");
-      assert.equal(saved[0].keepAwake, true, "the rest kept");
+      assert.equal(saved[0].signInLinkOnly, true, "the rest kept");
       // judged again at once: JP isn't in the list now
       for (let i = 0; i < 50 && checks.length < 2; i++) await page.waitForTimeout(50);
       assert.equal(checks.length, 2, "looked again after the list changed");
@@ -142,7 +142,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [], saved = [], checks = [];
       recordNavigationErrors(page, engine, errors);
       const egress = { now: null, fails };
-      const settings = { lang, theme: "light", keepAwake: true };
+      const settings = { lang, theme: "light", signInLinkOnly: true };
       await page.route("**/*", serve(lang, egress, settings, saved, checks));
 
       await openProvPrefs(page, "claude");

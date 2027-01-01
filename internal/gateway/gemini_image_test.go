@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tidwall/gjson"
 )
 
 // An image model's picture reaches a Gemini client's generateContent: the
@@ -30,7 +32,7 @@ func TestGeminiImageModelReturnsItsImage(t *testing.T) {
 	const ask = `{"contents":[{"role":"user","parts":[{"text":"draw a cat"}]}]}`
 	check := func(kind, body string) {
 		t.Helper()
-		if !strings.Contains(body, `"inlineData":{"data":"aGVsbG8=","mimeType":"image/png"}`) {
+		if im := gjson.Get(body, "candidates.0.content.parts.1.inlineData"); im.Get("data").String() != "aGVsbG8=" || im.Get("mimeType").String() != "image/png" {
 			t.Errorf("%s: image dropped: %s", kind, body)
 		}
 		if strings.Contains(body, "ZHJhZnQ=") {

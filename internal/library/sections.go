@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -53,19 +54,26 @@ func sectionTimer(ctx context.Context, part string, first, period time.Duration,
 	}
 }
 
-// While the agents see only the enabled assignments, the Library retains
-// the others for re-enabling. Applied records always reflect actual writes.
+// A closed section shows nothing, runs nothing and has nothing in the agents,
+// while the Library keeps what it holds and who that is for, for when it is
+// opened again (docs/subsystems/library.md). So its things never leave the
+// Library itself: a name of theirs is taken, a plugin's parts are the
+// plugin's, a group has its skills. Only two looks at it leave them out:
+// restrict for what shows, runs or serves the Library, and withhold for what
+// writes the agents.
 type withheld struct {
-	swap         []func()
-	servers      map[string]*Server
-	instructions bool
+	swap              []func()
+	mcp, instructions bool
 }
 
-func omit[T any](w *withheld, field *T) {
-	var saved T
-	exchange := func() { *field, saved = saved, *field }
+func replace[T any](w *withheld, field *T, with T) {
+	exchange := func() { *field, with = with, *field }
 	exchange()
 	w.swap = append(w.swap, exchange)
+}
+func omit[T any](w *withheld, field *T) {
+	var none T
+	replace(w, field, none)
 }
 func (w *withheld) exchange() {
 	for _, f := range w.swap {
@@ -95,28 +103,15 @@ func omitParts[T any](w *withheld, list *[]T, skip func(T) bool) {
 	})
 }
 
+// restrict leaves l with what the open sections hold.
 func (l *Library) restrict(s sections.State) {
-	if s.Enabled && s.Disabled == "" {
-		return
-	}
 	w := &l.withheld
-	if !s.Allows("instructions") {
-		w.instructions = true
-		omit(w, &l.Instructions)
-	}
+	l.closeSections(w, s)
 	if !s.Allows("mcp") {
-		w.servers = map[string]*Server{}
-		for _, v := range l.MCP {
-			w.servers[v.Name] = v
-		}
 		omit(w, &l.MCP)
-		omit(w, &l.MCPHub)
 	}
 	if !s.Allows("skills") {
 		omit(w, &l.Skills)
-		omit(w, &l.SkillRouter)
-		omit(w, &l.SharedSkills)
-		omit(w, &l.AutoUpdateSkills)
 		omit(w, &l.SkillGroups)
 	}
 	if !s.Allows("plugins") {
@@ -124,43 +119,121 @@ func (l *Library) restrict(s sections.State) {
 		omitParts(w, &l.MCP, func(x *Server) bool { return x.Bundle != "" })
 		omitParts(w, &l.Skills, func(x *Skill) bool { return x.Bundle != "" })
 	}
+}
+
+// whole has a restricted l hold everything again, until the func it returns
+// is called: whether the Library has a thing is asked of all of it.
+func (l *Library) whole() func() {
+	l.withheld.exchange()
+	return l.withheld.exchange
+}
+
+// withhold turns off what the closed sections hold, each thing as its own
+// switch does, until the func it returns is called: the agents are written
+// between the two.
+func (l *Library) withhold(s sections.State) func() {
+	w := &l.withheld
+	l.closeSections(w, s)
+	mcp, skills, plugins := s.Allows("mcp"), s.Allows("skills"), s.Allows("plugins")
+	w.mcp, w.instructions = !mcp, !s.Allows("instructions")
+	for _, x := range l.MCP {
+		if !mcp || !plugins && x.Bundle != "" {
+			omit(w, &x.Agents)
+		}
+	}
+	for _, x := range l.Skills {
+		if !skills || !plugins && x.Bundle != "" {
+			replace(w, &x.OffHere, true)
+		}
+	}
+	for _, b := range l.Plugins {
+		if !skills {
+			omit(w, &b.Skills)
+		}
+		if !plugins {
+			replace(w, &b.Off, true)
+		}
+	}
+	return func() {
+		w.exchange()
+		*w = withheld{}
+	}
+}
+
+// closeSections leaves out of l what the closed sections hold beside their
+// servers, skills and plugins.
+func (l *Library) closeSections(w *withheld, s sections.State) {
+	instructions, skills, plugins := s.Allows("instructions"), s.Allows("skills"), s.Allows("plugins")
+	if !instructions {
+		omit(w, &l.Instructions)
+	}
+	if !s.Allows("mcp") {
+		omit(w, &l.MCPHub)
+	}
+	if !skills {
+		omit(w, &l.SkillRouter)
+		omit(w, &l.SharedSkills)
+		omit(w, &l.AutoUpdateSkills)
+	}
+	// a project's skills without the plugins' among them
+	own := func(m map[string][]string) map[string][]string {
+		m = maps.Clone(m)
+		maps.DeleteFunc(m, func(name string, _ []string) bool {
+			x := l.skill(name)
+			return x != nil && x.Bundle != ""
+		})
+		return m
+	}
 	for _, p := range l.Projects {
-		if !s.Allows("instructions") {
+		if !instructions {
 			omit(w, &p.InstrAgents)
 		}
-		if !s.Allows("skills") {
+		switch {
+		case !skills:
 			omit(w, &p.Skills)
 			omit(w, &p.SkillsOff)
+		case !plugins:
+			replace(w, &p.Skills, own(p.Skills))
+			replace(w, &p.SkillsOff, own(p.SkillsOff))
 		}
-		if !s.Allows("plugins") {
+		if !plugins {
 			omit(w, &p.Plugins)
 			omit(w, &p.ClaudePlugins)
 		}
 	}
 }
 
-func (l *Library) managedMCP(f *mcpFile, name string, entry map[string]any, base string) bool {
+// servedAt is whether the gateway at base serves the Library's server called
+// name at u.
+func servedAt(u, base, name string) bool {
+	base, name = strings.TrimRight(base, "/"), url.PathEscape(name)
+	return u == base+RunPath+name || u == base+"/mcp/"+name
+}
+
+// managedMCP says whether entry, what t's agent has under name, is still the
+// server MegaPie wrote there: at an address, or by a command line, that it
+// gives t the server by. Another one is the user's.
+func (l *Library) managedMCP(t *Target, name string, entry map[string]any, base string) bool {
+	had, ok := t.MCP.decode(name, entry)
+	if !ok {
+		return false
+	}
 	base = strings.TrimRight(base, "/")
-	if name == HubEntry && hubShaped(entry) {
-		if raw, _ := entry["url"].(string); raw != "" {
-			return strings.HasPrefix(raw, base+gateway.HubMCPPath)
-		}
+	if name == HubEntry && (strings.HasPrefix(had.URL, base+gateway.HubMCPPath) || had.URL == "" && hubShaped(entry)) {
 		return true
 	}
-	want := l.withheld.servers[name]
-	had, ok := f.decode(name, entry)
-	if want == nil || !ok {
+	s := l.server(name)
+	if s == nil {
 		return false
 	}
 	if had.URL != "" {
-		return had.URL == want.URL || had.URL == base+RunPath+url.PathEscape(name) || had.URL == base+"/mcp/"+url.PathEscape(name)
+		return had.URL == s.URL || servedAt(had.URL, base, name)
 	}
-	want = f.withCmdVars(want)
-	if had.Command == want.Command && slices.Equal(had.Args, want.Args) {
-		return true
+	is := func(s *Server) bool {
+		s = t.MCP.withCmdVars(s)
+		return had.Command == s.Command && slices.Equal(had.Args, s.Args)
 	}
-	direct := npxDirect(want)
-	return had.Command == direct.Command && slices.Equal(had.Args, direct.Args)
+	return is(s) || is(t.asRun(s))
 }
 
 // ApplySections runs only on an explicit switch. Starting or closing a
@@ -171,15 +244,13 @@ func ApplySections(next sections.State) error {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	l, err := readSaved()
+	l, err := loadWhole()
 	if err != nil || len(l.raw) == 0 {
 		return err
 	}
-	if l.Applied == nil {
-		l.Applied = map[string]*Applied{}
-	}
+	res := l.sync(next)
 	l.restrict(next)
-	res := l.sync()
+	l.kickNative()
 	if err := l.save(); err != nil {
 		return err
 	}

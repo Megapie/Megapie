@@ -44,7 +44,7 @@ func TestCodexRoutingHintSaysWhatGoes(t *testing.T) {
 			req.Header[k] = vs
 		}
 		s.Handler().ServeHTTP(rec, req)
-		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong") {
+		if proOut && (rec.Code != 429 || !strings.Contains(rec.Body.String(), "usage limit")) || !proOut && (rec.Code != 200 || !strings.Contains(rec.Body.String(), "pong")) {
 			t.Fatalf("%s %q: status %d: %s", path, tier, rec.Code, rec.Body)
 		}
 		tried()
@@ -59,15 +59,12 @@ func TestCodexRoutingHintSaysWhatGoes(t *testing.T) {
 	}
 	backend := CodexPath + "/responses"
 
-	// Codex signed in, its Ultrafast turn: the Pro account offering it
-	// first; when it can't answer, the Plus one at priority, said so
 	if got, want := send(backend, "chatgpt-token", "ultrafast", codexHint("ultrafast")), []string{"acct-pro:ultrafast model=gpt-6-luna;tier=ultrafast"}; !slices.Equal(got, want) {
 		t.Errorf("ultrafast: %q, want %q", got, want)
 	}
 	proOut = true
 	if got, want := send(backend, "chatgpt-token", "ultrafast", codexHint("ultrafast")), []string{
 		"acct-pro:ultrafast model=gpt-6-luna;tier=ultrafast",
-		"acct-plus:priority model=gpt-6-luna;tier=priority",
 	}; !slices.Equal(got, want) {
 		t.Errorf("ultrafast, Pro out: %q, want %q", got, want)
 	}

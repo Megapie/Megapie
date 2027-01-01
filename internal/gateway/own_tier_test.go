@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -60,8 +61,6 @@ func TestPresetProviderGetsNoTier(t *testing.T) {
 	}
 }
 
-// One that turns the field away is asked again without it, and not sent
-// it again.
 func TestOwnProviderRefusingTier(t *testing.T) {
 	for _, proto := range []provider.Protocol{provider.Responses, provider.Chat} {
 		t.Run(string(proto), func(t *testing.T) {
@@ -79,12 +78,12 @@ func TestOwnProviderRefusingTier(t *testing.T) {
 			setup(t, proto, f)
 			srv := New()
 			for i := range 2 {
-				if code, reply := postTo(t, srv, "/v1/responses", codexFastAsk("priority")); code != 200 {
+				if code, reply := postTo(t, srv, "/v1/responses", codexFastAsk("priority")); code != 400 || !strings.Contains(reply, "unsupported_parameter") || !strings.Contains(reply, "service_tier") {
 					t.Fatalf("turn %d: %d: %s", i, code, reply)
 				}
 			}
-			if refused != 1 || f.calls != 3 {
-				t.Errorf("refused %d times in %d calls, want once in 3", refused, f.calls)
+			if refused != 2 || f.calls != 2 {
+				t.Errorf("refused %d times in %d calls, want twice in 2", refused, f.calls)
 			}
 		})
 	}

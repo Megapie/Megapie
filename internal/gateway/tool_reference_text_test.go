@@ -64,13 +64,7 @@ func toolSearchTurn(model string) string {
 			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"Found 1 tool."},{"type":"tool_reference","tool_name":"WebFetch"}]}]}]}`
 }
 
-// emilochen on X: a provider that refuses a tool_reference in a tool_result
-// is asked again at once with each reference as text naming the tool, the
-// tool it names offered without defer_loading, and is sent it that way
-// from then on (count_tokens too). Other deferred tools stay deferred, and
-// the tool_use/tool_result pairing stays. A provider that takes the
-// references keeps getting them.
-func TestToolReferenceRefusedGoesAsText(t *testing.T) {
+func TestToolReferenceRefusalPreservesHistory(t *testing.T) {
 	fresh(t)
 	ds := &textOnlyResults{said: deepseekV41RefsRefused}
 	dsSrv := httptest.NewServer(ds)
@@ -87,18 +81,18 @@ func TestToolReferenceRefusedGoesAsText(t *testing.T) {
 		}
 	}
 	h := New().Handler()
-	post := func(path, body string) {
+	post := func(path, body string, want int) {
 		t.Helper()
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
-		if rec.Code != 200 {
+		if rec.Code != want || want == 400 && rec.Body.String() != deepseekV41RefsRefused {
 			t.Fatalf("%s: status %d: %s", path, rec.Code, rec.Body)
 		}
 	}
-	asText := func(t *testing.T, got string) {
+	checkRefs := func(t *testing.T, got string) {
 		t.Helper()
-		if hasResultRefs([]byte(got)) {
-			t.Fatalf("a tool_reference was sent again: %s", got)
+		if !hasResultRefs([]byte(got)) {
+			t.Fatalf("missing tool_reference: %s", got)
 		}
 		var m struct {
 			Tools []struct {
@@ -113,7 +107,7 @@ func TestToolReferenceRefusedGoesAsText(t *testing.T) {
 			t.Fatalf("sent %d messages, %d tools (%v): %s", len(m.Messages), len(m.Tools), err, got)
 		}
 		for _, tl := range m.Tools {
-			if deferred := tl.Defer != nil; deferred != (tl.Name == "NotebookEdit") {
+			if deferred := tl.Defer != nil; deferred != (tl.Name == "NotebookEdit" || tl.Name == "WebFetch") {
 				t.Errorf("%s went with defer_loading %s", tl.Name, tl.Defer)
 			}
 		}
@@ -121,35 +115,29 @@ func TestToolReferenceRefusedGoesAsText(t *testing.T) {
 			Type      string `json:"type"`
 			ToolUseID string `json:"tool_use_id"`
 			Content   []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type     string `json:"type"`
+				ToolName string `json:"tool_name"`
+				Text     string `json:"text"`
 			} `json:"content"`
 		}
 		json.Unmarshal(m.Messages[2].Content, &res)
 		if len(res) != 1 || res[0].Type != "tool_result" || res[0].ToolUseID != "toolu_1" || len(res[0].Content) != 2 ||
 			res[0].Content[0].Text != "Found 1 tool." ||
-			res[0].Content[1].Type != "text" || res[0].Content[1].Text != "Tool WebFetch is loaded and can be called now." {
+			res[0].Content[1].Type != "tool_reference" || res[0].Content[1].ToolName != "WebFetch" {
 			t.Fatalf("the ToolSearch answer went as %s", m.Messages[2].Content)
 		}
 	}
 
-	post("/v1/messages", toolSearchTurn("relay/deepseek-v4.1"))
-	sent := ds.sent()
-	if len(sent) != 2 || !hasResultRefs([]byte(sent[0])) {
-		t.Fatalf("the relay was asked %d times, want the references once and then text: %q", len(sent), sent)
+	for i, path := range []string{"/v1/messages", "/v1/messages/count_tokens", "/v1/messages"} {
+		post(path, toolSearchTurn("relay/deepseek-v4.1"), 400)
+		sent := ds.sent()
+		if len(sent) != i+1 {
+			t.Fatalf("%s: %d calls after %d requests", path, len(sent), i+1)
+		}
+		checkRefs(t, sent[i])
 	}
-	asText(t, sent[1])
 
-	// learned: counting tokens, and the next turn, go as text at once
-	post("/v1/messages/count_tokens", toolSearchTurn("relay/deepseek-v4.1"))
-	post("/v1/messages", toolSearchTurn("relay/deepseek-v4.1"))
-	if sent = ds.sent(); len(sent) != 4 {
-		t.Fatalf("after the refusal the relay was asked %d times, want 4", len(sent))
-	}
-	asText(t, sent[2])
-	asText(t, sent[3])
-
-	post("/v1/messages", toolSearchTurn("other/deepseek-v4.1"))
+	post("/v1/messages", toolSearchTurn("other/deepseek-v4.1"), 200)
 	if got := takes.sent(); len(got) != 1 || !hasResultRefs([]byte(got[0])) || strings.Contains(got[0], "is loaded and can be called") {
 		t.Fatalf("a provider that takes the references was sent %q", got)
 	}
@@ -160,25 +148,6 @@ func TestToolReferenceRefusedGoesAsText(t *testing.T) {
 // echoes back, is not a refusal of the references: nothing is learned and
 // the refusal reaches the client.
 func TestToolReferenceNamedOtherwiseLearnsNothing(t *testing.T) {
-	for _, said := range []string{
-		"{\"error\":{\"message\":\"messages[2].content[0].content: unknown variant `tool_definition`, expected `tool_reference`\"}}",
-		`{"detail":[{"msg":"Extra inputs are not permitted","input":{"type":"tool_reference","tool_name":"WebFetch"}}]}`,
-		`{"error":{"message":"max_tokens: invalid value"}}`,
-	} {
-		if refsRefused([]byte(said)) {
-			t.Errorf("read as a refusal of tool_reference: %s", said)
-		}
-	}
-	for _, said := range []string{
-		deepseekV41RefsRefused,
-		"{\"error\":{\"message\":\"messages[2].content[0].content[1]: unknown variant `tool_reference`, expected `text` or `image`\"}}",
-		`{"error":{"message":"content type tool_reference is not supported"}}`,
-	} {
-		if !refsRefused([]byte(said)) {
-			t.Errorf("not read as a refusal of tool_reference: %s", said)
-		}
-	}
-
 	fresh(t)
 	ds := &textOnlyResults{said: "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"unknown variant `tool_definition`, expected `tool_reference`\"}}"}
 	srv := httptest.NewServer(ds)
@@ -189,8 +158,8 @@ func TestToolReferenceNamedOtherwiseLearnsNothing(t *testing.T) {
 	s := New()
 	rec := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(toolSearchTurn("relay/deepseek-v4.1"))))
-	if rec.Code != 400 || len(ds.sent()) != 1 || !s.fits("relay", shapeRefs, provider.Anthropic) {
-		t.Fatalf("status %d after %d asks, refs fit %v: %s", rec.Code, len(ds.sent()), s.fits("relay", shapeRefs, provider.Anthropic), rec.Body)
+	if rec.Code != 400 || len(ds.sent()) != 1 || !strings.Contains(rec.Body.String(), "tool_definition") {
+		t.Fatalf("status %d after %d asks: %s", rec.Code, len(ds.sent()), rec.Body)
 	}
 }
 

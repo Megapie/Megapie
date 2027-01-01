@@ -365,14 +365,7 @@ func (l *Library) syncOMBSkills(t *Target, res *Result, all []*Target) {
 			keep(name)
 			continue
 		}
-		var err error
-		if desktopEdited(p) {
-			// changed in OpenMausBot: kept with the backups, not lost
-			_, err = setAside(id, p)
-		} else {
-			err = unlink(p)
-		}
-		if err != nil {
+		if err := dropEntry(id, p, name); err != nil {
 			res.fail(id, "skill:"+name, err)
 			keep(name)
 			continue
@@ -407,7 +400,7 @@ func (l *Library) syncOMBSkills(t *Target, res *Result, all []*Target) {
 					Error: fmt.Sprintf("OpenMausBot already has a skill of its own called %s", s.Name)})
 				continue
 			}
-			if err := copyIn(p, s.Name); err != nil {
+			if err := copyIn(id, p, s.Name); err != nil {
 				res.fail(id, "skill:"+s.Name, err)
 				continue
 			}
@@ -430,7 +423,7 @@ func (l *Library) syncOMBSkills(t *Target, res *Result, all []*Target) {
 					Error: fmt.Sprintf("%s was changed in OpenMausBot's copy, so the library's isn't put over it: delete %s to have the library's again", s.Name, p)})
 				continue
 			case !current:
-				if err := copyIn(p, s.Name); err != nil {
+				if err := copyIn(id, p, s.Name); err != nil {
 					res.fail(id, "skill:"+s.Name, err)
 					keep(s.Name)
 					continue

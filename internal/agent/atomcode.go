@@ -331,7 +331,7 @@ func atomcodeTablesAt(path, v1, key string, refs ...string) []edit.Table {
 	for _, m := range sharedModelsWith("atomcode", refs...) {
 		ctx := m.Context
 		if ctx <= 0 {
-			ctx = unknownWindow(atomcodeContext)
+			ctx = atomcodeContext
 		}
 		kvs := []edit.KV{
 			{Path: "account", Value: magpieID},

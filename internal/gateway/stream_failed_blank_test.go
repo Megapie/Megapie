@@ -8,15 +8,9 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// aixjjxjfjffj on X: a relay answered 200 with a stream that said a lone
-// space and then failed in it, "upstream_error: Upstream request failed".
-// The space was taken for the reply's start, so the failure went to the
-// agent as it came and the next account or member was never asked. Text
-// that says nothing is held as a reply's frames are: the failure after it
-// fails the try, the next member answers, and nothing of the first
-// reached the client. Real text before the failure still goes through,
-// the failure with it, and nobody else is asked.
-func TestBlankThenStreamFailureFailsOver(t *testing.T) {
+// A stream failure after whitespace reaches the client without another request.
+// Real text before the failure still goes through with the failure.
+func TestBlankThenStreamFailureGoesToTheClient(t *testing.T) {
 	failedResp := `event: response.failed` + "\n" + `data: {"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"upstream_error","message":"Upstream request failed"}}}`
 	respSaying := func(text string, item bool) string {
 		ev := []string{
@@ -61,10 +55,10 @@ func TestBlankThenStreamFailureFailsOver(t *testing.T) {
 		`event: message_stop`+"\n"+`data: {"type":"message_stop"}`)
 
 	const (
-		respIn  = `{"model":"group/g","stream":true,"input":"hi"}`
-		chatIn  = `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`
-		wholeIn = `{"model":"group/g","messages":[{"role":"user","content":"hi"}]}`
-		msgIn   = `{"model":"group/g","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		respIn  = `{"model":"auto/m","stream":true,"input":"hi"}`
+		chatIn  = `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+		wholeIn = `{"model":"auto/m","messages":[{"role":"user","content":"hi"}]}`
+		msgIn   = `{"model":"auto/m","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"hi"}]}`
 	)
 	type upCase struct {
 		up         provider.Protocol
@@ -93,9 +87,7 @@ func TestBlankThenStreamFailureFailsOver(t *testing.T) {
 		b := &scripted{replies: []reply{{200, "text/event-stream", c.good}}}
 		scriptedOn(t, "a", c.up, a)
 		scriptedOn(t, "b", c.up, b)
-		if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-			t.Fatal(err)
-		}
+		orderedTestGroup(t, "m", "a/m", "b/m")
 		s := New()
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest("POST", c.path, strings.NewReader(c.body))
@@ -106,7 +98,11 @@ func TestBlankThenStreamFailureFailsOver(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			code, body, a, b := ask(t, c.upCase, c.bad)
-			if code != 200 || a.n != 1 || b.n != 1 || !strings.Contains(body, "from b") || strings.Contains(body, "Upstream request failed") {
+			want := 200
+			if c.body == wholeIn {
+				want = 502
+			}
+			if code != want || a.n != 1 || b.n != 0 || !strings.Contains(body, "Upstream request failed") || strings.Contains(body, "from b") {
 				t.Fatalf("%d (a %d, b %d): %s", code, a.n, b.n, body)
 			}
 		})
@@ -174,11 +170,9 @@ func TestBlankReplyStillAnswers(t *testing.T) {
 			b := &scripted{replies: []reply{{200, "text/event-stream", c.body}}}
 			scriptedOn(t, "a", c.up, a)
 			scriptedOn(t, "b", c.up, b)
-			if err := provider.SaveGroup(provider.Group{Name: "G", Members: []string{"a/m", "b/m"}, Routing: provider.Ordered}); err != nil {
-				t.Fatal(err)
-			}
+			orderedTestGroup(t, "m", "a/m", "b/m")
 			s := New()
-			code, body := postAs(t, s, "", `{"model":"group/g","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+			code, body := postAs(t, s, "", `{"model":"auto/m","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 			if code != 200 || a.n != 1 || b.n != 0 || !strings.Contains(body, `"content":" "`) || !strings.Contains(body, `"finish_reason":"stop"`) {
 				t.Fatalf("%d (a %d, b %d): %s", code, a.n, b.n, body)
 			}

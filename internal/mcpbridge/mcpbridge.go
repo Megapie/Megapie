@@ -16,6 +16,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/jsonread"
 )
 
 // RunSettings serves the settings MCP server on stdin and stdout until
@@ -47,19 +48,19 @@ type message struct {
 }
 
 func relay(in io.Reader, s *bridge) error {
-	sc := bufio.NewScanner(in)
-	sc.Buffer(make([]byte, 64<<10), max(s.most, 16<<20))
+	lines := bufio.NewReaderSize(in, 64<<10)
 	var wg sync.WaitGroup
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
+	var end error
+	for end == nil {
+		var body []byte
+		body, end = lines.ReadBytes('\n')
+		if body = bytes.TrimSpace(body); len(body) == 0 {
 			continue
 		}
 		var m message
-		if json.Unmarshal(line, &m) != nil {
+		if json.Unmarshal(body, &m) != nil {
 			continue
 		}
-		body := append([]byte(nil), line...)
 		if (s.stream || s.cancel) && m.Method == "notifications/cancelled" {
 			s.cancelNotification(m.Params)
 			continue
@@ -87,12 +88,15 @@ func relay(in io.Reader, s *bridge) error {
 		}()
 	}
 	wg.Wait()
-	return sc.Err()
+	if end == io.EOF {
+		return nil
+	}
+	return end
 }
 
 // bridge passes one stdio session's messages to the gateway's server at
-// path, title naming it when the gateway can't be reached. most is the longest line it reads (16 MiB when
-// 0), and fix, when set, makes each message what the gateway is sent;
+// path, title naming it when the gateway can't be reached, however long
+// they are: the gateway says which it doesn't take.
 // header, when set, adds to each request's headers. stream, when set, asks
 // for Streamable HTTP SSE responses and writes each event (such as
 // notifications/progress) to out as it arrives, cancelling in-flight HTTP
@@ -110,7 +114,6 @@ type bridge struct {
 	client            *http.Client
 	mu                sync.Mutex
 	out               io.Writer
-	most              int
 	header            func(http.Header)
 	cancelMu          sync.Mutex
 	cancels           map[string]context.CancelFunc
@@ -178,25 +181,25 @@ func (s *bridge) fail(id json.RawMessage, msg string) {
 	s.write(b)
 }
 
-func (s *bridge) readSSE(body io.Reader) {
-	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 64<<10), max(s.most, 16<<20))
-	var data bytes.Buffer
-	flush := func() {
-		if data.Len() == 0 {
-			return
-		}
-		if b := bytes.TrimSpace(data.Bytes()); len(b) > 0 {
-			s.write(b)
-		}
-		data.Reset()
+// cutOff answers a call whose answer the gateway didn't get to the end of,
+// unless the agent ended the call itself.
+func (s *bridge) cutOff(ctx context.Context, id json.RawMessage) {
+	if ctx.Err() == nil {
+		s.fail(id, "MegaPie stopped before it finished answering; the call may have run")
 	}
-	for sc.Scan() {
-		line := strings.TrimSuffix(sc.Text(), "\r")
-		if line == "" {
-			flush()
-			continue
+}
+
+// readSSE passes on each event the stream says to its end, and is whether a
+// reply was one of them, as the stream of a request's answer has.
+func (s *bridge) readSSE(body io.Reader) (replied bool) {
+	lines := bufio.NewReaderSize(body, 64<<10)
+	var data bytes.Buffer
+	for {
+		line, err := lines.ReadString('\n')
+		if err != nil {
+			return replied
 		}
+		line = strings.TrimRight(line, "\r\n")
 		if v, ok := strings.CutPrefix(line, "data:"); ok {
 			v = strings.TrimPrefix(v, " ")
 			if data.Len() > 0 {
@@ -204,8 +207,22 @@ func (s *bridge) readSSE(body io.Reader) {
 			}
 			data.WriteString(v)
 		}
+		if line != "" {
+			continue
+		}
+		if b := bytes.TrimSpace(data.Bytes()); len(b) > 0 {
+			s.write(b)
+			replied = replied || isReply(b)
+		}
+		data.Reset()
 	}
-	flush()
+}
+
+// isReply is whether b is a message that names no method, as a request and a
+// notification do.
+func isReply(b []byte) bool {
+	r := jsonread.Reader{B: b}
+	return r.Object(func(name []byte) bool { return string(name) != "method" && r.Skip() })
 }
 
 func (s *bridge) pass(ctx context.Context, m message, body []byte) {
@@ -249,10 +266,12 @@ func (s *bridge) pass(ctx context.Context, m message, body []byte) {
 		}
 	}
 	if resp.StatusCode == http.StatusOK && s.stream && strings.HasPrefix(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		s.readSSE(resp.Body)
+		if !s.readSSE(resp.Body) {
+			s.cutOff(ctx, m.ID)
+		}
 		return
 	}
-	b := readReply(resp)
+	b, err := readReply(resp)
 	if len(m.ID) == 0 || resp.StatusCode == http.StatusAccepted {
 		return
 	}
@@ -260,22 +279,26 @@ func (s *bridge) pass(ctx context.Context, m message, body []byte) {
 		s.fail(m.ID, fmt.Sprintf("MegaPie answered %d: %s", resp.StatusCode, strings.TrimSpace(string(b))))
 		return
 	}
+	if err != nil {
+		s.cutOff(ctx, m.ID)
+		return
+	}
 	s.write(b)
 }
 
-// replyMost is the most of an answer that is passed on.
+// replyMost is the longest answer a buffer is set aside for by what the
+// gateway says of its length.
 const replyMost = 128 << 20
 
-// readReply is resp's body as far as it came, read into a buffer of its
-// length when the gateway says it: an answer with a picture in it is
-// megabytes, and a buffer grown to that is written over several times.
-func readReply(resp *http.Response) []byte {
-	in := io.LimitReader(resp.Body, replyMost)
+// readReply is resp's body as far as it came, with an error when that isn't
+// all of it, read into a buffer of its length when the gateway says it: an
+// answer with a picture in it is megabytes, and a buffer grown to that is
+// written over several times.
+func readReply(resp *http.Response) ([]byte, error) {
 	if resp.ContentLength <= 0 || resp.ContentLength > replyMost {
-		b, _ := io.ReadAll(in)
-		return b
+		return io.ReadAll(resp.Body)
 	}
 	b := make([]byte, resp.ContentLength)
-	n, _ := io.ReadFull(in, b)
-	return b[:n]
+	n, err := io.ReadFull(resp.Body, b)
+	return b[:n], err
 }

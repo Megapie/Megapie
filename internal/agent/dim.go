@@ -99,7 +99,7 @@ func dimLimits(model string) (ctx, out int) {
 		}
 	}
 	if ctx <= 0 {
-		ctx = unknownWindow(dimContext)
+		ctx = dimContext
 	}
 	if out <= 0 || out > ctx {
 		out = min(dimOutput, ctx)
